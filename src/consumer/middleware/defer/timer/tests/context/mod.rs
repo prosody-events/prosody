@@ -10,7 +10,6 @@ use crate::otel::SpanRelation;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use crate::tracing::init_test_logging;
-use std::sync::Arc;
 
 struct ContextTestHarness {
     store: MemoryTimerDeferStore,

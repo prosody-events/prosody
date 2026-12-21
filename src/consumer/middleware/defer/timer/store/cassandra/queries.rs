@@ -76,10 +76,10 @@ cassandra_queries! {
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// Keep the duplicate check until all waiting requests can expire.
+        /// Set or clear the duplicate check with the row that changes it.
         put_waiting: (
             "BEGIN UNLOGGED BATCH \
-             INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag, successor, next_timer, pending_change) VALUES (?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?; \
+             INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag, successor, retry_count, next_timer, pending_change) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?; \
              UPDATE $keyspace.{} USING TTL ? SET waiting = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS
@@ -101,7 +101,7 @@ cassandra_queries! {
         remove: (
             "BEGIN UNLOGGED BATCH \
              DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET next_timer = ?, retry_count = ?, pending_change = ? WHERE segment_id = ? AND key = ?; \
+             UPDATE $keyspace.{} USING TTL ? SET next_timer = ?, retry_count = ?, pending_change = ?, waiting = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS
         ),

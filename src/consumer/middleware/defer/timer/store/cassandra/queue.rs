@@ -107,6 +107,13 @@ impl<'a> Queue<'a> {
             .is_some_and(|(_, single)| single.is_none_or(|waiting| time == waiting))
     }
 
+    /// Only an exact hint proves that no other waiting row needs it.
+    fn waiting_without(&self, time: CompactDateTime) -> Option<WaitingHint> {
+        self.head()?
+            .waiting
+            .filter(|&(_, single)| single != Some(time))
+    }
+
     pub(super) async fn insert(
         &self,
         trigger: &Trigger,
@@ -178,12 +185,15 @@ impl<'a> Queue<'a> {
         let ttl = store.store.calculate_ttl(row.time);
 
         let previous = self.head().and_then(|head| head.waiting);
-        let update = row
+        let requested = row
             .successor
             .as_ref()
-            .filter(|saved| saved.delivery.is_some() && saved.cancelling.is_none())
-            .map(|_| waiting_hint(previous, ttl, row.time));
-        let waiting = update.or(previous);
+            .is_some_and(|saved| saved.delivery.is_some() && saved.cancelling.is_none());
+        let waiting = if requested {
+            Some(waiting_hint(previous, ttl, row.time))
+        } else {
+            self.waiting_without(row.time)
+        };
         let count = self.retry_count(retry);
         let (head, hint) = match self.head() {
             Some(head) if head.time < row.time => (
@@ -211,14 +221,15 @@ impl<'a> Queue<'a> {
             MaybeUnset::Unset
         };
         let write = async {
-            if let Some(limit) = update {
+            if requested || waiting != previous {
+                let limit = waiting.map_or(ttl, |(duration, _)| duration);
                 store
                     .store
                     .execute_unpaged_discard(
                         &store.queries.put_waiting,
                         (
-                            segment, key, row.time, &row.span, row.tag, successor, hint, locator,
-                            ttl, limit.0, limit, segment, key,
+                            segment, key, row.time, &row.span, row.tag, successor, retry, hint,
+                            locator, ttl, limit, waiting, segment, key,
                         ),
                     )
                     .await
@@ -251,6 +262,7 @@ impl<'a> Queue<'a> {
         let key = self.key.as_ref();
         let segment = self.segment;
         let pending = self.pending().filter(|&current| current != time);
+        let waiting = self.waiting_without(time);
         let count = self.retry_count(retry);
         let (entry, hint, ttl) = if time == head.time {
             let probe = Instant::now();
@@ -265,12 +277,12 @@ impl<'a> Queue<'a> {
             };
             let ttl = store.hint_ttl(&next, remaining, probe);
             (
-                next.entry(store, count, pending, head.waiting)?,
+                next.entry(store, count, pending, waiting)?,
                 MaybeUnset::Set((ttl != 1_i32).then_some(next)),
                 ttl,
             )
         } else {
-            if retry == Retry::Keep {
+            if retry == Retry::Keep && waiting == head.waiting {
                 store
                     .store
                     .execute_unpaged_discard(
@@ -284,6 +296,7 @@ impl<'a> Queue<'a> {
                 CachedTimerEntry {
                     retry_count: count,
                     pending,
+                    waiting,
                     ..head.clone()
                 },
                 MaybeUnset::Unset,
@@ -294,6 +307,11 @@ impl<'a> Queue<'a> {
             MaybeUnset::Set(None::<CompactDateTime>)
         } else {
             MaybeUnset::Unset
+        };
+        let clear_waiting = if waiting == head.waiting {
+            MaybeUnset::Unset
+        } else {
+            MaybeUnset::Set(None::<WaitingHint>)
         };
         let cached = self.cached.then(Some(entry), ttl);
         let write = store.store.execute_unpaged_discard(
@@ -306,6 +324,7 @@ impl<'a> Queue<'a> {
                 hint,
                 retry.bind(),
                 locator,
+                clear_waiting,
                 segment,
                 key,
             ),

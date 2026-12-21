@@ -24,9 +24,9 @@ use crate::consumer::middleware::tests::test_support::{
 };
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::otel::SpanRelation;
 use crate::record::timer_source;
 use crate::state::manager::EventStateScope;
+use crate::state::registry::CollectionDefRegistry;
 use crate::state::tests::support::UnavailableState;
 use crate::state::{EventRef, StateKey, TimerEventRef};
 use crate::telemetry::Telemetry;
@@ -42,6 +42,7 @@ use color_eyre::eyre::{OptionExt, Result, ensure};
 use opentelemetry::Context;
 use quickcheck::QuickCheck;
 use serde_json::Value;
+use std::future::ready;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::Span;
@@ -80,7 +81,6 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
     let timers = memory_store(test_segment("test-segment", 300_u32));
     let (_stream, manager, shutdown) =
         setup_timer_manager_with_store(timers, ShutdownPhase::default(), &telemetry).await?;
-    let store = MemoryTimerDeferStore::new(SpanRelation::default());
     let id = Uuid::new_v4();
     let keys = [
         Key::from(format!("reloaded-{id}")),
@@ -99,22 +99,8 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
     let mut instants = instants()?;
     let first = CompactDateTime::from(1000_u32);
     instants[0] = first;
-    for key in &keys {
-        store
-            .defer_first_timer(&Trigger::new(key.clone(), first, APPLICATION, Span::none()))
-            .await?;
-        for bit in 0..TIMES - 1 {
-            if queued & (1 << bit) != 0 {
-                let time = first.add_duration(CompactDuration::new(bit as u32 + 1))?;
-                let trigger = Trigger::new(key.clone(), time, APPLICATION, Span::none());
-                store.defer_additional_timer(&trigger).await?;
-            }
-        }
-    }
-    let tag = row(&store, &keys[0]).await?.0;
-    let other = row(&store, &keys[1]).await?.0;
-    store.complete_retry_success(&keys[1], first, other).await?;
-
+    let (store, tag) = seed(&keys, first, queued).await?;
+    let next_tag = tag.wrapping_add(1);
     let replacement = Arc::new(Replacement::new(
         first,
         tag,
@@ -128,7 +114,7 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
         !reload.scheduled(APPLICATION).await?.contains(&first),
         "scheduled showed the active delivery"
     );
-    let mut waiting = false;
+    let mut waiting = None;
     let mut cleared = false;
     let count = flushes.len();
     for (flush, calls) in flushes.into_iter().enumerate() {
@@ -166,21 +152,12 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
             "wrong scheduled times after flush {flush}"
         );
 
-        // A final change needs the outcome of the call. A commit applies now.
-        let scheduled = expected.contains(&first);
-        let valid = match successor {
-            Successor::Empty => !scheduled && (!tentative || !waiting),
-            Successor::Waiting(next, _) => {
-                scheduled && (!tentative || waiting) && next.tag == tag.wrapping_add(1)
-            }
-            Successor::Adding(next, _) => {
-                tentative && !waiting && scheduled && next.tag == tag.wrapping_add(1)
-            }
-            Successor::Cancelling(next, _) => {
-                tentative && waiting && !scheduled && next.tag == tag.wrapping_add(1)
-            }
-        };
-        ensure!(valid, "wrong successor state or tag after flush {flush}");
+        let scheduled = expected.contains(&first).then_some(next_tag);
+        let committed = if tentative { waiting } else { scheduled };
+        ensure!(
+            matches_request(&successor, committed, scheduled),
+            "wrong successor state or tag after flush {flush}"
+        );
         waiting = scheduled;
         ensure!(
             manager
@@ -191,9 +168,60 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
         );
     }
 
+    let active = TimerEventRef::new(APPLICATION, first, tag);
+    complete(&manager, &store, &keys, id, active, waiting).await
+}
+
+/// A commit takes effect immediately. A tentative change keeps both outcomes.
+fn matches_request(next: &Successor, committed: Option<i32>, scheduled: Option<i32>) -> bool {
+    let outcomes = match next {
+        Successor::Empty => (None, None),
+        Successor::Waiting(next, _) => (Some(next.tag), Some(next.tag)),
+        Successor::Adding(next, _) => (None, Some(next.tag)),
+        Successor::Cancelling(next, _) => (Some(next.tag), None),
+    };
+    outcomes == (committed, scheduled)
+}
+
+/// Give both keys the same queue. Complete the first delivery on the plain key.
+async fn seed(
+    keys: &[Key; 2],
+    first: CompactDateTime,
+    queued: u8,
+) -> Result<(MemoryTimerDeferStore, i32)> {
+    let store = MemoryTimerDeferStore::default();
+    for key in keys {
+        store
+            .defer_first_timer(&Trigger::new(key.clone(), first, APPLICATION, Span::none()))
+            .await?;
+        for bit in 0..TIMES - 1 {
+            if queued & (1 << bit) != 0 {
+                let time = first.add_duration(CompactDuration::new(bit as u32 + 1))?;
+                let trigger = Trigger::new(key.clone(), time, APPLICATION, Span::none());
+                store.defer_additional_timer(&trigger).await?;
+            }
+        }
+    }
+    let tag = row(&store, &keys[0]).await?.0;
+    let other = row(&store, &keys[1]).await?.0;
+    store.complete_retry_success(&keys[1], first, other).await?;
+    Ok((store, tag))
+}
+
+/// Repeat completion with the original tag. Only the successor can run now.
+async fn complete<T: TriggerStore>(
+    manager: &TimerManager<T>,
+    store: &MemoryTimerDeferStore,
+    keys: &[Key; 2],
+    id: Uuid,
+    active: TimerEventRef,
+    expected: Option<i32>,
+) -> Result<()> {
+    let TimerEventRef {
+        time: first, tag, ..
+    } = active;
     store.complete_retry_success(&keys[0], first, tag).await?;
     store.complete_retry_success(&keys[0], first, tag).await?;
-    let expected = waiting.then_some(tag.wrapping_add(1));
     let actual = store
         .get_next_deferred_timer(&keys[0])
         .await?
@@ -204,8 +232,8 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
         "a stale completion changed the successor"
     );
     let ends = [
-        timers_of(&manager, &store, &keys[0]).await?,
-        timers_of(&manager, &store, &keys[1]).await?,
+        timers_of(manager, store, &keys[0]).await?,
+        timers_of(manager, store, &keys[1]).await?,
     ];
     ensure!(
         ends[0] == ends[1],
@@ -270,7 +298,7 @@ pub(super) fn dispatch(
     let retry = Trigger::new(key.clone(), time, TimerType::DeferredTimer, Span::none());
     let event = TimerEventRef::new(retry.timer_type, retry.time, retry.tag);
     let (session, ..) = recording_session(
-        Default::default(),
+        CollectionDefRegistry::default(),
         StateKey::new(id, key.clone()),
         EventRef::Timer(event),
     );
@@ -288,22 +316,22 @@ impl FallibleHandler for Reject {
     type Output = ();
     type Payload = Value;
 
-    async fn on_message<C: EventContext<Payload = Value>>(
+    fn on_message<C: EventContext<Payload = Value>>(
         &self,
         _: C,
         _: ConsumerMessage<Value>,
         _: DemandType,
-    ) -> Result<(), TestError> {
-        Ok(())
+    ) -> impl Future<Output = Result<(), TestError>> {
+        ready(Ok(()))
     }
 
-    async fn on_excise<C: EventContext<Payload = Value>>(
+    fn on_excise<C: EventContext<Payload = Value>>(
         &self,
         _: C,
         _: ConsumerMessage<()>,
         _: DemandType,
-    ) -> Result<(), TestError> {
-        Ok(())
+    ) -> impl Future<Output = Result<(), TestError>> {
+        ready(Ok(()))
     }
 
     async fn on_timer<C: EventContext<Payload = Value>>(
@@ -313,7 +341,7 @@ impl FallibleHandler for Reject {
         _: DemandType,
     ) -> Result<(), TestError> {
         let mut committed = None;
-        for _ in 0..2 {
+        for _ in 0_u8..2 {
             assert!(context.schedule(trigger.time, APPLICATION).await.is_ok());
             assert!(context.commit().await.is_ok());
             let Ok((tag, Successor::Waiting(next, _))) = row(&self.store, &trigger.key).await

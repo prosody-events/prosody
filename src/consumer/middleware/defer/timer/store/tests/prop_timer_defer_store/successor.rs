@@ -18,6 +18,8 @@ use uuid::Uuid;
 const LOW: u32 = 99;
 const CURRENT: u32 = 100;
 const HIGH: u32 = 101;
+const EARLIER_TAG: i32 = 5;
+const LATER_TAG: i32 = 7;
 
 pub(crate) trait Reload: TimerDeferStore {
     fn evict(&self, key: &Key);
@@ -27,6 +29,12 @@ impl Reload for MemoryTimerDeferStore {
     fn evict(&self, _: &Key) {}
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Request {
+    Schedule,
+    Cancel,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Case {
     tag: i32,
@@ -34,7 +42,7 @@ pub(super) struct Case {
     window: Window,
     earlier: bool,
     later: bool,
-    cancel: bool,
+    request: Request,
     abort: bool,
 }
 
@@ -50,7 +58,11 @@ impl Arbitrary for Case {
             },
             earlier: bool::arbitrary(g),
             later: bool::arbitrary(g),
-            cancel: bool::arbitrary(g),
+            request: if bool::arbitrary(g) {
+                Request::Cancel
+            } else {
+                Request::Schedule
+            },
             abort: bool::arbitrary(g),
         }
     }
@@ -66,10 +78,10 @@ impl Case {
         store.set_retry_count(key, self.retry).await?;
         if self.later {
             store
-                .append_deferred_timer(&create_test_trigger(key, high, 7))
+                .append_deferred_timer(&create_test_trigger(key, high, LATER_TAG))
                 .await?;
         }
-        Ok(if self.cancel {
+        Ok(if matches!(self.request, Request::Cancel) {
             store
                 .set_successor(
                     key,
@@ -79,7 +91,7 @@ impl Case {
                 )
                 .await?;
             store
-                .append_deferred_timer(&create_test_trigger(key, low, 5))
+                .append_deferred_timer(&create_test_trigger(key, low, EARLIER_TAG))
                 .await?;
 
             // An earlier timer can take the head before a duplicate schedule
@@ -138,8 +150,12 @@ impl Case {
             assert_eq!((head.time, head.tag, count), (time, self.tag, self.retry));
             assert!(pending, "the head lost the tentative change");
             let (saved, window) = match actual {
-                Successor::Adding(saved, window) if !self.cancel => (saved, window),
-                Successor::Cancelling(saved, window) if self.cancel => (saved, window),
+                Successor::Adding(saved, window) if !matches!(self.request, Request::Cancel) => {
+                    (saved, window)
+                }
+                Successor::Cancelling(saved, window) if matches!(self.request, Request::Cancel) => {
+                    (saved, window)
+                }
                 other => return Err(eyre!("the row lost its tentative change: {other:?}")),
             };
             assert_eq!((saved.tag, window), (next.tag, self.window));
@@ -151,7 +167,7 @@ impl Case {
 
         if self.earlier {
             store
-                .append_deferred_timer(&create_test_trigger(key, low, 5))
+                .append_deferred_timer(&create_test_trigger(key, low, EARLIER_TAG))
                 .await?;
         }
         store.evict(key);
@@ -160,7 +176,7 @@ impl Case {
             .await?
             .ok_or_else(|| eyre!("the queue lost its head"))?;
         let expected = if self.earlier {
-            (low, 5)
+            (low, EARLIER_TAG)
         } else {
             (time, self.tag)
         };
@@ -192,9 +208,9 @@ impl Case {
             "the locator selected the wrong delivery"
         );
         assert!(matches!(
-            (self.cancel, saved),
-            (false, Successor::Adding(saved, window))
-                | (true, Successor::Cancelling(saved, window))
+            (self.request, saved),
+            (Request::Schedule, Successor::Adding(saved, window))
+                | (Request::Cancel, Successor::Cancelling(saved, window))
                 if saved.tag == next.tag && window == self.window
         ));
         for result in [
@@ -222,7 +238,7 @@ impl Case {
         let time = CompactDateTime::from(CURRENT);
         let high = CompactDateTime::from(HIGH);
         if self.abort {
-            let previous = if self.cancel {
+            let previous = if matches!(self.request, Request::Cancel) {
                 Successor::Waiting(next.clone(), self.window)
             } else {
                 Successor::Empty
@@ -230,9 +246,12 @@ impl Case {
             store.set_successor(key, time, self.tag, &previous).await?;
             store.evict(key);
             assert!(store.pending(key).await?.is_none());
-            assert_eq!(store.has_pending(key).await?, self.cancel);
+            assert_eq!(
+                store.has_pending(key).await?,
+                matches!(self.request, Request::Cancel)
+            );
         }
-        let replace = self.cancel == self.abort;
+        let replace = matches!(self.request, Request::Cancel) == self.abort;
         let more = replace || self.earlier || self.later;
         let result = store.complete_retry_success(key, time, self.tag).await?;
         assert_eq!(
@@ -252,7 +271,7 @@ impl Case {
                 .ok_or_else(|| eyre!("the earlier timer disappeared"))?;
             assert_eq!(
                 (head.time, head.tag, count),
-                (low, 5_i32, 0_u32),
+                (low, EARLIER_TAG, 0_u32),
                 "the replacement moved the earlier head"
             );
             assert!(!pending, "the earlier head kept a completed change");
@@ -271,7 +290,7 @@ impl Case {
         let expected = if replace {
             Some((time, next.tag, self.retry))
         } else if self.later {
-            Some((high, 7, self.retry))
+            Some((high, LATER_TAG, self.retry))
         } else {
             None
         };

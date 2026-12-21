@@ -125,7 +125,7 @@ impl CassandraTimerDeferStore {
 /// A unique, prefix-tagged key. The prefix tags which test seeded a row in
 /// the shared `prosody_test` keyspace; the uuid suffix keeps runs isolated.
 fn key(prefix: &str) -> Key {
-    Arc::from(format!("{prefix}-{}", uuid::Uuid::new_v4()))
+    Arc::from(format!("{prefix}-{}", Uuid::new_v4()))
 }
 
 /// A `CompactDateTime` `offset_secs` in the future, saturating on the
@@ -148,7 +148,7 @@ pub(crate) async fn build_test_store() -> color_eyre::Result<CassandraTimerDefer
         segment_store,
         Topic::from("test-topic"),
         Partition::from(0_i32),
-        Arc::from(format!("test-consumer-group-{}", uuid::Uuid::new_v4())) as ConsumerGroup,
+        Arc::from(format!("test-consumer-group-{}", Uuid::new_v4())) as ConsumerGroup,
     );
     Ok(CassandraTimerDeferStore::new(
         cassandra_store,

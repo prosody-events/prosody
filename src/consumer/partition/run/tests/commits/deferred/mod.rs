@@ -3,6 +3,8 @@
 //! The original source ID suppresses a second call. A timer that the
 //! handler requested at the same time has its own ID and remains eligible.
 
+mod recovery;
+
 use std::cell::Cell;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -10,7 +12,6 @@ use std::time::Duration;
 
 use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
 use futures::{Stream, StreamExt};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::select;
 use tokio::sync::watch;
@@ -39,7 +40,6 @@ use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::{ShutdownPhase, Stop};
-use crate::error::ErrorCategory;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::record::timer_source;
@@ -47,7 +47,6 @@ use crate::state::TimerEventRef;
 use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::EventSession;
-use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::telemetry::Telemetry;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::TriggerStore;
@@ -80,6 +79,7 @@ fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
                 Traffic::Selected(None),
                 Traffic::Selected(Some(Stall::Deciding)),
                 Traffic::Selected(Some(Stall::Decided)),
+                Traffic::Selected(Some(Stall::Clearing)),
                 Traffic::Selected(Some(Stall::Cleared)),
             ] {
                 paused(reload(timer, writes, traffic))
@@ -218,7 +218,7 @@ impl<S: TriggerStore> Fixture<S> {
         let tag = successor().await?;
         if matches!(
             self.traffic,
-            Traffic::Selected(Some(Stall::Decided | Stall::Cleared))
+            Traffic::Selected(Some(Stall::Decided | Stall::Clearing | Stall::Cleared))
         ) {
             ensure!(
                 Some(tag) == prepared.get(),
@@ -340,57 +340,15 @@ impl<S: TriggerStore> Fixture<S> {
             let broker = tally.broker.restarted();
             broker.expire();
             if retry == TimerType::DeferredTimer && stall == Some(Stall::Deciding) {
-                let poison = Poison::MarkerRead(ErrorCategory::Permanent);
-                let failing =
-                    FailingCellStore::with_handle(raw.clone(), Arc::new(Mutex::new(Some(poison))));
-                let incomplete = selected::Cells::new(failing);
-                let blocked = selected::owner(
-                    &incomplete,
-                    dedup.clone(),
-                    self.segment,
-                    &broker,
-                    decisions.clone(),
-                )?;
                 let event = fired(stream.as_mut(), retry).await?;
-                let retry = event.trigger().clone();
-                self.dispatch(event, handler, &blocked, &stop).await?;
-                ensure!(
-                    stop.is_set() && incomplete.marker_reads() > 0,
-                    "incomplete admission did not stop the owner"
-                );
+                recovery::incomplete(self, handler, event, &raw, &broker, &decisions).await?;
                 ensure!(
                     queued().await?,
                     "incomplete admission changed the waiting delivery"
                 );
-                // The abort removes the delivery from this scheduler.
-                // Reload the same durable tag as a new owner would.
-                ensure!(
-                    self.timers
-                        .current_timer_tag(&self.key, retry.time, retry.timer_type)
-                        .await?
-                        == Some(retry.tag),
-                    "incomplete admission lost the durable retry"
-                );
-                self.timers.schedule_trigger(retry).await?;
             }
-            if matches!(stall, Some(Stall::Decided | Stall::Cleared)) {
-                let partial = selected::owner(
-                    &cells,
-                    dedup.clone(),
-                    self.segment,
-                    &broker,
-                    decisions.stalling(Stall::Cleared, tally.crashed.clone()),
-                )?;
-                let interrupted = async {
-                    select! {
-                        () = tally.crashed.notified() => true,
-                        _ = partial.recover(&self.timers) => false,
-                    }
-                };
-                ensure!(
-                    timeout(GUARD, interrupted).await?,
-                    "recovery missed its crash point"
-                );
+            if matches!(stall, Some(Stall::Decided | Stall::Clearing)) {
+                recovery::interrupt(self, &cells, &broker, &decisions).await?;
                 ensure!(
                     queued().await?,
                     "the queue retired the entry during recovery"

@@ -15,6 +15,8 @@ use crate::state::session::sealed::StateLifecycle;
 use color_eyre::eyre::bail;
 use std::mem::discriminant;
 
+const NEXT_TAG: i32 = 2;
+
 /// The owner stopped after the timer write. The next call makes no timer calls.
 /// A miss can undo the tentative change only within both retention windows.
 #[tokio::test]
@@ -24,8 +26,8 @@ async fn a_retry_resolves_only_a_confirmed_miss() -> Result<()> {
     let now = CompactDateTime::now()?;
     for (make, expected) in [
         (Successor::Adding as fn(Next, Window) -> Successor, None),
-        (Successor::Waiting, Some(2)),
-        (Successor::Cancelling, Some(2)),
+        (Successor::Waiting, Some(NEXT_TAG)),
+        (Successor::Cancelling, Some(NEXT_TAG)),
     ] {
         for (written, ttl, valid) in [
             (now, 60, true),
@@ -38,7 +40,7 @@ async fn a_retry_resolves_only_a_confirmed_miss() -> Result<()> {
             let active = Trigger::with_tag(key.clone(), first, APPLICATION, 1, Span::none());
             store.defer_first_timer(&active).await?;
             let next = Next {
-                tag: 2,
+                tag: NEXT_TAG,
                 context: Context::new(),
             };
             let window = Window {
@@ -100,7 +102,7 @@ async fn a_retry_resolves_only_a_confirmed_miss() -> Result<()> {
                         (Successor::Adding(..), Successor::Adding(next, kept))
                         | (Successor::Cancelling(..), Successor::Cancelling(next, kept))
                         | (Successor::Waiting(..), Successor::Waiting(next, kept)) => {
-                            next.tag == 2 && kept == window
+                            next.tag == NEXT_TAG && kept == window
                         }
                         _ => false,
                     },
@@ -128,7 +130,7 @@ async fn a_lost_completion_reply_preserves_one_successor() -> Result<()> {
         ttl: CompactDuration::new(60),
     };
     let next = Next {
-        tag: 2,
+        tag: NEXT_TAG,
         context: Context::new(),
     };
     store
@@ -166,7 +168,7 @@ async fn a_lost_completion_reply_preserves_one_successor() -> Result<()> {
         .complete_retry_success(&key, first, active.tag)
         .await?;
     ensure!(
-        matches!(row(&store, &key).await?, (2, Successor::Empty)),
+        matches!(row(&store, &key).await?, (NEXT_TAG, Successor::Empty)),
         "a stale completion changed the replacement"
     );
 
@@ -178,7 +180,7 @@ async fn a_lost_completion_reply_preserves_one_successor() -> Result<()> {
     handler.after_commit(context.clone(), Ok(output)).await;
     scope.end().await;
     ensure!(
-        probe.send_sources() == [source(2)],
+        probe.send_sources() == [source(NEXT_TAG)],
         "wrong delivery after a lost reply"
     );
     ensure!(
@@ -201,7 +203,7 @@ async fn scheduled_omits_a_committed_cancellation() -> Result<()> {
     let store = MemoryTimerDeferStore::default();
     store.defer_first_timer(&active).await?;
     let next = Next {
-        tag: 2,
+        tag: NEXT_TAG,
         context: Context::new(),
     };
     let window = Window {
@@ -214,7 +216,7 @@ async fn scheduled_omits_a_committed_cancellation() -> Result<()> {
         .await?;
 
     let (session, _, _, records) = recording_session(
-        Default::default(),
+        CollectionDefRegistry::default(),
         StateKey::new(id, key.clone()),
         EventRef::Message {
             dedup_id: Uuid::new_v4(),
@@ -255,7 +257,7 @@ async fn a_late_miss_needs_the_original_assignment() -> Result<()> {
             let active = Trigger::with_tag(key.clone(), time, APPLICATION, 1, Span::none());
             store.defer_first_timer(&active).await?;
             let next = Next {
-                tag: 2,
+                tag: NEXT_TAG,
                 context: Context::new(),
             };
             let assignment = if same {
@@ -298,7 +300,7 @@ async fn a_rejection_before_the_lookup_keeps_the_waiting_delivery() -> Result<()
     let store = MemoryTimerDeferStore::default();
     store.defer_first_timer(&active).await?;
     let next = Next {
-        tag: 2,
+        tag: NEXT_TAG,
         context: Context::new(),
     };
     let window = Window {
@@ -322,7 +324,7 @@ async fn a_rejection_before_the_lookup_keeps_the_waiting_delivery() -> Result<()
     ensure!(
         matches!(store.read_head(&key).await?,
         Some((timer, 1, Successor::Waiting(next, kept), _))
-            if timer.tag == active.tag && next.tag == 2 && kept == window),
+            if timer.tag == active.tag && next.tag == NEXT_TAG && kept == window),
         "an early rejection changed the waiting delivery"
     );
     scope.end().await;
@@ -344,7 +346,7 @@ async fn the_abort_hook_leaves_timer_changes_to_recovery() -> Result<()> {
         let store = MemoryTimerDeferStore::default();
         store.defer_first_timer(&active).await?;
         let next = Next {
-            tag: 2,
+            tag: NEXT_TAG,
             context: Context::new(),
         };
         let window = Window {

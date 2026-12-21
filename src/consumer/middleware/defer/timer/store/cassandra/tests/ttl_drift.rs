@@ -139,7 +139,7 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Res
 
     let span = HashMap::<String, String>::new();
     let saved = StoredSuccessor {
-        delivery: Some((32, span.clone(), time, CompactDuration::new(600))),
+        delivery: Some((32_i32, span.clone(), time, CompactDuration::new(600))),
         cancelling: Some(false),
         assignment: Some(Uuid::from_u128(2)),
     };
@@ -195,7 +195,7 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Res
         );
         let remaining = read_next_timer_ttl(&store, &key).await?;
         assert!(
-            matches!(remaining, Some(seconds) if seconds>0 && seconds<=ttl),
+            matches!(remaining, Some(seconds) if seconds > 0_i32 && seconds <= ttl),
             "the hint outlived its pending row after repair={repair}, ttl={remaining:?}"
         );
     }

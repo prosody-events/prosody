@@ -60,7 +60,7 @@ impl TimerDeferModel {
                 retry_count,
                 ..
             } => {
-                let rows = clustering_times.iter().map(|&time| (time, 0)).collect();
+                let rows = clustering_times.iter().map(|&time| (time, 0_i32)).collect();
                 self.keys
                     .insert(key.clone(), (rows, retry_count.unwrap_or_default()));
             }

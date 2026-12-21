@@ -6,6 +6,7 @@ use super::reload::dispatch;
 use super::store::StoreOp;
 use super::types::{ApplicationTimerOutcome, DeferredTimerOutcome, TimerTrace, TimerTraceEvent};
 use super::{HandlerOutcome, OutcomeHandler, TestHarness};
+use crate::Key;
 use crate::consumer::EventHandler;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
@@ -280,7 +281,7 @@ async fn an_unreadable_queue_stops_the_owner() -> color_eyre::Result<()> {
         );
         assert_eq!(committed.load(Ordering::SeqCst), 0);
         assert_eq!(aborted.load(Ordering::SeqCst), 1);
-        assert!(harness.inner_handler.timer_calls().is_empty());
+        assert_eq!(harness.inner_handler.timer_calls(), [] as [Key; 0]);
         assert_eq!(harness.store.deferred_times(key).await?, [time]);
         scope.end().await;
     }
