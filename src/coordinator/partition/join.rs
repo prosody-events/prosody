@@ -72,7 +72,7 @@ where
         let size = Size::run(reservation.budget(), decision, topics.collect());
         let link = self.place(sends, reservation, size)?;
         #[cfg(test)]
-        self.probe.joined().await;
+        self.probe.joined(sends).await;
         let sent = link.sent().await?;
         Ok(sent.then_some(link))
     }
@@ -92,7 +92,7 @@ where
             Admission::Join(run) => match open.as_mut() {
                 Some(open) => {
                     open.size.add(&run);
-                    let entry = Entry::new(sends.clone(), Some(reservation));
+                    let entry = Entry::new(sends, Some(reservation));
                     let index = open.batch.add(entry);
                     Ok(Link::new(open.batch.clone(), index))
                 }
@@ -117,7 +117,7 @@ where
         reservation: Reservation,
         size: Option<Size>,
     ) -> Link {
-        let (batch, progress) = Batch::new(Entry::new(sends.clone(), None));
+        let (batch, progress) = Batch::new(Entry::new(sends, None));
         *open = size.map(|size| Open {
             batch: batch.clone(),
             size,

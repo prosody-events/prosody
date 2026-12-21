@@ -4,11 +4,13 @@ use super::SessionInner;
 use super::sealed::{
     Clean, MessageMarker, Rejection, StageResult, Staged, StagedCollection, unmark,
 };
+use crate::coordinator::Transactional;
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::cell::{ProvisionalWrite, Values};
 use crate::state::cell_key::{CellKey, Section};
 use crate::state::dirty::{ClearedSections, DirtyVal, ResolvedCells, TouchedCollectionNames};
+use crate::state::fanout::CollectionBudget;
 use crate::state::identity::{CollectionId, CollectionRef};
 use crate::state::marker::{EventEvidence, FrozenStage, LaterIds, SectionClear, StageId};
 use crate::state::publication::PublicationStore;
@@ -104,17 +106,17 @@ async fn stage_collection<B: StateBackend, L>(
             let id = &id;
             // Read each surviving cell's committed base in per-section batches.
             // `lower` is the pre-overlay store.
-            // The committed projection of a cell this event staged is its `prev`.
-            // Thus, a retry re-stages over the same base (idempotent).
-            // A `Set` cell in a cleared section keeps its committed pre-clear `prev` this
-            // way.
+            // The committed projection of a cell this event staged is its
+            // `prev`. Thus, a retry re-stages over the same base (idempotent).
+            // A `Set` cell in a cleared section keeps its committed pre-clear
+            // `prev` this way.
 
-            // `cooperative` adds a yield point per batch. `buffered` preserves order and
-            // bounds concurrency; order is inert here because marker and clear
-            // freezing sort internally and settle is row-disjoint. Drop cells that a
-            // section clear subsumes first, so the batch stays row-disjoint.
-            // Size the buffer once from the pre-filter snapshot; the filter can only
-            // shrink it.
+            // `cooperative` adds a yield point per batch. `buffered` preserves
+            // order and bounds concurrency; order is inert here because marker
+            // and clear freezing sort internally and settle is row-disjoint.
+            // Drop cells that a section clear subsumes first, so the batch
+            // stays row-disjoint. Size the buffer once from the pre-filter
+            // snapshot; the filter can only shrink it.
             let capacity = cells.len();
             let survivors = cells
                 .into_iter()
@@ -237,8 +239,8 @@ pub(super) fn new_evidence<B: StateBackend, L>(
 ///
 /// Every collection stages concurrently, and each stage call returns before
 /// this function returns. A chunk write that failed or timed out can still
-/// reach the store after a restore reads the markers. Such a write carries this stage
-/// id, which no `Committed` row certifies. It returns `None` when no
+/// reach the store after a restore reads the markers. Such a write carries this
+/// stage id, which no `Committed` row certifies. It returns `None` when no
 /// `ReadCommitted` collection staged. Failure removes the admission proof.
 async fn stage_event<B: StateBackend, L>(
     session: &SessionInner<B, L>,
@@ -253,11 +255,12 @@ async fn stage_event<B: StateBackend, L>(
         ..
     } = session;
     // Indices keep the closure free of a higher-ranked borrow.
+    let budget = session.transactional.budget();
     let collections = stream::iter(0..names.len())
         .map(|index| {
             let (state_type, name) = &names[index];
             let id = CollectionId::new(state_key.clone(), *state_type, name.clone());
-            cooperative(stage_collection(session, event, id, evidence))
+            budget.run(stage_collection(session, event, id, evidence))
         })
         .buffer_unordered(STATE_FANOUT_CONCURRENCY)
         // Fold without a short circuit, so every stage call returns before a
@@ -286,6 +289,7 @@ async fn stage_event<B: StateBackend, L>(
     };
     Ok((!collections.is_empty()).then(|| Staged {
         store: overlay.lower().clone(),
+        budget,
         collections,
         checks: checks.clone(),
         key: state_key.key.clone(),
@@ -330,6 +334,7 @@ pub(super) async fn abort_stages<S: CellStore>(
     registry: &CollectionDefRegistry,
     key: &StateKey,
     touched: &[(StateType, StateName)],
+    budget: &CollectionBudget,
     alert: &RetryAlert,
     shutdown: &(impl Fn() -> bool + Sync),
 ) -> bool {
@@ -347,17 +352,19 @@ pub(super) async fn abort_stages<S: CellStore>(
                     collection: Some(name.as_str()),
                     on_rejection: STAGED_CELLS_STAY,
                 };
-                let outcome = retry_step(alert, shutdown, step, || async {
-                    if let Some(marker) = store.marker_state(collection.id()).await?.staged {
-                        resolve_event_marker(
-                            store,
-                            &collection,
-                            &marker,
-                            CommitDecision::NotCommitted,
-                        )
-                        .await?;
-                    }
-                    Ok::<_, S::Error>(())
+                let outcome = retry_step(alert, shutdown, step, || {
+                    budget.run(async {
+                        if let Some(marker) = store.marker_state(collection.id()).await?.staged {
+                            resolve_event_marker(
+                                store,
+                                &collection,
+                                &marker,
+                                CommitDecision::NotCommitted,
+                            )
+                            .await?;
+                        }
+                        Ok::<_, S::Error>(())
+                    })
                 })
                 .await;
                 !matches!(outcome, StepOutcome::Abandon)
@@ -373,6 +380,7 @@ pub(super) async fn abort_stages<S: CellStore>(
 pub(super) async fn resolve_collections<S: CellStore>(
     store: &S,
     collections: &[StagedCollection],
+    budget: &CollectionBudget,
     alert: &RetryAlert,
     shutdown: &(impl Fn() -> bool + Sync),
 ) -> bool {
@@ -390,11 +398,11 @@ pub(super) async fn resolve_collections<S: CellStore>(
                                    why the store rejects this write.",
                 };
                 retry_until_done(alert, shutdown, step, || {
-                    store.commit_provisional(
+                    budget.run(store.commit_provisional(
                         &staged.collection,
                         staged.stage.marker(),
                         staged.stage.writes(),
-                    )
+                    ))
                 })
                 .await
             })
@@ -408,6 +416,7 @@ pub(super) async fn resolve_collections<S: CellStore>(
 /// shutdown stopped a restore.
 pub(super) async fn abort_collections<S: CellStore>(
     store: &S,
+    budget: &CollectionBudget,
     collections: &[StagedCollection],
     alert: &RetryAlert,
     shutdown: &(impl Fn() -> bool + Sync),
@@ -424,7 +433,7 @@ pub(super) async fn abort_collections<S: CellStore>(
                     on_rejection: STAGED_CELLS_STAY,
                 };
                 let outcome = retry_step(alert, shutdown, step, || {
-                    store.abort_provisional(&staged.collection, staged.stage.writes())
+                    budget.run(store.abort_provisional(&staged.collection, staged.stage.writes()))
                 })
                 .await;
                 !matches!(outcome, StepOutcome::Abandon)

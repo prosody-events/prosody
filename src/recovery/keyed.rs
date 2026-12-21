@@ -7,6 +7,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::decision::{Run, Source};
 use crate::error::RetryAlert;
 use crate::state::STATE_FANOUT_CONCURRENCY;
+use crate::state::fanout::CollectionBudget;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::resume::{DecidedStage, ResumeError};
 use crate::state::retry::{Step, StepOutcome, retry_step, retry_until_done};
@@ -75,7 +76,7 @@ where
     /// Returns [`RecoveryError::Stage`] when the durable state contradicts
     /// the decision or the store rejects a step, and
     /// [`RecoveryError::Revoked`] when the client loses the partition.
-    pub(super) fn finish<'r, E: Error + Send + 'static>(
+    pub(crate) fn finish<'r, E: Error + Send + 'static>(
         &'r self,
         runs: &'r [Run],
         alert: &'r RetryAlert,
@@ -84,17 +85,24 @@ where
         // The future names `Send` here, where its lifetimes have names. A
         // caller that proves `Send` for a larger future then needs no proof
         // over the closures of the stream.
+        let budget = CollectionBudget::shared();
         stream::iter(runs)
             .map(move |run: &'r Run| {
+                let budget = budget.clone();
                 cooperative(async move {
                     let step = Step {
                         key: Some(&run.key),
                         ..FINISH
                     };
                     let finish = || async {
-                        let stage =
-                            DecidedStage::inspect(self.cell, self.registry, self.segment, run)
-                                .await?;
+                        let stage = DecidedStage::inspect(
+                            self.cell,
+                            self.registry,
+                            self.segment,
+                            run,
+                            budget.clone(),
+                        )
+                        .await?;
                         stage.finish(self.cell).await.map_err(ResumeError::Store)
                     };
                     match retry_step(alert, lost, step, finish).await {

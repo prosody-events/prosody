@@ -39,7 +39,7 @@ mod tests;
 const POINTER: usize = 32;
 
 /// The call limit of the release requirement: 10,000 records and 8 MiB.
-const REQUIRED: Budget = Budget {
+pub(super) const REQUIRED: Budget = Budget {
     records: 10_000,
     bytes: TRANSACTION.bytes,
 };
@@ -60,9 +60,8 @@ pub(super) struct Case {
     pub(super) pad: usize,
     /// The extra padding bytes of the last output value.
     pub(super) rest: usize,
-    /// The call limit of the client. The client settings
-    /// `max_transactional_sends_per_call` and
-    /// `max_transactional_bytes_per_call` set it.
+    /// The test supplies this limit directly to measure larger calls than
+    /// the public settings permit.
     pub(super) call: Budget,
 }
 

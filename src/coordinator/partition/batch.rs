@@ -12,21 +12,21 @@ use crate::decision::Run;
 use crate::producer::transaction::Reservation;
 use parking_lot::Mutex;
 use smallvec::{SmallVec, smallvec};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::{Notify, watch};
 
 /// The members that a batch holds without a heap allocation.
 pub(super) const INLINE: usize = 4;
 
-/// A member of a frozen batch: its index and its held sends.
-pub(super) type Member = (usize, Arc<Sends>);
+/// A member of a frozen batch: its index and its record count.
+pub(super) type Member = (usize, usize);
 
 /// The state that the task of a batch shares with its members.
 pub(super) struct Batch {
     entries: Mutex<SmallVec<[Entry; INLINE]>>,
     /// Wakes the task after a member reports a step. The task is the only
     /// waiter, so a report before its wait keeps one permit.
-    changed: Notify,
+    pub(super) changed: Notify,
     /// The progress of the batch. Only the task sends it, so the channel
     /// closes when the task ends.
     progress: watch::Receiver<Progress>,
@@ -34,9 +34,9 @@ pub(super) struct Batch {
 
 /// What one member reports, and what the task gives back to it.
 pub(super) struct Entry {
-    /// The held sends. The member keeps a clone, so it can join a later batch
-    /// with the same records.
-    pub(super) sends: Arc<Sends>,
+    /// The member owns its sends until the decision rules out another join.
+    /// The batch borrows them only for the send, never for retirement.
+    pub(super) sends: Weak<Sends>,
     /// The capacity of the records, until the task joins it to the lease.
     pub(super) reservation: Option<Reservation>,
     /// The run of the decision of the member, without its outputs. The
@@ -60,6 +60,7 @@ pub(super) enum Step {
 }
 
 /// Why a batch released a member before its decision.
+#[derive(Clone)]
 pub(super) enum End {
     /// Another member failed. The member joins a later batch with the same
     /// sends, and its handler does not run again.
@@ -109,9 +110,9 @@ pub(super) enum Outcome {
 
 impl Entry {
     /// The entry of a member that joins with `sends` and `reservation`.
-    pub(super) fn new(sends: Arc<Sends>, reservation: Option<Reservation>) -> Self {
+    pub(super) fn new(sends: &Arc<Sends>, reservation: Option<Reservation>) -> Self {
         Self {
-            sends,
+            sends: Arc::downgrade(sends),
             reservation,
             run: None,
             step: Step::Joined,
@@ -163,6 +164,13 @@ impl Batch {
             if let Some(reached) = reached {
                 return reached;
             }
+            self.changed.notified().await;
+        }
+    }
+
+    /// A member can still leave while the previous batch retires.
+    pub(super) async fn departed(&self, members: &[Member]) {
+        while !self.with(|entries| departed(entries, members)) {
             self.changed.notified().await;
         }
     }
@@ -284,6 +292,15 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.report(|entry| entry.left |= entry.step != Step::Retired);
+        self.report(|entry| {
+            entry.left |= entry.step != Step::Retired;
+            // Before checkout the entry still owns its reservation.
+            entry.reservation = None;
+        });
     }
+}
+
+/// Whether the frozen batch lost a member.
+pub(super) fn departed(entries: &[Entry], members: &[Member]) -> bool {
+    members.iter().any(|&(index, _)| entries[index].left)
 }

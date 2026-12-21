@@ -14,6 +14,7 @@ use crate::coordinator::{Completes, Plan, Publishable, SessionStage, Transaction
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::state::fanout::CollectionBudget;
 use crate::state::manager::Recover;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::store::CellStore;
@@ -227,6 +228,10 @@ impl<T: Transactional> Transactional for Watched<T> {
     type Decided = T::Decided;
     type Error = T::Error;
     type Prepared = T::Prepared;
+
+    fn budget(&self) -> CollectionBudget {
+        self.inner.budget()
+    }
 
     fn call_limit(&self) -> Option<Weight> {
         self.inner.call_limit()

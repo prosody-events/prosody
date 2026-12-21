@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::decision::{Run, Source, Stage};
+use crate::state::fanout::CollectionBudget;
 use crate::state::marker::ProvisionalStage;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::MessageMarker;
@@ -136,7 +137,14 @@ impl DecidedFixture {
         store: &S,
     ) -> Result<DecidedStage, ResumeError<S::Error>> {
         let segment_id = self.refs[0].id().state_key().segment_id;
-        DecidedStage::inspect(store, &self.registry, segment_id, &self.run).await
+        DecidedStage::inspect(
+            store,
+            &self.registry,
+            segment_id,
+            &self.run,
+            CollectionBudget::shared(),
+        )
+        .await
     }
 
     /// Inspects the same run without a stage.
@@ -149,7 +157,14 @@ impl DecidedFixture {
             ..self.run.clone()
         };
         let segment_id = self.refs[0].id().state_key().segment_id;
-        DecidedStage::inspect(store, &self.registry, segment_id, &clean).await
+        DecidedStage::inspect(
+            store,
+            &self.registry,
+            segment_id,
+            &clean,
+            CollectionBudget::shared(),
+        )
+        .await
     }
 
     /// Promotes each collection through `store` and crashes it at its cut.

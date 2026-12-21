@@ -2,9 +2,7 @@
 //! member retired. A later batch sends meanwhile, and decides only after
 //! that. A stop during the retirement never clears the decision.
 //!
-//! Each test parks member A in its retirement after its Kafka commit, and
-//! then stops A. A never retires, so a later decision or a clear shows
-//! here as a positive event.
+//! Each test parks member A in its retirement after its Kafka commit.
 
 use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, KEY, Setup};
@@ -87,6 +85,33 @@ fn a_stop_during_retirement_keeps_the_decision() -> Result<()> {
     })
 }
 
+/// A cancellation before the writer is free must release B's producer
+/// and capacity while A still holds the writer.
+#[test]
+fn a_cancelled_batch_releases_its_lease_before_the_writer_returns() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let mut dispatch = retiring(Setup::new("tx_retire_cancel", broker.clone())).await?;
+        let coordinator = dispatch.coordinator.inner();
+        let (later, _) = dispatch.other("test-key-1", EVENT + 1, None).await?;
+        ensure!(timeout(GUARD, coordinator.ready(2)).await?, "B never requested the writer");
+        let sends = coordinator.last_sends();
+        later.abort();
+        ensure!(later.await.is_err_and(|error| error.is_cancelled()));
+        ensure!(
+            timeout(GUARD, coordinator.transactions().idle()).await.is_ok_and(|idle| idle),
+            "B kept its reservation until A retired"
+        );
+        ensure!(broker.aborts() == 1 && sends.strong_count() == 0, "B did not release its sends");
+        ensure!(dispatch.decisions.writes() == 2, "B wrote a decision before A retired");
+        dispatch.seen.retiring().release();
+        dispatch.finished().await?;
+        ensure!(broker.commits() == 1, "a cancelled batch committed");
+        Ok(())
+    })
+}
+
 /// Starts the event of `setup` as member A, and waits until A parks in its
 /// retirement after its Kafka commit.
 async fn retiring(setup: Setup<'_>) -> Result<Dispatch> {
@@ -97,6 +122,10 @@ async fn retiring(setup: Setup<'_>) -> Result<Dispatch> {
     timeout(GUARD, dispatch.seen.retiring().entered())
         .await
         .map_err(|_| eyre!("member A never reached its retirement"))?;
+    ensure!(
+        dispatch.coordinator.inner().last_sends().strong_count() == 0,
+        "retirement kept the sends after Kafka committed"
+    );
     Ok(dispatch)
 }
 

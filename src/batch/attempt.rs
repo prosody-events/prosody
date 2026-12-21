@@ -164,11 +164,14 @@ where
 {
     let started = Instant::now();
     let (mut held, retired, unflushed, facts) = cleanup.take_attempt().await;
-    let facts = facts.only_if(join);
+    // The group can form before checkout fixes the members of a transaction.
+    // A group across transactions could hold one lease and wait for another.
+    let transactional = unflushed.transactional(context);
+    let facts = facts.only_if(join && !transactional);
     // A transaction keeps its records only with its stage, so a rejected
     // stage fails an attempt that sends transactionally.
     let stage = Stage {
-        rejects: !list.is_empty() || unflushed.transactional(context),
+        rejects: !list.is_empty() || transactional,
         publish: Some(Plan::Attempt { later: list.len() }),
         start: || end_attempt(context, list),
     };

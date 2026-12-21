@@ -2,9 +2,11 @@
 
 use super::{Clean, Persisted, Promoted, Restored, StagedCollection};
 use crate::Key;
+use crate::coordinator::Transactional;
 use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
+use crate::state::fanout::CollectionBudget;
 use crate::state::marker::LaterIds;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::SessionInner;
@@ -56,6 +58,7 @@ pub enum StageStatus {
 #[must_use]
 pub struct Staged<S: CellStore, K: AdmissionChecks> {
     pub(in crate::state::session) store: S,
+    pub(in crate::state::session) budget: CollectionBudget,
     // `Vec`, not `SmallVec`: four inline entries make `Staged` 408 bytes, and
     // clippy's `large_enum_variant` then fires on `StageResult`. A boxed
     // variant would allocate once per staged event, as the `Vec` does. The
@@ -73,6 +76,7 @@ pub struct Staged<S: CellStore, K: AdmissionChecks> {
 #[must_use]
 pub struct Rejection<S: CellStore> {
     store: S,
+    budget: CollectionBudget,
     registry: Arc<CollectionDefRegistry>,
     key: StateKey,
     touched: Arc<[(StateType, StateName)]>,
@@ -109,6 +113,7 @@ impl<S: CellStore> Rejection<S> {
     ) -> Self {
         Self {
             store: session.overlay.lower().clone(),
+            budget: session.transactional.budget(),
             registry: Arc::clone(&session.registry),
             key: session.state_key.clone(),
             touched,
@@ -126,12 +131,13 @@ impl<S: CellStore> Rejection<S> {
     ) -> Option<StateAccessError> {
         let Self {
             store,
+            budget,
             registry,
             key,
             touched,
             error,
         } = self;
-        abort_stages(&store, &registry, &key, &touched, alert, &shutdown)
+        abort_stages(&store, &registry, &key, &touched, &budget, alert, &shutdown)
             .await
             .then_some(error)
     }
@@ -148,7 +154,15 @@ impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool + Sync,
     ) -> Option<Persisted> {
-        if resolve_collections(&self.store, &self.collections, alert, &shutdown).await {
+        if resolve_collections(
+            &self.store,
+            &self.collections,
+            &self.budget,
+            alert,
+            &shutdown,
+        )
+        .await
+        {
             return Some(Persisted::Promoted(Promoted(self.later)));
         }
         unmark(&self.checks, &self.key).await;
@@ -173,8 +187,14 @@ pub(crate) async fn restore<S: CellStore, K: AdmissionChecks>(
     let complete = match stage {
         None | Some(StageResult::Clean(_)) => true,
         Some(StageResult::Staged(staged)) => {
-            let complete =
-                abort_collections(&staged.store, &staged.collections, alert, &shutdown).await;
+            let complete = abort_collections(
+                &staged.store,
+                &staged.budget,
+                &staged.collections,
+                alert,
+                &shutdown,
+            )
+            .await;
             unmark(&staged.checks, &staged.key).await;
             complete
         }

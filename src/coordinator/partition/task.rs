@@ -2,10 +2,11 @@
 //! that the batch takes once for all its members: the send, the decision
 //! write, the Kafka commit, and the return of the writer.
 
-use super::batch::{Batch, End, INLINE, Member, Progress, Step};
+use super::batch::{Batch, End, INLINE, Member, Progress, Step, departed};
 use super::error::PartitionError;
+use super::join::Open;
 use super::{Idle, Inner, Row, Settings, Slot, confirm};
-use crate::batch::Record;
+use crate::batch::{Record, Sends};
 use crate::coordinator::Undecided;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint};
@@ -16,11 +17,19 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::{ptr, slice};
+use tokio::select;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
 /// The members of a batch after its freeze, in member order.
 type Members = SmallVec<[Member; INLINE]>;
+
+/// Each member has one set of records. Only the send needs their payloads.
+struct Frozen {
+    members: Members,
+    sends: SmallVec<[Arc<Sends>; INLINE]>,
+    reservations: SmallVec<[Reservation; INLINE]>,
+}
 
 /// The records of the members of a batch, in member order.
 ///
@@ -28,7 +37,7 @@ type Members = SmallVec<[Member; INLINE]>;
 /// compiler then cannot prove that the spawned task of the batch is `Send`.
 #[derive(Clone)]
 struct Records<'a> {
-    members: slice::Iter<'a, Member>,
+    members: slice::Iter<'a, Arc<Sends>>,
     records: slice::Iter<'a, Record>,
 }
 
@@ -47,7 +56,7 @@ where
         reservation: Reservation,
     ) {
         self.drive(&batch, &progress, reservation).await;
-        drop(progress);
+        drop((progress, batch));
         self.finish().await;
     }
 
@@ -58,8 +67,16 @@ where
         progress: &watch::Sender<Progress>,
         reservation: Reservation,
     ) {
-        let lease = self.requester.begin(reservation).await;
-        let (members, reservations) = self.freeze(batch);
+        let lease = select! {
+            biased;
+            () = self.close_empty(batch) => return,
+            lease = self.requester.begin(reservation) => lease,
+        };
+        let Frozen {
+            members,
+            sends,
+            reservations,
+        } = self.freeze(batch);
         let mut lease = match lease {
             Ok(lease) => lease,
             Err(error) => return fail(batch, progress, &members, None, error.into()),
@@ -78,11 +95,13 @@ where
         let deadline = match deadline {
             Ok(deadline) => deadline,
             Err(clock) => {
+                drop(sends);
                 confirm(lease.abort().await);
                 return fail(batch, progress, &members, None, clock.into());
             }
         };
-        let Some((lease, outputs)) = self.send(batch, progress, &members, lease).await else {
+        let Some((lease, outputs)) = self.send(batch, progress, &members, sends, lease).await
+        else {
             return;
         };
         progress.send_replace(Progress::Sent);
@@ -91,13 +110,29 @@ where
             confirm(lease.abort().await);
             return batch.release(progress, &members, |_| End::Again);
         }
-        let Some(decision) = self.decision(batch, &members, &outputs, deadline) else {
-            confirm(lease.abort().await);
-            return batch.release(progress, &members, undecided(Undecided::Aborted));
+        // Each run stays with its member until the writer is free. A member
+        // that leaves during the wait sends the other runs to a new batch.
+        #[cfg(test)]
+        self.probe.ready.send_modify(|ready| *ready += 1);
+        let guard = select! {
+            biased;
+            () = batch.departed(&members) => {
+                confirm(lease.abort().await);
+                return batch.release(progress, &members, |_| End::Again);
+            }
+            guard = self.writer.clone().lock_owned() => guard,
         };
         let mut slot = Slot {
-            guard: self.writer.clone().lock_owned().await,
+            guard,
             stopped: self.stopped.clone(),
+        };
+        let decision = match self.decision(batch, &members, &outputs, deadline) {
+            Ok(decision) => decision,
+            Err(end) => {
+                drop(slot);
+                confirm(lease.abort().await);
+                return batch.release(progress, &members, |_| end.clone());
+            }
         };
         let Some(Idle { writer, .. }) = slot.guard.take() else {
             confirm(lease.abort().await);
@@ -131,22 +166,41 @@ where
         progress.send_replace(Progress::Ended);
     }
 
+    /// Cancel checkout when every member left. Hold the admission lock
+    /// across the check and removal so no new member can join in between.
+    async fn close_empty(&self, batch: &Batch) {
+        loop {
+            batch.changed.notified().await;
+            let mut open = self.open.lock();
+            if batch.with(|entries| entries.iter().all(|entry| entry.left)) {
+                close(&mut open, batch);
+                return;
+            }
+        }
+    }
+
     /// Closes the batch to later members. Returns each member that did not
     /// leave, and the reservations of the members after the first.
-    fn freeze(&self, batch: &Batch) -> (Members, SmallVec<[Reservation; INLINE]>) {
-        let mut open = self.open.lock();
-        if (open.as_ref()).is_some_and(|open| ptr::eq(Arc::as_ptr(&open.batch), batch)) {
-            *open = None;
-        }
+    fn freeze(&self, batch: &Batch) -> Frozen {
+        close(&mut self.open.lock(), batch);
         batch.with(|entries| {
-            let reservations = (entries.iter_mut())
-                .filter_map(|entry| entry.reservation.take())
-                .collect();
-            let members = (entries.iter().enumerate())
-                .filter(|(_, entry)| !entry.left)
-                .map(|(at, entry)| (at, entry.sends.clone()))
-                .collect();
-            (members, reservations)
+            let mut frozen = Frozen {
+                members: SmallVec::with_capacity(entries.len()),
+                sends: SmallVec::with_capacity(entries.len()),
+                reservations: SmallVec::with_capacity(entries.len().saturating_sub(1)),
+            };
+            for (index, entry) in entries.iter_mut().enumerate() {
+                if let Some(reservation) = entry.reservation.take() {
+                    frozen.reservations.push(reservation);
+                }
+                if !entry.left
+                    && let Some(sends) = entry.sends.upgrade()
+                {
+                    frozen.members.push((index, sends.len()));
+                    frozen.sends.push(sends);
+                }
+            }
+            frozen
         })
     }
 
@@ -157,13 +211,14 @@ where
         batch: &Batch,
         progress: &watch::Sender<Progress>,
         members: &Members,
+        sends: SmallVec<[Arc<Sends>; INLINE]>,
         lease: Lease<F>,
     ) -> Option<(Lease<F>, SmallVec<[Output; 1]>)> {
         let records = Records {
-            members: members.iter(),
+            members: sends.iter(),
             records: [].iter(),
         };
-        let count: usize = members.iter().map(|(_, sends)| sends.len()).sum();
+        let count: usize = members.iter().map(|(_, count)| count).sum();
         let mut outputs = SmallVec::with_capacity(count);
         let mut unplaced = records.clone();
         let place = |placed: Coordinates| {
@@ -177,6 +232,9 @@ where
             }
         };
         let sent = lease.send(records, place).await;
+        // Capacity returns at commit or abort. A slow retirement must
+        // retain no payload after another batch takes that capacity.
+        drop(sends);
         let lease = match sent {
             Ok(lease) => lease,
             Err(failed) => {
@@ -195,27 +253,30 @@ where
         Some((lease, outputs))
     }
 
-    /// The decision of the runs of `members` with `outputs`. `None` when the
-    /// decision breaks an invariant. That is a defect, because admission
-    /// checked each run and the combination.
+    /// Take all the runs under one lock. If a member left before this
+    /// point, each survivor needs its run to join the next batch.
     fn decision(
         &self,
         batch: &Batch,
         members: &Members,
         outputs: &[Output],
         deadline: CompactDateTime,
-    ) -> Option<Decision> {
+    ) -> Result<Decision, End> {
+        let aborted = || End::Undecided(Undecided::Aborted);
         let runs = batch.with(|entries| {
+            if departed(entries, members) {
+                return Err(End::Again);
+            }
             let mut start = 0;
             let mut runs = SmallVec::with_capacity(members.len());
-            for (at, sends) in members {
-                let mut run = entries.get_mut(*at)?.run.take()?;
-                let end = start + sends.len();
-                run.outputs = outputs.get(start..end)?.iter().copied().collect();
+            for (at, count) in members {
+                let mut run = entries[*at].run.take().ok_or_else(aborted)?;
+                let end = start + count;
+                run.outputs = outputs.get(start..end).ok_or_else(aborted)?.iter().copied().collect();
                 runs.push(run);
                 start = end;
             }
-            Some(runs)
+            Ok(runs)
         })?;
         let Settings {
             version, limits, ..
@@ -231,7 +292,7 @@ where
                      keyed state of each run, and abandons its events. Report this defect."
                 );
             })
-            .ok()
+            .map_err(|_| aborted())
     }
 
     /// Commits the Kafka transaction of a decided batch after every member
@@ -270,11 +331,16 @@ where
     /// Ends the task. The last batch task of the partition clears a retired
     /// row, so the row never keeps a retired decision while no batch runs.
     async fn finish(&self) {
+        // A cancelled batch must not queue behind a slow retirement.
+        if self.batches.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
         let mut slot = Slot {
             guard: self.writer.clone().lock_owned().await,
             stopped: self.stopped.clone(),
         };
-        let last = self.batches.fetch_sub(1, Ordering::AcqRel) == 1;
+        // A new batch can start before this task gets the writer.
+        let last = self.batches.load(Ordering::Acquire) == 0;
         let retired = matches!(
             &*slot.guard,
             Some(Idle {
@@ -311,9 +377,16 @@ impl<'a> Iterator for Records<'a> {
             if let Some(record) = self.records.next() {
                 return Some(record);
             }
-            let (_, sends) = self.members.next()?;
+            let sends = self.members.next()?;
             self.records = sends.records().iter();
         }
+    }
+}
+
+/// Close only this batch. A larger run can already have opened another.
+fn close(open: &mut Option<Open>, batch: &Batch) {
+    if open.as_ref().is_some_and(|open| ptr::eq(Arc::as_ptr(&open.batch), batch)) {
+        *open = None;
     }
 }
 
@@ -343,8 +416,8 @@ fn undecided(undecided: Undecided) -> impl FnMut(usize) -> End {
 /// send of `members`.
 fn owner(members: &Members, at: usize) -> Option<usize> {
     let mut start = 0;
-    for (index, sends) in members {
-        start += sends.len();
+    for (index, count) in members {
+        start += count;
         if at < start {
             return Some(*index);
         }

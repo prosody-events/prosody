@@ -64,6 +64,7 @@ pub(super) type Tx = Watched<Coordinator<Broker, Owner, Decisions>>;
 pub(super) struct Setup<'a> {
     /// The fjall keyspace of the fixture.
     pub(super) name: &'a str,
+    pub(super) partition: i32,
     pub(super) broker: Broker,
     /// The collections whose first promotion parks at a gate.
     pub(super) gated: &'a [&'a str],
@@ -129,6 +130,7 @@ impl<'a> Setup<'a> {
     pub(super) fn new(name: &'a str, broker: Broker) -> Self {
         Self {
             name,
+            partition: 0,
             broker,
             gated: &[],
             parked_stages: 0,
@@ -177,7 +179,7 @@ impl Dispatch {
         fixture.holds.stage().arm(setup.parked_stages);
         let owner = Owner::default();
         let decisions = Decisions::new(owner.clone());
-        let segment = SegmentKey::new(TOPIC.into(), 0, setup.name);
+        let segment = SegmentKey::new(TOPIC.into(), setup.partition, setup.name);
         decisions.write(segment, Bytes::new()).await?;
         let transactions = match setup.client {
             Some(transactions) => transactions,
@@ -216,7 +218,7 @@ impl Dispatch {
         };
         let tracker = OffsetTracker::new(
             TOPIC.into(),
-            0,
+            setup.partition,
             10,
             Duration::from_secs(60),
             Arc::new(CachePadded::new(AtomicUsize::new(0))),

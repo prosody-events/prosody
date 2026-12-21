@@ -18,6 +18,7 @@ use crate::decision::{
 };
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::producer::transaction::{Factory, Ownership, Requester, TransactionError, Transactions};
+use crate::state::fanout::CollectionBudget;
 use crate::state::retry::DURABILITY_RETRY_DELAY;
 use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
 use crate::timers::duration::CompactDuration;
@@ -84,6 +85,7 @@ pub(crate) struct Settings {
 struct Inner<F: Factory, O, S> {
     transactions: Arc<Transactions<F>>,
     requester: Requester<F, O>,
+    budget: CollectionBudget,
     /// The ownership of the partition. A decision write stops retrying when
     /// the client loses the partition.
     owner: O,
@@ -95,7 +97,6 @@ struct Inner<F: Factory, O, S> {
     batches: AtomicUsize,
     /// The writer of the segment row. See [`Coordinator`].
     writer: Arc<Mutex<Option<Idle<S>>>>,
-    /// The probe of the joins, for tests.
     #[cfg(test)]
     probe: probe::Probe,
     /// Whether the partition stopped. Nothing clears it. See [`Coordinator`].
@@ -157,14 +158,6 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
     }
 }
 
-impl<F: Factory, O, S> Coordinator<F, O, S> {
-    /// The transactional producers of the client, for tests.
-    #[cfg(test)]
-    pub(crate) fn transactions(&self) -> &Arc<Transactions<F>> {
-        &self.inner.transactions
-    }
-}
-
 impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F, O, S> {
     /// The coordinator of the partition of `segment`, which `owner` tracks.
     /// `writer` is the writer of the segment row, which the assignment read
@@ -181,6 +174,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
             inner: Arc::new(Inner {
                 transactions,
                 requester,
+                budget: CollectionBudget::shared(),
                 owner,
                 open: parking_lot::Mutex::new(None),
                 batches: AtomicUsize::new(0),
@@ -282,12 +276,14 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
             planned,
         } = prepared;
         let Some(DecisionRun(mut run)) = session.decision_run(stage, completes) else {
+            drop(sends);
             link.abort().await;
             return Err(Undecided::Aborted);
         };
         // The prepare checked a run of this size, so the batch fits its
         // limits. A run of another size is a defect.
         if run.encoded_len() != planned {
+            drop(sends);
             link.abort().await;
             error!(
                 segment = ?self.inner.segment,
@@ -401,6 +397,10 @@ where
     type Error = PartitionError;
     type Prepared = Prepared;
 
+    fn budget(&self) -> CollectionBudget {
+        self.inner.budget.clone()
+    }
+
     fn call_limit(&self) -> Option<Weight> {
         let call = self.inner.settings.limits.call();
         Some(Weight {
@@ -427,6 +427,7 @@ where
                 link = self.join_until_sent(&sends, planned) => link?,
             };
             if cancel.should_cancel() {
+                drop(sends);
                 link.abort().await;
                 return Err(PartitionError::Cancelled);
             }
@@ -439,6 +440,7 @@ where
     }
 
     async fn abort(&self, prepared: Prepared) {
+        drop(prepared.sends);
         prepared.link.abort().await;
     }
 

@@ -22,12 +22,15 @@ use crate::batch::{CallLimitError, Record};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, UncommittedEvent};
-use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
 use crate::consumer::middleware::providers::LeafHandler;
+use crate::consumer::middleware::scheduler::{SchedulerConfiguration, SchedulerMiddleware};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
     TestError, create_answering_message, paused,
+};
+use crate::consumer::middleware::{
+    FallibleCloneProvider, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
 };
 use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
@@ -42,6 +45,7 @@ use crate::producer::transaction::Transactions;
 use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
+use crate::telemetry::Telemetry;
 use crate::tests::transactional::broker::{Broker, Owner, client, coordinator};
 use crate::tests::transactional::probes::Watched;
 use crate::timers::Trigger;
@@ -169,6 +173,8 @@ struct Shape {
 #[derive(Clone)]
 struct Flood {
     shapes: Arc<[Shape]>,
+    /// Shares the buffer permit of the first message across its run.
+    first: ConsumerMessage<Value>,
     tally: Tally,
     /// The event index and the error of each refused call.
     refused: Arc<Mutex<Vec<(usize, String)>>>,
@@ -276,6 +282,12 @@ impl Flood {
         let index = usize::try_from(message.offset()).map_err(terminal)?;
         self.tally.calls.lock().push(index);
         let decided = self.tally.decisions.lock().len();
+        if index == 1 && decided == 0 {
+            assert!(
+                !self.first.is_released(),
+                "the prefix lost its input permit between calls"
+            );
+        }
         (self.started.lock()).push((self.transactions.reservations(), decided));
         let shape = self.shapes[index];
         for at in 0..shape.records {
@@ -349,9 +361,13 @@ async fn dispatch(key: &str, shapes: &[Shape]) -> Result<Outcome> {
     let tracker = tracker(length);
     let queue = events(key, length, &tracker).await?;
 
+    let Some(UncommittedEvent::Message(first)) = queue.front() else {
+        bail!("the run needs a first message");
+    };
     let tally = Tally::default();
     let flood = Flood {
         shapes: Arc::from(shapes),
+        first: first.message().clone(),
         tally: tally.clone(),
         refused: Arc::default(),
         transactions: client(&tally.broker, Limits::DEFAULT)?,
@@ -387,11 +403,18 @@ async fn dispatch(key: &str, shapes: &[Shape]) -> Result<Outcome> {
         stop: &Stop::new("test-topic".into(), 0),
     };
     let producer = tally.producer.clone();
+    let leaf = LeafHandler::with_tables(flood.clone(), (), producer, FlushBudget::DEFAULT);
+    let config = SchedulerConfiguration::builder()
+        .max_concurrency(1)
+        .build()?;
+    let scheduler = SchedulerMiddleware::new(&config, &Telemetry::new())?;
+    let provider = scheduler.with_provider(FallibleCloneProvider::new(leaf));
     let handler = retry(DeduplicationHandler {
-        inner: LeafHandler::with_tables(flood.clone(), (), producer, FlushBudget::DEFAULT),
+        inner: provider.handler_for_partition("test-topic".into(), 0),
         store: dedup,
     })?;
     drain(queue, Runs::new(length), &handler, services).await;
+    ensure!(flood.first.is_released(), "the run kept its input permit");
 
     Ok(Outcome {
         flood,

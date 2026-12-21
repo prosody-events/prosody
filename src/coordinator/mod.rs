@@ -33,6 +33,7 @@
 use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::error::ClassifyError;
+use crate::state::fanout::CollectionBudget;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use std::convert::Infallible;
@@ -117,6 +118,9 @@ pub trait Transactional: Clone + Send + Sync + 'static {
 
     /// The failure of a prepare.
     type Error: ClassifyError + Error + Send + Sync + 'static;
+
+    /// The collection work that all keys of this partition share.
+    fn budget(&self) -> CollectionBudget;
 
     /// The records and bytes that one handler call of the source partition
     /// can hold. `None` when its handlers do not send transactionally.
@@ -211,6 +215,10 @@ impl Transactional for () {
     type Decided = Infallible;
     type Error = Infallible;
     type Prepared = Infallible;
+
+    fn budget(&self) -> CollectionBudget {
+        CollectionBudget::default()
+    }
 
     fn call_limit(&self) -> Option<Weight> {
         None
