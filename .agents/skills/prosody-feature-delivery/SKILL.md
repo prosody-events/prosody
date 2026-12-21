@@ -31,10 +31,12 @@ compatibility limits and the last safe rollback point.
 3. Record the outcome, issue, first deliverable, lane, start condition,
    merge prerequisites and proof in a table. Name the integration owner.
 4. Link only immediate completion blockers. Check direction and cycles.
-   Mark work **Ready** if it can start with a fixture. For **Blocked**
-   work, record the reason, owner and condition to resume.
+   Mark work **Ready** if it can start with a fixture.
 5. Use a project view filtered by the parent issue. Check the saved
    membership, fields and dependencies. Count each leaf once.
+6. Name the final integration PR and the verification issue in the work order.
+   Schedule one independent [composition review](../../../DELIVERY.md#feature-composition)
+   for the complete feature alongside final CI.
 
 ## Direct the work
 
@@ -44,13 +46,20 @@ Verify the assignee on the issue and each PR.
 
 Include the exact base, paths, invariant,
 first deliverable, acceptance checks and permitted actions in each handoff.
-Identify shared files and their owner. Pass the review rules to workers
-in other repositories. Delegate only when authorized.
+Identify shared files and their owner. Include the review rules and
+[decisions and blockers](../../../DELIVERY.md#decisions-and-blockers)
+in every supervisor prompt and worker handoff. Delegate only when authorized.
 
 Start independent work in parallel. Deliver one real operation through
 the system early. Stack only true dependencies. Keep partial work open.
 Reference the parent with `Refs`. Use `Closes` only for complete code
 issues on the final PR to `main`.
+
+Check the repository principles and design before you escalate a decision.
+Use the affected issue for maintainer decisions. Never ask a blocking
+question unless the maintainer explicitly requests one. Before you stop,
+check active workers, CI, reviews and ready issues. Continue every safe
+task in scope while a decision or review is pending.
 
 Choose proof by risk. Check existing coverage for mechanical changes.
 For behavior changes, test an observable result. Control the schedule
@@ -66,8 +75,11 @@ Verify CI on the exact head. Investigate failures
 before retries. Preserve the reproducer and link the defect to the first
 affected check. Set the bug label and severity.
 
-Move to [Human review](../../../DELIVERY.md#human-review) only after the
-review and required checks pass. Keep explicit draft holds.
+Include [acceptance verification](../../../DELIVERY.md#verify-acceptance)
+in every PR review. Check off proven criteria on the original issues.
+Confirm the saved checklists before [Human review](../../../DELIVERY.md#human-review).
+Require all current criteria, reviews and checks to pass. For the final feature PR, also verify
+the composition result on the current commit. Keep explicit draft holds.
 Respond to feedback. Return fixes to **In progress** and repeat Automated
 review before you request another human review. Never count a
 reviewed stack as merged. After the maintainer merges, verify inclusion,

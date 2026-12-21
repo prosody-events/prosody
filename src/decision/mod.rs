@@ -46,7 +46,8 @@ pub(crate) struct BatchId(Uuid);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecordFingerprint(u128);
 
-/// A topic that a batch sends to.
+/// A topic that a batch sends to. It is a type of its own, apart from the
+/// source [`Topic`], because a destination and a source are distinct concepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Destination {
     /// The topic name.
@@ -124,8 +125,8 @@ pub(crate) struct Run {
 /// outputs.
 ///
 /// **Invariant:** a decision has at least one run and fits the batch limits.
-/// Each staged run names a collection, each output has a partition and an
-/// offset of zero or more. Only
+/// Each run has an output, each staged run names a collection, and each
+/// output has a partition and an offset of zero or more. Only
 /// [`Decision::new`] and the decoder create a decision, and both check this
 /// invariant, so recovery reads only checked values.
 #[derive(Clone, Debug, PartialEq, Eq)]

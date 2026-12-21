@@ -157,8 +157,9 @@ impl<S: DecisionStore> DecisionWriter<S> {
             log_at!(
                 alert.level(error.classify_error()),
                 segment = %self.key.0,
-                "Prosody cannot save the pending batch of a partition: {error:#}. Later events \
-                 of the partition wait while Prosody retries every second.",
+                "Prosody cannot write the pending sends row of a partition: {error:#}. Prosody \
+                 retries every second, and later events of the partition wait. If this \
+                 continues, check the health of the Cassandra cluster.",
             );
             sleep(DURABILITY_RETRY_DELAY).await;
         }
