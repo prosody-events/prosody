@@ -186,8 +186,8 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
     ) -> Result<SmallVec<[Destination; 4]>, PartitionError> {
         let limit = self.settings.limits.call().records;
         if records.len() > limit {
-            let count = records.len();
-            return Err(InvalidDecision::from(OverLimit { needed: count, limit }).into());
+            let needed = records.len();
+            return Err(InvalidDecision::from(OverLimit { needed, limit }).into());
         }
         let mut destinations = SmallVec::new();
         for record in records {

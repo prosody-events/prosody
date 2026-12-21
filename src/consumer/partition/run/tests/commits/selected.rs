@@ -68,12 +68,12 @@ impl Decisions {
 
     /// The decision that the segment row holds, or `None` when it is idle.
     pub(super) async fn saved(&self) -> Result<Option<Decision>> {
-        match self.inner.read(row()).await? {
-            Stored::Value(bytes) if !bytes.is_empty() => {
-                Ok(Some(Decision::decode(bytes, Limits::DEFAULT)?))
-            }
-            _ => Ok(None),
-        }
+        let Stored::Value(bytes) = self.inner.read(row()).await? else {
+            return Ok(None);
+        };
+        Ok((!bytes.is_empty())
+            .then(|| Decision::decode(bytes, Limits::DEFAULT))
+            .transpose()?)
     }
 }
 
