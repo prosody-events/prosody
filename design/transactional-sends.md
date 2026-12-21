@@ -150,8 +150,8 @@ Keep the existing source offset commits separate from output transactions.
 ## Create transactional producers on demand
 
 Share one [Deadpool][pool] pool per client for new transactional sends
-and recovery resends. With an empty selection, only a recovery resend
-can require a pool.
+and recovery resends. Keep a producer configured for each pending decision.
+With an empty selection, only a recovery resend checks out a producer.
 Use `max_concurrent_transactions` as `PoolBuilder::max_size`.
 Reuse the [client's producer configuration](../src/high_level/construction.rs)
 for its members. Ordinary sends always use the existing producer.
