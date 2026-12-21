@@ -1,7 +1,9 @@
 //! Creates Cassandra and memory dependencies for partition assignments.
 
-use crate::ConsumerGroup;
+use crate::Codec;
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
+use crate::consumer::partition::ShutdownPhase;
+use crate::decision::store::{CassandraDecisionStore, MemoryDecisionStore};
 use crate::state::cached::Cached;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
@@ -12,54 +14,58 @@ use crate::state::memory::{
     MemoryCellStore, MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore,
 };
 use crate::state::publisher::Routes;
-use crate::state::registry::CollectionDefRegistry;
 use crate::state::{MemoryBackend, PartitionBackend, StateBackendFactory};
 use crate::timers::store::TriggerStore;
 use crate::{Partition, Topic};
-use std::sync::Arc;
+use educe::Educe;
+use tokio::sync::watch;
+
+mod transactional;
+
+pub(crate) use transactional::{ClientSends, PartitionSends, SendInputs, SendsInitError};
 
 /// Creates Cassandra stores and a cache slot for each partition assignment.
 /// The slot's keyspace holds the committed cache and admission checks until
 /// revocation. Stores use Cassandra alone until the keyspace exists.
-#[derive(Clone)]
-pub(crate) struct CassandraStateBackendFactory<DP> {
+#[derive(Educe)]
+#[educe(Clone(bound = "DP: Clone"))]
+pub(crate) struct CassandraStateBackendFactory<DP, C: Codec> {
     client: FjallClient,
     cell: CassandraCellResources,
     identity: CassandraDescriptorIdentityStore,
-    registry: Arc<CollectionDefRegistry>,
     dedup: DP,
-    consumer_group: ConsumerGroup,
     routes: Routes<CassandraPublicationStore>,
+    /// The transactional sends. Its registry and group serve every store.
+    sends: ClientSends<C, CassandraDecisionStore>,
 }
 
-impl<DP> CassandraStateBackendFactory<DP> {
-    /// Creates the factory with shared cells, identities, registry, dedup
-    /// stores, and routes.
+impl<DP, C: Codec> CassandraStateBackendFactory<DP, C> {
+    /// Creates the factory with shared cells, identities, dedup stores,
+    /// routes, and transactional sends.
     #[must_use]
     pub(crate) fn new(
         client: FjallClient,
         cell: CassandraCellResources,
         identity: CassandraDescriptorIdentityStore,
-        registry: Arc<CollectionDefRegistry>,
         dedup: DP,
-        consumer_group: ConsumerGroup,
         routes: Routes<CassandraPublicationStore>,
+        sends: ClientSends<C, CassandraDecisionStore>,
     ) -> Self {
         Self {
             client,
             cell,
             identity,
-            registry,
             dedup,
-            consumer_group,
             routes,
+            sends,
         }
     }
 }
 
-impl<DP, S> StateBackendFactory<S> for CassandraStateBackendFactory<DP>
+impl<DP, C, S> StateBackendFactory<S> for CassandraStateBackendFactory<DP, C>
 where
     DP: DeduplicationStoreProvider,
+    C: Codec,
     S: TriggerStore,
 {
     type Backend = PartitionBackend<
@@ -68,67 +74,83 @@ where
         Cached<CassandraStore>,
         MarkerCheckSet,
         CassandraPublicationStore,
+        PartitionSends<C, CassandraDecisionStore>,
     >;
 
-    fn for_partition(&self, topic: Topic, partition: Partition, _triggers: S) -> Self::Backend {
+    fn for_partition(
+        &self,
+        topic: Topic,
+        partition: Partition,
+        _triggers: S,
+        phase: watch::Receiver<ShutdownPhase>,
+    ) -> Self::Backend {
         let slot = self.client.slot();
-        let dedup = self
-            .dedup
-            .create_store(topic, partition, &self.consumer_group);
+        let dedup = self.dedup.create_store(topic, partition, &self.sends.group);
         let CassandraCellResources { session, queries } = &self.cell;
-        let cassandra =
-            CassandraStore::new(session.clone(), queries.clone(), self.registry.clone());
+        let cassandra = CassandraStore::new(
+            session.clone(),
+            queries.clone(),
+            self.sends.registry.clone(),
+        );
         let cell = Cached::new(slot.clone(), cassandra);
         let routes = self.routes.clone();
         PartitionBackend::new(dedup, self.identity.clone(), cell, slot.into(), routes)
+            .with_transactional(self.sends.for_partition(topic, partition, phase))
     }
 }
 
 /// Shares memory cells and identities across partitions.
 /// Memory assignments have no keyspace and admit each event.
-#[derive(Clone)]
-pub(crate) struct MemoryStateBackendFactory<DP> {
+#[derive(Educe)]
+#[educe(Clone(bound = "DP: Clone"))]
+pub(crate) struct MemoryStateBackendFactory<DP, C: Codec> {
     cells: MemoryCells,
     identity: MemoryDescriptorIdentityStore,
     dedup: DP,
-    consumer_group: ConsumerGroup,
     routes: Routes<MemoryPublicationStore>,
+    /// The transactional sends. Its group names each dedup store.
+    sends: ClientSends<C, MemoryDecisionStore>,
 }
 
-impl<DP> MemoryStateBackendFactory<DP> {
+impl<DP, C: Codec> MemoryStateBackendFactory<DP, C> {
     /// Creates the factory over a shared memory cell map and identity store.
-    /// See [`CassandraStateBackendFactory::new`] for the `dedup`/`registry`
-    /// contract.
     #[must_use]
     pub(crate) fn new(
         cells: MemoryCells,
         identity: MemoryDescriptorIdentityStore,
         dedup: DP,
-        consumer_group: ConsumerGroup,
         routes: Routes<MemoryPublicationStore>,
+        sends: ClientSends<C, MemoryDecisionStore>,
     ) -> Self {
         Self {
             cells,
             identity,
             dedup,
-            consumer_group,
             routes,
+            sends,
         }
     }
 }
 
-impl<DP, S> StateBackendFactory<S> for MemoryStateBackendFactory<DP>
+impl<DP, C, S> StateBackendFactory<S> for MemoryStateBackendFactory<DP, C>
 where
     DP: DeduplicationStoreProvider,
+    C: Codec,
     S: TriggerStore,
 {
-    type Backend = MemoryBackend<DP::Store, MemoryCellStore>;
+    type Backend =
+        MemoryBackend<DP::Store, MemoryCellStore, PartitionSends<C, MemoryDecisionStore>>;
 
-    fn for_partition(&self, topic: Topic, partition: Partition, _triggers: S) -> Self::Backend {
-        let dedup = self
-            .dedup
-            .create_store(topic, partition, &self.consumer_group);
+    fn for_partition(
+        &self,
+        topic: Topic,
+        partition: Partition,
+        _triggers: S,
+        phase: watch::Receiver<ShutdownPhase>,
+    ) -> Self::Backend {
+        let dedup = self.dedup.create_store(topic, partition, &self.sends.group);
         let cell = MemoryCellStore::new(self.cells.clone());
         PartitionBackend::new(dedup, self.identity.clone(), cell, (), self.routes.clone())
+            .with_transactional(self.sends.for_partition(topic, partition, phase))
     }
 }

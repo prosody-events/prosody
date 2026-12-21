@@ -2,15 +2,15 @@
 //! producer and timer store, and the recovery it runs.
 
 use super::super::broker::{Broker, Owner};
-use super::super::dispatch::{Dispatch, TOPIC, WINDOW};
+use super::super::dispatch::{Dispatch, WINDOW};
 use super::super::fixture::GUARD;
 use super::super::probes::{Decisions, Lost};
 use super::decided;
 use crate::consumer::partition::ShutdownPhase;
-use crate::coordinator::{Settings, Transactional};
+use crate::coordinator::{Destinations, Settings, Transactional};
+use crate::decision::SegmentKey;
 use crate::decision::limits::{Budget, Limits};
 use crate::decision::store::{DecisionStore, Stored};
-use crate::decision::{Destination, SegmentKey};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::recovery::{Recovering, Sending};
 use crate::state::manager::Recover;
@@ -60,6 +60,11 @@ pub(super) struct Gated {
     pub(super) capacity: Budget,
     /// The timer store of the partition. It holds the segment version.
     pub(super) triggers: Triggers,
+    /// The ownership of the partition. A test revokes it.
+    pub(super) owner: Owner,
+    /// The transactional producers of the client, when the client also
+    /// sends for other partitions. Otherwise each recovery has its own.
+    pub(super) client: Option<Arc<Transactions<Broker>>>,
     pub(super) reads: Arc<AtomicUsize>,
     pub(super) writes: Arc<AtomicUsize>,
     pub(super) hold: Arc<RwLock<()>>,
@@ -75,11 +80,28 @@ impl Gated {
             mode: Mode::Selected,
             triggers: triggers(SegmentVersion::V5),
             capacity: limits.queue(),
+            owner: Owner::default(),
+            client: None,
             reads: Arc::default(),
             writes: Arc::default(),
             hold: Arc::default(),
             writing: Arc::default(),
         }
+    }
+
+    /// The transactional producers of a client over `broker`, with the
+    /// capacity of this store and at most `producers` at once.
+    pub(super) fn producers(
+        &self,
+        broker: &Broker,
+        producers: NonZeroU16,
+    ) -> Result<Arc<Transactions<Broker>>> {
+        let config = TransactionConfiguration {
+            max_concurrent_transactions: producers,
+            timeout: Duration::from_secs(10),
+            capacity: self.capacity,
+        };
+        Ok(Arc::new(Transactions::new(broker.clone(), config)?))
     }
 }
 
@@ -105,9 +127,11 @@ impl DecisionStore for Gated {
 /// its decision and then lets Kafka abort the transaction.
 ///
 /// The owner derives dedup ids with `version`, and has the producer of the
-/// mode of `store`. When `stop` completes first, the recovery stops as at a
-/// crash, and the function returns what `stop` returned. Otherwise the
-/// recovery must succeed, and the function returns `None`.
+/// mode of `store`. It owns the partition until a test revokes the owner of
+/// `store`. When `stop` completes first, the recovery stops as at a
+/// crash. The function then returns what `stop` returned, and the client of
+/// the stopped recovery. Otherwise the recovery must succeed, and the
+/// function returns `None`.
 ///
 /// After a success, the function calls the hook once more, as before the
 /// next dispatch. That call must read no row, write no row and begin no
@@ -119,7 +143,7 @@ pub(super) async fn recover<H>(
     name: &str,
     version: &str,
     stop: impl Future<Output = Result<H>>,
-) -> Result<Option<H>> {
+) -> Result<Option<(H, Arc<Transactions<Broker>>)>> {
     let restarted = dispatch.fixture.restarted(name)?;
     let (_timers, timers, _shutdown) = setup_timer_manager_with_store(
         store.triggers.clone(),
@@ -128,26 +152,24 @@ pub(super) async fn recover<H>(
     )
     .await?;
     let limits = store.limits;
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: Duration::from_secs(10),
-        capacity: store.capacity,
-    };
     let settings = Settings {
-        destinations: Arc::from([Destination { name: TOPIC.into() }]),
+        destinations: Destinations::new(),
         version: Arc::from(version),
         window: CompactDuration::new(WINDOW),
         limits,
     };
-    let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
+    let transactions = match &store.client {
+        Some(client) => client.clone(),
+        None => store.producers(broker, NonZeroU16::MIN)?,
+    };
     let sending = match store.mode {
         Mode::NoProducer => Sending::NoProducer,
-        Mode::Unselected => Sending::Unselected(transactions),
-        Mode::Selected => Sending::Selected(transactions),
+        Mode::Unselected => Sending::Unselected(transactions.clone()),
+        Mode::Selected => Sending::Selected(transactions.clone()),
     };
     let recovering = Recovering::new(
         sending,
-        Owner::default(),
+        store.owner.clone(),
         broker.clone(),
         store.clone(),
         dispatch.segment,
@@ -179,7 +201,9 @@ pub(super) async fn recover<H>(
     match timeout(GUARD, select(pin!(recover), pin!(stop))).await {
         Err(_) => bail!("the recovery never finished"),
         Ok(Either::Left((recovered, _))) => recovered?,
-        Ok(Either::Right((stopped, _))) => return stopped.map(Some),
+        Ok(Either::Right((stopped, _))) => {
+            return stopped.map(|held| Some((held, transactions)));
+        }
     }
 
     let cost = || {

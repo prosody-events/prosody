@@ -7,8 +7,10 @@ use super::*;
 ///
 /// Each `make_store` call models a new owner over the same durable state.
 /// Every store must wrap a [`FailingCellStore`] on the handle it receives.
-/// A finished stage stays unchanged, a clean run reads nothing, and
-/// admission afterwards keeps the committed state.
+/// Each recovery reads each listed cell of an unfinished collection once,
+/// and promotes only the unfinished collections. A finished stage stays
+/// unchanged, a clean run reads nothing, and admission afterwards keeps the
+/// committed state.
 pub(crate) async fn run_resume_equivalence<S, F, P>(
     make_store: F,
     case: ResumeCase,
@@ -26,24 +28,34 @@ where
 
     // A new owner recovers, and a second crash stops the recovery. Each
     // collection that the first promote did not finish is pending.
-    let store = make_store(&handle)?;
-    let stage = fixture.inspect(&store).await?;
+    let counted = CountingCellStore::new(make_store(&handle)?);
+    let stage = fixture.inspect(&counted).await?;
     arm_cuts(&handle, fixture.refs(), case.again);
-    let interrupted = stage.finish(&store).await.is_err();
-    let pending = case.first.iter().filter(|cut| !matches!(cut, Cut::End));
+    let interrupted = stage.finish(&counted).await.is_err();
+    let open = case.first.map(|cut| !matches!(cut, Cut::End));
     let taken = 2 - disarm_cuts(&handle);
     ensure!(
-        taken == pending.count() && interrupted == (taken > 0),
+        taken == open.into_iter().filter(|&pending| pending).count() && interrupted == (taken > 0),
         "recovery did not promote exactly the unfinished collections"
     );
+    cost(&counted, &fixture, open)?;
 
+    // The last recovery retries only the collections that neither earlier
+    // promote finished.
+    let counted = CountingCellStore::new(make_store(&handle)?);
+    fixture.inspect(&counted).await?.finish(&counted).await?;
+    let again = case.again.map(|cut| !matches!(cut, Cut::End));
+    cost(
+        &counted,
+        &fixture,
+        [open[0] && again[0], open[1] && again[1]],
+    )?;
     let store = make_store(&handle)?;
-    fixture.inspect(&store).await?.finish(&store).await?;
     fixture.check(&store, probe).await?;
 
     let counted = CountingCellStore::new(store.clone());
     fixture.inspect(&counted).await?.finish(&counted).await?;
-    ensure!(counted.durable_writes() == 0, "a finished stage changed");
+    cost(&counted, &fixture, [false; 2])?;
     counted.reset();
     fixture
         .inspect_clean(&counted)
@@ -110,4 +122,38 @@ where
         "a stopped recovery changed state"
     );
     Ok(true)
+}
+
+/// Checks what one recovery through `counted` cost. It reads the marker rows
+/// of each collection once, and each listed cell of each `open` collection
+/// once. It reads nothing else. It promotes each open collection once, and
+/// writes nothing to a finished collection.
+fn cost<S>(
+    counted: &CountingCellStore<S>,
+    fixture: &DecidedFixture,
+    open: [bool; 2],
+) -> Result<()> {
+    let cells: usize = (0..2)
+        .filter(|&index| open[index])
+        .map(|index| fixture.listed(index))
+        .sum();
+    let promotes = open.into_iter().filter(|&pending| pending).count();
+    let markers = counted.marker_reads();
+    let other =
+        counted.durable_reads() - markers - counted.raw_batch_reads() - counted.raw_point_reads();
+    ensure!(
+        markers == 2 && other == 0,
+        "recovery read {markers} marker rows and {other} other rows, not 2 marker rows"
+    );
+    let read = counted.provisional_cells();
+    ensure!(
+        read == cells,
+        "recovery read {read} listed cells, not {cells}"
+    );
+    let writes = counted.durable_writes();
+    ensure!(
+        writes == promotes,
+        "recovery wrote {writes} times, not once for each of {promotes} unfinished collections"
+    );
+    Ok(())
 }

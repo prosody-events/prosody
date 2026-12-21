@@ -1,85 +1,113 @@
-//! The admission rule of transactional batches: whether the held sends of a
-//! run join the open batch of its source partition.
+//! The admission rule of transactional sends.
 //!
-//! Live and deferred messages, timers, and context commits use this one rule.
-//! It checks the run alone first, and then the combination with the batch.
-//! The rule never splits the outputs of a call, so one call gets one decision
-//! and one Kafka transaction.
+//! [`check_call`] decides whether one call fits alone. The held work checks
+//! each send of a call with it while the handler runs, and admission checks
+//! each run with it before the batch takes the run.
 
+#[cfg(test)]
+mod runs;
 #[cfg(test)]
 mod tests;
 
-use crate::Topic;
-use crate::decision::limits::{Budget, DESTINATIONS, Limits, TRANSACTION};
-use smallvec::SmallVec;
+use super::Weight;
+use crate::decision::limits::Budget;
+use thiserror::Error;
 
-/// The checked size of held sends: their records and bytes, and their
-/// distinct destination topics.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Size {
-    budget: Budget,
-    topics: SmallVec<[Topic; 4]>,
-}
+/// The most distinct destination topics of one transaction.
+pub(crate) const DESTINATIONS: usize = 32;
 
-/// What admission does with a run, before its first send.
-#[must_use]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Admission {
-    /// The run cannot fit alone. Reject it before the decision. A retry of
-    /// the same size gets the same result.
-    Reject,
-    /// The run fits alone but exceeds a target. Finish the earlier batch
-    /// first. Then run this one alone, and close its batch to further joins.
-    Alone(Admitted),
-    /// Only the combination exceeds a target. Finish the current batch, and
-    /// leave the run queued.
-    Queue,
-    /// The complete run joins the batch.
-    Join(Admitted),
-}
-
-/// A run that admission accepted, with its checked size. Only [`admit`]
-/// makes it, so only admitted work can reserve capacity.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Admitted(Size);
-
-impl Size {
-    /// The size of this batch with `run`, or `None` when a count overflows.
-    fn join(&self, run: &Self) -> Option<Self> {
-        let mut topics = self.topics.clone();
-        for topic in &run.topics {
-            if !topics.contains(topic) {
-                topics.push(*topic);
-            }
+impl From<Budget> for Weight {
+    fn from(budget: Budget) -> Self {
+        Self {
+            records: budget.records,
+            bytes: budget.bytes,
         }
-        let budget = Budget {
-            records: self.budget.records.checked_add(run.budget.records)?,
-            bytes: self.budget.bytes.checked_add(run.budget.bytes)?,
-        };
-        Some(Self { budget, topics })
-    }
-
-    /// Whether the size fits in `limit` and in the destinations of one
-    /// transaction.
-    fn fits(&self, limit: Budget) -> bool {
-        self.budget.records <= limit.records
-            && self.budget.bytes <= limit.bytes
-            && self.topics.len() <= DESTINATIONS
     }
 }
 
-/// Admits `run` into an open batch of size `batch`, under the call limit of
-/// `limits` and the grouping target [`TRANSACTION`]. An empty `batch` starts
-/// a new batch.
-pub(crate) fn admit(limits: Limits, batch: &Size, run: Size) -> Admission {
-    if !run.fits(limits.call()) {
-        return Admission::Reject;
+/// Checks whether `records` records of `bytes` bytes to `destinations`
+/// distinct topics fit in `limit` and in the destinations of one
+/// transaction. This is the only comparison of a call with its limits.
+///
+/// # Errors
+///
+/// [`CallLimitError`] for the first limit that the call exceeds, in the order
+/// records, bytes, destinations.
+pub(crate) fn check_call(
+    limit: Weight,
+    records: usize,
+    bytes: usize,
+    destinations: usize,
+) -> Result<(), CallLimitError> {
+    if records > limit.records {
+        return Err(CallLimitError::Records {
+            required: records,
+            available: limit.records,
+        });
     }
-    if !run.fits(TRANSACTION) {
-        return Admission::Alone(Admitted(run));
+    if bytes > limit.bytes {
+        return Err(CallLimitError::Bytes {
+            required: bytes,
+            available: limit.bytes,
+        });
     }
-    match batch.join(&run) {
-        Some(joined) if joined.fits(TRANSACTION) => Admission::Join(Admitted(run)),
-        _ => Admission::Queue,
+    if destinations > DESTINATIONS {
+        return Err(CallLimitError::Destinations {
+            required: destinations,
+            available: DESTINATIONS,
+        });
     }
+    Ok(())
+}
+
+/// A call that exceeds a limit of one transactional call. Prosody rejects
+/// such a call before its decision. A retry of the same size fails again,
+/// except after [`Self::Run`].
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum CallLimitError {
+    /// The call has more records than `max_transactional_sends_per_call`.
+    #[error(
+        "one call sends {required} records, but PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL allows \
+         {available}. Raise the setting, or send fewer records from one call."
+    )]
+    Records {
+        /// The records of the call.
+        required: usize,
+        /// The records that one call can send.
+        available: usize,
+    },
+
+    /// The call has more bytes than `max_transactional_bytes_per_call`.
+    #[error(
+        "one call sends {required} bytes, but PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL allows \
+         {available}. Raise the setting, or send fewer bytes from one call."
+    )]
+    Bytes {
+        /// The bytes of the call, with all headers.
+        required: usize,
+        /// The bytes that one call can send.
+        available: usize,
+    },
+
+    /// The call sends to more distinct topics than one transaction allows.
+    #[error(
+        "one call sends to {required} topics, but one transaction allows {available}. Send to \
+         fewer topics from one call."
+    )]
+    Destinations {
+        /// The distinct destination topics of the call.
+        required: usize,
+        /// The distinct destination topics of one transaction.
+        available: usize,
+    },
+
+    /// The call fits alone, but with the sends of the earlier calls of its
+    /// run it exceeds the limits of one transaction. The call fails, also
+    /// when its handler ignores this error. Prosody then settles the earlier
+    /// calls and runs this call again alone.
+    #[error(
+        "the earlier calls of this run and this call send more than one transaction allows. \
+         Prosody settles the earlier calls and runs this call again alone."
+    )]
+    Run,
 }

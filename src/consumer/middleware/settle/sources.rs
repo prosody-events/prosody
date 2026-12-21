@@ -10,6 +10,7 @@ use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
 
 use super::{abort, record_required};
+use crate::batch::EarlierCalls;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::error::RetryAlert;
@@ -23,11 +24,12 @@ use crate::state::session::sealed::{
 /// `record_all` makes it.
 pub(crate) struct RecordedAll(());
 
-/// Shows that the sources can commit. Each dedup record that a success needs
-/// succeeded. A result needs none when the stage restored or the context has
-/// no session. Only this module makes this value, and [`Sources::commit`] is
-/// the only step in settle that commits a source.
-pub(crate) struct Recorded(());
+/// Shows that each dedup record that a result needs succeeded. A result needs
+/// none when the stage restored or the context has no session. Only this
+/// module makes this value. [`Sources::commit`] takes it, and is the only step
+/// in settle that commits a source. A committed transactional batch retires
+/// only with it.
+pub struct Recorded(());
 
 /// The sources that one settle resolves, each with the result of its own
 /// call, in offset order.
@@ -172,6 +174,32 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
     Some(Recorded(()))
 }
 
+/// Records the dedup ids of the earlier calls of a run that a whole
+/// checkpoint completed, in the order of its `Persisted` proof. It skips the
+/// ids that an earlier checkpoint of the run recorded. `completed` is `None`
+/// when the checkpoint completed no call. Returns `None` when shutdown stops
+/// a record.
+pub(super) async fn record_completed<L: StateLifecycle>(
+    lifecycle: &L,
+    completed: Option<(Persisted, EarlierCalls)>,
+    alert: &RetryAlert,
+    shutdown: impl Fn() -> bool + Copy + Send + Sync,
+) -> Option<Recorded> {
+    if let Some((persisted, returned)) = completed {
+        // The ids borrow `returned`, so the match ends before the note moves it.
+        let all = match returned.unrecorded() {
+            Some((markers, count)) => {
+                Some(record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?)
+            }
+            None => None,
+        };
+        if let Some(all) = all {
+            lifecycle.attempt_view().run_view().recorded(returned, all);
+        }
+    }
+    Some(Recorded(()))
+}
+
 /// Records the dedup ids `markers`, each until it succeeds. After a promote,
 /// two or more records run at once, at most `count` together, and admission
 /// completes an interrupted record from the Committed row. After a clean
@@ -181,7 +209,7 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
 ///
 /// One record runs directly, with no allocation, because it is the record of
 /// each single event.
-pub(super) async fn record_all<L: StateLifecycle>(
+async fn record_all<L: StateLifecycle>(
     lifecycle: &L,
     markers: impl Iterator<Item = MessageMarker> + Send,
     count: NonZeroUsize,

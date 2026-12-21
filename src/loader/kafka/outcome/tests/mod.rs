@@ -11,6 +11,7 @@ use crate::record::RecordId;
 use crate::state::session::sealed::MessageMarker;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{OptionExt, Result};
+use smallvec::smallvec;
 use uuid::Uuid;
 
 mod broker;
@@ -39,11 +40,11 @@ fn targets(outputs: Vec<Output>, deadline: CompactDateTime) -> Result<Arc<Target
         BatchId::new(),
         "1".into(),
         deadline,
-        vec![Run {
+        smallvec![Run {
             key: "key".into(),
-            source: Source::Messages(vec![MessageMarker::new(Uuid::from_u128(0xa1))]),
+            source: Source::Messages(smallvec![MessageMarker::new(Uuid::from_u128(0xa1))]),
             stage: Stage::Clean,
-            outputs,
+            outputs: outputs.into(),
         }],
         Limits::DEFAULT,
     )?;

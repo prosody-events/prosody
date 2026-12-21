@@ -13,6 +13,11 @@ use tracing::{info, warn};
 /// settings takes it.
 const MIN_DERIVED_UNCOMMITTED: usize = 64;
 
+/// The transaction timeout of each transactional producer. A recovery window
+/// is at least this long, so a batch never expires while its transaction can
+/// still commit.
+pub(crate) const TRANSACTION_TIMEOUT: Duration = Duration::from_mins(1);
+
 /// The flush budget of a consumer: a quarter of the smaller of two values. The
 /// values are the handler timeout, and the stall threshold less the timeout.
 /// A group has this long beyond its `max_wait`. A close of the groups waits
@@ -110,7 +115,9 @@ impl MaxUncommitted {
 /// A consumer starts only with a flush budget above zero. When runs are on, it
 /// also needs a `max_uncommitted` of at least twice the run length.
 /// Otherwise one run can hold every message permit. Only a run length that
-/// the user set can break this rule.
+/// the user set can break this rule. The transactional recovery window must
+/// be at least [`TRANSACTION_TIMEOUT`] and below the dedup TTL, so the dedup
+/// ids and the commit evidence of a batch outlive its deadline.
 ///
 /// # Errors
 ///
@@ -131,10 +138,16 @@ pub(crate) fn check(
         },
     );
 
-    match (budget, runs) {
+    let window = consumer.transactional_recovery_window;
+    let ttl = common.dedup.ttl;
+    let window = (window < TRANSACTION_TIMEOUT || window >= ttl)
+        .then_some(StartupRule::RecoveryWindow { window, ttl });
+
+    let mut broken = [budget.err(), runs, window].into_iter().flatten();
+    match (budget, broken.next()) {
         (Ok(budget), None) => Ok((budget, max_uncommitted)),
-        (Ok(_), Some(rule)) => Err(StartupError(rule, None)),
-        (Err(rule), runs) => Err(StartupError(rule, runs)),
+        (_, Some(first)) => Err(StartupError(first, [broken.next(), broken.next()])),
+        (Err(rule), None) => Err(StartupError(rule, [None, None])),
     }
 }
 
@@ -171,14 +184,14 @@ pub(crate) fn log_start(
 /// A configuration that breaks one or more rules that the consumer checks
 /// before it starts. Each broken rule gives one line, which names the
 /// environment variables and the fix. Only the startup check makes one. It
-/// holds the first broken rule, and the second when both break.
+/// holds the first broken rule, and each later one.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub struct StartupError(StartupRule, Option<StartupRule>);
+pub struct StartupError(StartupRule, [Option<StartupRule>; 2]);
 
 impl Display for StartupError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)?;
-        self.1.iter().try_for_each(|rule| write!(f, "\n{rule}"))
+        (self.1.iter().flatten()).try_for_each(|rule| write!(f, "\n{rule}"))
     }
 }
 
@@ -211,5 +224,22 @@ pub(crate) enum StartupRule {
         value: usize,
         /// The run length.
         run_length: usize,
+    },
+
+    /// The recovery window is shorter than a transaction, or the dedup ids
+    /// can expire before its deadline.
+    #[error(
+        "PROSODY_TRANSACTIONAL_RECOVERY_WINDOW {} must be at least {} and below \
+         PROSODY_IDEMPOTENCE_TTL {}, so a decided batch keeps its dedup ids until its \
+         deadline. Change one of the two settings.",
+        format_duration(*window),
+        format_duration(TRANSACTION_TIMEOUT),
+        format_duration(*ttl)
+    )]
+    RecoveryWindow {
+        /// The recovery window.
+        window: Duration,
+        /// The dedup TTL.
+        ttl: Duration,
     },
 }

@@ -20,6 +20,7 @@ use crate::state::{StateName, StateType, TimerEventRef};
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use bytes::{Buf, Bytes, TryGetError};
+use smallvec::SmallVec;
 use std::str::from_utf8;
 use std::sync::Arc;
 use thiserror::Error;
@@ -54,13 +55,13 @@ pub(super) fn decode(mut bytes: Bytes, limits: Limits) -> Result<Decision, Decod
     // run with no outputs, as construction does.
     let count = take_count(buf, LEN + 1 + LEN + 1 + LEN)?;
     check_runs(count)?;
-    let mut runs = Vec::with_capacity(count);
+    let mut runs = SmallVec::with_capacity(count);
     for _ in 0..count {
         let key = take_text(buf)?;
         let source = take_source(buf)?;
         let stage = take_stage(buf)?;
         let count = take_count(buf, OUTPUT)?;
-        let mut outputs = Vec::with_capacity(count);
+        let mut outputs = SmallVec::with_capacity(count);
         for _ in 0..count {
             let index = buf.try_get_u32()?;
             let destination = *destinations
@@ -103,7 +104,7 @@ fn take_source(buf: &mut Bytes) -> Result<Source, DecodeError> {
     match buf.try_get_u8()? {
         0 => {
             let count = take_count(buf, ID)?;
-            let mut completed = Vec::with_capacity(count);
+            let mut completed = SmallVec::with_capacity(count);
             for _ in 0..count {
                 completed.push(MessageMarker::new(take_uuid(buf)?));
             }
@@ -129,7 +130,7 @@ fn take_stage(buf: &mut Bytes) -> Result<Stage, DecodeError> {
         1 => {
             let id = StageId::from_uuid(take_uuid(buf)?);
             let count = take_count(buf, 1 + LEN)?;
-            let mut collections = Vec::with_capacity(count);
+            let mut collections = SmallVec::with_capacity(count);
             for _ in 0..count {
                 let raw = buf.try_get_i8()?;
                 let state_type = StateType::try_from(raw)
@@ -143,10 +144,7 @@ fn take_stage(buf: &mut Bytes) -> Result<Stage, DecodeError> {
                 }
                 collections.push((state_type, name));
             }
-            Ok(Stage::Staged {
-                id,
-                collections: collections.into(),
-            })
+            Ok(Stage::Staged { id, collections })
         }
         tag => Err(DecodeError::Tag("stage", tag)),
     }

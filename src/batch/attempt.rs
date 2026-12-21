@@ -3,8 +3,8 @@
 
 use super::context::HoldingContext;
 use super::error::{AttemptError, PhaseFailure};
-use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt};
-use super::held::{Outbox, Unflushed};
+use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt, ServeView};
+use super::held::{Outbox, SEND, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
 use super::tables::{Stage, Tables, phases};
@@ -191,7 +191,9 @@ where
 /// serve answers the ticket. The next access makes a fresh object. The call
 /// keeps running during a serve. When the call returns during a serve, the
 /// call ends at once, and then the serve ends. The first failed serve ends
-/// the serves, and returns with the call's output.
+/// the serves, and returns with the call's output. A call that returns after
+/// a commit of the attempt failed, or that left the Kafka transaction of a
+/// serve to no commit, also fails the attempt.
 ///
 /// The leaf handler serves the commits, because only the leaf handler knows
 /// the batch types. The caller pins the call, so the attempt's future holds it
@@ -214,7 +216,7 @@ where
     loop {
         let (used, unflushed, ticket, access) = select! {
             biased;
-            output = &mut call => return (output, None),
+            output = &mut call => return (output, left(serves, context)),
             asked = serves.asked() => asked,
         };
         let mut flush = pin!(async move {
@@ -243,13 +245,28 @@ where
             failure = &mut flush => failure,
             output = &mut call => {
                 drop(live);
-                return (output, flush.await);
+                let failure = flush.await;
+                return (output, failure.or_else(|| left(serves, context)));
             }
         };
         if failure.is_some() {
             return (call.await, failure);
         }
     }
+}
+
+/// Ends the serves of a call that returned. Returns the failure of its
+/// attempt when a commit failed after its serve, or when the call left a
+/// whole commit before its decision: the held sends of the serve did not
+/// publish.
+fn left<C: EventContext, F>(serves: ServeView<'_>, context: &C) -> Option<PhaseFailure<F>> {
+    let publishing = (context.state(Registered::new(LifecycleAccess)))
+        .is_ok_and(|lifecycle| lifecycle.publishing());
+    let error = serves.left(publishing)?;
+    Some(PhaseFailure::HeldWork {
+        batch: SEND,
+        category: error.classify_error(),
+    })
 }
 
 /// Runs both phases on the objects of `held` and on the unflushed work of

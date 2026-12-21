@@ -1,10 +1,10 @@
 //! The coordinator of one source partition over the broker of the test.
 
 use super::{Broker, Owner};
-use crate::coordinator::{Coordinator, Settings};
+use crate::coordinator::{Coordinator, Destinations, Settings};
+use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::decision::{Destination, SegmentKey};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::timers::duration::CompactDuration;
 use color_eyre::eyre::{Result, ensure};
@@ -13,15 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The coordinator of the source partition of `segment` over `broker`, which
-/// `owner` holds. It sends only to `topic` under `limits`, saves its
-/// decisions in `decisions`, and gives recovery `window` seconds from the
-/// first send. The segment row must be idle.
+/// `owner` holds. It sends under `limits`, saves its decisions in
+/// `decisions`, and gives recovery `window` seconds from the first send. The
+/// segment row must be idle.
 pub(crate) async fn coordinator<S: DecisionStore>(
     broker: &Broker,
     owner: Owner,
     decisions: S,
     segment: SegmentKey,
-    topic: &str,
     window: u32,
     limits: Limits,
 ) -> Result<Coordinator<Broker, Owner, S>> {
@@ -31,11 +30,10 @@ pub(crate) async fn coordinator<S: DecisionStore>(
         capacity: limits.queue(),
     };
     let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
-    let destination = Destination { name: topic.into() };
     let (writer, pending) = DecisionWriter::open(decisions, segment, limits).await?;
     ensure!(pending == Pending::Idle, "the segment row is not idle");
     let settings = Settings {
-        destinations: Arc::from([destination]),
+        destinations: Destinations::new(),
         version: Arc::from("v1"),
         window: CompactDuration::new(window),
         limits,

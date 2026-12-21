@@ -8,9 +8,11 @@
 //!
 //! A restart kills the producers of the earlier owner: their later calls
 //! change nothing, as after a crash. Their open transactions stay open until
-//! [`Broker::expire`], as until the transaction timeout of Kafka. Each owner
-//! has its own source system and its own partitioner, so a send that builds
-//! its record again from the current owner changes the record.
+//! [`Broker::expire`], as until the transaction timeout of Kafka. Another
+//! client can also join without a restart, and the producers of each client
+//! then stay alive. Each owner has its own source system and its own
+//! partitioner, so a send that builds its record again from the current owner
+//! changes the record.
 //!
 //! The broker also proves the outcome of a decision from its log, as the
 //! outcome reader does from the brokers, and [`coordinator`] builds the
@@ -39,6 +41,7 @@ use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, Semaphore, watch};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -57,6 +60,8 @@ pub(crate) struct Broker {
     log: Arc<Log>,
     /// The owner generation. The producers of an earlier generation are dead.
     epoch: usize,
+    /// The client of this view. It selects the partitioner.
+    client: usize,
     /// The source system of the records of this owner.
     source: Arc<str>,
 }
@@ -79,6 +84,12 @@ struct Log {
     first: Mutex<Option<CompactDateTime>>,
     /// The aborts that ended.
     aborts: AtomicUsize,
+    /// Notified when an abort starts.
+    aborting: Notify,
+    /// Notified when a producer enqueues a record.
+    enqueued: Notify,
+    /// The transactions that ended with no record.
+    empty: AtomicUsize,
     /// Each abort waits to read it. A test holds its write lock to stop
     /// them.
     hold: Arc<RwLock<()>>,
@@ -91,6 +102,11 @@ struct Log {
     committing: Notify,
     /// Notified when a commit applied.
     committed: Notify,
+    /// Each begin waits to read it. A test holds its write lock to stop
+    /// them.
+    hold_begins: Arc<RwLock<()>>,
+    /// Notified when a begin starts.
+    beginning: Notify,
     /// Each record that a producer enqueued, in enqueue order.
     entries: Mutex<Vec<Entry>>,
     /// The entries that a `read_committed` reader sees, in commit order.
@@ -99,6 +115,8 @@ struct Log {
     next: Mutex<[Offset; PARTITIONS]>,
     /// The current owner generation.
     epoch: AtomicUsize,
+    /// The clients so far, after the first.
+    clients: AtomicUsize,
     /// Counts each change of a transaction state, so a proof can wait.
     changes: watch::Sender<u64>,
     /// The proofs so far.
@@ -156,31 +174,43 @@ impl Default for Broker {
 
 impl Broker {
     /// A broker that delivers each record `delay` after its enqueue.
-    pub(super) fn delayed(delay: Duration) -> Self {
+    pub(crate) fn delayed(delay: Duration) -> Self {
         Self {
             log: Arc::new(Log {
                 delay,
                 ..Log::default()
             }),
             epoch: 0,
+            client: 0,
             source: Arc::from("owner-0"),
         }
     }
 
     /// The broker as the next owner sees it. Every producer of an earlier
     /// owner is dead from now on.
-    pub(super) fn restarted(&self) -> Self {
+    pub(crate) fn restarted(&self) -> Self {
         let epoch = self.log.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
-            log: self.log.clone(),
             epoch,
-            source: Arc::from(format!("owner-{epoch}")),
+            ..self.joined()
+        }
+    }
+
+    /// The broker as another client sees it. The producers of every client
+    /// stay alive.
+    pub(super) fn joined(&self) -> Self {
+        let client = self.log.clients.fetch_add(1, Ordering::SeqCst) + 1;
+        Self {
+            log: self.log.clone(),
+            epoch: self.log.epoch.load(Ordering::SeqCst),
+            client,
+            source: Arc::from(format!("owner-{client}")),
         }
     }
 
     /// Aborts each open transaction of a dead producer, as Kafka does after
     /// its transaction timeout.
-    pub(super) fn expire(&self) {
+    pub(crate) fn expire(&self) {
         let current = self.log.epoch.load(Ordering::SeqCst);
         for entry in self.log.entries.lock().iter_mut() {
             if entry.state == State::Open && entry.epoch < current {
@@ -281,8 +311,23 @@ impl Broker {
     }
 
     /// Stops each abort until the guard drops.
-    pub(super) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
+    pub(crate) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
         self.log.hold.clone().write_owned().await
+    }
+
+    /// Completes when an abort starts after the first poll.
+    pub(crate) fn aborting(&self) -> Notified<'_> {
+        self.log.aborting.notified()
+    }
+
+    /// Completes when a producer enqueues a record after the first poll.
+    pub(crate) fn enqueued(&self) -> Notified<'_> {
+        self.log.enqueued.notified()
+    }
+
+    /// The count of the transactions that ended with no record.
+    pub(crate) fn empty(&self) -> usize {
+        self.log.empty.load(Ordering::SeqCst)
     }
 
     /// Stops each commit before it applies, until the guard drops.
@@ -294,6 +339,16 @@ impl Broker {
     /// of the commit then waits, though the records are visible.
     pub(super) async fn hold_returns(&self) -> OwnedRwLockWriteGuard<()> {
         self.log.hold_returns.clone().write_owned().await
+    }
+
+    /// Stops each begin of a transaction until the guard drops.
+    pub(super) async fn hold_begins(&self) -> OwnedRwLockWriteGuard<()> {
+        self.log.hold_begins.clone().write_owned().await
+    }
+
+    /// Completes when a begin starts.
+    pub(super) async fn beginning(&self) {
+        self.log.beginning.notified().await;
     }
 
     /// Completes when a commit starts.
@@ -341,7 +396,7 @@ impl Broker {
     /// has another partitioner.
     fn partition_of(&self, key: &str) -> Partition {
         let hash = usize::try_from(xxh3_64(key.as_bytes()) % PARTITIONS as u64).unwrap_or(0);
-        Partition::try_from((hash + self.epoch) % PARTITIONS).unwrap_or(0)
+        Partition::try_from((hash + self.client) % PARTITIONS).unwrap_or(0)
     }
 
     /// The destination checks that the broker answers.

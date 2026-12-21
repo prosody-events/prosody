@@ -23,12 +23,14 @@ fn padded(size: usize, runs: usize, records: usize, destinations: usize) -> Deci
             name: Topic::from(&*format!("t{index}")),
         })
         .collect();
-    let mut runs: Vec<Run> = (0..runs)
+    let mut runs: SmallVec<[Run; 1]> = (0..runs)
         .map(|index| Run {
             key: "k".into(),
-            source: Source::Messages(vec![MessageMarker::new(Uuid::from_u128(index as u128))]),
+            source: Source::Messages(smallvec![MessageMarker::new(Uuid::from_u128(
+                index as u128
+            ))]),
             stage: Stage::Clean,
-            outputs: Vec::new(),
+            outputs: SmallVec::new(),
         })
         .collect();
     let count = runs.len();
@@ -204,7 +206,7 @@ fn incompatible_row_waits_for_larger_limits() -> Result<()> {
         assert_eq!(row, Stored::Value(decision.encode()), "the row changed");
 
         let (_, pending) = DecisionWriter::open(store, key, large).await?;
-        assert_eq!(pending, Pending::Decided(decision), "the larger limits");
+        assert_eq!(pending, Pending::Decided(Box::new(decision)), "the larger limits");
         Ok(())
     })
 }

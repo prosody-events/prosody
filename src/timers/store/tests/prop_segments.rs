@@ -16,7 +16,7 @@ use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
-use quickcheck::{Arbitrary, Gen};
+use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use std::error::Error;
 use std::fmt::Debug;
@@ -307,10 +307,29 @@ where
 ///
 /// Falsify: accept 7, or read 6 as V5.
 #[quickcheck]
-fn prop_segment_versions_round_trip(value: i8) -> bool {
+fn prop_segment_versions_round_trip(value: i8) -> TestResult {
     let known = (1..=6).contains(&value);
     match SegmentVersion::try_from(value) {
-        Ok(version) => known && i8::from(version) == value,
-        Err(error) => !known && error.classify_error() == ErrorCategory::Terminal,
+        Ok(version) if known && i8::from(version) == value => TestResult::passed(),
+        Ok(version) => TestResult::error(format!(
+            "{value} decoded as {version:?}, expected {}",
+            if known {
+                "the same version"
+            } else {
+                "a refusal"
+            }
+        )),
+        Err(error) if !known && error.classify_error() == ErrorCategory::Terminal => {
+            TestResult::passed()
+        }
+        Err(error) => TestResult::error(format!(
+            "{value} was refused as {:?}, expected {}",
+            error.classify_error(),
+            if known {
+                "its version"
+            } else {
+                "a Terminal refusal"
+            }
+        )),
     }
 }

@@ -87,12 +87,15 @@ where
     let dedup = setup.common.dedup.clone();
     let heartbeats = setup.deps.heartbeats().clone();
     let dedup_ttl = Ttl::try_from(dedup.ttl).map_err(StoreCreationError::DeduplicationTtl)?;
-    let keyed_state = KeyedStateInputs::new(
+    let mut keyed_state = KeyedStateInputs::new(
         keyed_state_config,
         setup.consumer,
         &dedup.version,
         dedup_ttl,
     )?;
+    if let Some(producer) = setup.producer.clone() {
+        keyed_state.with_producer(producer);
+    }
     let components = setup
         .deps
         .build_consumer_components(

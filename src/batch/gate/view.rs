@@ -1,9 +1,9 @@
 //! The view of a session's attempt gate from one context clone. Each batch
 //! access, held-work change, and commit of the clone goes through it.
 
-use super::super::BatchAccessError;
 use super::super::held::HeldWork;
 use super::super::table::{BatchRegistration, Row};
+use super::super::{BatchAccessError, FlushError};
 use super::run::RunState;
 use super::scope::Lifecycle;
 use super::{
@@ -131,6 +131,28 @@ impl<'a> AttemptView<'a> {
         locks.lock().await
     }
 
+    /// Fails a collection commit of a partition that sends transactionally
+    /// while the attempt holds a send. It fails before the commit takes
+    /// work, so the end of the attempt publishes the send.
+    ///
+    /// # Errors
+    ///
+    /// [`FlushError`] when the attempt holds a send.
+    pub(crate) fn refuse_sends(&self) -> Result<(), FlushError> {
+        self.gate.state.lock().held.refuse_sends()
+    }
+
+    /// Fails the attempt after a whole commit aborted the Kafka transaction
+    /// of its serve before the decision. Each later commit of the attempt then
+    /// fails with `error`, the discard of a call refuses, and the attempt
+    /// fails when the call returns. The first failure of the attempt stays.
+    pub(crate) fn abort_commit(&self, error: FlushError) {
+        let mut state = self.gate.state.lock();
+        if let AttemptStatus::Open(open) = &mut state.status {
+            open.failed.get_or_insert(error);
+        }
+    }
+
     /// Flushes the held work and each object that the open attempt used so
     /// far, and waits until the flush ends. When the attempt used no object
     /// and holds no work, it waits only for the serve that is due. When no
@@ -148,9 +170,8 @@ impl<'a> AttemptView<'a> {
     ///
     /// `Terminated` for a commit outside the running call. It also fails this
     /// way when the call returns before the commit sees the serve of its
-    /// ticket. [`StateAccessError::Flush`] when that serve or an earlier one
-    /// failed, and before any ticket when a transactional collection commit
-    /// finds held sends.
+    /// ticket. [`StateAccessError::Flush`] when that serve, an earlier one,
+    /// or an earlier commit failed.
     pub(crate) async fn flush<'p>(
         &self,
         access: Accesses,
@@ -181,14 +202,6 @@ impl<'a> AttemptView<'a> {
                 };
                 if let Some(error) = &open.failed {
                     return Err(error.clone().into());
-                }
-                if ticket.is_none()
-                    && kind
-                        == (CommitKind::Collection {
-                            transactional: true,
-                        })
-                {
-                    state.held.refuse_sends()?;
                 }
                 let ticket = *ticket.get_or_insert_with(|| {
                     if open.used != 0 || !state.held.is_empty() {

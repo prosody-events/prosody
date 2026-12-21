@@ -1,30 +1,35 @@
 //! The coordinator of one source partition, over the producer pool of its
 //! client and the segment row of the partition.
 
-use super::{Completes, Plan, SessionStage, Transactional, Undecided};
+use super::{Completes, Destinations, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends, Weight};
-use crate::decision::limits::{DESTINATIONS, Limits};
+use crate::consumer::middleware::Recorded;
+use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{
-    BatchId, Decision, Destination, InvalidDecision, Output, RecordFingerprint, SegmentKey,
+    BatchId, Decision, Destination, InvalidDecision, Output, OverLimit, RecordFingerprint,
+    SegmentKey, check_destinations,
 };
-use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::error::RetryAlert;
 use crate::producer::transaction::{
-    CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, Requester, SendError,
-    TransactionError, Transactions,
+    Coordinates, Factory, Lease, Ownership, Requester, TransactionError, Transactions,
 };
-use crate::state::session::sealed::{DecisionRun, MarkerIdentity, Persisted, StateLifecycle};
-use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
+use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
+use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
-use smallvec::SmallVec;
+use futures::future::try_join_all;
+use smallvec::{SmallVec, smallvec};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use thiserror::Error;
 use tokio::select;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, warn};
+
+mod error;
+
+use error::PartitionError;
 
 /// The coordinator of the transactional sends of one source partition.
 ///
@@ -44,9 +49,9 @@ pub(crate) struct Coordinator<F: Factory, O, S> {
 /// The settings of a client that each coordinator of the client shares.
 #[derive(Clone)]
 pub(crate) struct Settings {
-    /// The destinations whose recovery window the client verified. A record
-    /// to another topic fails its prepare.
-    pub(crate) destinations: Arc<[Destination]>,
+    /// The destinations whose recovery window the client verified. A
+    /// prepare checks each other topic before it sends.
+    pub(crate) destinations: Destinations,
     /// The dedup version that derives the dedup ids of the sources.
     pub(crate) version: Arc<str>,
     /// The time from the first send that recovery has to finish the batch.
@@ -74,8 +79,9 @@ struct Inner<F: Factory, O, S> {
 /// An open transaction that delivered every record of one attempt.
 pub(crate) struct Prepared<F: Factory> {
     lease: Lease<F>,
-    /// The address of each record, in call order.
-    outputs: Vec<Output>,
+    /// The address of each record, in call order. They become the outputs
+    /// of the decision.
+    outputs: SmallVec<[Output; 1]>,
     /// The recovery deadline of the batch. The clock read that sets it comes
     /// before the first enqueue, so no record is older than the deadline
     /// allows.
@@ -187,36 +193,53 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         self.lost.load(Ordering::Acquire)
     }
 
-    /// The verified destination of `topic`.
-    fn destination(&self, topic: Topic) -> Result<Destination, PartitionError> {
-        (self.settings.destinations.iter())
-            .find(|destination| destination.name == topic)
-            .copied()
-            .ok_or(PartitionError::Unverified(topic))
+    /// Checks that `topic` keeps its records for the recovery window, and
+    /// records that it passed.
+    async fn destination(&self, topic: Topic) -> Result<(), PartitionError> {
+        let window = self.settings.window.into();
+        self.transactions.verify(topic, window).await?;
+        self.settings.destinations.insert(topic);
+        Ok(())
     }
 
     /// The distinct destinations of `records`, in the order of first use.
-    /// Checks each destination, and the limits of the decision of the
-    /// records with a run of `run` bytes before its outputs. A decision over
-    /// a limit fails before any capacity is reserved.
-    fn destinations(
+    /// Checks the limits of the decision of the records with a run of `run`
+    /// bytes before its outputs, then each destination. A decision over a
+    /// limit or an unsafe destination fails before any capacity is reserved.
+    ///
+    /// The held work refuses each send over the call limit of records or of
+    /// topics, so a prepare over either is a defect. Only the key, the dedup
+    /// ids and the collection names can make a valid call exceed a limit.
+    async fn destinations(
         &self,
         records: &[Record],
         run: usize,
     ) -> Result<SmallVec<[Destination; 4]>, PartitionError> {
-        let mut destinations = SmallVec::new();
+        let mut destinations: SmallVec<[Destination; 4]> = SmallVec::new();
         for record in records {
-            let destination = self.destination(record.topic)?;
+            let destination = Destination { name: record.topic };
             if !destinations.contains(&destination) {
                 destinations.push(destination);
             }
         }
-        if destinations.len() > DESTINATIONS {
-            return Err(InvalidDecision::Destinations(destinations.len()).into());
-        }
         let Settings {
             version, limits, ..
         } = &self.settings;
+        let (needed, limit) = (records.len(), limits.call().records);
+        let checked = if needed > limit {
+            Err(InvalidDecision::from(OverLimit { needed, limit }))
+        } else {
+            check_destinations(destinations.len())
+        };
+        if let Err(invalid) = checked {
+            error!(
+                segment = ?self.segment,
+                %invalid,
+                "A transactional send reached its prepare over a limit that each send checks \
+                 first. This is a defect. Prosody abandons the event. Report this defect."
+            );
+            return Err(PartitionError::Unchecked(invalid));
+        }
         Decision::check_planned(version, &destinations, run, records.len(), *limits)
             .inspect_err(|over| {
                 error!(
@@ -229,6 +252,14 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
                 );
             })
             .map_err(InvalidDecision::from)?;
+
+        // A verified topic costs no I/O, and the checks of the others run
+        // together.
+        let verified = &self.settings.destinations;
+        let checks = (destinations.iter())
+            .filter(|destination| !verified.verified(destination.name))
+            .map(|destination| self.destination(destination.name));
+        try_join_all(checks).await?;
         Ok(destinations)
     }
 
@@ -248,7 +279,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         if self.stopped() {
             return Err(PartitionError::Stopped);
         }
-        let destinations = self.destinations(records, run)?;
+        let destinations = self.destinations(records, run).await?;
         let lease = async {
             let reservation = self.transactions.reserve(records).await?;
             Ok::<_, PartitionError>(self.requester.begin(reservation).await?)
@@ -270,7 +301,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
                 }
             };
         // Kafka places each record on the topic of the record, in call order.
-        let mut outputs = Vec::with_capacity(records.len());
+        let mut outputs = SmallVec::with_capacity(records.len());
         let mut unplaced = records.iter();
         let place = |placed: Coordinates| {
             let Some(record) = unplaced.next() else {
@@ -376,7 +407,7 @@ where
             BatchId::new(),
             version,
             deadline,
-            vec![run],
+            smallvec![run],
             settings.limits,
         );
         let decision = match decision {
@@ -417,8 +448,8 @@ where
         Ok(Decided { lease, batch })
     }
 
-    async fn commit(&self, decided: Decided<F, S>, _promoted: &Persisted) -> Option<Retiring<S>> {
-        let Decided { lease, batch } = decided;
+    async fn commit(&self, publishable: Publishable<Decided<F, S>>) -> Option<Retiring<S>> {
+        let Decided { lease, batch } = publishable.into_decided();
         if let Err(failure) = lease.commit().await {
             error!(
                 segment = ?self.inner.segment,
@@ -432,7 +463,7 @@ where
         Some(batch)
     }
 
-    async fn retire(&self, committed: Retiring<S>) {
+    async fn retire(&self, committed: Retiring<S>, _recorded: &Recorded) {
         let Retiring { mut slot, writer } = committed;
         let alert = RetryAlert::default();
         let clear = writer.write(Update::CLEAR, &alert, || self.inner.revoked());
@@ -459,71 +490,5 @@ fn confirm(aborted: Result<(), TransactionError>) {
              the next transaction of its transactional ID fences the open one. No record of the \
              transaction becomes visible."
         );
-    }
-}
-
-/// A failed prepare.
-#[derive(Debug, Error)]
-pub(crate) enum PartitionError {
-    /// The client did not verify the recovery window of the destination.
-    #[error("the destination {0} has no verified recovery window")]
-    Unverified(Topic),
-
-    /// The records break a limit of one batch decision.
-    #[error(transparent)]
-    Invalid(#[from] InvalidDecision),
-
-    /// The records do not fit in the client capacity.
-    #[error(transparent)]
-    Capacity(#[from] CapacityError),
-
-    /// No producer began the transaction.
-    #[error(transparent)]
-    Lease(#[from] LeaseError),
-
-    /// The clock cannot give the recovery deadline.
-    #[error(transparent)]
-    Clock(#[from] CompactDateTimeError),
-
-    /// A record failed.
-    #[error(transparent)]
-    Send(SendError),
-
-    /// The lease did not place each record once. This is a defect.
-    #[error("the producer did not place each record of the transaction once")]
-    Unplaced,
-
-    /// The cancel signal of the attempt stopped the prepare.
-    #[error("the attempt stopped before every record arrived")]
-    Cancelled,
-
-    /// A decided batch of the partition did not retire, so the partition
-    /// publishes nothing more until recovery finishes the batch.
-    #[error("a decided batch of the partition waits for recovery")]
-    Stopped,
-}
-
-impl ClassifyError for PartitionError {
-    fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Unverified(_)
-            | Self::Stopped
-            | Self::Unplaced
-            | Self::Lease(LeaseError::Revoked)
-            | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
-            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
-                ErrorCategory::Permanent
-            }
-            // A call or a decision over its limits shows a limit that does not
-            // match the handler. No data is corrupt, so the key retries.
-            Self::Invalid(_)
-            | Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
-            | Self::Clock(_)
-            | Self::Cancelled
-            | Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => {
-                ErrorCategory::Transient
-            }
-            Self::Send(SendError::Kafka(error)) => error.classify_error(),
-        }
     }
 }

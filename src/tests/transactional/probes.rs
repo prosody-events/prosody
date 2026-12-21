@@ -1,28 +1,33 @@
 //! Probes around the coordinator: a decision store that counts its writes,
 //! can lose the acknowledgment of a decision, and can park the clear of a
-//! decision, and a transactional wrapper that counts prepares and signals each
-//! finished prepare and each awaited abort.
+//! decision, and a transactional wrapper that counts prepares, signals each
+//! finished prepare and each awaited abort, and samples a dedup record when
+//! each Kafka commit returns.
 
 use super::broker::Owner;
 use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
+use crate::consumer::middleware::Recorded;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::coordinator::{Completes, Plan, SessionStage, Transactional, Undecided};
+use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
+use crate::coordinator::{Completes, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::manager::Recover;
-use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::state::tests::support::Hold;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
 use bytes::Bytes;
+use parking_lot::Mutex;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use thiserror::Error;
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 /// The memory decision store of one test. Clones share it.
 #[derive(Clone, Default)]
@@ -55,6 +60,10 @@ pub(crate) struct Seen {
     aborting: Notify,
     /// The awaited aborts that ended.
     aborts: AtomicUsize,
+    /// The dedup store and the dedup id that each returned commit samples.
+    witness: Mutex<Option<(MemoryDeduplicationStore, Uuid)>>,
+    /// Whether the witness id had a record when each commit returned.
+    recorded_at_commit: Mutex<Vec<bool>>,
 }
 
 /// The acknowledgment of a write was lost.
@@ -160,6 +169,17 @@ impl Seen {
     pub(crate) fn aborts(&self) -> usize {
         self.aborts.load(Ordering::SeqCst)
     }
+
+    /// Samples whether `dedup` records `id` when each later commit returns.
+    pub(super) fn witness(&self, dedup: MemoryDeduplicationStore, id: Uuid) {
+        *self.witness.lock() = Some((dedup, id));
+    }
+
+    /// Whether the witness id had a record when each commit returned, in
+    /// return order.
+    pub(super) fn recorded_at_commit(&self) -> Vec<bool> {
+        self.recorded_at_commit.lock().clone()
+    }
 }
 
 /// Recovery delegates to the observed coordinator.
@@ -229,15 +249,27 @@ impl<T: Transactional> Transactional for Watched<T> {
         self.inner.decide(prepared, session, stage, completes)
     }
 
-    fn commit<'a>(
-        &'a self,
-        decided: T::Decided,
-        promoted: &'a Persisted,
-    ) -> impl Future<Output = Option<T::Committed>> + Send + 'a {
-        self.inner.commit(decided, promoted)
+    fn commit(
+        &self,
+        publishable: Publishable<T::Decided>,
+    ) -> impl Future<Output = Option<T::Committed>> + Send + '_ {
+        let commit = self.inner.commit(publishable);
+        async move {
+            let committed = commit.await;
+            let witness = self.seen.witness.lock().clone();
+            if let Some((dedup, id)) = witness {
+                let recorded = matches!(dedup.exists(id).await, Ok(true));
+                self.seen.recorded_at_commit.lock().push(recorded);
+            }
+            committed
+        }
     }
 
-    fn retire(&self, committed: T::Committed) -> impl Future<Output = ()> + Send + '_ {
-        self.inner.retire(committed)
+    fn retire<'a>(
+        &'a self,
+        committed: T::Committed,
+        recorded: &'a Recorded,
+    ) -> impl Future<Output = ()> + Send + 'a {
+        self.inner.retire(committed, recorded)
     }
 }

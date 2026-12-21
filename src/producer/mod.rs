@@ -35,9 +35,6 @@ mod error;
 mod header;
 mod injector;
 mod outbox;
-// The consumer will send transactions through this module. Until then, only
-// its tests compile it.
-#[cfg(test)]
 pub(crate) mod transaction;
 
 pub(crate) use header::header_bytes;

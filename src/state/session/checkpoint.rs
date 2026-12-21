@@ -4,18 +4,19 @@
 use super::sealed::{Clean, Persisted, StageResult, StateLifecycle};
 use super::stage::{new_evidence, stage};
 use super::{KeyedStateSession, SessionInner};
-use crate::batch::{EarlierCalls, Emptied, FlushError, holds_object};
+use crate::batch::{self, EarlierCalls, Emptied, FlushError, holds_object};
 use crate::coordinator::{Completes, Transactional, Unpublished, decide_and_promote};
-use crate::error::RetryAlert;
+use crate::error::{ErrorCategory, RetryAlert};
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
 use crate::state::dirty::TouchedCollectionNames;
 use crate::state::identity::CollectionId;
 use crate::state::retry::Step;
 use futures::future::join;
+use std::mem::replace;
 use std::panic::resume_unwind;
 use tokio::{select, spawn};
-use tracing::Instrument;
+use tracing::{Instrument, error};
 
 /// The stage step of a checkpoint.
 const STAGE: Step<'static> = Step {
@@ -26,6 +27,24 @@ const STAGE: Step<'static> = Step {
                    returns the error to the handler.",
 };
 
+/// The open Kafka transaction of the held sends of an attempt, from the serve
+/// that prepares it to its end. One mutex of the session holds it.
+///
+/// **Invariant:** a call that returns while the slot is not `Idle` fails its
+/// attempt. Its transaction then never publishes, so no call settles without
+/// its sends. A serve therefore prepares only into an `Idle` slot: a whole
+/// commit takes the slot under the session gate before the next serve, and
+/// the reset of a failed attempt empties it.
+pub(super) enum Publish<P> {
+    /// No transaction is open.
+    Idle,
+    /// A serve prepared the transaction. Settle or a whole commit takes it.
+    Prepared(P),
+    /// A whole commit took the transaction. Its publish has not yet saved its
+    /// decision, failed the attempt, or given the event to recovery.
+    Taken,
+}
+
 /// The collections that a checkpoint commits.
 pub(super) enum Extent {
     /// Every collection that the attempt changed. The checkpoint completes
@@ -34,6 +53,33 @@ pub(super) enum Extent {
     /// One collection. The checkpoint completes no message, because the
     /// other collections of the earlier messages can hold changes.
     Collection(CollectionId),
+}
+
+impl<P> Publish<P> {
+    /// Takes the prepared transaction for the publish of a whole commit. The
+    /// slot is then `Taken` until [`Self::end`].
+    pub(super) fn take(&mut self) -> Option<P> {
+        match replace(self, Self::Taken) {
+            Self::Prepared(prepared) => Some(prepared),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// Empties the slot. Returns the transaction that no commit took.
+    pub(super) fn end(&mut self) -> Option<P> {
+        match replace(self, Self::Idle) {
+            Self::Prepared(prepared) => Some(prepared),
+            Self::Taken | Self::Idle => None,
+        }
+    }
+
+    /// Whether a call that returns now fails its attempt.
+    pub(super) fn open(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
 }
 
 /// Stages the collections of `extent` under a new stage id, promotes the
@@ -102,11 +148,19 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
 /// [`checkpoint`] returns, and the committed batch. Settle retires the batch
 /// after the records of the completed calls.
 ///
+/// The slot of `session` stays [`Publish::Taken`] until the decision is
+/// durable or the attempt fails.
+///
 /// # Errors
 ///
-/// The store's rejection of the stage, after the abort and a restore.
-/// `Terminated` when the decision write does not start or shutdown stops a
-/// step. A failure after the decision write gives the event to recovery.
+/// The abort and the restore run first, and the attempt fails too:
+///
+/// - The store's rejection of the stage.
+/// - `Terminated` when shutdown stops the stage.
+/// - [`FlushError`] when the decision fails before its write.
+///
+/// `Terminated` when a step after the decision write fails, which gives the
+/// event to recovery.
 pub(super) async fn publish<B, L>(
     session: &KeyedStateSession<B, L>,
     prepared: <B::Transactional as Transactional>::Prepared,
@@ -133,10 +187,12 @@ where
         StageResult::Rejected(rejection) => {
             let restore = rejection.restore(&alert, shutdown);
             let ((), error) = join(transactional.abort(prepared), restore).await;
+            fail_attempt(session, ErrorCategory::Permanent);
             return Err(error.unwrap_or(StateAccessError::Terminated));
         }
         StageResult::Abandoned => {
             transactional.abort(prepared).await;
+            fail_attempt(session, ErrorCategory::Terminal);
             return Err(StateAccessError::Terminated);
         }
     };
@@ -151,12 +207,17 @@ where
         &alert,
         shutdown,
     );
-    let (decided, persisted) = match decided.await {
+    let (publishable, persisted) = match decided.await {
         Ok(decided) => decided,
-        Err(Unpublished::Restored) => return Err(StateAccessError::Terminated),
+        Err(Unpublished::Restored) => {
+            fail_attempt(session, ErrorCategory::Transient);
+            return Err(batch::unpublished(ErrorCategory::Transient).into());
+        }
         Err(Unpublished::Stopped) => return Err(to_recovery(session)),
     };
-    let Some(committed) = transactional.commit(decided, &persisted).await else {
+    // The decision is durable, so the call may return.
+    let _ = inner.prepared.lock().end();
+    let Some(committed) = transactional.commit(publishable).await else {
         return Err(to_recovery(session));
     };
     drain(inner, names);
@@ -193,6 +254,22 @@ fn drain<B: StateBackend, L>(inner: &SessionInner<B, L>, names: TouchedCollectio
     }
 }
 
+/// Fails the attempt of `session` after a whole commit aborted its Kafka
+/// transaction before the decision, for a cause of `category`. The abort and
+/// the restore ran first. A handler that ignores the error of the commit
+/// still fails its attempt, so no call settles without its sends.
+///
+/// The failure is recorded before the slot ends. A call that returns between
+/// the two sees the slot, and a later call sees the failure.
+fn fail_attempt<B, L>(session: &KeyedStateSession<B, L>, category: ErrorCategory)
+where
+    B: StateBackend,
+    L: Clone + Send + Sync + 'static,
+{
+    (session.attempt_view()).abort_commit(batch::unpublished(category));
+    let _ = session.inner.prepared.lock().end();
+}
+
 /// Gives the event of `session` to recovery after a failure that followed its
 /// decision write. Returns the error for the handler.
 fn to_recovery<B, L>(session: &KeyedStateSession<B, L>) -> StateAccessError
@@ -200,8 +277,31 @@ where
     B: StateBackend,
     L: Clone + Send + Sync + 'static,
 {
+    error!(
+        key = %session.inner.state_key.key,
+        "A context commit stopped after its decision. Prosody abandons the event and publishes no \
+         other transactional batch on the partition. Recovery finishes the batch when the \
+         partition is reassigned."
+    );
     session.give_to_recovery();
+    let _ = session.inner.prepared.lock().end();
     StateAccessError::Terminated
+}
+
+/// Refuses a commit of `session` after recovery took its event. The batch of
+/// an earlier commit is then decided, so no later commit of the call may
+/// stage, promote, or record ids.
+///
+/// # Errors
+///
+/// `Terminated` when recovery owns the event.
+pub(super) fn refuse_after_recovery<S: StateLifecycle>(
+    session: &S,
+) -> Result<(), StateAccessError> {
+    if session.recovery_owns() {
+        return Err(StateAccessError::Terminated);
+    }
+    Ok(())
 }
 
 /// Runs the steps of a checkpoint of `session` on their own task, and waits

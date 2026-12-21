@@ -1,8 +1,7 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
-use super::checkpoint::{Extent, checkpoint, publish};
-#[cfg(test)]
+use super::checkpoint::{Extent, Publish, checkpoint, publish, refuse_after_recovery};
 use super::sealed::DecisionRun;
 use super::sealed::{
     Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, Reload, StageResult, StageStatus,
@@ -12,10 +11,8 @@ use super::stage::{new_evidence, stage};
 use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
-#[cfg(test)]
 use crate::coordinator::Completes;
 use crate::coordinator::{Plan, Transactional};
-#[cfg(test)]
 use crate::decision::{Run, Source, Stage};
 use crate::error::RetryAlert;
 use crate::record::timer_source;
@@ -25,8 +22,8 @@ use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
 use futures::future::join;
+use smallvec::SmallVec;
 use std::future::Future;
-#[cfg(test)]
 use std::iter::once;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
@@ -69,7 +66,7 @@ where
             .prepare(sends, self, plan, cancel)?;
         Ok(async move {
             let prepared = prepare.await?;
-            *self.inner.prepared.lock() = Some(prepared);
+            *self.inner.prepared.lock() = Publish::Prepared(prepared);
             Ok(())
         })
     }
@@ -78,7 +75,11 @@ where
         &self,
         _permit: &OpPermit<'_>,
     ) -> Option<<B::Transactional as Transactional>::Prepared> {
-        self.inner.prepared.lock().take()
+        self.inner.prepared.lock().end()
+    }
+
+    fn publishing(&self) -> bool {
+        self.inner.prepared.lock().open()
     }
 
     fn give_to_recovery(&self) {
@@ -89,7 +90,6 @@ where
         self.inner.recovery.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     fn planned_len(&self, plan: Plan) -> usize {
         let inner = &*self.inner;
         // The same sources as `decision_run`, by count.
@@ -104,7 +104,6 @@ where
         Run::planned_len(key, source, stage)
     }
 
-    #[cfg(test)]
     fn decision_run(
         &self,
         stage: &StageResult<B::Cell, B::Checks>,
@@ -129,7 +128,7 @@ where
         // only the earlier calls, also in a timer event.
         let source = match (completes, self.inner.event) {
             (Completes::Commit(earlier), _) => {
-                Source::Messages(earlier.map_or_else(Vec::new, |earlier| {
+                Source::Messages(earlier.map_or_else(SmallVec::new, |earlier| {
                     let (head, later) = earlier.evidence();
                     once(head)
                         .chain(later.ids().map(MessageMarker::new))
@@ -150,7 +149,7 @@ where
             key: self.inner.state_key.key.clone(),
             source,
             stage,
-            outputs: Vec::new(),
+            outputs: SmallVec::new(),
         }))
     }
 
@@ -223,19 +222,15 @@ where
     {
         let access = self.attempt_view().lock_accesses().await;
         let permit = self.mutate_permit().await?;
+        refuse_after_recovery(self)?;
+        // A failed flush leaves the transaction of its serve in the slot. Its
+        // call then fails the attempt, and the reset aborts the transaction.
         let emptied = (self.attempt_view())
             .flush(access, &permit, CommitKind::Whole)
-            .await;
+            .await?;
         // The serve of this flush leaves the open transaction of its sends in
         // the slot. The permit keeps it there until the take.
-        let prepared = self.take_prepared(&permit);
-        let emptied = match emptied {
-            Ok(emptied) => emptied,
-            Err(error) => {
-                self.inner.transactional.abort_open(prepared).await;
-                return Err(error);
-            }
-        };
+        let prepared = self.inner.prepared.lock().take();
         let (completed, batch) = match prepared {
             Some(prepared) => {
                 let (completed, batch) = publish(self, prepared, emptied).await?;

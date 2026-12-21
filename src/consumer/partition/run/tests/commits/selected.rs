@@ -1,69 +1,106 @@
 //! A source partition that sends transactionally, for the commit fixtures.
 //!
-//! The coordinator of the partition sends over the model broker of
-//! `crate::tests::transactional`. Its decision store logs each decision
-//! that it saves, with the committed count at that write.
+//! Each owner of the partition recovers the batch that an earlier owner left
+//! before its first admission, and then sends over the model broker of
+//! `crate::tests::transactional`. The decision store logs each decision that
+//! it saves, with the promotions of the cell store at the write and at the
+//! clear. A test can make the cell store reject the first stage, and can stop
+//! an owner at a decision write as at a crash.
 
+use std::future::pending;
+use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Result, bail, ensure};
 use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::super::{COUNT, registry};
 use super::{KEY, SENDS};
-use crate::Key;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::middleware::tests::test_support::committed_json_value;
-use crate::coordinator::Coordinator;
+use crate::coordinator::{Destinations, Settings};
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
-use crate::decision::{Decision, Run, SegmentKey, Source};
+use crate::decision::{Decision, Run, SegmentKey, Source, Stage};
+use crate::error::ErrorCategory;
 use crate::loader::{MemoryLoader, MessageLoader};
-use crate::state::StateKey;
+use crate::producer::transaction::{TransactionConfiguration, Transactions};
+use crate::recovery::{Recovering, Sending};
+use crate::state::StateName;
 use crate::state::manager::{PartitionStateManager, transactional_test_manager};
 use crate::state::memory::MemoryCellStore;
 use crate::state::session::{EventSession, MessageMarker};
-use crate::tests::transactional::broker::{Broker, Owner, coordinator};
+use crate::state::tests::cell_suite::{FailingCellStore, Poison};
+use crate::state::tests::support::CountingCellStore;
+use crate::tests::transactional::broker::{Broker, Owner};
+use crate::timers::duration::CompactDuration;
 
 /// The recovery window of the coordinator, in seconds.
 pub(super) const WINDOW: u32 = 600;
+
+/// The cell store of each owner of a selected partition: the shared cells,
+/// with a poison and a count of promotions.
+pub(super) type Cells = CountingCellStore<FailingCellStore<MemoryCellStore>>;
+
+/// Where the decision store of an owner stops, as at a crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stall {
+    /// After the store saved a decision. Its Kafka transaction stays open.
+    Decided,
+    /// At the clear of a decision, after Kafka committed its transaction.
+    Cleared,
+}
 
 /// A decision that the coordinator saved.
 #[derive(Debug)]
 pub(super) struct Logged {
     pub(super) decision: Decision,
-    /// The committed count of the key when the write started.
-    pub(super) count: Result<Option<Value>>,
+    /// The promotions of the cell store when the write started.
+    written: usize,
+    /// The promotions of the cell store when the clear started, or `None`
+    /// while the decision stays.
+    cleared: Option<usize>,
 }
 
 /// The decisions of the partition, in write order.
 pub(super) type Log = Arc<Mutex<Vec<Logged>>>;
 
 /// The decision store of the partition. It logs each decision that it
-/// saves, and it reads the committed count of the key first.
+/// saves and each clear, with the promotions of `cells` at that write.
 #[derive(Clone)]
 pub(super) struct Decisions {
     inner: MemoryDecisionStore,
     log: Log,
-    raw: MemoryCellStore,
-    state: StateKey,
+    cells: Cells,
+    /// Where the store stops, and what it notifies there.
+    stalls: Option<(Stall, Arc<Notify>)>,
 }
 
 impl Decisions {
-    /// An idle segment row of the partition whose cells are `raw` and whose
-    /// state segment is `segment`. It logs into `log`.
-    pub(super) async fn new(raw: &MemoryCellStore, segment: Uuid, log: Log) -> Result<Self> {
+    /// An idle segment row of the partition whose cells are `cells`. It logs
+    /// into `log`.
+    pub(super) async fn new(cells: &Cells, log: Log) -> Result<Self> {
         let inner = MemoryDecisionStore::default();
         inner.write(row(), Bytes::new()).await?;
         Ok(Self {
             inner,
             log,
-            raw: raw.clone(),
-            state: StateKey::new(segment, Key::from(KEY)),
+            cells: cells.clone(),
+            stalls: None,
         })
+    }
+
+    /// The same store, which notifies `crashed` at `stall` and then never
+    /// ends its write.
+    pub(super) fn stalling(&self, stall: Stall, crashed: Arc<Notify>) -> Self {
+        Self {
+            stalls: Some((stall, crashed)),
+            ..self.clone()
+        }
     }
 
     /// The decision that the segment row holds, or `None` when it is idle.
@@ -84,78 +121,133 @@ impl DecisionStore for Decisions {
         self.inner.read(key).await
     }
 
-    async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Self::Error> {
-        if !pending.is_empty() {
-            let count = committed_json_value(&self.raw, self.state.clone(), COUNT).await;
-            let decision = Decision::decode(pending.clone(), Limits::DEFAULT);
-            if let Ok(decision) = decision {
-                self.log.lock().push(Logged { decision, count });
-            }
+    async fn write(&self, key: SegmentKey, bytes: Bytes) -> Result<(), Self::Error> {
+        let stall = (self.stalls.as_ref())
+            .filter(|(stall, _)| (*stall == Stall::Cleared) == bytes.is_empty());
+        if let Some((Stall::Cleared, crashed)) = stall {
+            crashed.notify_one();
+            pending::<()>().await;
         }
-        self.inner.write(key, pending).await
+        let promotions = self.cells.promotions();
+        if bytes.is_empty() {
+            if let Some(last) = self.log.lock().last_mut() {
+                last.cleared.get_or_insert(promotions);
+            }
+        } else if let Ok(decision) = Decision::decode(bytes.clone(), Limits::DEFAULT) {
+            self.log.lock().push(Logged {
+                decision,
+                written: promotions,
+                cleared: None,
+            });
+        }
+        self.inner.write(key, bytes).await?;
+        if let Some((_, crashed)) = stall {
+            crashed.notify_one();
+            pending::<()>().await;
+        }
+        Ok(())
     }
 }
 
-/// The state manager of one owner of the partition `segment`, over the cells
-/// of `raw` and the decisions of `decisions`. Its partition sends
-/// transactionally over `broker`.
-pub(super) async fn owner<D: DeduplicationStore>(
-    raw: &MemoryCellStore,
+/// The cells of a selected partition over `raw`, which outlive each owner.
+/// When `rejects`, the store rejects the first stage of the count collection
+/// as `Permanent`.
+pub(super) fn cells(raw: &MemoryCellStore, rejects: bool) -> Result<Cells> {
+    let stage = Poison::WriteProvisional(StateName::try_new(COUNT)?, ErrorCategory::Permanent);
+    let poison = rejects.then(|| Poison::Limited(Box::new(stage), 1));
+    let failing = FailingCellStore::with_handle(raw.clone(), Arc::new(Mutex::new(poison)));
+    Ok(CountingCellStore::new(failing))
+}
+
+/// The state manager of one owner of the partition `segment`, over `cells`
+/// and the decisions of `decisions`. It recovers the batch of an earlier
+/// owner before its first admission, and then sends transactionally over
+/// `broker`.
+pub(super) fn owner<D: DeduplicationStore>(
+    cells: &Cells,
     dedup: D,
     segment: Uuid,
     broker: &Broker,
     decisions: Decisions,
 ) -> Result<impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>>
 {
-    let coordinator: Coordinator<Broker, Owner, Decisions> = coordinator(
-        broker,
+    let limits = Limits::DEFAULT;
+    let config = TransactionConfiguration {
+        max_concurrent_transactions: NonZeroU16::MIN,
+        timeout: Duration::from_secs(10),
+        capacity: limits.queue(),
+    };
+    let settings = Settings {
+        destinations: Destinations::new(),
+        version: Arc::from("v1"),
+        window: CompactDuration::new(WINDOW),
+        limits,
+    };
+    let registry = registry()?;
+    let recovering = Recovering::new(
+        Sending::Selected(Arc::new(Transactions::new(broker.clone(), config)?)),
         Owner::default(),
+        broker.clone(),
         decisions,
         row(),
-        SENDS,
-        WINDOW,
-        Limits::DEFAULT,
-    )
-    .await?;
+        settings,
+        registry.clone(),
+    );
     Ok(transactional_test_manager(
-        raw.clone(),
+        cells.clone(),
         dedup,
-        registry()?,
+        registry,
         segment,
         (),
         MemoryLoader::<Value>::new(),
-        coordinator,
+        recovering,
     ))
 }
 
-/// Checks the log of a partition that published `commits` Kafka
-/// transactions. Each decision has one run of the key with at least one
-/// record, so an empty flush adds no transaction. Each transaction has its
-/// decision. The first decision comes before every promotion, so the count
-/// has no committed value at its write.
-pub(super) fn check_log(log: &Log, commits: usize) -> Result<()> {
-    let log = log.lock();
+/// Checks the log of a partition over `broker`. Each Kafka transaction holds
+/// a record, so a flush with no sends begins none. Each decision has one run
+/// of the key.
+///
+/// Each batch has one Kafka commit. A batch starts at a decision that the
+/// coordinator writes before its stage promotes: a promotion comes between
+/// its write and its clear. A recovery that resends writes a replacement
+/// before the clear, with the same source, and the batch then continues.
+pub(super) fn check_log(log: &Log, broker: &Broker) -> Result<()> {
+    let empty = broker.empty();
     ensure!(
-        log.len() == commits,
-        "{} decisions for {commits} Kafka transactions",
-        log.len()
+        empty == 0,
+        "{empty} Kafka transactions ended with no record, so a flush with no sends began one"
     );
-    for Logged { decision, .. } in log.iter() {
-        let [run] = decision.runs() else {
-            return Err(eyre!("a decision has {} runs", decision.runs().len()));
+    let log = log.lock();
+    let mut batches = 0;
+    for (index, logged) in log.iter().enumerate() {
+        let [run] = logged.decision.runs() else {
+            bail!("a decision has {} runs", logged.decision.runs().len());
         };
+        ensure!(run.key.as_ref() == KEY, "a decision has the run {run:?}");
+        let replaced = index.checked_sub(1).map(|earlier| &log[earlier]);
+        if let Some(replaced) = replaced.filter(|replaced| replaced.cleared.is_none()) {
+            let [earlier] = replaced.decision.runs() else {
+                bail!("a decision has {} runs", replaced.decision.runs().len());
+            };
+            ensure!(
+                earlier.source == run.source,
+                "a replacement has the run {run:?}, expected the source of {earlier:?}"
+            );
+            continue;
+        }
+        batches += 1;
+        let promoted = logged.cleared.map(|cleared| cleared > logged.written);
         ensure!(
-            run.key.as_ref() == KEY && !run.outputs.is_empty(),
-            "a decision has the run {run:?}"
+            !matches!(run.stage, Stage::Staged { .. }) || promoted != Some(false),
+            "the stage of a decision did not promote between its write and its clear: {logged:?}"
         );
     }
-    if let Some(Logged { count, .. }) = log.first() {
-        let count = count.as_ref().map_err(|error| eyre!("{error}"))?;
-        ensure!(
-            count.is_none(),
-            "the first decision came after a promotion of the count {count:?}"
-        );
-    }
+    let commits = broker.commits();
+    ensure!(
+        batches == commits,
+        "{batches} decided batches for {commits} Kafka commits"
+    );
     Ok(())
 }
 
@@ -170,7 +262,7 @@ pub(super) fn check_commit_run(
     let expected: Vec<MessageMarker> = named.map(|index| MessageMarker::new(ids[index])).collect();
     ensure!(
         run.key.as_ref() == KEY
-            && run.source == Source::Messages(expected.clone())
+            && run.source == Source::Messages(expected.as_slice().into())
             && run.outputs.len() == outputs,
         "a commit decided {run:?}, expected the messages {expected:?} and {outputs} records"
     );

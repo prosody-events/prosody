@@ -2,6 +2,7 @@
 //! end of their transaction.
 
 use super::{Outgoing, SendError};
+use crate::batch::check_call;
 use crate::decision::limits::Budget;
 use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
@@ -43,8 +44,9 @@ pub(super) struct Capacity {
 /// A join never waits and cannot fail. Do not merge the permits: tokio
 /// panics when they come from different semaphores.
 pub(crate) struct Reservation {
-    /// The record and byte permits of each joined reservation.
-    permits: SmallVec<[(OwnedSemaphorePermit, OwnedSemaphorePermit); INLINE]>,
+    /// The record and byte permits of each joined reservation. They release
+    /// when the reservation drops.
+    _permits: SmallVec<[(OwnedSemaphorePermit, OwnedSemaphorePermit); INLINE]>,
     unused: Budget,
     /// The source system of the client that reserved it.
     source_system: Arc<str>,
@@ -96,10 +98,24 @@ impl Capacity {
             .acquire_many_owned(permits(weight.bytes)?)
             .await?;
         Ok(Reservation {
-            permits: smallvec![(records, bytes)],
+            _permits: smallvec![(records, bytes)],
             unused: weight,
             source_system: self.source_system.clone(),
         })
+    }
+
+    /// Waits until no reservation holds any capacity. Returns `false` after
+    /// the client stops.
+    #[cfg(test)]
+    pub(super) async fn idle(&self) -> bool {
+        let (Ok(records), Ok(bytes)) = (
+            u32::try_from(self.limit.records),
+            u32::try_from(self.limit.bytes),
+        ) else {
+            return false;
+        };
+        let records = self.records.acquire_many(records).await;
+        records.is_ok() && self.bytes.acquire_many(bytes).await.is_ok()
     }
 
     /// Stops each waiting and later reservation.
@@ -129,11 +145,22 @@ impl Reservation {
     }
 
     /// Adds `other` to this reservation: its permits, and its unused part.
+    #[cfg(test)]
     pub(super) fn join(&mut self, other: Self) {
-        self.permits.extend(other.permits);
-        self.unused = Budget {
-            records: self.unused.records + other.unused.records,
-            bytes: self.unused.bytes + other.unused.bytes,
+        let Self {
+            _permits: permits,
+            unused,
+            ..
+        } = self;
+        let Self {
+            _permits: joined,
+            unused: added,
+            ..
+        } = other;
+        permits.extend(joined);
+        *unused = Budget {
+            records: unused.records + added.records,
+            bytes: unused.bytes + added.bytes,
         };
     }
 }
@@ -149,9 +176,10 @@ fn weight<R: Outgoing>(records: &[R], source_system: &str) -> Budget {
     }
 }
 
-/// Whether both counts of `budget` are at most those of `limit`.
+/// Whether both counts of `budget` are at most those of `limit`. A
+/// reservation counts no destinations.
 fn fits(budget: Budget, limit: Budget) -> bool {
-    budget.records <= limit.records && budget.bytes <= limit.bytes
+    check_call(limit.into(), budget.records, budget.bytes, 0).is_ok()
 }
 
 /// A failed reservation.

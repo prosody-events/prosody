@@ -6,10 +6,11 @@ use crate::consumer::middleware::monopolization::MonopolizationInitError;
 use crate::consumer::middleware::scheduler::SchedulerInitError;
 use crate::consumer::middleware::timeout::TimeoutInitError;
 use crate::consumer::storage::StoreCreationError;
-use crate::error::ErrorCategory;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::peer::router::config::{PeerConfigurationBuilderError, PeerConfigurationError};
 use crate::peer::router::runtime::PeerRuntimeError;
 use crate::state::config::KeyedStateConfigurationBuilderError;
+use crate::state::production::SendsInitError;
 use crate::state::registry::RegisterStateError;
 use crate::state_reader::StateReaderError;
 use crate::timers::duration::CompactDurationError;
@@ -103,6 +104,36 @@ pub enum ConsumerError {
     /// The peer runtime could not start.
     #[error("peer initialization failed: {0:#}")]
     Peer(#[from] PeerInitError),
+
+    /// The transactional sends could not start.
+    #[error(transparent)]
+    Transactional(#[from] TransactionalInitError),
+}
+
+/// The transactional sends of a consumer could not start.
+///
+/// Its cause is internal to Prosody. Read the message for the failed step,
+/// and [`ClassifyError`] for whether a retry can succeed.
+#[derive(Debug, Error)]
+#[error("transactional sends cannot start: {0}")]
+pub struct TransactionalInitError(#[source] SendsInitError);
+
+impl From<SendsInitError> for TransactionalInitError {
+    fn from(error: SendsInitError) -> Self {
+        Self(error)
+    }
+}
+
+impl From<SendsInitError> for ConsumerError {
+    fn from(error: SendsInitError) -> Self {
+        Self::Transactional(error.into())
+    }
+}
+
+impl ClassifyError for TransactionalInitError {
+    fn classify_error(&self) -> ErrorCategory {
+        self.0.classify_error()
+    }
 }
 
 /// Errors raised while the peer runtime starts.

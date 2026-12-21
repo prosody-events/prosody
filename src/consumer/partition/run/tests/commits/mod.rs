@@ -15,10 +15,13 @@
 use std::future::{pending, ready};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::select;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -37,7 +40,7 @@ use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::consumer::startup::FlushBudget;
 use crate::decision::Decision;
-use crate::error::ErrorCategory;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::record::{RecordId, Sender};
 use crate::state::descriptor::{Registered, value_state};
 use crate::tests::transactional::broker::Broker;
@@ -45,15 +48,23 @@ use crate::timers::{TimerType, Trigger};
 use selected::{Log, check_commit_run};
 
 mod checkpoint;
+mod full;
 mod selected;
 mod split;
 mod timer;
 
 /// The topic of the records that the calls send.
+/// The hang guard of each fixture wait. It is never the assertion.
+const GUARD: Duration = Duration::from_secs(600);
+
 const SENDS: &str = "notices";
 
 /// The key of every event of the fixtures.
 const KEY: &str = "k0";
+
+/// How a commit of the committing call ended: `Ok`, the category of its
+/// error, or `Err(None)` when the call left it.
+type Outcome = Result<(), Option<ErrorCategory>>;
 
 /// The dedup filter over the dedup store `D` and the leaf handler.
 type Filter<D> = DeduplicationHandler<LeafHandler<Publisher, (), Producer>, D>;
@@ -65,6 +76,22 @@ enum Commit {
     Whole,
     /// `commit()` of the count collection.
     Collection,
+    /// `context.commit()`, which the first attempt of the call stops to wait
+    /// for at the point that `Leave` names. A partition with no transaction
+    /// never reaches it, so its call waits as for `Whole`.
+    Left(Leave),
+}
+
+/// Where the first attempt of a call stops to wait for its whole commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    /// Once the broker holds a record of the serve, before the commit takes
+    /// the transaction.
+    Serve,
+    /// Once the publish starts to abort the transaction that the commit took.
+    /// The broker holds the abort until the call returns. A publish that does
+    /// not abort lets the call wait as for `Whole`.
+    Abort,
 }
 
 /// What the call of one event does after its send.
@@ -86,8 +113,7 @@ struct Plan {
 struct Seen {
     /// The attempt of the committing call.
     attempt: usize,
-    /// Whether the commit succeeded.
-    committed: bool,
+    outcome: Outcome,
     /// The decisions that the coordinator saved during the commit.
     decisions: Vec<Decision>,
     /// The indices of the events whose dedup id had a record.
@@ -114,6 +140,8 @@ struct Tally {
     seen: Arc<Mutex<Vec<Seen>>>,
     /// Notified at the crash point of the committing call.
     crashed: Arc<Notify>,
+    /// Set when the committing call runs more often than any plan allows.
+    runaway: Arc<AtomicBool>,
 }
 
 /// The leaf of the fixtures. Each call writes the count collection and sends
@@ -131,7 +159,7 @@ struct Publisher {
 
 /// What one commit of the committing call must see.
 struct Expect {
-    committed: bool,
+    outcome: Outcome,
     /// The events whose dedup ids have a record.
     retired: Vec<usize>,
     /// The copies of the call's own record.
@@ -171,11 +199,11 @@ impl Tally {
         for seen in seen.iter() {
             let expect = expect(seen.attempt);
             ensure!(
-                seen.committed == expect.committed && seen.retired == expect.retired,
-                "a commit returned {} and retired {:?}, expected {} and {:?}",
-                seen.committed,
+                seen.outcome == expect.outcome && seen.retired == expect.retired,
+                "a commit ended with {:?} and retired {:?}, expected {:?} and {:?}",
+                seen.outcome,
                 seen.retired,
-                expect.committed,
+                expect.outcome,
                 expect.retired
             );
             let copies = seen.published.iter().filter(|(tag, _)| *tag == own).count();
@@ -267,11 +295,35 @@ impl Publisher {
         if index != self.plan.at {
             return Ok(index);
         }
+        // A commit that fails every attempt stalls the key. The call stops,
+        // so the hang guard of the test fires at once.
+        if attempt > self.plan.heals.max(2) {
+            self.tally.runaway.store(true, Ordering::SeqCst);
+            pending::<()>().await;
+        }
 
         let logged = self.tally.decisions.lock().len();
-        let committed = match self.plan.commit {
-            Commit::Whole => context.commit().await.is_ok(),
-            Commit::Collection => count.commit().await.is_ok(),
+        let broker = &self.tally.broker;
+        let leaves = |leave| attempt == 1 && self.plan.commit == Commit::Left(leave);
+        // The guard drops when the call returns.
+        let _held = if leaves(Leave::Abort) {
+            Some(broker.hold_aborts().await)
+        } else {
+            None
+        };
+        let outcome = match self.plan.commit {
+            Commit::Left(Leave::Serve) if leaves(Leave::Serve) => select! {
+                biased;
+                () = broker.enqueued() => Err(None),
+                result = context.commit() => outcome(result),
+            },
+            Commit::Left(Leave::Abort) if leaves(Leave::Abort) => select! {
+                biased;
+                () = broker.aborting() => Err(None),
+                result = context.commit() => outcome(result),
+            },
+            Commit::Whole | Commit::Left(_) => outcome(context.commit().await),
+            Commit::Collection => outcome(count.commit().await),
         };
         let decisions = self.tally.decisions.lock()[logged..]
             .iter()
@@ -285,7 +337,7 @@ impl Publisher {
         }
         self.tally.seen.lock().push(Seen {
             attempt,
-            committed,
+            outcome,
             decisions,
             retired,
             published: self.tally.published(),
@@ -362,6 +414,13 @@ fn filter<D: DeduplicationStore>(publisher: Publisher, dedup: D) -> Filter<D> {
 }
 
 /// The error of a fixture step that must not fail.
+/// The outcome of a commit that returned `result`.
+fn outcome<T, E: ClassifyError>(result: Result<T, E>) -> Outcome {
+    result
+        .map(drop)
+        .map_err(|error| Some(error.classify_error()))
+}
+
 fn terminal<E>(_error: E) -> TestError {
     TestError(ErrorCategory::Terminal)
 }

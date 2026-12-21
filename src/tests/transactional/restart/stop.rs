@@ -15,6 +15,7 @@ use crate::timers::store::SegmentVersion;
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure};
+use smallvec::smallvec;
 use std::future::pending;
 use std::sync::atomic::Ordering;
 
@@ -157,12 +158,12 @@ fn wider(saved: &Bytes) -> Result<Bytes> {
     let Some(&output) = run.outputs.first() else {
         bail!("the first run has no output");
     };
-    run.outputs = vec![output; 2_100];
+    run.outputs = smallvec![output; 2_100];
     let wide = Decision::new(
         decision.batch(),
         decision.version().clone(),
         decision.deadline(),
-        runs,
+        runs.into(),
         large,
     )?;
     Ok(wide.encode())

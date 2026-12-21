@@ -17,6 +17,7 @@ use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::{StateName, StateType, TimerEventRef};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, Topic};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_128;
@@ -29,7 +30,7 @@ pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use check::InvalidDecision;
+pub(crate) use check::{InvalidDecision, OverLimit, check_destinations};
 pub(crate) use decode::DecodeError;
 
 /// The key of the segment row of a source partition: the `UUIDv5`
@@ -76,8 +77,9 @@ pub(crate) enum Source {
     /// The effective dedup ids of the completed calls, in offset order. A
     /// deferred reload keeps its identity override. The list is empty when a
     /// context commit in the first call publishes, so recovery retires no
-    /// message. A context commit in a timer call also uses this form.
-    Messages(Vec<MessageMarker>),
+    /// message. A context commit in a timer call also uses this form. The id
+    /// of a single event stays inline.
+    Messages(SmallVec<[MessageMarker; 1]>),
     /// A timer that fired. Only the final settlement of the timer event
     /// writes this form.
     Timer {
@@ -100,8 +102,8 @@ pub(crate) enum Stage {
         /// this id.
         id: StageId,
         /// Each collection that the stage wrote, including a collection with
-        /// only clears.
-        collections: Arc<[(StateType, StateName)]>,
+        /// only clears. Two collections stay inline.
+        collections: SmallVec<[(StateType, StateName); 2]>,
     },
 }
 
@@ -115,8 +117,8 @@ pub(crate) struct Run {
     /// The keyed state of the run.
     pub(crate) stage: Stage,
     /// The records that the run sent, in call order. A repeated key and a
-    /// tombstone each keep their own output.
-    pub(crate) outputs: Vec<Output>,
+    /// tombstone each keep their own output. A single send stays inline.
+    pub(crate) outputs: SmallVec<[Output; 1]>,
 }
 
 /// What the owner of a segment must finish after the decision write.
@@ -138,8 +140,8 @@ pub(crate) struct Decision {
     /// The recovery deadline of the first decision of the batch. A
     /// replacement after a resend keeps it.
     deadline: CompactDateTime,
-    /// The runs of the batch.
-    runs: Vec<Run>,
+    /// The runs of the batch. A batch of one run stays inline.
+    runs: SmallVec<[Run; 1]>,
 }
 
 impl SegmentKey {

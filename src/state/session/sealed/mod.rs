@@ -1,9 +1,7 @@
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
-#[cfg(test)]
 use crate::coordinator::Completes;
 use crate::coordinator::{Plan, Transactional};
-#[cfg(test)]
 use crate::decision::Run;
 use crate::state::TimerEventRef;
 use crate::state::access::StateAccessError;
@@ -65,7 +63,6 @@ pub struct StagedCollection {
 
 /// The run of one session in a batch decision. It wraps [`Run`] because this
 /// public sealed trait cannot name a crate-private type.
-#[cfg(test)]
 pub struct DecisionRun(pub(crate) Run);
 
 /// Shows that a promote finished, so a Committed row names the messages of
@@ -168,6 +165,11 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
         permit: &OpPermit<'_>,
     ) -> Option<<Self::Transactional as Transactional>::Prepared>;
 
+    /// Whether the open transaction of a whole commit has not yet passed its
+    /// decision or failed the attempt. A call that returns then fails its
+    /// attempt.
+    fn publishing(&self) -> bool;
+
     /// Gives the event to recovery: a batch of the event failed after its
     /// decision write. Retry, the run dispatch and settle then abandon the
     /// event, so no handler call runs for it again.
@@ -179,13 +181,11 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The size in bytes of the run of a batch decision for the calls of
     /// `plan`, without its outputs. The stage names each collection that the
     /// attempt changed so far. A prepare sizes the decision from it.
-    #[cfg(test)]
     fn planned_len(&self, plan: Plan) -> usize;
 
     /// The run of a batch decision for the stage result `stage`, with no
     /// outputs. Its source names the calls of `completes`. `None` when the
     /// stage cannot be decided.
-    #[cfg(test)]
     fn decision_run(
         &self,
         stage: &StageResult<Self::Cell, Self::Checks>,

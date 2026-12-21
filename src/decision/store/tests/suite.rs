@@ -60,7 +60,7 @@ pub(super) enum Op {
     },
     /// Writes malformed bytes into the row, as corrupt storage or another
     /// release can.
-    Damage(usize, Malformed),
+    Damage(usize, Box<Malformed>),
 }
 
 /// The row that the model expects.
@@ -109,7 +109,7 @@ impl Arbitrary for Trace {
             let key = below(g, KEYS);
             let op = if !damaged[key] && below(g, 8) == 0 {
                 (exists[key], damaged[key], owned[key]) = (true, true, false);
-                Op::Damage(key, Malformed::arbitrary(g))
+                Op::Damage(key, Box::new(Malformed::arbitrary(g)))
             } else if (!exists[key] && bool::arbitrary(g)) || below(g, 8) == 0 {
                 (exists[key], owned[key]) = (true, !damaged[key]);
                 Op::Initialize(key)
@@ -120,7 +120,7 @@ impl Arbitrary for Trace {
                 let update = match unresolved[key].take() {
                     Some(update) if bool::arbitrary(g) => update,
                     _ if bool::arbitrary(g) => Pending::Idle,
-                    _ => Pending::Decided(Decision::arbitrary(g)),
+                    _ => Pending::Decided(Box::new(Decision::arbitrary(g))),
                 };
                 let faults = (0..[0_usize, 0, 0, 1, 2][below(g, 5)])
                     .map(|_| {

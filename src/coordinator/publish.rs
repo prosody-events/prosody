@@ -6,6 +6,11 @@ use crate::error::RetryAlert;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle, restore};
 
+/// A decided batch whose stage every promotion finished. Only
+/// [`decide_and_promote`] makes it, and only [`Transactional::commit`] takes
+/// it. So Kafka commits a batch only after its decision and its promotions.
+pub struct Publishable<D>(D);
+
 /// A publish that did not reach the Kafka commit.
 pub(crate) enum Unpublished {
     /// No decision write started. The transaction aborted, and the stage
@@ -16,12 +21,19 @@ pub(crate) enum Unpublished {
     Stopped,
 }
 
+impl<D> Publishable<D> {
+    /// The decided batch, for the commit of the coordinator.
+    pub(super) fn into_decided(self) -> D {
+        self.0
+    }
+}
+
 /// Saves the decision of `prepared`, the open transaction of `session`, and
 /// then promotes `stage`. `completes` names the calls that the decision
 /// completes.
 ///
-/// Returns the decided batch with the proof of its promotions. The caller
-/// then commits the batch with that proof.
+/// Returns the batch that can commit, with the proof of its promotions. The
+/// caller records the dedup ids of the batch with that proof.
 pub(crate) async fn decide_and_promote<T, L>(
     transactional: &T,
     session: &L,
@@ -30,7 +42,7 @@ pub(crate) async fn decide_and_promote<T, L>(
     completes: Completes<'_>,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
-) -> Result<(T::Decided, Persisted), Unpublished>
+) -> Result<(Publishable<T::Decided>, Persisted), Unpublished>
 where
     T: Transactional,
     L: StateLifecycle + MarkerIdentity,
@@ -54,6 +66,6 @@ where
         StageResult::Rejected(_) | StageResult::Abandoned => None,
     };
     persisted
-        .map(|persisted| (decided, persisted))
+        .map(|persisted| (Publishable(decided), persisted))
         .ok_or(Unpublished::Stopped)
 }

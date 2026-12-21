@@ -1,6 +1,8 @@
 //! Unit tests for consumer-build configuration cross-checks.
 
-use super::{ConsumerConfigurationBuilder, MAX_UNCOMMITTED};
+use super::{
+    CallLimitError, ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalSendLimits,
+};
 use crate::ByteSize;
 use crate::test_util::kafka::{consumer, near_bound};
 use color_eyre::Result;
@@ -101,9 +103,196 @@ fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result
 }
 
 /// The defaults survive their own validation, so a consumer that configures
-/// nothing builds.
+/// nothing builds. No topic sends transactionally, two transactions can run
+/// at once, and the default call limits equal the batch targets.
+///
+/// Falsify: select a topic by default, or raise a default call limit.
 #[test]
 fn the_defaults_validate() -> Result<()> {
-    consumer().build()?.validate()?;
+    let config = consumer().build()?;
+    config.validate()?;
+    assert!(
+        config.transactional_sends_from_topics.is_empty(),
+        "no selection"
+    );
+    assert_eq!(
+        config.max_concurrent_transactions.get(),
+        2,
+        "two transactions"
+    );
+    let limits = config.transactional_send_limits()?;
+    assert_eq!(
+        (
+            limits.call_records,
+            limits.call_bytes,
+            limits.call_decision_bytes
+        ),
+        (
+            limits.target_records,
+            limits.target_bytes,
+            limits.target_decision_bytes
+        ),
+        "the default call limits are the targets"
+    );
+    Ok(())
+}
+
+/// The builder accepts a transactional selection exactly when each selected
+/// topic is subscribed, appears once, and is not a pattern. Short lists over
+/// four names make each rule decide often.
+///
+/// Falsify: drop any one of the three checks.
+#[quickcheck]
+fn prop_transactional_selection_accepts_only_subscribed_topics(
+    subscribed: Vec<u8>,
+    selected: Vec<u8>,
+) -> Result<bool> {
+    let topic = |index: u8| ["a", "b", "c", "^a"][usize::from(index % 4)].to_owned();
+    let subscribed: Vec<String> = subscribed.into_iter().take(3).map(topic).collect();
+    let selected: Vec<String> = selected.into_iter().take(3).map(topic).collect();
+    let accepted = selected.iter().enumerate().all(|(index, name)| {
+        !name.starts_with('^')
+            && subscribed.contains(name)
+            && !selected.iter().skip(index + 1).any(|later| later == name)
+    });
+
+    let config = consumer()
+        .subscribed_topics(subscribed)
+        .transactional_sends_from_topics(selected)
+        .build()?;
+    Ok(config.validate().is_ok() == accepted)
+}
+
+/// The effective limits that a model computes in 128-bit integers from the
+/// design rules, or `None` for settings that Prosody must reject.
+fn model_limits(records: usize, bytes: u64, ready: usize) -> Option<TransactionalSendLimits> {
+    let (mib, extra) = (
+        1_u128 << 20_u32,
+        u128::try_from(records).ok()?.checked_sub(1_024)?,
+    );
+    let decision = usize::try_from(65_536 + 32 * extra).ok()?;
+    let call_bytes = usize::try_from(bytes).ok()?;
+    (u128::from(bytes) >= 8 * mib).then(|| TransactionalSendLimits {
+        target_records: 1_024,
+        target_bytes: 8 << 20_u32,
+        target_decision_bytes: 65_536,
+        call_records: records,
+        call_bytes,
+        call_decision_bytes: decision,
+        queue_records: records.max(8_192),
+        queue_bytes: call_bytes.max(64 << 20_u32),
+        destinations: 32,
+        ready_runs: ready.min(64),
+    })
+}
+
+/// The builder accepts per-call limits exactly when the model accepts them,
+/// and `transactional_send_limits` returns the model's limits. The values
+/// cover each bound at equality and one unit on either side: the targets,
+/// the largest count whose decision size fits in a `usize`, and the client
+/// queue floors.
+///
+/// Falsify: change the pointer width, drop a target check, take the call
+/// count as the queue count, or let the decision size wrap.
+#[quickcheck]
+fn prop_transactional_limits_match_their_model(
+    record_anchor: u8,
+    record_delta: i8,
+    byte_anchor: u8,
+    byte_delta: i8,
+    uncommitted: Option<u16>,
+) -> Result<bool> {
+    let largest = 1_024 + (usize::MAX - 65_536) / 32;
+    let records = [1_024, 8_192, 10_000, 16_384, largest][usize::from(record_anchor % 5)]
+        .saturating_add_signed(isize::from(record_delta % 3));
+    let bytes = [8_u64 << 20_u32, 16 << 20_u32, 64 << 20_u32][usize::from(byte_anchor % 3)]
+        .saturating_add_signed(i64::from(byte_delta % 3));
+    let bytes = NonZeroU64::new(bytes).unwrap_or(NonZeroU64::MIN);
+    let uncommitted = uncommitted.map(|value| usize::from(value) % MAX_UNCOMMITTED + 1);
+
+    let config = consumer()
+        .max_transactional_sends_per_call(records)
+        .max_transactional_bytes_per_call(ByteSize::new(bytes))
+        .max_uncommitted(uncommitted)
+        .build()?;
+    let model = model_limits(records, bytes.get(), uncommitted.unwrap_or(64));
+    Ok(config.validate().is_ok() == model.is_some()
+        && config.transactional_send_limits().ok() == model)
+}
+
+/// `check_call` accepts a call exactly when its records, bytes and
+/// destinations each fit, and otherwise names the first limit in that order
+/// with the required and available amounts. Each amount sits at a limit, one
+/// unit over, or below it, so a call can fit by count and fail by bytes.
+///
+/// Falsify: drop or loosen any one comparison in `check_call`.
+#[quickcheck]
+fn prop_call_check_reports_the_first_exceeded_limit(
+    extra_records: u16,
+    deltas: (i8, i8, i8),
+) -> Result<bool> {
+    let records = 1_024 + usize::from(extra_records);
+    let limits = consumer()
+        .max_transactional_sends_per_call(records)
+        .build()?
+        .transactional_send_limits()?;
+    let near = |limit: usize, delta: i8| limit.saturating_add_signed(isize::from(delta % 3));
+    let call = (
+        near(records, deltas.0),
+        near(8 << 20_u32, deltas.1),
+        near(32, deltas.2),
+    );
+
+    let model = if call.0 > records {
+        Err(CallLimitError::Records {
+            required: call.0,
+            available: records,
+        })
+    } else if call.1 > 8 << 20_u32 {
+        Err(CallLimitError::Bytes {
+            required: call.1,
+            available: 8 << 20_u32,
+        })
+    } else if call.2 > 32 {
+        Err(CallLimitError::Destinations {
+            required: call.2,
+            available: 32,
+        })
+    } else {
+        Ok(())
+    };
+    Ok(limits.check_call(call.0, call.1, call.2) == model)
+}
+
+/// The design figures: 10,000 sends allow a decision of 352,768 bytes, and the
+/// candidate maximum of 16,384 sends and 16 MiB resolves. A test only uses
+/// the candidate. Prosody sets no supported maximum yet.
+///
+/// Falsify: change the pointer width or the target decision size.
+#[test]
+fn large_calls_resolve_the_design_figures() -> Result<()> {
+    let required = consumer()
+        .max_transactional_sends_per_call(10_000_usize)
+        .build()?;
+    let limits = required.transactional_send_limits()?;
+    assert_eq!(limits.call_decision_bytes, 352_768, "10,000 sends");
+    assert_eq!(
+        (limits.queue_records, limits.queue_bytes),
+        (10_000, 64 << 20_u32),
+        "queue"
+    );
+
+    let candidate = consumer()
+        .max_transactional_sends_per_call(16_384_usize)
+        .max_transactional_bytes_per_call("16 MiB".parse::<ByteSize>()?)
+        .build()?;
+    candidate.validate()?;
+    let limits = candidate.transactional_send_limits()?;
+    assert_eq!(
+        limits.call_decision_bytes,
+        65_536 + 32 * 15_360,
+        "16,384 sends"
+    );
+    assert_eq!(limits.call_bytes, 16 << 20_u32, "16 MiB");
     Ok(())
 }

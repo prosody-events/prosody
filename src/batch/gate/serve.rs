@@ -4,13 +4,16 @@
 //! The commit then holds an [`Emptied`] proof.
 
 use super::super::FlushError;
+use super::super::held::SEND;
 use super::super::held::Unflushed;
 use super::super::table::Used;
 use super::scope::Lifecycle;
 use super::{Accesses, AttemptGate, AttemptStatus, EarlierCalls};
+use crate::error::ErrorCategory;
 use std::marker::PhantomData;
 use std::mem::take;
 use std::pin::pin;
+use std::sync::Arc;
 
 /// Shows that the held work of the running call flushed under the exclusive
 /// session-gate permit. It borrows the permit, so the session gate stays held
@@ -33,12 +36,8 @@ pub(crate) enum CommitKind {
     #[default]
     Whole,
     /// The commit of one collection. No transaction can publish its held
-    /// sends. When `transactional`, held sends refuse the commit before it
-    /// takes work.
-    Collection {
-        /// Whether the partition sends transactionally.
-        transactional: bool,
-    },
+    /// sends.
+    Collection,
 }
 
 /// The ticket of the latest commit that asked for a serve. Only the gate makes
@@ -94,25 +93,56 @@ impl ServeView<'_> {
 
     /// Records the end of the serve of `ticket`, with its error if it
     /// `failed`. Releases the access locks that no later serve takes. Wakes
-    /// the commits that wait. The leaf handler ends each serve
-    /// before it takes the attempt, so the attempt is still open.
+    /// the commits that wait. The leaf handler ends each serve before it
+    /// takes the attempt, so the attempt is still open.
     pub(in crate::batch) fn served(
         self,
         Ticket { id: ticket, .. }: Ticket,
         failed: Option<FlushError>,
     ) {
-        let mut state = self.0.state.lock();
+        let mut guard = self.0.state.lock();
+        let state = &mut *guard;
+        if let Lifecycle::InCall(tickets) = &mut state.lifecycle {
+            tickets.done = tickets.done.max(ticket);
+        }
         let mut ends = state.access.0 <= ticket;
         if let AttemptStatus::Open(open) = &mut state.status {
             open.failed = open.failed.take().or(failed);
             ends |= open.failed.is_some();
         }
-        if let Lifecycle::InCall(tickets) = &mut state.lifecycle {
-            tickets.done = tickets.done.max(ticket);
-        }
         let access = ends.then(|| take(&mut state.access));
-        drop(state);
+        drop(guard);
         drop(access);
         self.0.changed.notify_waiters();
+    }
+
+    /// Ends the serves of a call that returned. A call that returns while a
+    /// whole commit is `publishing` fails the attempt: the transaction of the
+    /// commit has not yet passed its decision. Returns the error of a failed
+    /// commit of the attempt.
+    ///
+    /// A failed serve ends the serves with its own error, so the error here
+    /// is never the error of a serve.
+    pub(in crate::batch) fn left(self, publishing: bool) -> Option<FlushError> {
+        let mut state = self.0.state.lock();
+        let AttemptStatus::Open(open) = &mut state.status else {
+            return None;
+        };
+        if publishing {
+            open.failed
+                .get_or_insert_with(|| unpublished(ErrorCategory::Transient));
+        }
+        open.failed.clone()
+    }
+}
+
+/// The error of a whole commit whose held sends did not publish, with the
+/// category of its cause. A commit that its call left has a `Transient`
+/// error: the reset of the attempt aborts or waits for its Kafka
+/// transaction, and a retry sends again.
+pub(crate) fn unpublished(category: ErrorCategory) -> FlushError {
+    FlushError::Batch {
+        batch: Arc::from(SEND),
+        category,
     }
 }

@@ -65,7 +65,7 @@ pub(super) fn check_limits(len: usize, records: usize, limits: Limits) -> Result
 }
 
 /// Checks the count of distinct destinations.
-pub(super) fn check_destinations(count: usize) -> Result<(), InvalidDecision> {
+pub(crate) fn check_destinations(count: usize) -> Result<(), InvalidDecision> {
     if count > DESTINATIONS {
         return Err(InvalidDecision::Destinations(count));
     }

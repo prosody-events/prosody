@@ -136,8 +136,8 @@ impl Outbox<Value> for Model {
         Ok(Record::new(topic, key, None, id))
     }
 
-    fn bytes(&self, record: &Record) -> usize {
-        record.bytes("")
+    fn source_system(&self) -> &'static str {
+        ""
     }
 
     fn send_timeout(&self) -> Option<Duration> {

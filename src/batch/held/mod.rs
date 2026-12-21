@@ -5,7 +5,6 @@
 
 // The coordinator of transactional batches will call this module. Until
 // then, only its tests compile it.
-#[cfg(test)]
 mod admission;
 mod answer;
 mod call;
@@ -13,9 +12,10 @@ mod send;
 #[cfg(test)]
 mod tests;
 
+pub use admission::CallLimitError;
+pub(crate) use admission::check_call;
 pub use answer::Answer;
 pub(crate) use answer::{Unsent, hold_answer};
-pub use call::Excess;
 pub(crate) use call::Weight;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
@@ -34,7 +34,7 @@ use crate::state::session::sealed::StateLifecycle;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 use answer::{Answers, deliver_all};
-use call::CallSends;
+use call::{CallSends, Held, Mark};
 use futures::future::{OptionFuture, join3};
 use std::future::ready;
 use std::mem::take;
@@ -61,30 +61,35 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(crate) struct HeldWork {
     unflushed: Unflushed,
+    /// The count of the sends of `unflushed`, which one transaction
+    /// publishes together. A call of a run can add sends to the sends of the
+    /// earlier calls. Only a partition that sends transactionally counts
+    /// them.
+    open: Held,
     attempt_timers: TimerChange,
     call: CallSends,
     layer: CallLayer,
 }
 
 /// The work of the running handler call that a discard drops: the records
-/// and the answers of `unflushed` from these positions, and the call's own
-/// timer calls. `timers` is `None` when the call made no timer call. `held`
-/// is what the call held when the layer started, which a discard restores.
+/// and the answers of `unflushed` from these positions, the count of `open`
+/// before them, and the call's own timer calls. `timers` is `None` when the
+/// call made no timer call.
 #[derive(Default)]
 struct CallLayer {
     sends: usize,
     answers: usize,
+    open: Mark,
     timers: Option<TimerChange>,
-    held: Weight,
 }
 
 /// The name of the held sends in spans, logs, and failures.
-const SEND: &str = "prosody::send";
+pub(in crate::batch) const SEND: &str = "prosody::send";
 
 /// The work that one flush applies: the records, the timer calls, and the
 /// answers since the last commit. `timers` is `None` when the handler made no
-/// timer call. `refused` is the excess of a call that refused a record over
-/// its limit, which fails the flush before any send.
+/// timer call. `refused` is the limit that a call broke, which fails the
+/// flush before any send.
 ///
 /// Do not put the work of a failed flush back: the attempt fails, and a
 /// retry holds the work again.
@@ -93,46 +98,71 @@ pub(crate) struct Unflushed {
     sends: Sends,
     timers: Option<TimerChange>,
     answers: Answers,
-    refused: Option<Excess>,
+    refused: Option<CallLimitError>,
 }
 
 impl HeldWork {
     /// Starts the call of the event `source`.
     pub(crate) fn start_call(&mut self, source: Uuid) {
         self.call = CallSends::new(source);
-        self.layer.held = Weight::default();
     }
 
     /// The [`Sender`] of the next send of the call to `topic` and `key`. Each
     /// send of the call takes one, also a send whose payload has an event id.
-    pub(crate) fn next_sender(&mut self, topic: Topic, key: &str) -> Sender {
-        self.call.sender(topic, key)
+    ///
+    /// # Errors
+    ///
+    /// [`BatchAccessError::CallLimit`] when the call is refused. It then
+    /// counts no more sends.
+    pub(crate) fn next_sender(
+        &mut self,
+        topic: Topic,
+        key: &str,
+    ) -> Result<Sender, BatchAccessError> {
+        match self.call.refused {
+            Some(error) => Err(BatchAccessError::CallLimit(error)),
+            None => Ok(self.call.sender(topic, key)),
+        }
     }
 
     /// Holds `record` after the others. A call of a partition that sends
     /// transactionally passes `limit`: the limit of the call, and the bytes
-    /// of the record.
+    /// of the record. The record must then fit in the limit of the call, and
+    /// with the earlier sends of the open transaction in the same limit.
     ///
     /// # Errors
     ///
-    /// [`BatchAccessError::CallLimit`] when the record does not fit in the
-    /// limit of the call, or an earlier record of the call did not. The call
-    /// then drops its records since the layer started, and holds no more.
-    /// The records that a commit of the call flushed still count.
+    /// [`BatchAccessError::CallLimit`] when the record does not fit, or an
+    /// earlier record of the call did not. The call then drops its records
+    /// since the layer started, and holds no more.
     pub(crate) fn push(
         &mut self,
         record: Record,
         limit: Option<(Weight, usize)>,
     ) -> Result<(), BatchAccessError> {
-        if let Some((limit, bytes)) = limit
-            && let Err(excess) = self.call.admit(bytes, limit)
-        {
-            self.unflushed.sends.truncate(self.layer.sends);
-            self.call.held = self.layer.held;
-            return Err(BatchAccessError::CallLimit(excess));
+        if let Some((limit, bytes)) = limit {
+            let admitted = self.call.admit(&record, bytes, limit).and_then(|()| {
+                (self.open.add(record.topic, bytes, limit)).map_err(|_| CallLimitError::Run)
+            });
+            if let Err(error) = admitted {
+                self.unflushed.sends.truncate(self.layer.sends);
+                self.open.restore(self.layer.open);
+                self.call.clear();
+                self.call.refused = Some(error);
+                return Err(BatchAccessError::CallLimit(error));
+            }
         }
         self.unflushed.sends.push(record);
         Ok(())
+    }
+
+    /// The failure of the running call when it was refused. A call of a run
+    /// fails with it, also when its handler ignored the refusal.
+    pub(crate) fn refusal<F>(&self) -> Option<PhaseFailure<F>> {
+        self.call.refused.map(|error| PhaseFailure::HeldWork {
+            batch: SEND,
+            category: BatchAccessError::from(error).classify_error(),
+        })
     }
 
     /// Holds the answer of a call after the others.
@@ -187,27 +217,25 @@ impl HeldWork {
     /// running call so far.
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
         self.close_call();
-        self.layer = CallLayer {
-            held: self.call.held,
-            ..CallLayer::default()
-        };
+        self.layer = CallLayer::default();
+        self.open.restore(Mark::default());
         take(&mut self.unflushed)
     }
 
     /// Drops the work that the running call held since it started or since
-    /// the last flush, and restores what the call held then. The work of the
-    /// earlier calls stays.
+    /// the last flush, and its count. The work of the earlier calls stays.
     pub(crate) fn discard_call(&mut self) {
         let CallLayer {
             sends,
             answers,
+            open,
             timers,
-            held,
         } = &mut self.layer;
         self.unflushed.sends.truncate(*sends);
         self.unflushed.answers.truncate(*answers);
+        self.open.restore(*open);
         *timers = None;
-        self.call.held = *held;
+        self.call.clear();
         self.call.refused = None;
     }
 
@@ -222,7 +250,7 @@ impl HeldWork {
         }
         self.layer.sends = self.unflushed.sends.len();
         self.layer.answers = self.unflushed.answers.len();
-        self.layer.held = self.call.held;
+        self.layer.open = self.open.mark();
         self.unflushed.refused = self.unflushed.refused.or(self.call.refused);
     }
 }
@@ -234,9 +262,12 @@ impl HeldWork {
 #[error("a collection commit cannot publish the held sends of a transactional input")]
 struct CommitWithSends;
 
+/// A collection commit with held sends is an error in the handler code, not
+/// corrupt data. The attempt retries, so the key stops and the alert names
+/// the error, but no event is lost.
 impl ClassifyError for CommitWithSends {
     fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Permanent
+        ErrorCategory::Transient
     }
 }
 
@@ -249,7 +280,7 @@ async fn send<C, O, F>(
     context: &C,
     outbox: &O,
     sends: Sends,
-    refused: Option<Excess>,
+    refused: Option<CallLimitError>,
     cancel: CancelSignal<'_>,
     publish: Option<Plan>,
 ) -> Option<PhaseFailure<F>>
@@ -257,9 +288,8 @@ where
     C: EventContext,
     O: Outbox<C::Payload>,
 {
-    if let Some(excess) = refused {
-        let refused = ready(Err(BatchAccessError::CallLimit(excess)));
-        return flush_held(SEND, cancel, refused).await;
+    if let Some(error) = refused {
+        return flush_held(SEND, cancel, ready(Err(BatchAccessError::CallLimit(error)))).await;
     }
     let Ok(lifecycle) = context.state(Registered::new(LifecycleAccess)) else {
         return flush_held(SEND, cancel, sends.flush(outbox, cancel)).await;
