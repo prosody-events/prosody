@@ -131,22 +131,24 @@ pub(crate) async fn marker_cells<S: CellStore>(
     marker: &EventMarker,
 ) -> Result<Vec<(CellKey, ProvisionalWrite)>, S::Error> {
     let rebuilt = stream::iter(section_batches(marker.staged()))
-        .map(|(section, batch)| async move {
-            let survivors = store.provisional_many(collection, section, &batch).await?;
-            Ok::<CellBuffer<(CellKey, ProvisionalCell)>, S::Error>(
-                survivors
-                    .into_iter()
-                    .map(|(coordinate, provisional)| {
-                        (
-                            CellKey {
-                                section,
-                                coordinate,
-                            },
-                            provisional,
-                        )
-                    })
-                    .collect(),
-            )
+        .map(|(section, batch)| {
+            cooperative(async move {
+                let survivors = store.provisional_many(collection, section, &batch).await?;
+                Ok::<CellBuffer<(CellKey, ProvisionalCell)>, S::Error>(
+                    survivors
+                        .into_iter()
+                        .map(|(coordinate, provisional)| {
+                            (
+                                CellKey {
+                                    section,
+                                    coordinate,
+                                },
+                                provisional,
+                            )
+                        })
+                        .collect(),
+                )
+            })
         })
         .buffered(SHARD_FANOUT_CONCURRENCY)
         .try_collect::<Vec<_>>()
