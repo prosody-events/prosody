@@ -192,9 +192,8 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     type RecoverError: Error + Send + Sync + 'static;
 
     /// Finishes the transactional batch that an earlier owner of the
-    /// partition decided and did not finish. The partition calls it once for
-    /// each assignment, after its timer manager starts and before the first
-    /// admission.
+    /// partition decided and did not finish. The partition calls it before
+    /// each admission, as the `Recover` trait of its backend describes.
     ///
     /// # Errors
     ///

@@ -27,6 +27,7 @@ use crate::consumer::middleware::tests::test_support::{
     FlakyMarkerDedup, committed_json_value, paused,
 };
 use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::error::ErrorCategory;
@@ -251,6 +252,7 @@ pub(super) async fn signaled_run(
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let process = drain(queue, Runs::new(script.limit), &handler, services);
     let cancel = async {

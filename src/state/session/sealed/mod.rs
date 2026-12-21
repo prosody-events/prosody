@@ -1,7 +1,7 @@
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::coordinator::Completes;
-use crate::coordinator::Transactional;
+use crate::coordinator::{Plan, Transactional};
 use crate::decision::Run;
 use crate::state::TimerEventRef;
 use crate::state::access::StateAccessError;
@@ -104,8 +104,8 @@ pub struct Checkpoint<'a, B> {
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
 /// the attempt never staged. Only this module creates this value. Settle
-/// records each other message of an ended attempt only with it. A checkpoint records
-/// with its [`Checkpoint`].
+/// records each other message of an ended attempt only with it. A checkpoint
+/// records with its [`Checkpoint`].
 pub struct Restored(());
 
 impl Persisted {
@@ -118,9 +118,9 @@ impl Persisted {
     }
 }
 
-/// Framework-only lifecycle of a dispatch session. It stages an attempt, takes a
-/// checkpoint, takes the stage result, records the message dedup id, and moves
-/// between attempts, calls, and teardown.
+/// Framework-only lifecycle of a dispatch session. It stages an attempt, takes
+/// a checkpoint, takes the stage result, records the message dedup id, and
+/// moves between attempts, calls, and teardown.
 pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The uniform durable cell store the session settles against —
     /// [`KeyedStateSession`](super::KeyedStateSession) projects its
@@ -139,7 +139,8 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// Sends `sends` in a new Kafka transaction when the partition sends
     /// transactionally, and keeps the open transaction for
     /// [`Self::take_prepared`]. Returns `sends` when the partition does not
-    /// send transactionally. See [`Transactional::prepare`].
+    /// send transactionally. The transaction completes the calls of `plan`.
+    /// See [`Transactional::prepare`].
     ///
     /// # Errors
     ///
@@ -147,6 +148,7 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     fn prepare<'a>(
         &'a self,
         sends: Sends,
+        plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<
         impl Future<Output = Result<(), <Self::Transactional as Transactional>::Error>> + Send + 'a,
@@ -170,6 +172,11 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 
     /// Whether recovery owns the event. See [`Self::give_to_recovery`].
     fn recovery_owns(&self) -> bool;
+
+    /// The size in bytes of the run of a batch decision for the calls of
+    /// `plan`, without its outputs. The stage names each collection that the
+    /// attempt changed so far. A prepare sizes the decision from it.
+    fn planned_len(&self, plan: Plan) -> usize;
 
     /// The run of a batch decision for the stage result `stage`, with no
     /// outputs. Its source names the calls of `completes`. `None` when the
@@ -312,9 +319,9 @@ pub trait MarkerIdentity {
     ///
     /// The last call wins, and nothing clears the override. An unclear queue
     /// advance can happen. Then a retry of the same defer timer can load the
-    /// next queued message, so the override must move to that id. A clear is not
-    /// necessary. Each settle path that reads [`Self::message_marker`] ran the
-    /// inner handler of the final attempt. That attempt's reload set the
+    /// next queued message, so the override must move to that id. A clear is
+    /// not necessary. Each settle path that reads [`Self::message_marker`] ran
+    /// the inner handler of the final attempt. That attempt's reload set the
     /// override.
     fn set_reload(&self, reload: Reload);
 

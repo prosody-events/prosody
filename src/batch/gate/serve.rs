@@ -48,6 +48,9 @@ pub(in crate::batch) struct Ticket {
     id: u32,
     /// The commit of the ticket.
     pub(in crate::batch) kind: CommitKind,
+    /// The calls of the run that returned before the commit. Zero outside a
+    /// run.
+    pub(in crate::batch) calls: usize,
 }
 
 /// The view of the attempt gate that the serve of commits uses.
@@ -79,6 +82,7 @@ impl ServeView<'_> {
                     let ticket = Ticket {
                         id: tickets.asked,
                         kind: tickets.kind,
+                        calls: state.run.as_ref().map_or(0, |run| run.calls),
                     };
                     let (_, access) = take(&mut state.access);
                     return (open.used(), state.held.take_unflushed(), ticket, access);

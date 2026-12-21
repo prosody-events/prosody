@@ -12,7 +12,7 @@ use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::coordinator::Completes;
-use crate::coordinator::Transactional;
+use crate::coordinator::{Plan, Transactional};
 use crate::decision::{Run, Source, Stage};
 use crate::error::RetryAlert;
 use crate::record::timer_source;
@@ -53,12 +53,16 @@ where
     fn prepare<'a>(
         &'a self,
         sends: Sends,
+        plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<
         impl Future<Output = Result<(), <B::Transactional as Transactional>::Error>> + Send + 'a,
         Sends,
     > {
-        let prepare = self.inner.transactional.prepare(sends, cancel)?;
+        let prepare = self
+            .inner
+            .transactional
+            .prepare(sends, self, plan, cancel)?;
         Ok(async move {
             let prepared = prepare.await?;
             *self.inner.prepared.lock() = Some(prepared);
@@ -79,6 +83,20 @@ where
 
     fn recovery_owns(&self) -> bool {
         self.inner.recovery.load(Ordering::Acquire)
+    }
+
+    fn planned_len(&self, plan: Plan) -> usize {
+        let inner = &*self.inner;
+        // The same sources as `decision_run`, by count.
+        let source = match (plan, inner.event) {
+            (Plan::Attempt { later }, EventRef::Message { .. }) => Source::messages_len(1 + later),
+            (Plan::Attempt { .. }, EventRef::Timer(_)) => Source::timer_len(*inner.reload.lock()),
+            (Plan::Commit { calls }, _) => Source::messages_len(calls),
+        };
+        let key = &inner.state_key.key;
+        let names = inner.overlay.dirty().touched_collections(key);
+        let stage = Stage::staged_len(names.iter().map(|(_, name)| name));
+        Run::planned_len(key, source, stage)
     }
 
     fn decision_run(

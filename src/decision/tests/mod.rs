@@ -48,11 +48,11 @@ impl Arbitrary for Decision {
 }
 
 /// A valid decision passes [`Decision::new`]. Its encoding has the planned
-/// size of its header, destinations and runs, and it decodes to the same decision. Each strict
-/// prefix and each longer encoding is corrupt. A later format is unsupported,
-/// and an earlier format is corrupt. Construction and decoding reject a
-/// decision that breaks an invariant with the same error, and decoding rejects
-/// each corrupt field.
+/// size of its header, destinations and runs, and it decodes to the same
+/// decision. Each strict prefix and each longer encoding is corrupt. A later
+/// format is unsupported, and an earlier format is corrupt. Construction and
+/// decoding reject a decision that breaks an invariant with the same error, and
+/// decoding rejects each corrupt field.
 #[quickcheck]
 fn prop_codec(decision: Decision, malformed: Malformed) -> Result<()> {
     ensure!(
@@ -119,6 +119,29 @@ fn new_batches_have_distinct_ids() {
     let (first, second) = (BatchId::new(), BatchId::new());
     assert_eq!(first.0.get_version_num(), 4, "the version of the id");
     assert_ne!(first, second, "two batches share an id");
+}
+
+/// The smallest run has no outputs, so construction and decoding both reject
+/// it as invalid. The decoder does not report its short bytes as truncated.
+#[test]
+fn smallest_run_without_outputs_is_invalid() -> Result<()> {
+    let decision = Decision {
+        batch: BatchId(Uuid::nil()),
+        version: "".into(),
+        deadline: CompactDateTime::from(0_u32),
+        runs: vec![Run {
+            key: "".into(),
+            source: Source::Messages(Vec::new()),
+            stage: Stage::Clean,
+            outputs: Vec::new(),
+        }],
+    };
+    let rebuilt = rebuild(&decision, Limits::DEFAULT)?;
+    ensure!(
+        rebuilt == Err(InvalidDecision::Outputs),
+        "rebuilt as {rebuilt:?}"
+    );
+    Ok(())
 }
 
 /// Builds `decision` again with [`Decision::new`] under `limits`, and

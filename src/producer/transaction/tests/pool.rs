@@ -276,11 +276,9 @@ pub(super) async fn joined(runs: &[Vec<Option<usize>>], bytes: usize, end: End) 
     let Err(unreserved) = busy.send(run(0), drop).await else {
         bail!("a send exceeded its reservation");
     };
-    ensure!(
-        matches!(unreserved.error, SendError::Unreserved),
-        "{unreserved:?}"
-    );
-    unreserved.abort().await?;
+    let (error, aborted) = unreserved.abort().await;
+    ensure!(matches!(error, SendError::Unreserved), "{error:?}");
+    aborted?;
 
     let mut lease = waiting.await?;
     ensure!(script.created() == 1, "run A did not wait for the producer");
@@ -295,7 +293,7 @@ pub(super) async fn joined(runs: &[Vec<Option<usize>>], bytes: usize, end: End) 
     let sent = lease.send(&batch, |placed| coordinates.push(placed)).await;
     match (end, sent) {
         (End::Full, Err(failed)) if matches!(failed.error, SendError::Kafka(_)) => {
-            failed.abort().await?;
+            failed.abort().await.1?;
         }
         (End::Commit | End::Abort | End::Drop, Ok(lease)) => {
             ensure!(
