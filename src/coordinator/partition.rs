@@ -213,7 +213,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         records: &[Record],
         run: usize,
     ) -> Result<SmallVec<[Destination; 4]>, PartitionError> {
-        let mut destinations = SmallVec::new();
+        let mut destinations: SmallVec<[Destination; 4]> = SmallVec::new();
         for record in records {
             let destination = Destination { name: record.topic };
             if !destinations.contains(&destination) {
