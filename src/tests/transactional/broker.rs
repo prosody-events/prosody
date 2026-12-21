@@ -255,10 +255,10 @@ impl Ownership for Owner {
     }
 }
 
-/// The coordinator of the source partition of `segment` over `broker`, with
-/// the client `limits`. It sends only to `topic`, saves its decisions in
-/// `decisions`, and gives recovery `window` seconds from the first send. The
-/// segment row must be idle.
+/// The coordinator of the source partition of `segment` over `broker`, which
+/// `owner` holds. It sends only to `topic` under `limits`, saves its
+/// decisions in `decisions`, and gives recovery `window` seconds from the
+/// first send. The segment row must be idle.
 pub(crate) async fn coordinator<S: DecisionStore>(
     broker: &Broker,
     owner: Owner,
