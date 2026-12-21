@@ -171,6 +171,18 @@ fn prop_a_timer_commit_keeps_its_identity() {
     QuickCheck::new().quickcheck(property as fn(u8, bool, bool, u8) -> Result<()>);
 }
 
+/// A timer whose first attempt fails after its commit, on an ordinary and on a
+/// selected partition. Both attempts send with the identity of the tag that
+/// fired. The settle of the second attempt retires only that tag, so the
+/// replacement that the attempts scheduled stays.
+#[test]
+fn a_retried_timer_keeps_its_first_tag() -> Result<()> {
+    for selected in [false, true] {
+        paused(timer_commit(2, false, selected, None))?;
+    }
+    Ok(())
+}
+
 /// The timer that fires in a fixture, on the partition of `segment`, and
 /// the message that its call points its dedup id at, if any.
 struct Fired {
@@ -218,6 +230,7 @@ async fn timer_commit(
             commit: Commit::Whole,
             heals,
             crash: false,
+            overflows: false,
         },
         ids: Arc::from_iter(fired.reload),
         dedup: dedup.clone(),
