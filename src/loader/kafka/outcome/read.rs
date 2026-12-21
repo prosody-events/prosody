@@ -301,6 +301,8 @@ fn poll(
         }
 
         // A position counts only after a poll, and only as a valid offset.
+        // Read it after each poll, not only after an empty poll: the records
+        // of a busy partition can prevent every empty poll.
         let positions = reader.position()?;
         for (index, partition) in indexes.clone().zip(partitions) {
             let position = positions
