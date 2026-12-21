@@ -62,6 +62,7 @@ async fn lost_writer() -> Result<()> {
         },
         writes: true,
         ids: ids.clone(),
+        shapes: Arc::from([]),
         dedup: dedup.clone(),
         tally: tally.clone(),
     };

@@ -126,6 +126,7 @@ async fn reload(timer: bool, writes: bool, stall: Option<Stall>) -> Result<()> {
         },
         writes,
         ids: Arc::from([]),
+        shapes: Arc::from([]),
         dedup: fixture.dedup.clone(),
         tally: fixture.tally.clone(),
     };

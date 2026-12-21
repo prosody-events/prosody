@@ -234,6 +234,7 @@ async fn timer_commit(
         },
         writes: true,
         ids: Arc::from_iter(fired.reload),
+        shapes: Arc::from([]),
         dedup: dedup.clone(),
         tally: tally.clone(),
     };
