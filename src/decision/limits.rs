@@ -54,12 +54,12 @@ pub(crate) const RUNS: usize = 64;
 pub(crate) const DESTINATIONS: usize = 32;
 
 /// The grouping target of one encoded decision, in bytes. It is also the
-/// decision limit of the default call. Batch formation adds
-/// [`Run::encoded_len`](super::Run::encoded_len) and
-/// [`Destination::encoded_len`](super::Destination::encoded_len) before it
-/// adds a run. They count every identity, marker reference, and output. An
-/// offset has a fixed width, so a replacement with new offsets always fits
-/// the budget of its decision.
+/// decision limit of the default call. The exact size of a planned decision
+/// is [`Decision::header_len`](super::Decision::header_len) plus
+/// [`Destination::encoded_len`](super::Destination::encoded_len) of each
+/// distinct destination plus [`Run::encoded_len`](super::Run::encoded_len) of
+/// each run. An offset has a fixed width, so a replacement with new offsets
+/// always fits the budget of its decision.
 pub(crate) const DECISION_BYTES: usize = 64 * 1024;
 
 impl Limits {
@@ -106,6 +106,13 @@ impl Limits {
     pub(crate) fn decision(self) -> usize {
         self.decision
     }
+}
+
+/// The least call limit, in records, whose limits admit a decision of `len`
+/// bytes with `records` outputs.
+pub(crate) fn needed_records(len: usize, records: usize) -> usize {
+    let pointers = len.saturating_sub(DECISION_BYTES).div_ceil(OUTPUT);
+    max(records, TRANSACTION.records.saturating_add(pointers))
 }
 
 /// A call limit that a client cannot use.
