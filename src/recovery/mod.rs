@@ -51,11 +51,11 @@ mod partition;
 pub(crate) use keyed::Keyed;
 pub(crate) use partition::{Recovering, Sending};
 
-/// The step that reads the segment row.
 /// The longest read of one proof. A proof without complete evidence then
 /// returns, and recovery proves again.
 const WAIT: Duration = Duration::from_secs(5);
 
+/// The step that checks a destination of a decided batch again.
 const VERIFY: Step<'static> = Step {
     action: "check a destination topic of a decided batch",
     key: None,
@@ -63,6 +63,7 @@ const VERIFY: Step<'static> = Step {
     on_rejection: "Prosody keeps the decision, sends nothing, and checks again.",
 };
 
+/// The step that raises the segment version after the row exists.
 const RAISE: Step<'static> = Step {
     action: "raise the timer segment version of a partition to version 6",
     key: None,
@@ -70,6 +71,7 @@ const RAISE: Step<'static> = Step {
     on_rejection: "Prosody tries again.",
 };
 
+/// The step that reads the segment row.
 const OPEN: Step<'static> = Step {
     action: "read the pending batch of a partition",
     key: None,
