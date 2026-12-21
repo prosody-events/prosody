@@ -193,7 +193,7 @@ async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()
     let event = UncommittedEvent::Timer(pending);
     let relation = SpanRelation::default();
     if selected {
-        let cells = selected::cells(&raw, None);
+        let cells = selected::cells(&raw, false)?;
         let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
         let manager = selected::owner(&cells, dedup.clone(), segment, &tally.broker, decisions);
         let manager = manager.await?;

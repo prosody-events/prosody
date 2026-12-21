@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use super::super::crash::{owner, redeliver};
 use super::super::leaf::{Script, Step};
-use super::super::{Adapter, COUNT, drain, events, tracker};
+use super::super::{Adapter, drain, events, tracker};
 use super::selected::{self, Decisions, check_commit_run, check_log};
 use super::{Commit, Expect, Plan, Publisher, Tally, filter};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
@@ -37,10 +37,7 @@ use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
-use crate::error::ErrorCategory;
-use crate::state::StateName;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::tests::cell_suite::Poison;
 use crate::tests::transactional::broker::Broker;
 use crate::timers::TimerManager;
 use crate::timers::test_support::setup_timer_manager;
@@ -90,6 +87,17 @@ impl DeduplicationStore for Stalling {
             pending::<()>().await;
         }
         self.inner.insert(id).await
+    }
+}
+
+impl Case {
+    /// The broker of the case.
+    fn broker(&self) -> Broker {
+        Broker::delayed(if self.delays {
+            DELIVERY
+        } else {
+            Duration::ZERO
+        })
     }
 }
 
@@ -172,12 +180,10 @@ async fn commit_in_run(case: Case) -> Result<()> {
         plan,
         selected,
         stalls,
-        rejects,
-        delays,
+        ..
     } = case;
     let raw = MemoryCellStore::new(MemoryCells::new());
-    let poison = Poison::WriteProvisional(StateName::try_new(COUNT)?, ErrorCategory::Permanent);
-    let cells = selected::cells(&raw, rejects.then(|| Poison::Limited(Box::new(poison), 1)));
+    let cells = selected::cells(&raw, case.rejects)?;
     let dedup = MemoryDeduplicationStore::new();
     let segment = Uuid::new_v4();
     let script = Arc::new(Script::one_key(&vec![Step::Count; length], length));
@@ -185,7 +191,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
     let ([queue, ..], ids) = events(&script, &first).await?;
     let ids: Arc<[Uuid]> = Arc::from(ids);
     let tally = Tally {
-        broker: Broker::delayed(if delays { DELIVERY } else { Duration::ZERO }),
+        broker: case.broker(),
         ..Tally::default()
     };
     let stalling = Stalling {
@@ -211,18 +217,12 @@ async fn commit_in_run(case: Case) -> Result<()> {
     let crashed = if selected {
         let manager = selected::owner(&cells, stalling, segment, &tally.broker, decisions.clone());
         let manager = manager.await?;
-        until_crash(
-            drain(queue, runs, &handler, shared.services(&manager)),
-            &tally,
-        )
-        .await
+        let process = drain(queue, runs, &handler, shared.services(&manager));
+        until_crash(process, &tally).await
     } else {
         let manager = owner(&raw, stalling, segment)?;
-        until_crash(
-            drain(queue, runs, &handler, shared.services(&manager)),
-            &tally,
-        )
-        .await
+        let process = drain(queue, runs, &handler, shared.services(&manager));
+        until_crash(process, &tally).await
     };
     ensure!(
         crashed.as_ref().ok() == Some(&plan.crash),

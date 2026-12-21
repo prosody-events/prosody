@@ -3,7 +3,7 @@
 //! The coordinator of the partition sends over the model broker of
 //! `crate::tests::transactional`. Its decision store logs each decision that
 //! it saves, with the promotions of the cell store at the write and at the
-//! clear. A test can poison the cell store, as [`Poison`] says.
+//! clear. A test can make the cell store reject the first stage.
 
 use std::sync::Arc;
 
@@ -13,14 +13,16 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::super::registry;
+use super::super::{COUNT, registry};
 use super::{KEY, SENDS};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::coordinator::Coordinator;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore};
 use crate::decision::{Decision, Run, SegmentKey, Source, Stage};
+use crate::error::ErrorCategory;
 use crate::loader::{MemoryLoader, MessageLoader};
+use crate::state::StateName;
 use crate::state::manager::{PartitionStateManager, transactional_test_manager};
 use crate::state::memory::MemoryCellStore;
 use crate::state::session::{EventSession, MessageMarker};
@@ -105,10 +107,13 @@ impl DecisionStore for Decisions {
 }
 
 /// The cells of a selected partition over `raw`, which outlive each owner.
-/// `poison` fails chosen operations of every owner.
-pub(super) fn cells(raw: &MemoryCellStore, poison: Option<Poison>) -> Cells {
+/// When `rejects`, the store rejects the first stage of the count collection
+/// as `Permanent`.
+pub(super) fn cells(raw: &MemoryCellStore, rejects: bool) -> Result<Cells> {
+    let stage = Poison::WriteProvisional(StateName::try_new(COUNT)?, ErrorCategory::Permanent);
+    let poison = rejects.then(|| Poison::Limited(Box::new(stage), 1));
     let failing = FailingCellStore::with_handle(raw.clone(), Arc::new(Mutex::new(poison)));
-    CountingCellStore::new(failing)
+    Ok(CountingCellStore::new(failing))
 }
 
 /// The state manager of one owner of the partition `segment`, over `cells`
