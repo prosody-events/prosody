@@ -15,4 +15,5 @@ mod limit;
 mod oracle;
 mod probes;
 mod publish;
+mod restart;
 mod visibility;

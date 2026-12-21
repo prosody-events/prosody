@@ -4,17 +4,20 @@
 //! reference model to verify correctness.
 //!
 //! Each store instance is scoped to exactly one segment. The operations
-//! (`insert_segment`, `get_segment`, `delete_segment`, and
-//! `set_slab_watermark`) all operate on the store's own segment. This test
-//! verifies that the store correctly persists, retrieves, and deletes its own
-//! segment and slab watermark.
+//! (`insert_segment`, `get_segment`, `delete_segment`,
+//! `update_segment_version`, and `set_slab_watermark`) all operate on the
+//! store's own segment. This test verifies that the store correctly persists,
+//! retrieves, and deletes its own segment, its version, and its slab
+//! watermark.
 
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
-use crate::timers::store::{Segment, StoredSegment};
+use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
 use quickcheck::{Arbitrary, Gen};
+use quickcheck_macros::quickcheck;
 use std::error::Error;
 use std::fmt::Debug;
 
@@ -29,6 +32,8 @@ pub enum SegmentOperation {
     Delete,
     /// Set the store's own slab watermark.
     SetWatermark(SlabId),
+    /// Write the version of the store's own segment.
+    SetVersion(SegmentVersion),
 }
 
 /// Test input containing a sequence of single-segment operations.
@@ -57,7 +62,7 @@ impl Arbitrary for SegmentTestInput {
         let mut inserted = false;
 
         for _ in 0..op_count {
-            let op = match u8::arbitrary(g) % 4 {
+            let op = match u8::arbitrary(g) % 5 {
                 0 => {
                     inserted = true;
                     SegmentOperation::Insert
@@ -67,8 +72,11 @@ impl Arbitrary for SegmentTestInput {
                     inserted = false;
                     SegmentOperation::Delete
                 }
-                // No segment to hold a watermark: emit a Get instead.
+                // No segment to hold a watermark or a version: emit a Get
+                // instead.
                 _ if !inserted => SegmentOperation::Get,
+                3 if bool::arbitrary(g) => SegmentOperation::SetVersion(SegmentVersion::V6),
+                3 => SegmentOperation::SetVersion(SegmentVersion::V5),
                 _ => SegmentOperation::SetWatermark(
                     Slab::from_time(slab_size, CompactDateTime::arbitrary(g)).id(),
                 ),
@@ -85,13 +93,16 @@ impl Arbitrary for SegmentTestInput {
 
 /// Reference model for segment table behavior.
 ///
-/// Tracks whether the store's own segment is present and its slab watermark.
+/// Tracks whether the store's own segment is present, its version, and its
+/// slab watermark.
 #[derive(Clone, Debug)]
 pub struct SegmentModel {
     /// The base segment from the store (set once at test start).
     base: Segment,
     /// Whether the segment is currently present in the store.
     present: bool,
+    /// The current version. An insert writes the version of the base.
+    version: SegmentVersion,
     /// Current slab watermark. An insert keeps it, like a Cassandra insert
     /// that does not name the column.
     watermark: Option<SlabId>,
@@ -102,6 +113,7 @@ impl SegmentModel {
     #[must_use]
     pub fn new(base: Segment) -> Self {
         Self {
+            version: base.version,
             base,
             present: false,
             watermark: None,
@@ -111,20 +123,27 @@ impl SegmentModel {
     /// Applies an operation to the model.
     pub fn apply(&mut self, op: &SegmentOperation) {
         match op {
-            SegmentOperation::Insert => self.present = true,
+            SegmentOperation::Insert => {
+                self.present = true;
+                self.version = self.base.version;
+            }
             SegmentOperation::Get => {}
             SegmentOperation::Delete => {
                 self.present = false;
                 self.watermark = None;
             }
             SegmentOperation::SetWatermark(watermark) => self.watermark = Some(*watermark),
+            SegmentOperation::SetVersion(version) => self.version = *version,
         }
     }
 
     /// Returns the expected segment state, if present.
     #[must_use]
     pub fn expected_segment(&self) -> Option<Segment> {
-        self.present.then(|| self.base.clone())
+        self.present.then(|| Segment {
+            version: self.version,
+            ..self.base.clone()
+        })
     }
 }
 
@@ -259,6 +278,14 @@ where
                     .await
                     .map_err(|e| color_eyre::eyre::eyre!("Op #{op_idx} Delete failed: {e:?}"))?;
             }
+            SegmentOperation::SetVersion(version) => {
+                operations
+                    .update_segment_version(*version)
+                    .await
+                    .map_err(|e| {
+                        color_eyre::eyre::eyre!("Op #{op_idx} SetVersion failed: {e:?}")
+                    })?;
+            }
             SegmentOperation::SetWatermark(watermark) => {
                 operations
                     .set_slab_watermark(Some(*watermark))
@@ -271,4 +298,19 @@ where
     }
 
     Ok(())
+}
+
+/// A segment version reads back as the discriminant it writes, and this
+/// release refuses every value outside 1 to 6 as `Terminal`. A release that
+/// knows only 1 to 5 refuses 6 the same way, so an old owner never acquires a
+/// V6 segment.
+///
+/// Falsify: accept 7, or read 6 as V5.
+#[quickcheck]
+fn prop_segment_versions_round_trip(value: i8) -> bool {
+    let known = (1..=6).contains(&value);
+    match SegmentVersion::try_from(value) {
+        Ok(version) => known && i8::from(version) == value,
+        Err(error) => !known && error.classify_error() == ErrorCategory::Terminal,
+    }
 }

@@ -12,7 +12,7 @@ use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
-use crate::timers::store::{Segment, SegmentId, StoredSegment, TriggerStore};
+use crate::timers::store::{Segment, SegmentId, SegmentVersion, StoredSegment, TriggerStore};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use smallvec::SmallVec;
 use std::future::Future;
@@ -91,6 +91,13 @@ where
 
     fn insert_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         self.operations.insert_segment()
+    }
+
+    fn update_segment_version(
+        &self,
+        version: SegmentVersion,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.operations.update_segment_version(version)
     }
 
     fn get_slab_range(

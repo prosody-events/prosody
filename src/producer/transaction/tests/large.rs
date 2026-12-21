@@ -12,15 +12,14 @@ const BUDGETS: [usize; 3] = [8_193, 10_000, 16_384];
 /// The bytes of each budget: the least client capacity.
 const BYTES: usize = 64 * 1024 * 1024;
 
-/// [`joined`] at each large budget and each end. Run A is one whole call that
-/// fills the budget but one record, and it reserves before checkout. Run B
-/// adds the last record.
+/// [`joined`] at each large budget and each end. Run A is one whole call of
+/// the budget, and it reserves before checkout. Run B is empty.
 #[test]
 fn large_budgets_hold_whole_calls() -> Result<()> {
     for records in BUDGETS {
-        let mut call = vec![None; records - 2];
+        let mut call = vec![None; records - 1];
         call.push(Some(8));
-        let runs = [call, vec![None]];
+        let runs = [call, Vec::new()];
         for end in [End::Commit, End::Abort, End::Full, End::Drop] {
             let runtime = Builder::new_current_thread().enable_time().build()?;
             runtime
