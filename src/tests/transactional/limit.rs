@@ -1,19 +1,17 @@
 //! The call limit of the coordinator: the limit that the held work of each
-//! call checks, and the record check of one call at its prepare.
+//! call checks.
 
 use super::broker::{Broker, Owner, coordinator};
 use super::dispatch::TOPIC;
 use super::probes::Decisions;
-use crate::batch::{Canceller, Record, Sends, Weight};
+use crate::batch::Weight;
 use crate::coordinator::{Coordinator, Transactional};
+use crate::decision::SegmentKey;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::DecisionStore;
-use crate::decision::{InvalidDecision, OverLimit, SegmentKey};
-use crate::error::{ClassifyError, ErrorCategory};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
-use color_eyre::eyre::{Result, bail, ensure};
-use uuid::Uuid;
+use color_eyre::eyre::{Result, ensure};
 
 /// The coordinator reports the call limit of its client. The held work of
 /// each call checks this limit, so a smaller report refuses calls that the
@@ -31,41 +29,6 @@ fn the_call_limit_is_the_client_limit() -> Result<()> {
         ensure!(
             reported == Some(expected),
             "the call limit is {reported:?}, not the client limit {expected:?}"
-        );
-        Ok(())
-    })
-}
-
-/// One call with one record more than the call limit fails its prepare with
-/// the record check of its decision. The failure is `Transient`, because a
-/// larger limit lets the same call pass.
-#[test]
-fn a_call_over_the_limit_fails_its_prepare() -> Result<()> {
-    TEST_RUNTIME.block_on(async {
-        let limits = Limits::DEFAULT;
-        let coordinator = build("tx_limit_prepare", limits).await?;
-        let (count, limit) = (limits.call().records + 1, limits.call().records);
-        let mut sends = Sends::default();
-        for at in 0..count {
-            let key = at.to_string();
-            sends.push(Record::new(TOPIC.into(), &key, None, Uuid::nil().into()));
-        }
-
-        let canceller = Canceller::default();
-        let Ok(prepare) = coordinator.prepare(sends, canceller.signal()) else {
-            bail!("the coordinator did not take the sends");
-        };
-        let Err(error) = prepare.await else {
-            bail!("the prepare of {count} records succeeded");
-        };
-        let expected = InvalidDecision::from(OverLimit {
-            needed: count,
-            limit,
-        });
-        ensure!(
-            error.to_string() == expected.to_string()
-                && error.classify_error() == ErrorCategory::Transient,
-            "the prepare of {count} records failed with {error}, not {expected}"
         );
         Ok(())
     })

@@ -9,6 +9,7 @@ use crate::batch::signal::Canceller;
 use crate::batch::tests::paused;
 use crate::batch::{BatchAccessError, CallLimitError, PhaseFailure, Weight};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::coordinator::Plan;
 use crate::error::{ClassifyError, ErrorCategory};
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::{QuickCheck, TestResult};
@@ -91,7 +92,12 @@ async fn an_ignored_call_limit_fails_the_flush() -> Result<()> {
     let model = Model::new(&[], None);
     let unflushed = held.take_unflushed();
     let failure: Option<PhaseFailure<ModelError>> = unflushed
-        .flush(&context, &model, Canceller::default().signal(), true)
+        .flush(
+            &context,
+            &model,
+            Canceller::default().signal(),
+            Some(Plan::Attempt { later: 0 }),
+        )
         .await;
     ensure!(
         matches!(
