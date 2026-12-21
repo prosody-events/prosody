@@ -74,7 +74,7 @@ impl ClassifyError for PartitionError {
             // A capacity excess is a defect, and a closed capacity means
             // that the client stopped.
             Self::Unchecked(_)
-            | Self::Capacity(_)
+            | Self::Capacity(CapacityError::Exceeded | CapacityError::Closed(_))
             | Self::Stopped
             | Self::Unplaced
             | Self::Lease(LeaseError::Revoked) => ErrorCategory::Terminal,
