@@ -71,12 +71,13 @@ impl ClassifyError for PartitionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Destination(error) => error.classify_error(),
+            // A capacity excess is a defect, and a closed capacity means
+            // that the client stopped.
             Self::Unchecked(_)
-            | Self::Capacity(CapacityError::Exceeded)
+            | Self::Capacity(_)
             | Self::Stopped
             | Self::Unplaced
-            | Self::Lease(LeaseError::Revoked)
-            | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
+            | Self::Lease(LeaseError::Revoked) => ErrorCategory::Terminal,
             Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
             // A call or a decision over its limits shows a limit that does not
             // match the handler. No data is corrupt, so the key retries.
