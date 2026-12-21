@@ -15,8 +15,8 @@ use std::future::{Future, ready};
 ///
 /// The partition runs it after its timer manager starts and before the first
 /// admission, and no event dispatches until it returns. The partition runs it
-/// again before each later admission. A later run recovers only a batch that
-/// lost the writer of the partition, and otherwise takes no I/O.
+/// again before each later admission. A later run takes no I/O. It fails when
+/// a batch of this assignment gave up and stopped the partition.
 pub trait Recover<C: CellStore, D: DeduplicationStore>: Send + Sync {
     /// The error that stops the partition.
     type Error: Error + Send + Sync + 'static;

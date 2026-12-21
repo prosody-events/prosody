@@ -1,8 +1,8 @@
 //! Probes around the coordinator: a decision store that counts its writes,
 //! can lose the acknowledgment of a decision, and can park the clear of a
 //! decision, and a transactional wrapper that counts prepares, signals each
-//! finished prepare, each commit request and each awaited abort, and samples
-//! a dedup record when each Kafka commit returns.
+//! finished prepare, each commit request and each awaited abort, can park
+//! each retire, and samples a dedup record when each Kafka commit returns.
 
 use super::broker::Owner;
 use crate::SegmentId;
@@ -60,6 +60,8 @@ pub(crate) struct Seen {
     aborting: Notify,
     /// Notified when a caller requests the commit of a promoted member.
     committing: Notify,
+    /// Parks each retire of a committed member before it reports.
+    retiring: Hold,
     /// The awaited aborts that ended.
     aborts: AtomicUsize,
     /// The dedup store and the dedup id that each returned commit samples.
@@ -165,6 +167,12 @@ impl Seen {
     /// Completes when a caller requests the commit of a promoted member.
     pub(super) async fn committing(&self) {
         self.committing.notified().await;
+    }
+
+    /// The gate of each retire of a committed member. It parks the retire
+    /// after the dedup records and before the member reports to its batch.
+    pub(super) fn retiring(&self) -> &Hold {
+        &self.retiring
     }
 
     /// Completes when a caller awaits an abort.
@@ -278,6 +286,10 @@ impl<T: Transactional> Transactional for Watched<T> {
         committed: T::Committed,
         recorded: &'a Recorded,
     ) -> impl Future<Output = ()> + Send + 'a {
-        self.inner.retire(committed, recorded)
+        let retire = self.inner.retire(committed, recorded);
+        async move {
+            self.seen.retiring.park().await;
+            retire.await;
+        }
     }
 }

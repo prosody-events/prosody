@@ -20,5 +20,6 @@ mod order;
 pub(crate) mod probes;
 mod publish;
 mod restart;
+mod retire;
 mod visibility;
 mod workload;

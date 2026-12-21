@@ -17,7 +17,8 @@
 //! The broker also proves the outcome of a decision from its log, as the
 //! outcome reader does from the brokers, and [`coordinator`] builds the
 //! coordinator of one source partition over it. A test can also fail each
-//! commit, forbid commits for a while, and revoke the source partition.
+//! commit, forbid commits for a while, fail one enqueue, hold deliveries,
+//! and revoke the source partition.
 
 mod coordinator;
 mod producer;
@@ -32,10 +33,11 @@ use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
 use crate::producer::transaction::{Factory, Ownership};
 use crate::record::{RECORD_ID_HEADER, RecordId};
+use crate::state::tests::support::Hold;
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, Topic};
 use parking_lot::Mutex;
-use rdkafka::error::KafkaResult;
+use rdkafka::error::{KafkaError, KafkaResult};
 use std::future::{Future, ready};
 use std::str::from_utf8;
 use std::sync::Arc;
@@ -80,6 +82,10 @@ struct Log {
     early: AtomicUsize,
     /// While set, each commit fails with an unknown outcome.
     failing: AtomicBool,
+    /// The failure of the next enqueue, once.
+    failing_send: Mutex<Option<KafkaError>>,
+    /// Parks each delivery before it completes, while armed.
+    deliveries: Hold,
     /// The clock at the first enqueue.
     first: Mutex<Option<CompactDateTime>>,
     /// The aborts that ended.
@@ -252,9 +258,21 @@ impl Broker {
         self.log.early.load(Ordering::SeqCst)
     }
 
-    /// Fails each later commit with an unknown outcome.
-    pub(super) fn fail_commits(&self) {
-        self.log.failing.store(true, Ordering::SeqCst);
+    /// Fails each later commit with an unknown outcome while `failing` is
+    /// set. The flag is in the log, so a restarted broker keeps it.
+    pub(crate) fn fail_commits(&self, failing: bool) {
+        self.log.failing.store(failing, Ordering::SeqCst);
+    }
+
+    /// Fails the next enqueue of a record with `error`, once.
+    pub(super) fn fail_next_send(&self, error: KafkaError) {
+        *self.log.failing_send.lock() = Some(error);
+    }
+
+    /// The gate of each delivery. It parks a delivery after its record
+    /// entered the log and before the producer confirms it.
+    pub(super) fn deliveries(&self) -> &Hold {
+        &self.log.deliveries
     }
 
     /// The clock at the first enqueue, if any record arrived.

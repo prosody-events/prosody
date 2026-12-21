@@ -383,6 +383,10 @@ pub(crate) enum RecoveryError<E: Error + 'static, C: Error + 'static> {
     #[error("the client lost the partition during recovery")]
     Revoked,
 
+    /// The coordinator stopped the partition after a batch gave up.
+    #[error("a transactional batch of this assignment stopped before it finished")]
+    Stopped,
+
     /// The row holds a decided batch, and the client has no producer to
     /// prove or send it.
     #[error(

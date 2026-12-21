@@ -51,9 +51,9 @@ pub(crate) enum PartitionError {
     #[error("the attempt stopped before every record arrived")]
     Cancelled,
 
-    /// A decided batch of the partition did not retire, so the partition
-    /// publishes nothing more until recovery finishes the batch.
-    #[error("a decided batch of the partition waits for recovery")]
+    /// The coordinator stopped the partition, so the partition publishes
+    /// nothing more in this assignment. See [`Coordinator`](super::Coordinator).
+    #[error("a transactional batch of this assignment stopped before it finished")]
     Stopped,
 
     /// The run exceeds the limits of one call. The held work refuses such a

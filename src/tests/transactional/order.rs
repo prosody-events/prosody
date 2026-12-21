@@ -1,6 +1,7 @@
 //! The order of the steps of a published batch: staging overlaps the send,
-//! a clean stage records its event only after Kafka commits, and the batch
-//! retires after its records and before its source commits.
+//! a held delivery holds the whole batch, a clean stage records its event
+//! only after Kafka commits, and the batch retires after its records and
+//! before its source commits.
 
 use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, Setup, sent};
@@ -102,5 +103,61 @@ fn a_batch_retires_between_its_records_and_its_source() -> Result<()> {
         );
         clearing.clearing().release();
         dispatch.published(&[sent()], &after).await
+    })
+}
+
+/// A held delivery of member A holds its whole batch, while member B of
+/// another key progresses: its handler ran, and its record arrived in the
+/// transaction. No member settles, the batch writes no decision and requests
+/// no commit, no record is visible, and no source commits. After the
+/// delivery, both members publish once. A commit needs the lease that only a
+/// complete send returns, so the type of the lease rules out an early publish.
+#[test]
+fn a_held_delivery_holds_its_batch() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let begins = broker.hold_begins().await;
+        broker.deliveries().arm(1);
+        let setup = Setup::new("tx_order_delivery", broker.clone());
+        let mut dispatch = Dispatch::start(setup).await?;
+        dispatch.placed(1).await?;
+        let (member, called) = dispatch.other("test-key-1", EVENT + 1, None).await?;
+        dispatch.placed(2).await?;
+        drop(begins);
+
+        // The batch waits for the deliveries in member order, so the first
+        // delivery that parks is the one of member A.
+        timeout(GUARD, broker.deliveries().entered())
+            .await
+            .map_err(|_| eyre!("the delivery of member A never started"))?;
+        let (calls, records) = (*called.borrow(), broker.sent().len());
+        ensure!(
+            calls == 1 && records == 2,
+            "member B made {calls} handler calls, and {records} records arrived"
+        );
+        let settled = dispatch.handle.is_finished() || member.is_finished();
+        ensure!(
+            !settled
+                && dispatch.decisions.writes() == 1
+                && broker.commits() == 0
+                && broker.visible().is_empty()
+                && dispatch.tracker.watermark().is_none(),
+            "the batch went on while the delivery of member A waited"
+        );
+
+        broker.deliveries().release();
+        dispatch.finished().await?;
+        timeout(GUARD, member)
+            .await
+            .map_err(|_| eyre!("member B never finished"))??;
+        let calls = (*dispatch.calls.borrow(), *called.borrow());
+        let visible = broker.visible().len();
+        ensure!(
+            calls == (1, 1) && broker.commits() == 1 && visible == 2,
+            "{calls:?} handler calls made {} commits and {visible} visible records",
+            broker.commits()
+        );
+        Ok(())
     })
 }

@@ -27,9 +27,8 @@
 //! every run of its batch. Every other end of the attempt calls
 //! [`Transactional::abort`] and waits for it. After the decision write starts,
 //! no handler call runs for the event again. A failure then leaves the decision
-//! to recovery. The partition recovers the batch before its next admission.
-//! When that recovery fails, the partition processes no events until its next
-//! assignment.
+//! to recovery. The partition then processes no more events in this
+//! assignment. The next owner recovers the batch before its first admission.
 
 use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::consumer::middleware::Recorded;
@@ -108,8 +107,8 @@ pub trait Transactional: Clone + Send + Sync + 'static {
 
     /// A batch whose decision is durable and whose transaction is open.
     /// Dropping it schedules an abort and keeps the decision for recovery.
-    /// Each later prepare then fails `Terminal` until the recovery before the
-    /// next admission finishes the batch.
+    /// The partition then stops: each later prepare fails `Terminal`, and the
+    /// next owner finishes the batch.
     type Decided: Send + 'static;
 
     /// A decided batch whose transaction committed. Only [`Self::commit`]

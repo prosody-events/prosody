@@ -7,6 +7,7 @@
 use super::broker::{Broker, Seen};
 use super::dispatch::{Dispatch, KEY, Setup, TOPIC, WINDOW, sent};
 use super::fixture::{GUARD, INDEX, LEDGER};
+use super::handler::Input;
 use super::oracle::{Call, Op, State, expect};
 use crate::decision::store::Pending;
 use crate::test_util::TEST_RUNTIME;
@@ -63,6 +64,25 @@ fn a_clean_stage_publishes_its_record() -> Result<()> {
         Dispatch::start(setup)
             .await?
             .published(&[sent()], &State::new())
+            .await
+    })
+}
+
+/// An excise record of a selected partition makes the same call as a
+/// message. Its held record publishes once, after its stage promotes and
+/// before the source commits.
+///
+/// Falsify: end an excise record without the settle boundary.
+#[test]
+fn an_excise_record_publishes_its_held_record() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let mut setup = Setup::new("tx_publish_excise", Broker::default());
+        setup.input = Input::Excise;
+        let state = expect([&setup.call()]);
+        Dispatch::start(setup)
+            .await?
+            .published(&[sent()], &state)
             .await
     })
 }

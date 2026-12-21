@@ -1,16 +1,17 @@
 //! The ready runs of several keys of one partition share one batch: one
 //! Kafka transaction and one decision. A batch that fails before its
 //! decision releases its other members, and they publish in a later batch
-//! with no second handler call. A member that holds its promotion holds the
-//! Kafka commit of the batch. A batch whose Kafka commit fails keeps its
-//! decision, and the next batch makes none.
+//! with no second handler call. A member that gives up its decision stops
+//! the partition. A member that holds its promotion holds the Kafka commit
+//! of the batch. A batch whose Kafka commit fails keeps its decision, and the
+//! next batch makes none.
 //!
 //! Each test holds the first lease or the first commit of the partition, so
 //! the later members join while it waits.
 
 use super::broker::{Broker, Seen};
 use super::dispatch::{Dispatch, EVENT, KEY, Setup, TAG, TOPIC};
-use super::fixture::{GUARD, LEDGER};
+use super::fixture::{GUARD, INDEX, LEDGER};
 use super::handler::Keys;
 use super::oracle::{Call, Op, expect};
 use crate::Key;
@@ -21,6 +22,7 @@ use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use serde_json::json;
+use std::fmt::{self, Display, Formatter};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -35,6 +37,24 @@ const BATCHES: usize = 3;
 /// The dispatch of each member after the first, with the count of its
 /// handler calls.
 type Members = Vec<(JoinHandle<()>, watch::Receiver<usize>)>;
+
+/// How member A of the held promotion test ends.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// A leaves its batch while the gate holds its promotion.
+    Leave,
+    /// The gate releases A, and A promotes.
+    Release,
+}
+
+impl Display for Ending {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Leave => "leave",
+            Self::Release => "release",
+        })
+    }
+}
 
 /// The calls of several keys, ready while the first lease waits, share one
 /// batch. The batch begins one transaction, writes one decision with one run
@@ -124,9 +144,54 @@ fn a_failed_member_releases_the_others() -> Result<()> {
     })
 }
 
+/// A member that gives up its decision stops the partition. Member 1 fails
+/// after its records arrived, so member 0 joins a later batch. The client
+/// loses the partition before that batch begins, so member 0 gives up with
+/// one handler call and leaves its source uncommitted.
+#[test]
+fn a_member_that_gives_up_its_decision_stops_the_partition() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let begins = broker.hold_begins().await;
+        let aborts = broker.hold_aborts().await;
+        let mut dispatch =
+            Dispatch::start(Setup::new("tx_batches_gives_up", broker.clone())).await?;
+        let others = join(&dispatch, 2, Some(1)).await?;
+        let aborting = broker.aborting();
+        drop(begins);
+        timeout(GUARD, aborting)
+            .await
+            .map_err(|_| eyre!("the first batch never aborted"))?;
+
+        // The abort releases member 0, and the later batch waits to begin.
+        let begins = broker.hold_begins().await;
+        drop(aborts);
+        dispatch.placed(3).await?;
+        dispatch.owner.revoke();
+        drop(begins);
+
+        let handled = finish(&mut dispatch, others).await?;
+        ensure!(
+            handled.first() == Some(&1),
+            "the handler calls are {handled:?}"
+        );
+        ensure!(
+            dispatch.tracker.watermark().is_none(),
+            "the source of member 0 committed"
+        );
+        ensure!(
+            dispatch.coordinator.inner().stopped(),
+            "the coordinator stop is false after member 0 gave up"
+        );
+        Ok(())
+    })
+}
+
 /// Batch A fails its Kafka commit while batch B of another key waits for
-/// it. B sends, but it makes no decision, and its transaction never commits.
-/// The row keeps the decision of A for recovery, and neither event settles.
+/// it. B sends, but it makes no decision, and its transaction aborts. B
+/// restores its staged cells. The row keeps the decision of A for recovery,
+/// and neither event settles.
 #[test]
 fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
     init_test_logging();
@@ -141,7 +206,7 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
             .map_err(|_| eyre!("batch A never reached its promotion"))?;
         let (later, _) = dispatch.other(&key(1), event(1)?, None).await?;
         dispatch.placed(2).await?;
-        broker.fail_commits();
+        broker.fail_commits(true);
         gate.release();
 
         dispatch.abandoned().await?;
@@ -161,6 +226,18 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
             !dispatch.fixture.recorded(event(1)?).await?,
             "the event of batch B recorded its dedup id"
         );
+        ensure!(
+            broker.aborts() == 1,
+            "batch B made {} aborts after batch A failed, not 1",
+            broker.aborts()
+        );
+        for name in [LEDGER, INDEX] {
+            let staged = dispatch.fixture.provisional(&key(1), name).await?;
+            ensure!(
+                staged == 0,
+                "batch B kept {staged} staged cells of {name} after its abort"
+            );
+        }
         Ok(())
     })
 }
@@ -168,72 +245,19 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
 /// A member that holds its promotion holds the Kafka commit of its batch.
 /// The gate holds the ledger of member A. Member B of another key changes
 /// only its index, and promotes while A waits. Until A promoted, no record
-/// is visible, no source commits, no member settles, and the batch requests
-/// no commit.
+/// is visible, no source commits, and no member settles. If A then leaves,
+/// the batch requests no commit. If A promotes, both members publish in the
+/// one transaction.
 #[test]
 fn a_held_promotion_holds_the_commit_of_its_batch() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        let begins = broker.hold_begins().await;
-        let mut setup = Setup::new("tx_batches_held_promotion", broker.clone());
-        setup.ops = vec![Op::Ledger(json!(1_i32))];
-        setup.gated = &[LEDGER];
-        let held = setup.call();
-        let other = Call {
-            key: key(1),
-            ops: vec![Op::Index("event".to_owned(), json!(1_i32))],
-        };
-        let mut dispatch = Dispatch::start(setup).await?;
-        // The hold parks each promotion after it landed, and before the
-        // member reports it.
-        let landed = dispatch.fixture.holds.clone();
-        landed.commit_provisional().arm(2);
-        dispatch.placed(1).await?;
-        let ops = other.ops.clone().into();
-        let (member, called) = dispatch.member(&other.key, ops, event(1)?, None).await?;
-        dispatch.placed(2).await?;
-        drop(begins);
-
-        let gate = dispatch.gate(LEDGER)?;
-        timeout(GUARD, gate.entered())
-            .await
-            .map_err(|_| eyre!("member A never reached its promotion"))?;
-        timeout(GUARD, landed.commit_provisional().entered())
-            .await
-            .map_err(|_| eyre!("member B never promoted"))?;
-        let promoted = expect([&other]);
-        let committed = dispatch.fixture.committed(promoted.keys()).await?;
-        ensure!(
-            committed == promoted,
-            "member B has the state {committed:?} while A holds its promotion"
-        );
-        let settled = dispatch.handle.is_finished() || member.is_finished();
-        ensure!(
-            !settled
-                && broker.commits() == 0
-                && broker.visible().is_empty()
-                && dispatch.tracker.watermark().is_none(),
-            "the batch published while member A held its promotion"
-        );
-
-        landed.commit_provisional().release();
-        timeout(GUARD, dispatch.seen.committing())
-            .await
-            .map_err(|_| eyre!("member B never reported its promotion"))?;
-        gate.release();
-        timeout(GUARD, landed.commit_provisional().entered())
-            .await
-            .map_err(|_| eyre!("member A never promoted"))?;
-        ensure!(
-            broker.commits() == 0,
-            "the batch requested its Kafka commit before member A reported its promotion"
-        );
-        landed.commit_provisional().release();
-
-        let handled = finish(&mut dispatch, vec![(member, called)]).await?;
-        ensure!(handled == [1, 1], "the handler calls are {handled:?}");
-        published(&dispatch, &[held, other], 1, Keys::State).await
+        for ending in [Ending::Leave, Ending::Release] {
+            held(ending)
+                .await
+                .map_err(|error| eyre!("member A ends with a {ending}: {error:#}"))?;
+        }
+        Ok(())
     })
 }
 
@@ -296,6 +320,86 @@ async fn one_batch(members: usize, clean: bool) -> Result<()> {
         dispatch.decisions.writes()
     );
     published(&dispatch, &calls, 1, Keys::State).await
+}
+
+/// Holds the promotion of member A while member B promotes, then ends A
+/// with `ending`.
+async fn held(ending: Ending) -> Result<()> {
+    let name = format!("tx_batches_held_{ending}");
+    let broker = Broker::default();
+    let begins = broker.hold_begins().await;
+    let mut setup = Setup::new(&name, broker.clone());
+    setup.ops = vec![Op::Ledger(json!(1_i32))];
+    setup.gated = &[LEDGER];
+    let held = setup.call();
+    let other = Call {
+        key: key(1),
+        ops: vec![Op::Index("event".to_owned(), json!(1_i32))],
+    };
+    let mut dispatch = Dispatch::start(setup).await?;
+    // The hold parks the promotion of member B after it landed, and before
+    // B reports it.
+    let landed = dispatch.fixture.holds.clone();
+    landed.commit_provisional().arm(1);
+    dispatch.placed(1).await?;
+    let ops = other.ops.clone().into();
+    let (member, called) = dispatch.member(&other.key, ops, event(1)?, None).await?;
+    dispatch.placed(2).await?;
+    drop(begins);
+
+    let gate = dispatch.gate(LEDGER)?;
+    timeout(GUARD, gate.entered())
+        .await
+        .map_err(|_| eyre!("member A never reached its promotion"))?;
+    timeout(GUARD, landed.commit_provisional().entered())
+        .await
+        .map_err(|_| eyre!("member B never promoted"))?;
+    let promoted = expect([&other]);
+    let committed = dispatch.fixture.committed(promoted.keys()).await?;
+    ensure!(
+        committed == promoted,
+        "member B has the state {committed:?} while A holds its promotion"
+    );
+    let settled = dispatch.handle.is_finished() || member.is_finished();
+    ensure!(
+        !settled
+            && broker.commits() == 0
+            && broker.visible().is_empty()
+            && dispatch.tracker.watermark().is_none(),
+        "the batch published while member A held its promotion"
+    );
+    landed.commit_provisional().release();
+    timeout(GUARD, dispatch.seen.committing())
+        .await
+        .map_err(|_| eyre!("member B never requested the commit of its batch"))?;
+
+    match ending {
+        // A never reports its promotion. Member B ends only after its batch
+        // stopped or committed, so a commit request for B alone shows here.
+        Ending::Leave => {
+            dispatch.handle.abort();
+            ensure!(
+                (&mut dispatch.handle)
+                    .await
+                    .is_err_and(|error| error.is_cancelled()),
+                "member A finished while the gate held its promotion"
+            );
+            timeout(GUARD, member)
+                .await
+                .map_err(|_| eyre!("member B never finished after member A left"))??;
+            ensure!(
+                broker.commits() == 0,
+                "the batch requested its Kafka commit before member A reported its promotion"
+            );
+            Ok(())
+        }
+        Ending::Release => {
+            gate.release();
+            let handled = finish(&mut dispatch, vec![(member, called)]).await?;
+            ensure!(handled == [1, 1], "the handler calls are {handled:?}");
+            published(&dispatch, &[held, other], 1, Keys::State).await
+        }
+    }
 }
 
 /// The key of member `index`. Member 0 is the call of the dispatch.
