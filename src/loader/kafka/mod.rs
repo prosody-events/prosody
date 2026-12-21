@@ -142,7 +142,9 @@ mod worker;
 
 pub use config::{KafkaLoaderConfigError, KafkaLoaderConfiguration, LoaderConfiguration};
 pub use error::KafkaLoaderError;
-pub(crate) use outcome::{Outcome, OutcomeError, OutcomeReader, RawRecord, Reason, Replay, Targets};
+pub(crate) use outcome::{Outcome, OutcomeError, OutcomeReader, RawRecord, Targets};
+#[cfg(test)]
+pub(crate) use outcome::{Reason, Replay};
 pub type KafkaLoaderConfigurationBuilder = config::KafkaLoaderConfigurationBuilder;
 use worker::Lifecycle;
 
