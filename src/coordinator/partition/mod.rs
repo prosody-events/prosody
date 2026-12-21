@@ -52,10 +52,10 @@ use error::PartitionError;
 ///
 /// **Invariant:** a publish that gives up is the last transactional work of
 /// the assignment. A batch that releases the slot lock without the writer
-/// stops the partition. So does a member that gives up its decision. The stop
-/// is set before any member can learn of the failure, except when a shutdown
-/// stops the dedup record of a member in the retirement. The batch task then
-/// sets the stop after the batch ended. Nothing clears the stop.
+/// stops the partition. So does a member that gives up its decision.
+/// The coordinator normally stops the partition before it reports failure.
+/// Shutdown can interrupt a dedup write or timer retirement first. The batch
+/// task then stops the partition at the end of the batch. The stop persists.
 /// Each later prepare fails `Terminal` before it sends, and the next call of
 /// `Recovering::recover` fails. The partition then admits no event, so no
 /// later event of a key runs before an abandoned event of that key. The next
