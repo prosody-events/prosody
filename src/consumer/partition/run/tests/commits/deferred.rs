@@ -266,8 +266,8 @@ impl<S: TriggerStore> Fixture<S> {
             ensure!(ended == Some(false), "the retry ended with {ended:?}");
         }
 
-        let calls = if stall == Some(Stall::Deciding) { 2 } else { 1 };
-        tally.check(1, |_| (calls, 1), |_| source)?;
+        let handled = if stall == Some(Stall::Deciding) { 2 } else { 1 };
+        tally.check(1, |_| (handled, 1), |_| source)?;
         check_log(&tally.decisions, &tally.broker)?;
         ensure!(
             dedup.exists(source).await?,
@@ -308,7 +308,7 @@ impl<S: TriggerStore> Fixture<S> {
 }
 
 /// The next timer that `stream` fires, which must have the type `retry`.
-async fn fired<S, St>(stream: Pin<&mut St>, retry: TimerType) -> Result<PendingTimer<S>>
+async fn fired<S, St>(mut stream: Pin<&mut St>, retry: TimerType) -> Result<PendingTimer<S>>
 where
     S: TriggerStore,
     St: Stream<Item = PendingTimer<S>>,
