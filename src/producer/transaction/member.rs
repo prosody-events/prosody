@@ -85,8 +85,8 @@ pub(crate) trait Factory: Send + Sync + 'static {
 ///
 /// It holds a member between leases. A lease moves the member out, and puts it
 /// back only after Kafka confirms the end of its transaction. A member with an
-/// unknown outcome or a failed begin never returns. The pool discards its
-/// empty slot.
+/// unknown outcome, a failed begin or an abandoned begin never returns. The
+/// pool discards its empty slot.
 pub(crate) struct Slot<M> {
     member: Option<M>,
     /// When the member last returned to the slot.
@@ -107,10 +107,10 @@ pub(crate) struct Members<F> {
     pub(super) producers: Arc<Semaphore>,
 }
 
-/// A value whose drop can block, such as a producer. It always drops on a
-/// blocking thread, also when the caller of a blocking task stops its wait
-/// after the task completed.
-pub(super) struct Blocking<T: Send + 'static>(Option<T>);
+/// A value whose drop can block, such as a producer. It drops on a blocking
+/// thread, also when the caller of a blocking task stops its wait after the
+/// task completed. Without a runtime, it drops in place.
+struct Blocking<T: Send + 'static>(Option<T>);
 
 /// Creates transactional Kafka producers with the client's producer settings.
 pub(crate) struct KafkaFactory<C> {
@@ -144,18 +144,13 @@ impl<M> Slot<M> {
 }
 
 impl<T: Send + 'static> Blocking<T> {
-    pub(super) fn new(value: T) -> Self {
-        Self(Some(value))
-    }
-
     /// The value. `None` only after the drop started.
-    pub(super) fn into_inner(mut self) -> Option<T> {
+    fn into_inner(mut self) -> Option<T> {
         self.0.take()
     }
 }
 
 impl<T: Send + 'static> Drop for Blocking<T> {
-    /// Without a runtime, it drops the value on the current thread.
     fn drop(&mut self) {
         let Some(value) = self.0.take() else {
             return;
@@ -194,19 +189,14 @@ impl<F: Factory> Manager for Members<F> {
             .map_err(|_| KafkaError::Canceled)?;
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let factory = self.factory.clone();
-        spawn_blocking(move || {
-            factory.create(n).map(|member| {
-                Blocking::new(Slot {
-                    member: Some(member),
-                    returned: Instant::now(),
-                    _permit: permit,
-                })
+        run_blocking(move || {
+            factory.create(n).map(|member| Slot {
+                member: Some(member),
+                returned: Instant::now(),
+                _permit: permit,
             })
         })
         .await
-        .map_err(|_| KafkaError::Canceled)??
-        .into_inner()
-        .ok_or(KafkaError::Canceled)
     }
 
     fn recycle(
@@ -299,4 +289,17 @@ impl<C: Codec> Member for ProsodyProducer<C> {
             Ok((delivery.partition, delivery.offset))
         })
     }
+}
+
+/// Runs `task` on a blocking thread. When the caller stops its wait after
+/// `task` completed, a blocking thread drops the value, so a producer never
+/// closes on a Tokio worker.
+pub(super) async fn run_blocking<T: Send + 'static>(
+    task: impl FnOnce() -> KafkaResult<T> + Send + 'static,
+) -> KafkaResult<T> {
+    spawn_blocking(move || task().map(|value| Blocking(Some(value))))
+        .await
+        .map_err(|_| KafkaError::Canceled)??
+        .into_inner()
+        .ok_or(KafkaError::Canceled)
 }

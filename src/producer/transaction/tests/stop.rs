@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::time::Duration;
 use tokio::runtime::Builder;
+use tokio::select;
 use tokio::sync::{Notify, RwLockWriteGuard};
 use tokio::time::timeout;
 
@@ -25,6 +26,8 @@ const HANG: Duration = Duration::from_secs(30);
 /// Where a checkout stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Point {
+    /// It waits for the request of its partition, which a busy lease holds.
+    Lock,
     /// It waits for the only producer, which a busy lease holds.
     Wait,
     /// It waits for the creation of a producer.
@@ -59,14 +62,19 @@ impl ArcWake for Woken {
 /// request runs again.
 ///
 /// Falsify: create a producer without a permit, return a slot before its
-/// member closes, put a member back after a failed begin, or drop a
-/// completed creation or begin on the caller's thread.
+/// member closes, put a member back after a failed begin, drop a completed
+/// creation or begin on the caller's thread, keep the reservation or the
+/// request of a stopped checkout, skip the ownership check after checkout,
+/// or ignore a revoke while the request waits.
 #[test]
 fn stopped_checkouts_keep_the_pool_size() -> Result<()> {
-    for point in [Point::Wait, Point::Create, Point::Begin] {
+    for point in [Point::Lock, Point::Wait, Point::Create, Point::Begin] {
         for cause in [Cause::Cancel, Cause::Revoke, Cause::Fail] {
             for completed in [false, true] {
-                if completed && (point == Point::Wait || cause == Cause::Fail) {
+                let waits = matches!(point, Point::Lock | Point::Wait);
+                if (completed && (waits || cause == Cause::Fail))
+                    || (point == Point::Lock && cause == Cause::Fail)
+                {
                     continue;
                 }
                 let runtime = Builder::new_current_thread().enable_time().build()?;
@@ -95,6 +103,7 @@ async fn stop(point: Point, cause: Cause, completed: bool) -> Result<()> {
     let mut busy = None;
     let other = transactions.requester(Owner::default());
     match point {
+        Point::Lock => busy = Some(requester.begin(transactions.reserve(&[]).await?).await?),
         Point::Wait => busy = Some(other.begin(transactions.reserve(&[]).await?).await?),
         Point::Create => {}
         Point::Begin => {
@@ -122,26 +131,31 @@ async fn stop(point: Point, cause: Cause, completed: bool) -> Result<()> {
         woken.0.notified().await;
     }
     // A failed step returns only after its producer closed.
-    let failing = match cause {
+    let mut failing = match cause {
         Cause::Cancel => {
             drop(begin);
             None
         }
         Cause::Revoke => {
             owner.revoked.cancel();
-            ensure!(begin.await.is_err(), "a revoked request got a lease");
+            ensure!(
+                matches!(begin.now_or_never(), Some(Err(_))),
+                "a revoked request kept waiting"
+            );
             None
         }
         Cause::Fail => Some(begin),
     };
     drop(gate);
 
-    // A creation that failed leaves no producer to close.
+    // A creation that failed leaves no producer to close. A failed begin
+    // returns only after its producer closed.
     let closes = point == Point::Begin || (point == Point::Create && cause != Cause::Fail);
     if closes {
-        timeout(HANG, script.closing.notified())
-            .await
-            .wrap_err("the stopped producer never closed")?;
+        ensure!(
+            closed_first(&script, failing.as_mut()).await?,
+            "a failed begin returned before its producer closed"
+        );
         ensure!(
             script.worker_closes.load(Ordering::SeqCst) == 0,
             "a producer closed on a runtime thread"
@@ -178,6 +192,29 @@ async fn stop(point: Point, cause: Cause, completed: bool) -> Result<()> {
     served(&script, point)
 }
 
+/// Waits until the stopped producer starts to close. Returns `false` when
+/// the `failing` begin returns first.
+async fn closed_first(
+    script: &Script,
+    failing: Option<&mut (impl Future + Unpin)>,
+) -> Result<bool> {
+    let close = async {
+        if let Some(begin) = failing {
+            select! {
+                biased;
+                () = script.closing.notified() => true,
+                _ = begin => false,
+            }
+        } else {
+            script.closing.notified().await;
+            true
+        }
+    };
+    timeout(HANG, close)
+        .await
+        .wrap_err("the stopped producer never closed")
+}
+
 /// Prepares the stop at `point` for `cause`. Returns the gate that holds the
 /// blocking step, if the cause needs one.
 async fn arm<'a>(
@@ -188,9 +225,9 @@ async fn arm<'a>(
 ) -> Option<RwLockWriteGuard<'a, ()>> {
     match (point, cause) {
         (Point::Wait, Cause::Fail) => owner.lost.store(true, Ordering::SeqCst),
+        (Point::Lock | Point::Wait, _) => {}
         (Point::Create, Cause::Fail) => script.fail_create.store(true, Ordering::SeqCst),
         (Point::Begin, Cause::Fail) => script.fail_begin.store(true, Ordering::SeqCst),
-        (Point::Wait, _) => {}
         (Point::Create, _) => return Some(script.init.write().await),
         (Point::Begin, _) => return Some(script.begins.write().await),
     }
@@ -202,7 +239,7 @@ async fn arm<'a>(
 fn served(script: &Script, point: Point) -> Result<()> {
     let served = [Call::Begin, Call::Commit];
     match point {
-        Point::Wait => ensure!(script.calls_of(0) == [served, served].concat()),
+        Point::Lock | Point::Wait => ensure!(script.calls_of(0) == [served, served].concat()),
         Point::Create => ensure!(script.calls_of(0).is_empty() && script.calls_of(1) == served),
         Point::Begin => ensure!(
             script.calls_of(0) == [Call::Begin, Call::Commit, Call::Begin]
