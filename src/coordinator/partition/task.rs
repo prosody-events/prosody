@@ -47,7 +47,7 @@ where
     O: Ownership,
     S: DecisionStore,
 {
-    /// Runs `batch` to its end. Its first member reserved `reservation`.
+    /// Runs `batch` to its end. The first reservation starts checkout.
     /// Then, as the last task of the partition, clears a retired row.
     pub(super) async fn run(
         self: Arc<Self>,
@@ -180,22 +180,20 @@ where
     }
 
     /// Closes the batch to later members. Returns each member that did not
-    /// leave, and the reservations of the members after the first.
+    /// leave, with its sends and reservation.
     fn freeze(&self, batch: &Batch) -> Frozen {
         close(&mut self.open.lock(), batch);
         batch.with(|entries| {
             let mut frozen = Frozen {
                 members: SmallVec::with_capacity(entries.len()),
                 sends: SmallVec::with_capacity(entries.len()),
-                reservations: SmallVec::with_capacity(entries.len().saturating_sub(1)),
+                reservations: SmallVec::with_capacity(entries.len()),
             };
             for (index, entry) in entries.iter_mut().enumerate() {
-                if let Some(reservation) = entry.reservation.take() {
-                    frozen.reservations.push(reservation);
-                }
-                if !entry.left
+                if let Some(reservation) = entry.reservation.take()
                     && let Some(sends) = entry.sends.upgrade()
                 {
+                    frozen.reservations.push(reservation);
                     frozen.members.push((index, sends.len()));
                     frozen.sends.push(sends);
                 }

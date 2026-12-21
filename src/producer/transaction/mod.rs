@@ -131,8 +131,8 @@ impl<F: Factory> Transactions<F> {
     /// waits until the capacity is free.
     ///
     /// Reserve each run before [`Requester::begin`], so a lease never waits
-    /// for queue space. After checkout, join the reservation of each other
-    /// run of the batch with [`Lease::join`].
+    /// for queue space. After checkout, join each reservation of the
+    /// batch with [`Lease::join`].
     ///
     /// # Errors
     ///
@@ -207,9 +207,9 @@ impl<F: Factory, O: Ownership> Requester<F, O> {
     /// Leases a producer, and begins a transaction on it for the records of
     /// `reservation`.
     ///
-    /// A coordinator reserves each run before checkout, and begins with the
-    /// reservation of one run. After checkout, it selects the batch from the
-    /// runs that are ready, and joins their reservations with [`Lease::join`].
+    /// A coordinator calls [`Reservation::for_checkout`] on the first
+    /// reservation. After checkout, it selects the runs that are ready
+    /// and joins their reservations with [`Lease::join`].
     ///
     /// It waits for the earlier request of the partition to end, then for a
     /// free producer. It stops when the client loses the partition, and it

@@ -110,10 +110,10 @@ pub(super) enum Outcome {
 
 impl Entry {
     /// The entry of a member that joins with `sends` and `reservation`.
-    pub(super) fn new(sends: &Arc<Sends>, reservation: Option<Reservation>) -> Self {
+    pub(super) fn new(sends: &Arc<Sends>, reservation: Reservation) -> Self {
         Self {
             sends: Arc::downgrade(sends),
-            reservation,
+            reservation: Some(reservation),
             run: None,
             step: Step::Joined,
             left: false,

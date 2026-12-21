@@ -92,7 +92,7 @@ where
             Admission::Join(run) => match open.as_mut() {
                 Some(open) => {
                     open.size.add(&run);
-                    let entry = Entry::new(sends, Some(reservation));
+                    let entry = Entry::new(sends, reservation);
                     let index = open.batch.add(entry);
                     Ok(Link::new(open.batch.clone(), index))
                 }
@@ -117,13 +117,14 @@ where
         reservation: Reservation,
         size: Option<Size>,
     ) -> Link {
-        let (batch, progress) = Batch::new(Entry::new(sends, None));
+        let checkout = reservation.for_checkout();
+        let (batch, progress) = Batch::new(Entry::new(sends, reservation));
         *open = size.map(|size| Open {
             batch: batch.clone(),
             size,
         });
         self.batches.fetch_add(1, Ordering::AcqRel);
-        spawn(self.clone().run(batch.clone(), progress, reservation));
+        spawn(self.clone().run(batch.clone(), progress, checkout));
         Link::new(batch, 0)
     }
 }
