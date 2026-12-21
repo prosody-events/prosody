@@ -29,8 +29,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::select;
-#[cfg(test)]
-use tokio::sync::watch;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -38,6 +36,8 @@ use tracing::{debug, error, warn};
 mod batch;
 mod error;
 mod join;
+#[cfg(test)]
+mod probe;
 mod task;
 
 use error::PartitionError;
@@ -95,9 +95,9 @@ struct Inner<F: Factory, O, S> {
     batches: AtomicUsize,
     /// The writer of the segment row. See [`Coordinator`].
     writer: Arc<Mutex<Option<Idle<S>>>>,
-    /// The count of the prepares that joined a batch, for tests.
+    /// The probe of the joins, for tests.
     #[cfg(test)]
-    placed: watch::Sender<usize>,
+    probe: probe::Probe,
     /// Whether the partition stopped. Nothing clears it. See [`Coordinator`].
     stopped: Arc<AtomicBool>,
     segment: SegmentKey,
@@ -163,14 +163,6 @@ impl<F: Factory, O, S> Coordinator<F, O, S> {
     pub(crate) fn transactions(&self) -> &Arc<Transactions<F>> {
         &self.inner.transactions
     }
-
-    /// Waits until `members` prepares joined a batch, for tests. Returns
-    /// `false` if the count can no longer change.
-    #[cfg(test)]
-    pub(crate) async fn placed(&self, members: usize) -> bool {
-        let mut placed = self.inner.placed.subscribe();
-        placed.wait_for(|placed| *placed >= members).await.is_ok()
-    }
 }
 
 impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F, O, S> {
@@ -197,7 +189,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                     row: Row::Clear,
                 }))),
                 #[cfg(test)]
-                placed: watch::channel(0).0,
+                probe: probe::Probe::default(),
                 stopped: Arc::new(AtomicBool::new(false)),
                 segment,
                 settings,
@@ -211,7 +203,9 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
     }
 
     /// Joins batches with `sends`, whose run takes `planned` bytes before
-    /// its outputs, until a batch delivers them.
+    /// its outputs, until a batch delivers them. In a prepare, a member that
+    /// another member's failure releases before it reads the send joins again
+    /// here. A failure then fails the prepare, and the partition does not stop.
     async fn join_until_sent(
         &self,
         sends: &Arc<Sends>,

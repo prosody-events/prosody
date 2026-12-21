@@ -69,6 +69,8 @@ pub(super) struct Setup<'a> {
     pub(super) gated: &'a [&'a str],
     /// The first stage writes that park at the stage gate of the fixture.
     pub(super) parked_stages: usize,
+    /// The first joins that park at the join gate of the coordinator.
+    pub(super) parked_joins: usize,
     /// A call that commits before the event, as event 1.
     pub(super) seed: Option<Call>,
     /// The state changes of the call.
@@ -130,6 +132,7 @@ impl<'a> Setup<'a> {
             broker,
             gated: &[],
             parked_stages: 0,
+            parked_joins: 0,
             seed: None,
             ops: vec![
                 Op::Ledger(json!(1_i32)),
@@ -191,6 +194,7 @@ impl Dispatch {
             )
             .await?,
         );
+        coordinator.inner().parked().arm(setup.parked_joins);
         if setup.loses {
             decisions.lose_decisions();
         }
@@ -313,6 +317,16 @@ impl Dispatch {
         ensure!(
             placed.is_ok_and(|changes| changes),
             "{members} prepares never joined a batch"
+        );
+        Ok(())
+    }
+
+    /// Waits until `count` prepares of the coordinator succeeded.
+    pub(super) async fn prepared(&self, count: usize) -> Result<()> {
+        let prepared = timeout(GUARD, self.seen.prepared(count)).await;
+        ensure!(
+            prepared.is_ok_and(|prepared| prepared),
+            "{count} prepares never succeeded"
         );
         Ok(())
     }

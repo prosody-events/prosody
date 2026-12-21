@@ -1,8 +1,8 @@
 //! Probes around the coordinator: a decision store that counts its writes,
 //! can lose the acknowledgment of a decision, and can park the clear of a
-//! decision, and a transactional wrapper that counts prepares, signals each
-//! finished prepare, each commit request and each awaited abort, can park
-//! each retire, and samples a dedup record when each Kafka commit returns.
+//! decision, and a transactional wrapper that counts the prepares and those
+//! that succeeded, signals each commit request and each awaited abort, can
+//! park each retire, and samples a dedup record when each Kafka commit returns.
 
 use super::broker::Owner;
 use crate::SegmentId;
@@ -26,7 +26,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 /// The memory decision store of one test. Clones share it.
@@ -54,8 +54,8 @@ pub(crate) struct Watched<T> {
 #[derive(Default)]
 pub(crate) struct Seen {
     prepares: AtomicUsize,
-    /// Notified when a prepare succeeds.
-    prepared: Notify,
+    /// The count of the prepares that succeeded.
+    prepared: watch::Sender<usize>,
     /// Notified when a caller awaits an abort.
     aborting: Notify,
     /// Notified when a caller requests the commit of a promoted member.
@@ -159,9 +159,14 @@ impl Seen {
         self.prepares.load(Ordering::SeqCst)
     }
 
-    /// Completes when a prepare succeeds.
-    pub(super) async fn prepared(&self) {
-        self.prepared.notified().await;
+    /// Waits until `count` prepares succeeded. Returns `false` if the count
+    /// can no longer change.
+    pub(super) async fn prepared(&self, count: usize) -> bool {
+        let mut prepared = self.prepared.subscribe();
+        prepared
+            .wait_for(|prepared| *prepared >= count)
+            .await
+            .is_ok()
     }
 
     /// Completes when a caller requests the commit of a promoted member.
@@ -239,7 +244,7 @@ impl<T: Transactional> Transactional for Watched<T> {
         Ok(async move {
             let prepared = prepare.await;
             if prepared.is_ok() {
-                self.seen.prepared.notify_one();
+                self.seen.prepared.send_modify(|prepared| *prepared += 1);
             }
             prepared
         })

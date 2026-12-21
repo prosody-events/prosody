@@ -72,7 +72,7 @@ where
         let size = Size::run(reservation.budget(), decision, topics.collect());
         let link = self.place(sends, reservation, size)?;
         #[cfg(test)]
-        self.placed.send_modify(|placed| *placed += 1);
+        self.probe.joined().await;
         let sent = link.sent().await?;
         Ok(sent.then_some(link))
     }

@@ -147,9 +147,7 @@ async fn cancelled(point: Point) -> Result<()> {
         // arrived. The stage runs beside the send, so the test waits for both.
         Point::Decide => {
             drop(begins);
-            timeout(GUARD, dispatch.seen.prepared())
-                .await
-                .map_err(|_| eyre!("the batch never sent"))?;
+            dispatch.prepared(1).await?;
             timeout(GUARD, holds.stage().entered())
                 .await
                 .map_err(|_| eyre!("member B never staged"))?;
