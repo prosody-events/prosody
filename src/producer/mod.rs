@@ -32,6 +32,10 @@ use tracing::field::debug;
 
 mod config;
 mod error;
+// The transactional producer measures records with it. Until the consumer
+// sends transactions, only its tests compile it.
+#[cfg(test)]
+mod header;
 mod injector;
 mod outbox;
 // The consumer will send transactions through this module. Until then, only
@@ -40,7 +44,7 @@ mod outbox;
 mod transaction;
 
 #[cfg(test)]
-pub(crate) use transaction::header_bytes;
+pub(crate) use header::header_bytes;
 
 use config::client_config;
 pub use config::{
