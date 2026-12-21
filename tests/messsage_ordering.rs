@@ -33,6 +33,7 @@ mod common;
 #[path = "messsage_ordering/verify.rs"]
 mod verify;
 use common::handler::ChannelHandler;
+use common::receive::expect_event;
 use common::{TEST_RUNTIME, create_cassandra_trigger_store_config};
 use uuid::Uuid;
 
@@ -45,6 +46,10 @@ use uuid::Uuid;
 /// committed offsets and any redelivered tail from a prior iteration are
 /// filtered out by the verifier, so no per-iteration topics or consumer
 /// groups are needed.
+/// The hang-guard of one owner of the handover test. It covers the join of
+/// the group and the recovery of the partition.
+const HANDOVER_GUARD: StdDuration = StdDuration::from_mins(1);
+
 static ENV_POOL: LazyLock<Mutex<HashMap<usize, (Topic, String)>>> = LazyLock::new(Mutex::default);
 
 /// A small, non-zero count used in tests.
@@ -144,6 +149,59 @@ fn receives_all_in_key_order() -> Result<()> {
             "the ordering property failed: {failure:?}; cleanup failed: {cleanup:#}"
         )),
     }
+}
+
+/// The second direct-mode owner of a partition processes events. The first
+/// owner raises the segment version after it writes the segment row, so the
+/// next owner must find that row in the store of the segment.
+#[test]
+fn the_next_owner_of_a_partition_processes_events() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let (topic, admin) = common::kafka::create_topic_with_partitions(1).await?;
+        let group_id = format!("handover-{}", Uuid::new_v4());
+        let outcome: Result<()> = async {
+            let (producer_config, consumer_config) = create_configs(&topic, &group_id)?;
+            let producer =
+                ProsodyProducer::<JsonCodec>::new(&producer_config, Telemetry::new().sender())?;
+            for owner in 0..2_u64 {
+                own_once(&producer, &consumer_config, topic, owner).await?;
+            }
+            Ok(())
+        }
+        .await;
+        let cleanup = admin.delete_topic(&topic).await;
+        outcome.and(cleanup.map_err(Into::into))
+    })
+}
+
+/// Starts one owner of the topic, waits until it processes `owner`, and shuts
+/// it down on every path.
+async fn own_once(
+    producer: &ProsodyProducer<JsonCodec>,
+    consumer_config: &ConsumerConfiguration,
+    topic: Topic,
+    owner: u64,
+) -> Result<()> {
+    let (messages_tx, mut messages_rx) = channel(16);
+    let consumer: ProsodyConsumer<JsonCodec> = ProsodyConsumer::new(
+        consumer_config,
+        &create_cassandra_trigger_store_config(),
+        KeyedStateConfiguration::builder().build()?,
+        CloneProvider::new(ChannelHandler::new(messages_tx)),
+        Telemetry::new(),
+    )
+    .await?;
+    let processed: Result<()> = async {
+        let expected = ("key".to_owned(), json!(owner));
+        producer.send([], topic, "key", json!(owner)).await?;
+        // The message of an earlier owner can arrive again first.
+        while expect_event(&mut messages_rx, HANDOVER_GUARD).await? != expected {}
+        Ok(())
+    }
+    .await;
+    consumer.shutdown().await;
+    processed
 }
 
 /// Property function for `QuickCheck` to verify message ordering.

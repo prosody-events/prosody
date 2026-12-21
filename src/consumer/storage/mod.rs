@@ -11,7 +11,9 @@ use std::num::NonZeroUsize;
 use thiserror::Error;
 
 pub(crate) mod components;
+mod rows;
 pub(crate) use components::{ComponentsOf, ConsumerStorageBackend};
+pub(crate) use rows::SegmentRows;
 
 use crate::cassandra::{Ttl, TtlError};
 

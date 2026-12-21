@@ -3,7 +3,7 @@
 use crate::Codec;
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
 use crate::consumer::partition::ShutdownPhase;
-use crate::decision::store::{CassandraDecisionStore, MemoryDecisionStore};
+use crate::decision::store::{CassandraDecisionStore, DecisionStore};
 use crate::state::cached::Cached;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
@@ -101,18 +101,19 @@ where
 
 /// Shares memory cells and identities across partitions.
 /// Memory assignments have no keyspace and admit each event.
+/// The decision rows live in `D`, the store of the trigger backend.
 #[derive(Educe)]
-#[educe(Clone(bound = "DP: Clone"))]
-pub(crate) struct MemoryStateBackendFactory<DP, C: Codec> {
+#[educe(Clone(bound = "DP: Clone, D: Clone"))]
+pub(crate) struct MemoryStateBackendFactory<DP, C: Codec, D> {
     cells: MemoryCells,
     identity: MemoryDescriptorIdentityStore,
     dedup: DP,
     routes: Routes<MemoryPublicationStore>,
     /// The transactional sends. Its group names each dedup store.
-    sends: ClientSends<C, MemoryDecisionStore>,
+    sends: ClientSends<C, D>,
 }
 
-impl<DP, C: Codec> MemoryStateBackendFactory<DP, C> {
+impl<DP, C: Codec, D> MemoryStateBackendFactory<DP, C, D> {
     /// Creates the factory over a shared memory cell map and identity store.
     #[must_use]
     pub(crate) fn new(
@@ -120,7 +121,7 @@ impl<DP, C: Codec> MemoryStateBackendFactory<DP, C> {
         identity: MemoryDescriptorIdentityStore,
         dedup: DP,
         routes: Routes<MemoryPublicationStore>,
-        sends: ClientSends<C, MemoryDecisionStore>,
+        sends: ClientSends<C, D>,
     ) -> Self {
         Self {
             cells,
@@ -132,14 +133,14 @@ impl<DP, C: Codec> MemoryStateBackendFactory<DP, C> {
     }
 }
 
-impl<DP, C, S> StateBackendFactory<S> for MemoryStateBackendFactory<DP, C>
+impl<DP, C, D, S> StateBackendFactory<S> for MemoryStateBackendFactory<DP, C, D>
 where
     DP: DeduplicationStoreProvider,
     C: Codec,
+    D: DecisionStore + Clone,
     S: TriggerStore,
 {
-    type Backend =
-        MemoryBackend<DP::Store, MemoryCellStore, PartitionSends<C, MemoryDecisionStore>>;
+    type Backend = MemoryBackend<DP::Store, MemoryCellStore, PartitionSends<C, D>>;
 
     fn for_partition(
         &self,
