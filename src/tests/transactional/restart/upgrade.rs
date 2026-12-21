@@ -7,7 +7,7 @@ use super::super::broker::{Broker, Owner};
 use super::super::dispatch::{Dispatch, Setup};
 use super::super::fixture::{INDEX, LEDGER};
 use super::super::probes::Decisions;
-use super::{Crash, Gated, Mode, VERSION, recover, stop_at, triggers};
+use super::{Crash, Gated, Mode, VERSION, recover, stop_at};
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Stored};
 use crate::error::RetryAlert;
@@ -27,8 +27,9 @@ enum Row {
     Decided,
 }
 
-/// Each segment version, row and producer. A missing row on V6 stops
-/// recovery with no write. Every other case ends with the segment on V6.
+/// Each assignment reads its row once, even for a new segment.
+/// A missing row on V6 stops recovery without a write.
+/// Every case ends with the segment on V6.
 /// A missing row before V6 becomes idle with one write. An idle row stays
 /// with no write. A decided row stays for a client without a producer, and
 /// any other client finishes it. A row that an interrupted upgrade wrote is
@@ -52,10 +53,17 @@ fn recovery_upgrades_the_segment_in_its_read() -> Result<()> {
             bail!("the first owner saved no decision");
         };
 
-        for version in [SegmentVersion::V5, SegmentVersion::V6] {
+        let versions = [
+            None,
+            Some(SegmentVersion::V4),
+            Some(SegmentVersion::V5),
+            Some(SegmentVersion::V6),
+        ];
+        for version in versions {
+            let start = version.map_or(0, i8::from);
             for row in [Row::Missing, Row::Idle, Row::Decided] {
                 for mode in [Mode::NoProducer, Mode::Unselected, Mode::Selected] {
-                    let case = format!("{name}_{version:?}_{row:?}_{mode:?}").to_lowercase();
+                    let case = format!("{name}_{start}_{row:?}_{mode:?}").to_lowercase();
                     upgrade(&dispatch, &owner, &saved, version, row, mode, &case)
                         .await
                         .map_err(|error| eyre!("{case}: {error:#}"))?;
@@ -72,7 +80,7 @@ async fn upgrade(
     dispatch: &Dispatch,
     owner: &Broker,
     saved: &Bytes,
-    version: SegmentVersion,
+    version: Option<SegmentVersion>,
     row: Row,
     mode: Mode,
     case: &str,
@@ -80,9 +88,13 @@ async fn upgrade(
     let segment = dispatch.segment;
     let store = Gated {
         mode,
-        triggers: triggers(version),
         ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
     };
+    if let Some(version) = version {
+        store.triggers.insert_segment().await?;
+        store.triggers.update_segment_version(version).await?;
+    }
+
     match row {
         Row::Missing => {}
         Row::Idle => {
@@ -103,10 +115,12 @@ async fn upgrade(
     let never = pending::<Result<()>>();
     let recovered = recover(dispatch, owner, &store, case, VERSION, never).await;
     let stops = match (version, row, mode) {
-        (SegmentVersion::V6, Row::Missing, _) => Some("the segment row is missing"),
+        (Some(SegmentVersion::V6), Row::Missing, _) => Some("the segment row is missing"),
         (_, Row::Decided, Mode::NoProducer) => Some("Run a client with a producer"),
         _ => None,
     };
+    let reads = store.reads.load(Ordering::SeqCst);
+    ensure!(reads == 1, "the assignment read the row {reads} times");
     let writes = store.writes.load(Ordering::SeqCst);
     let after = store.inner.read(segment).await?;
     let stored = store.triggers.get_segment().await?;
@@ -139,12 +153,7 @@ async fn upgrade(
             }
         }
     }
-    let kept = matches!((version, row), (SegmentVersion::V6, Row::Missing));
-    let expected = if kept {
-        Some(version)
-    } else {
-        Some(SegmentVersion::V6)
-    };
+    let expected = Some(SegmentVersion::V6);
     ensure!(
         raised == expected,
         "the segment has version {raised:?}, not {expected:?}"
