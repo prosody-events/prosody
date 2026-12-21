@@ -31,6 +31,7 @@ use std::convert::Infallible;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::yield_now;
 use tokio::time::timeout;
 
 /// The coordinator reports the call limit of its client. The held work of
@@ -242,11 +243,11 @@ async fn recovery_shares_one_collection_budget() -> Result<()> {
         runs.push(run.0);
     }
     let restarted = fixture.restarted("tx_cold_owner")?;
-    let cell = HoldingCellStore::new(restarted.cell);
-    let holds = cell.holds();
+    let store = HoldingCellStore::new(restarted.cell);
+    let holds = store.holds();
     let (_stream, timers, _shutdown) = setup_timer_manager().await?;
     let keyed = Keyed {
-        cell: &cell,
+        cell: &store,
         registry: &restarted.registry,
         segment: restarted.segment,
         dedup: restarted.dedup,
@@ -274,7 +275,7 @@ async fn at_capacity<T>(
                 poll!(work.as_mut()).is_pending(),
                 "the promotions never parked"
             );
-            tokio::task::yield_now().await;
+            yield_now().await;
         }
         Ok::<_, Report>(())
     };
@@ -288,7 +289,7 @@ async fn at_capacity<T>(
     other().await?;
     for _ in 0..STATE_FANOUT_CONCURRENCY {
         gate.release();
-        tokio::task::yield_now().await;
+        yield_now().await;
     }
     Ok(timeout(GUARD, work).await?)
 }
