@@ -30,6 +30,16 @@ pub(super) enum Keys {
     Index,
 }
 
+/// The kind of the event of a call. An excise record makes the same call as
+/// a message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Input {
+    /// A message with a payload.
+    Message,
+    /// An excise record: a message without a payload.
+    Excise,
+}
+
 /// The handler. Each call applies its state changes, sends its records, and
 /// can schedule one timer.
 #[derive(Clone)]
@@ -42,9 +52,7 @@ pub(super) struct Writer {
     pub(super) ops: Arc<[Op]>,
     pub(super) sends: usize,
     pub(super) tombstone: bool,
-    /// Whether the event is an excise record. An excise record makes the
-    /// same call as a message.
-    pub(super) excise: bool,
+    pub(super) input: Input,
     pub(super) schedules: bool,
     pub(super) gives_up: bool,
     /// The apply hook of each call: `true` for `after_commit` with `Ok`.

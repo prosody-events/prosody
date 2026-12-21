@@ -49,31 +49,7 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
             bail!("the first owner saved no decision");
         };
 
-        let concurrency = NonZeroU16::MIN.saturating_add(1);
-        for mode in MODES {
-            let mut store = Gated {
-                mode,
-                ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
-            };
-            let client = store.producers(&broker, concurrency)?;
-            store.client = Some(client.clone());
-            let alert = RetryAlert::default();
-            DecisionWriter::initialize(
-                store.inner.clone(),
-                segment,
-                Limits::DEFAULT,
-                &alert,
-                || false,
-            )
-            .await?;
-            let case = format!("{name}_idle_{mode:?}").to_lowercase();
-            settles(&dispatch, &owner, &store, &case).await?;
-            let reserved = client.reservations();
-            ensure!(
-                reserved == 0,
-                "{case}: an idle row made {reserved} reservations"
-            );
-        }
+        idle_rows(&dispatch, &owner, name).await?;
 
         let store = Gated {
             mode: Mode::NoProducer,
@@ -136,6 +112,38 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
         let store = Gated::over(dispatch.decisions.clone(), Limits::DEFAULT);
         settles(&dispatch, &owner, &store, &format!("{name}_reassigned")).await
     })
+}
+
+/// Recovers an idle row for each producer of a client that can run two
+/// transactions at once. Each row costs what [`settles`] checks, and no
+/// reservation.
+async fn idle_rows(dispatch: &Dispatch, owner: &Broker, name: &str) -> Result<()> {
+    let concurrency = NonZeroU16::MIN.saturating_add(1);
+    for mode in MODES {
+        let mut store = Gated {
+            mode,
+            ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
+        };
+        let client = store.producers(owner, concurrency)?;
+        store.client = Some(client.clone());
+        let alert = RetryAlert::default();
+        DecisionWriter::initialize(
+            store.inner.clone(),
+            dispatch.segment,
+            Limits::DEFAULT,
+            &alert,
+            || false,
+        )
+        .await?;
+        let case = format!("{name}_idle_{mode:?}").to_lowercase();
+        settles(dispatch, owner, &store, &case).await?;
+        let reserved = client.reservations();
+        ensure!(
+            reserved == 0,
+            "{case}: an idle row made {reserved} reservations"
+        );
+    }
+    Ok(())
 }
 
 /// Recovers the idle row of `store` and checks its cost: one read, no write

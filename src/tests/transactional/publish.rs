@@ -7,6 +7,7 @@
 use super::broker::{Broker, Seen};
 use super::dispatch::{Dispatch, KEY, Setup, TOPIC, WINDOW, sent};
 use super::fixture::{GUARD, INDEX, LEDGER};
+use super::handler::Input;
 use super::oracle::{Call, Op, State, expect};
 use crate::decision::store::Pending;
 use crate::test_util::TEST_RUNTIME;
@@ -77,7 +78,7 @@ fn an_excise_record_publishes_its_held_record() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let mut setup = Setup::new("tx_publish_excise", Broker::default());
-        setup.excise = true;
+        setup.input = Input::Excise;
         let state = expect([&setup.call()]);
         Dispatch::start(setup)
             .await?

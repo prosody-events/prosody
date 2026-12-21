@@ -7,7 +7,7 @@
 
 use super::broker::{Broker, Owner, Seen, client, coordinator};
 use super::fixture::{Fixture, GUARD};
-use super::handler::{Keys, Writer};
+use super::handler::{Input, Keys, Writer};
 use super::oracle::{Call, Op, State};
 use super::probes::{Decisions, Seen as Observed, Watched};
 use crate::batch::tests::held::model::Model;
@@ -77,8 +77,8 @@ pub(super) struct Setup<'a> {
     pub(super) sends: usize,
     /// Whether the call also sends a tombstone.
     pub(super) tombstone: bool,
-    /// Whether the event is an excise record in place of a message.
-    pub(super) excise: bool,
+    /// The kind of the event.
+    pub(super) input: Input,
     /// The category of a timer failure of the first attempt. The call then
     /// schedules a timer after its sends.
     pub(super) timer: Option<ErrorCategory>,
@@ -135,7 +135,7 @@ impl<'a> Setup<'a> {
             ],
             sends: 1,
             tombstone: false,
-            excise: false,
+            input: Input::Message,
             timer: None,
             gives_up: false,
             rejects: None,
@@ -203,7 +203,7 @@ impl Dispatch {
             ops: setup.ops.into(),
             sends: setup.sends,
             tombstone: setup.tombstone,
-            excise: setup.excise,
+            input: setup.input,
             schedules: setup.timer.is_some(),
             gives_up: setup.gives_up,
             hooks: Arc::default(),
@@ -440,8 +440,8 @@ pub(super) fn sent() -> Seen {
 }
 
 /// Dispatches event `event` of `writer` over a new session of `coordinator`
-/// at the next offset of `tracker`. The event is an excise record when
-/// `writer.excise` is set. `failures` fails the first timer calls.
+/// at the next offset of `tracker`, as the input of `writer`. `failures`
+/// fails the first timer calls.
 async fn dispatch(
     fixture: &Fixture,
     coordinator: &Tx,
@@ -452,7 +452,7 @@ async fn dispatch(
     failures: Option<(usize, ErrorCategory)>,
 ) -> Result<JoinHandle<()>> {
     let session = fixture.session(&writer.key, event, coordinator.clone());
-    let excise = writer.excise;
+    let input = writer.input;
     let (count, category) = failures.unwrap_or((0, ErrorCategory::Transient));
     let context = MockEventContext::new()
         .with_timer_failures(count, category)
@@ -461,7 +461,7 @@ async fn dispatch(
     let handler = retry(leaf)?;
     let offset = i64::try_from(event.saturating_sub(EVENT))?;
     let uncommitted = tracker.take(offset).await?;
-    if excise {
+    if input == Input::Excise {
         let value = ConsumerMessageValue {
             payload: (),
             ..ConsumerMessageValue::default()
