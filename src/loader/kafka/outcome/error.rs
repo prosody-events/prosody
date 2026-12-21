@@ -31,8 +31,6 @@ pub(crate) enum Reason {
     Mismatch,
     /// No record exists at a saved offset in the uncommitted log.
     Missing,
-    /// A destination topic has another Kafka id, or no longer exists.
-    TopicChanged,
     /// The log no longer holds a saved offset. Kafka deleted it, or the log
     /// ends before it.
     Truncated,
@@ -111,7 +109,6 @@ impl Display for Reason {
             Self::Mixed => "some outputs committed and others did not",
             Self::Mismatch => "the record at the saved offset has another identity",
             Self::Missing => "no record exists at the saved offset",
-            Self::TopicChanged => "the topic has another Kafka id or no longer exists",
             Self::Truncated => "the log no longer holds the saved offset",
             Self::Expired => "the recovery deadline passed",
         })

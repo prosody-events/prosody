@@ -10,7 +10,6 @@ use crate::record::RecordId;
 use crate::state::session::sealed::MessageMarker;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{OptionExt, Result};
-use std::future::ready;
 use uuid::Uuid;
 
 mod broker;
@@ -18,33 +17,10 @@ mod fixture;
 mod model;
 mod retry;
 
-/// The Kafka id that every test destination has.
-const TOPIC_ID: Uuid = Uuid::from_u128(0x7091c);
-
-/// Topic ids that answer one fixed value for every topic.
-struct Ids(Option<TopicId>);
-
-impl TopicIds for Ids {
-    fn current(
-        &self,
-        _: Topic,
-    ) -> impl Future<Output = Result<Option<TopicId>, KafkaError>> + Send {
-        ready(Ok(self.0))
-    }
-}
-
-/// The topic ids of the test destinations.
-fn ids() -> Ids {
-    Ids(Some(TopicId::from(TOPIC_ID)))
-}
-
 /// One saved output at the given coordinates, for the record `id`.
 fn output(topic: Topic, partition: Partition, offset: Offset, id: &RecordId) -> Output {
     Output {
-        destination: Destination {
-            name: topic,
-            id: TopicId::from(TOPIC_ID),
-        },
+        destination: Destination { name: topic },
         partition,
         offset,
         record: RecordFingerprint::from(id),
