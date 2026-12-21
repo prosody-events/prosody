@@ -13,15 +13,25 @@ use crate::error::RetryAlert;
 use crate::producer::transaction::{Coordinates, Factory, Lease, Ownership, Reservation};
 use crate::timers::datetime::CompactDateTime;
 use smallvec::SmallVec;
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::{ptr, slice};
 use tokio::sync::watch;
 use tracing::{error, warn};
 
 /// The members of a batch after its freeze: the index of each member and
 /// its sends, in member order.
 type Members = SmallVec<[(usize, Arc<Sends>); INLINE]>;
+
+/// The records of the members of a batch, in member order.
+///
+/// Do not swap in a `flat_map`. Its function returns a borrow, and the
+/// compiler then cannot prove that the spawned task of the batch is `Send`.
+#[derive(Clone)]
+struct Records<'a> {
+    members: slice::Iter<'a, (usize, Arc<Sends>)>,
+    records: slice::Iter<'a, Record>,
+}
 
 impl<F, O, S> Inner<F, O, S>
 where
@@ -146,7 +156,10 @@ where
         members: &Members,
         lease: Lease<F>,
     ) -> Option<(Lease<F>, SmallVec<[Output; 1]>)> {
-        let records = members.iter().flat_map(records);
+        let records = Records {
+            members: members.iter(),
+            records: [].iter(),
+        };
         let count: usize = members.iter().map(|(_, sends)| sends.len()).sum();
         let mut outputs = SmallVec::with_capacity(count);
         let mut unplaced = records.clone();
@@ -287,6 +300,20 @@ where
     }
 }
 
+impl<'a> Iterator for Records<'a> {
+    type Item = &'a Record;
+
+    fn next(&mut self) -> Option<&'a Record> {
+        loop {
+            if let Some(record) = self.records.next() {
+                return Some(record);
+            }
+            let (_, sends) = self.members.next()?;
+            self.records = sends.records().iter();
+        }
+    }
+}
+
 /// Releases each member of `members` after a failure before its decision.
 /// The member that `owner` names gets `error`, and every other member joins a
 /// later batch. Without an owner, every member gets `error`.
@@ -325,9 +352,4 @@ fn owner(members: &Members, at: usize) -> Option<usize> {
 /// The indices of `members`.
 fn indices(members: &Members) -> SmallVec<[usize; INLINE]> {
     members.iter().map(|(at, _)| *at).collect()
-}
-
-/// The records of one member of `members`.
-fn records((_, sends): &(usize, Arc<Sends>)) -> &[Record] {
-    sends.records()
 }
