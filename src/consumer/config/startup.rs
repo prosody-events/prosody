@@ -27,7 +27,8 @@ pub(crate) const TRANSACTION_TIMEOUT: Duration = Duration::from_mins(1);
 /// at least this much longer than the window.
 pub(crate) const CLOCK_MARGIN: Duration = Duration::from_mins(5);
 
-/// The transactional producer of a consumer.
+/// The transactional producer of a consumer. Each caller of [`check`] names
+/// one of the two cases, which `Option<Mode>` would hide behind `None`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Producer {
     /// A low-level consumer has no transactional producer.
@@ -169,10 +170,9 @@ pub(crate) fn check(
     let mut broken = [budget.err(), runs, window, sends, collection]
         .into_iter()
         .flatten();
-    match (budget, broken.next()) {
-        (Ok(budget), None) => Ok((budget, max_uncommitted)),
-        (_, Some(first)) => Err(StartupError(first, broken.collect())),
-        (Err(rule), None) => Err(StartupError::from(rule)),
+    match broken.next() {
+        Some(first) => Err(StartupError(first, broken.collect())),
+        None => Ok((budget?, max_uncommitted)),
     }
 }
 
@@ -209,7 +209,9 @@ pub(crate) fn log_start(
 /// A configuration that breaks one or more rules that the consumer checks
 /// before it starts. Each broken rule gives one line, which names the
 /// environment variables and the fix. Only the startup checks make one. It
-/// holds the first broken rule, and each later one.
+/// holds the first broken rule, so it is never empty, and a boxed list of the
+/// later rules. The box keeps [`ConsumerError`](crate::consumer::ConsumerError)
+/// small, and it allocates only when two or more rules break.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub struct StartupError(StartupRule, Box<[StartupRule]>);
 

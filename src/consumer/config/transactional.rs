@@ -87,7 +87,8 @@ impl TransactionalSendLimits {
     ///
     /// [`CallLimitError`] for the first limit that the call exceeds, in the
     /// order records, bytes, destinations. It reports the required and the
-    /// available amount.
+    /// available amount. It never returns [`CallLimitError::Run`]. Only the
+    /// sends of a run cause that error, and they return the same type.
     pub fn check_call(
         &self,
         records: usize,
