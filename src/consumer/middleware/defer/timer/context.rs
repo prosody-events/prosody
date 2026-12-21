@@ -94,14 +94,36 @@ where
     /// The replacement of the reloaded timer, if this context runs a reload
     /// of a timer at `time`.
     fn replacement_at(&self, time: CompactDateTime) -> Option<&Replacement> {
-        (self.replacement.as_deref()).filter(|replacement| replacement.time() == time)
+        self.replacement
+            .as_deref()
+            .filter(|replacement| replacement.time() == time)
     }
 
-    /// Drops a recorded replacement, as a clear of the queue does.
-    fn drop_replacement(&self) {
-        if let Some(replacement) = &self.replacement {
-            replacement.clear();
+    /// Deletes the defer queue of the key. A reload removes each row with
+    /// [`Self::remove`], so it keeps the row of the reloaded timer and drops
+    /// the recorded replacement.
+    async fn delete_queue(&self) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
+        let Some(replacement) = &self.replacement else {
+            return self
+                .store
+                .delete_key(&self.key)
+                .await
+                .map_err(TimerDeferContextError::Store);
+        };
+        replacement.clear();
+
+        // A clear inside a reload is rare, so it removes each row, and the
+        // store needs no range delete. A removal can repair the queue head,
+        // so the removals run in order.
+        let times = self
+            .store
+            .deferred_times(&self.key)
+            .await
+            .map_err(TimerDeferContextError::Store)?;
+        for time in times {
+            self.remove(time).await?;
         }
+        Ok(())
     }
 
     /// Removes the queued timer at `time`. The completion owns the row of
@@ -299,11 +321,8 @@ where
             .map_err(TimerDeferContextError::Context)?;
         if deferred {
             // Then clear the defer store and its `DeferredTimer` concurrently.
-            self.drop_replacement();
             tokio::try_join!(
-                self.store
-                    .delete_key(&self.key)
-                    .map_err(TimerDeferContextError::Store),
+                self.delete_queue(),
                 self.inner
                     .clear_scheduled(TimerType::DeferredTimer)
                     .map_err(TimerDeferContextError::Context),
@@ -356,11 +375,8 @@ where
 
         if is_deferred(&self.store, &self.key).await? {
             // Clear all three sources concurrently
-            self.drop_replacement();
             tokio::try_join!(
-                self.store
-                    .delete_key(&self.key)
-                    .map_err(TimerDeferContextError::Store),
+                self.delete_queue(),
                 self.inner
                     .clear_scheduled(TimerType::DeferredTimer)
                     .map_err(TimerDeferContextError::Context),
@@ -383,12 +399,12 @@ where
     /// overran, and the held timers of that call must still apply.
     ///
     /// A change with a clear applies through the inner context. Then the
-    /// context clears the defer queue. The `DeferredTimer` stays. When it
-    /// fires, it finds an empty queue and deletes the key. A new deferral
-    /// replaces it. On a key that stays deferred, the queue takes each
-    /// schedule, and each unschedule applies to the queue and the inner
-    /// context. A reload records a schedule at its own time in place of the
-    /// queue.
+    /// context clears the defer queue, except the row of a reloaded timer.
+    /// The `DeferredTimer` stays. When it fires, it finds an empty queue and
+    /// deletes the key. A new deferral replaces it. On a key that stays
+    /// deferred, the queue takes each schedule, and each unschedule applies
+    /// to the queue and the inner context. A reload records a schedule at its
+    /// own time in place of the queue.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
         let deferred = is_deferred(&self.store, &self.key).await?;
         let Some(entries) = change.entries().filter(|_| deferred) else {
@@ -397,11 +413,7 @@ where
                 .await
                 .map_err(TimerDeferContextError::Context)?;
             if deferred {
-                self.drop_replacement();
-                self.store
-                    .delete_key(&self.key)
-                    .await
-                    .map_err(TimerDeferContextError::Store)?;
+                self.delete_queue().await?;
             }
             return Ok(());
         };

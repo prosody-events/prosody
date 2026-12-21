@@ -43,6 +43,8 @@ mod defer_swallow;
 mod faults;
 mod integration;
 mod properties;
+/// A reload leaves its row to its completion.
+mod reload;
 mod replay;
 mod source;
 mod store;
