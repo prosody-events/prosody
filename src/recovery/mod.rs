@@ -166,22 +166,23 @@ where
         let alert = RetryAlert::default();
         let lost = || !self.owner.owned();
         let limits = self.settings.limits;
+        // A segment before V6 has never decided a batch. Its missing row is
+        // new, so recovery writes it idle. Any row that exists stays.
+        let upgrade = self.version < SegmentVersion::V6;
         // Only a store failure retries. Missing or unreadable evidence stays
         // so on a retry, so it stops recovery at once.
         let open = || async {
-            match DecisionWriter::open(store.clone(), segment, limits).await {
+            let opened = if upgrade {
+                DecisionWriter::initialize(store.clone(), segment, limits, &alert, lost).await
+            } else {
+                DecisionWriter::open(store.clone(), segment, limits).await
+            };
+            match opened {
                 Err(OpenError::Store(error)) => Err(error),
                 opened => Ok(opened),
             }
         };
-        // A segment before V6 has never decided a batch. Its missing row is
-        // new, so recovery writes it idle. Any row that exists stays.
-        let upgrade = self.version < SegmentVersion::V6;
         let (mut writer, pending) = match retry_step(&alert, lost, OPEN, open).await {
-            StepOutcome::Done(Err(OpenError::Missing)) if upgrade => {
-                let writer = DecisionWriter::initialize(store.clone(), segment, &alert, lost);
-                (writer.await?, Pending::Idle)
-            }
             StepOutcome::Done(opened) => opened.map_err(RecoveryError::Open)?,
             StepOutcome::Skip(error) => return Err(RecoveryError::Open(OpenError::Store(error))),
             StepOutcome::Abandon => return Err(RecoveryError::Revoked),
@@ -206,7 +207,10 @@ where
             // A valid decision has an output, so absent targets are corrupt
             // data. Recovery never infers an abort from them.
             let targets = Targets::new(segment, &decision).ok_or(InvalidDecision::Outputs)?;
-            let replay = match self.prove(segment, &Arc::new(targets), &decision, &alert).await? {
+            let replay = match self
+                .prove(segment, &Arc::new(targets), &decision, &alert)
+                .await?
+            {
                 Outcome::Committed => break,
                 Outcome::Unresolved => continue,
                 Outcome::Aborted(replay) => replay,

@@ -7,7 +7,8 @@ use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::decision::limits::{DESTINATIONS, Limits};
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{
-    BatchId, Decision, Destination, InvalidDecision, Output, RecordFingerprint, SegmentKey,
+    BatchId, Decision, Destination, InvalidDecision, Output, OverLimit, RecordFingerprint,
+    SegmentKey,
 };
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
@@ -186,7 +187,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         let limit = self.settings.limits.call().records;
         if records.len() > limit {
             let count = records.len();
-            return Err(InvalidDecision::Records { count, limit }.into());
+            return Err(InvalidDecision::from(OverLimit { needed: count, limit }).into());
         }
         let mut destinations = SmallVec::new();
         for record in records {

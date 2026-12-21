@@ -19,7 +19,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::tests::test_support::committed_json_value;
 use crate::coordinator::Coordinator;
 use crate::decision::limits::Limits;
-use crate::decision::store::{DecisionStore, MemoryDecisionStore};
+use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::decision::{Decision, Run, SegmentKey, Source};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::state::StateKey;
@@ -68,17 +68,19 @@ impl Decisions {
 
     /// The decision that the segment row holds, or `None` when it is idle.
     pub(super) async fn saved(&self) -> Result<Option<Decision>> {
-        let bytes = self.inner.read(row()).await?.unwrap_or_default();
-        Ok((!bytes.is_empty())
-            .then(|| Decision::decode(bytes, Limits::DEFAULT))
-            .transpose()?)
+        match self.inner.read(row()).await? {
+            Stored::Value(bytes) if !bytes.is_empty() => {
+                Ok(Some(Decision::decode(bytes, Limits::DEFAULT)?))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
 impl DecisionStore for Decisions {
     type Error = <MemoryDecisionStore as DecisionStore>::Error;
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {
+    async fn read(&self, key: SegmentKey) -> Result<Stored, Self::Error> {
         self.inner.read(key).await
     }
 

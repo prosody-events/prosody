@@ -10,7 +10,7 @@ use super::super::oracle::expect;
 use super::super::probes::Decisions;
 use super::{Crash, Gated, Mode, VERSION, recover, stop_at};
 use crate::decision::limits::Limits;
-use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
+use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Stored};
 use crate::error::RetryAlert;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
@@ -42,7 +42,7 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
         dispatch.handle.abort();
         drop((&mut dispatch.handle).await);
         let segment = dispatch.segment;
-        let Some(saved) = dispatch.decisions.read(segment).await? else {
+        let Stored::Value(saved) = dispatch.decisions.read(segment).await? else {
             bail!("the first owner saved no decision");
         };
 
@@ -52,7 +52,7 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
                 ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
             };
             let alert = RetryAlert::default();
-            DecisionWriter::initialize(store.inner.clone(), segment, &alert, || false).await?;
+            DecisionWriter::initialize(store.inner.clone(), segment, Limits::DEFAULT, &alert, || false).await?;
             let case = format!("{name}_idle_{mode:?}").to_lowercase();
             settles(&dispatch, &owner, &store, &case).await?;
         }
@@ -79,7 +79,7 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
         );
         let kept = store.inner.read(segment).await?;
         ensure!(
-            kept == Some(saved),
+            kept == Stored::Value(saved),
             "a client without a producer changed the row"
         );
         ensure!(

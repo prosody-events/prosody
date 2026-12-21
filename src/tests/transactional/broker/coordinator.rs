@@ -31,9 +31,7 @@ pub(crate) async fn coordinator<S: DecisionStore>(
         capacity: limits.queue(),
     };
     let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
-    let destination = Destination {
-        name: topic.into(),
-    };
+    let destination = Destination { name: topic.into() };
     let (writer, pending) = DecisionWriter::open(decisions, segment, limits).await?;
     ensure!(pending == Pending::Idle, "the segment row is not idle");
     let settings = Settings {

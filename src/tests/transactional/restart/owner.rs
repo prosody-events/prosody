@@ -9,7 +9,7 @@ use super::decided;
 use crate::consumer::partition::ShutdownPhase;
 use crate::coordinator::{Settings, Transactional};
 use crate::decision::limits::{Budget, Limits};
-use crate::decision::store::DecisionStore;
+use crate::decision::store::{DecisionStore, Stored};
 use crate::decision::{Destination, SegmentKey};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::recovery::{Recovering, Sending};
@@ -86,7 +86,7 @@ impl Gated {
 impl DecisionStore for Gated {
     type Error = Lost;
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Lost> {
+    async fn read(&self, key: SegmentKey) -> Result<Stored, Lost> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read(key).await
     }
@@ -121,8 +121,12 @@ pub(super) async fn recover<H>(
     stop: impl Future<Output = Result<H>>,
 ) -> Result<Option<H>> {
     let restarted = dispatch.fixture.restarted(name)?;
-    let (_timers, timers, _shutdown) =
-        setup_timer_manager_with_store(store.triggers.clone(), ShutdownPhase::default(), &Telemetry::new()).await?;
+    let (_timers, timers, _shutdown) = setup_timer_manager_with_store(
+        store.triggers.clone(),
+        ShutdownPhase::default(),
+        &Telemetry::new(),
+    )
+    .await?;
     let limits = store.limits;
     let config = TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::MIN,
@@ -130,9 +134,7 @@ pub(super) async fn recover<H>(
         capacity: store.capacity,
     };
     let settings = Settings {
-        destinations: Arc::from([Destination {
-            name: TOPIC.into(),
-            }]),
+        destinations: Arc::from([Destination { name: TOPIC.into() }]),
         version: Arc::from(version),
         window: CompactDuration::new(WINDOW),
         limits,
@@ -212,4 +214,3 @@ pub(super) fn triggers(version: SegmentVersion) -> Triggers {
         ..test_segment("tx-restart", 300_u32)
     })
 }
-

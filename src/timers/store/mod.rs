@@ -60,8 +60,8 @@ pub mod tests;
 ///
 /// Unknown versions prevent acquisition. Acquisition migrates every older
 /// version to V5, and new segments start at V5, so a partition holds one
-/// layout and one commit rule. Only the first transactional assignment raises
-/// a segment to V6, and nothing lowers a version.
+/// layout and one commit rule. Each assignment then raises its segment to V6
+/// after the `pending_sends` row exists, and nothing lowers a version.
 /// - V1: Legacy schema without `timer_type` field
 /// - V2: Schema with `timer_type` field; `state` MAP may be absent for
 ///   pre-migration keys (ambiguous: 0 timers or clustering-only data)
@@ -249,6 +249,7 @@ impl StoredSegment {
     }
 
     /// The version of the segment.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn version(&self) -> SegmentVersion {
         self.segment.version

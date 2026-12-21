@@ -20,41 +20,21 @@ mod selection;
 mod stop;
 mod upgrade;
 
-use owner::{Gated, Mode, recover, triggers};
-use super::broker::{Broker, Owner};
-use super::dispatch::{Dispatch, EVENT, Setup, TOPIC, WINDOW};
+use super::broker::Broker;
+use super::dispatch::{Dispatch, EVENT, Setup};
 use super::fixture::{GUARD, INDEX, LEDGER};
 use super::handler::Keys;
 use super::oracle::expect;
-use super::probes::{Decisions, Lost};
-use crate::coordinator::Settings;
-use crate::coordinator::Transactional;
-use crate::producer::transaction::Outgoing;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
-use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::decision::{Decision, Destination, SegmentKey};
-use crate::producer::transaction::{TransactionConfiguration, Transactions};
-use crate::recovery::{Recovering, Sending};
-use crate::state::manager::Recover;
+use crate::decision::store::{DecisionWriter, Pending};
+use crate::decision::{Decision, SegmentKey};
+use crate::producer::transaction::Outgoing;
 use crate::test_util::TEST_RUNTIME;
-use crate::timers::duration::CompactDuration;
-use crate::consumer::partition::ShutdownPhase;
-use crate::telemetry::Telemetry;
-use crate::timers::store::adapter::TableAdapter;
-use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
-use crate::timers::store::{Segment, SegmentVersion};
-use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
 use crate::tracing::init_test_logging;
-use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
-use futures::future::{Either, select};
+use owner::{Gated, Mode, recover, triggers};
 use std::future::pending;
-use std::num::NonZeroU16;
-use std::pin::pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
-use tokio::sync::{Notify, RwLock};
+use std::sync::atomic::Ordering;
 use tokio::time::timeout;
 
 /// The records of the large call: the release requirement for one call.
@@ -136,7 +116,11 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
 #[test]
 fn a_restart_resends_a_large_batch_whole() -> Result<()> {
     init_test_logging();
-    TEST_RUNTIME.block_on(restart(Crash::Decided, Some(Interrupt::AfterUpdate), Load::Large(LARGE)))
+    TEST_RUNTIME.block_on(restart(
+        Crash::Decided,
+        Some(Interrupt::AfterUpdate),
+        Load::Large(LARGE),
+    ))
 }
 
 /// A batch of the most records that the default limits allow aborts. Each
@@ -146,7 +130,11 @@ fn a_restart_resends_a_large_batch_whole() -> Result<()> {
 #[test]
 fn a_restart_resends_a_batch_that_fills_the_capacity() -> Result<()> {
     init_test_logging();
-    TEST_RUNTIME.block_on(restart(Crash::Decided, Some(Interrupt::AfterUpdate), Load::Exact))
+    TEST_RUNTIME.block_on(restart(
+        Crash::Decided,
+        Some(Interrupt::AfterUpdate),
+        Load::Exact,
+    ))
 }
 
 /// Runs the first owner until `crash`, with a call that sends `sends`
@@ -202,7 +190,10 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Resu
         let sent = broker.sent();
         let batch = sent.get(..sends).unwrap_or_default();
         let bytes = batch.iter().map(|raw| raw.size("")).sum();
-        store.capacity = Budget { records: sends, bytes };
+        store.capacity = Budget {
+            records: sends,
+            bytes,
+        };
     }
     if let Some(interrupt) = interrupt {
         owner = interrupted(&dispatch, &owner, &store, &name, interrupt).await?;
@@ -267,7 +258,10 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Resu
     let calls = *dispatch.calls.borrow();
     ensure!(calls == 1, "the handler ran {calls} times");
     let replays = owner.replays();
-    ensure!(replays == 0, "a finished recovery holds {replays} proof permits");
+    ensure!(
+        replays == 0,
+        "a finished recovery holds {replays} proof permits"
+    );
     Ok(())
 }
 
@@ -297,7 +291,10 @@ async fn interrupted(
         };
         // The resend still holds the proof permit of its replay.
         let replays = owner.replays();
-        ensure!(replays == 1, "the resend holds {replays} proof permits, not 1");
+        ensure!(
+            replays == 1,
+            "the resend holds {replays} proof permits, not 1"
+        );
         Ok::<_, color_eyre::Report>(held)
     };
     let crashed = recover(dispatch, owner, store, &format!("{name}_1"), VERSION, stop).await?;

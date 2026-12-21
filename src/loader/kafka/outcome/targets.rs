@@ -122,7 +122,10 @@ impl Targets {
             .map(|target| (target.slot, target.at, target.record))
             .collect();
         outputs.sort_unstable_by_key(|&(slot, ..)| slot);
-        outputs.into_iter().map(|(_, at, record)| (at, record)).collect()
+        outputs
+            .into_iter()
+            .map(|(_, at, record)| (at, record))
+            .collect()
     }
 
     /// The error that stops the proof for `reason` at `at`.

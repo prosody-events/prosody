@@ -9,7 +9,7 @@ use super::super::fixture::{INDEX, LEDGER};
 use super::super::probes::Decisions;
 use super::{Crash, Gated, Mode, VERSION, recover, stop_at, triggers};
 use crate::decision::limits::Limits;
-use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
+use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Stored};
 use crate::error::RetryAlert;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::store::{SegmentVersion, TriggerStore};
@@ -48,7 +48,7 @@ fn recovery_upgrades_the_segment_in_its_read() -> Result<()> {
         let owner = broker.restarted();
         dispatch.handle.abort();
         drop((&mut dispatch.handle).await);
-        let Some(saved) = dispatch.decisions.read(dispatch.segment).await? else {
+        let Stored::Value(saved) = dispatch.decisions.read(dispatch.segment).await? else {
             bail!("the first owner saved no decision");
         };
 
@@ -87,7 +87,7 @@ async fn upgrade(
         Row::Missing => {}
         Row::Idle => {
             let alert = RetryAlert::default();
-            DecisionWriter::initialize(store.inner.clone(), segment, &alert, || false).await?;
+            DecisionWriter::initialize(store.inner.clone(), segment, Limits::DEFAULT, &alert, || false).await?;
         }
         Row::Decided => store.inner.write(segment, saved.clone()).await?,
     }
@@ -119,15 +119,25 @@ async fn upgrade(
             let (_, pending) = DecisionWriter::open(store.inner.clone(), segment, Limits::DEFAULT)
                 .await
                 .map_err(|error| eyre!("the row after recovery: {error}"))?;
-            ensure!(pending == Pending::Idle, "the row after recovery is not idle");
+            ensure!(
+                pending == Pending::Idle,
+                "the row after recovery is not idle"
+            );
             let expected = usize::from(matches!(row, Row::Missing));
             if !matches!(row, Row::Decided) {
-                ensure!(writes == expected, "the recovery wrote {writes} times, not {expected}");
+                ensure!(
+                    writes == expected,
+                    "the recovery wrote {writes} times, not {expected}"
+                );
             }
         }
     }
     let kept = matches!((version, row), (SegmentVersion::V6, Row::Missing));
-    let expected = if kept { Some(version) } else { Some(SegmentVersion::V6) };
+    let expected = if kept {
+        Some(version)
+    } else {
+        Some(SegmentVersion::V6)
+    };
     ensure!(
         raised == expected,
         "the segment has version {raised:?}, not {expected:?}"
