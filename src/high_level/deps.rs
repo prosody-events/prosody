@@ -8,6 +8,7 @@ use crate::high_level::ClientBackend;
 use crate::high_level::config::ModeConfiguration;
 use crate::high_level::error::HighLevelClientError;
 use crate::loader::LoaderConfiguration;
+use crate::producer::ProducerConfiguration;
 use crate::state_reader::StateReaderDependencies;
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -71,6 +72,7 @@ pub(super) fn consumer_setup<'a, C, B>(
     consumer: &'a ConsumerConfiguration,
     common: &'a CommonConfiguration,
     deps: &StateReaderDependencies<C, B::Reader>,
+    producer: &'a ProducerConfiguration,
 ) -> TypedConsumerSetup<'a, C, B::Reader>
 where
     C: Codec,
@@ -80,5 +82,6 @@ where
         consumer,
         common,
         deps: deps.clone(),
+        producer: Some(producer),
     }
 }

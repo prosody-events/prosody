@@ -11,6 +11,7 @@ use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
 use crate::consumer::middleware::topic::FailureTopicConfiguration;
 use crate::high_level::config::TriggerStoreConfiguration;
+use crate::producer::ProducerConfiguration;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state_reader::StateReaderDependencies;
 
@@ -80,4 +81,7 @@ pub(crate) struct TypedConsumerSetup<'a, C: Codec, B> {
     pub(crate) consumer: &'a ConsumerConfiguration,
     pub(crate) common: &'a CommonConfiguration,
     pub(crate) deps: StateReaderDependencies<C, B>,
+    /// The producer settings of a high-level client. A consumer without them
+    /// keeps a decided transactional batch and stops its partition.
+    pub(crate) producer: Option<&'a ProducerConfiguration>,
 }

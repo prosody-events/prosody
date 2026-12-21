@@ -6,6 +6,7 @@ use super::{
 };
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::{LowLatencyMiddlewareConfiguration, PipelineMiddlewareConfiguration};
+use crate::producer::ProducerConfiguration;
 use crate::state_reader::{ConsumerReaderBackend, StateReaderDependencies};
 use crate::{EventIdentity, EventType};
 
@@ -15,6 +16,7 @@ pub(super) async fn build_consumer<T, B, L, RP>(
     config: ModeConfiguration,
     shared: StateReaderDependencies<MessageCodec<T>, B::Reader>,
     producer: ProsodyProducer<MessageCodec<T>>,
+    producer_config: &ProducerConfiguration,
     telemetry: Telemetry,
     handler: L,
     response: RP,
@@ -43,7 +45,12 @@ where
                 B::Reader,
                 RP,
             >(
-                deps::consumer_setup::<MessageCodec<T>, B>(consumer, common, &shared),
+                deps::consumer_setup::<MessageCodec<T>, B>(
+                    consumer,
+                    common,
+                    &shared,
+                    producer_config,
+                ),
                 PipelineMiddlewareConfiguration {
                     retry: retry.clone(),
                     monopolization: monopolization.clone(),
@@ -61,7 +68,12 @@ where
                 failure_topic,
                 common,
             } => ProsodyConsumer::low_latency_consumer_with_policy::<L, B::Reader, RP>(
-                deps::consumer_setup::<MessageCodec<T>, B>(consumer, common, &shared),
+                deps::consumer_setup::<MessageCodec<T>, B>(
+                    consumer,
+                    common,
+                    &shared,
+                    producer_config,
+                ),
                 LowLatencyMiddlewareConfiguration {
                     retry: retry.clone(),
                     failure_topic: failure_topic.clone(),
@@ -79,7 +91,12 @@ where
                     B::Reader,
                     RP,
                 >(
-                    deps::consumer_setup::<MessageCodec<T>, B>(consumer, common, &shared),
+                    deps::consumer_setup::<MessageCodec<T>, B>(
+                        consumer,
+                        common,
+                        &shared,
+                        producer_config,
+                    ),
                     telemetry,
                     handler,
                     response,
