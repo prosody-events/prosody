@@ -58,6 +58,7 @@ mod resume;
 mod selected;
 mod split;
 mod timer;
+mod timeout;
 
 /// The topic of the records that the calls send.
 /// The hang guard of each fixture wait. It is never the assertion.

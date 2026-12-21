@@ -271,7 +271,7 @@ impl Broker {
 
     /// The gate of each delivery. It parks a delivery after its record
     /// entered the log and before the producer confirms it.
-    pub(super) fn deliveries(&self) -> &Hold {
+    pub(crate) fn deliveries(&self) -> &Hold {
         &self.log.deliveries
     }
 
@@ -318,13 +318,13 @@ impl Broker {
     }
 
     /// Every raw record that a producer enqueued, in enqueue order.
-    pub(super) fn sent(&self) -> Vec<RawRecord> {
+    pub(crate) fn sent(&self) -> Vec<RawRecord> {
         let entries = self.log.entries.lock();
         entries.iter().map(|entry| entry.raw.clone()).collect()
     }
 
     /// The count of the aborts that ended.
-    pub(super) fn aborts(&self) -> usize {
+    pub(crate) fn aborts(&self) -> usize {
         self.log.aborts.load(Ordering::SeqCst)
     }
 
