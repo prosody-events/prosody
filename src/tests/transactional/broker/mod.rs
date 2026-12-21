@@ -19,10 +19,12 @@
 
 mod coordinator;
 mod prove;
+mod verify;
 
 pub(crate) use coordinator::coordinator;
 
 use crate::batch::{EnqueueError, Record};
+use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
 use crate::producer::transaction::{Factory, Failure, Member, Ownership, SendError};
 use crate::record::{RECORD_ID_HEADER, RecordId};
@@ -104,6 +106,7 @@ struct Log {
     proofs: watch::Sender<Proofs>,
     /// The permits of concurrent proofs. A replay keeps one until it drops.
     permits: Permits,
+    verify: verify::Verify,
 }
 
 /// The permits of concurrent proofs, as many as a real outcome reader has.
@@ -398,6 +401,10 @@ impl Factory for Broker {
 
     fn source_system(&self) -> &str {
         &self.source
+    }
+
+    async fn verify(&self, topic: Topic, _: Duration) -> Result<(), DestinationError> {
+        self.log.verify.check(topic)
     }
 }
 

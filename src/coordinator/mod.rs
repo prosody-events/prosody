@@ -33,8 +33,12 @@ use std::error::Error;
 use std::future::{Future, Pending, pending};
 
 #[cfg(test)]
+mod destinations;
+#[cfg(test)]
 mod partition;
 mod publish;
+#[cfg(test)]
+pub(crate) use destinations::{DestinationError, describe};
 #[cfg(test)]
 pub(crate) use partition::{Coordinator, Settings};
 pub(crate) use publish::{Unpublished, decide_and_promote};
