@@ -123,7 +123,6 @@ pub(super) async fn execute_faulted(
         None => {}
     }
 
-    let discards = discards(event);
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
         phase.fire(trigger.as_ref().map(|source| source.time));
@@ -160,18 +159,14 @@ pub(super) async fn execute_faulted(
         if committed && let Some(time) = phase.fired() {
             harness.capture().record_clear(&key, time);
         }
-        let head = head.map(|(offset, _)| offset);
-        ensure!(
-            committed
-                || discards
-                || before.is_none_or(|(prior, _)| head.is_some_and(|offset| offset <= prior)),
-            "An aborted source must keep its queue head"
-        );
+        if !committed && let Some((prior, _)) = before {
+            check_head(event, prior, head)?;
+        }
         passes.push(Pass {
             consumed,
             committed,
             covered_at_settle,
-            head,
+            head: head.map(|(offset, _)| offset),
         });
         if committed {
             break;
@@ -187,15 +182,21 @@ pub(super) async fn execute_faulted(
     Ok(passes)
 }
 
-/// Whether the armed outcome of `event` discards its queue entry on purpose.
-fn discards(event: &TraceEvent) -> bool {
-    match event {
+/// An aborted attempt can prepend an earlier message. Only a permanent
+/// failure can discard the previous head.
+fn check_head(event: &TraceEvent, prior: i64, head: Option<(i64, u32)>) -> color_eyre::Result<()> {
+    let discards = match event {
         TraceEvent::Message(e) => matches!(e.outcome, MessageOutcome::Permanent),
         TraceEvent::Timer(e) => matches!(
             e.outcome,
             TimerOutcome::Permanent | TimerOutcome::LoaderPermanent
         ),
-    }
+    };
+    ensure!(
+        discards || head.is_some_and(|(offset, _)| offset <= prior),
+        "An aborted source must keep its queue head"
+    );
+    Ok(())
 }
 
 /// Attaches a real offset guard to the message source.
