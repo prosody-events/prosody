@@ -31,6 +31,11 @@ application timers and deferred timers outside reload runs. Add no
 setting, queue, durable split point or migration. Support transactional
 sends when enabled. Keep the ordinary path available independently.
 
+A deferred application timer can request another delivery at its own
+fire time. Follow the [timer replacement design](deferred-timer-replacement.md)
+for that case. The retry timer that drains a queue of messages has a
+different job. Keep its coverage through queue removal.
+
 ## How the parts fit together
 
 Use the same call and settlement code for both sources. Change the source

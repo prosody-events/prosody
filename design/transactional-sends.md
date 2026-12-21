@@ -377,6 +377,28 @@ Reject a collection commit with held sends before it takes work.
 Count sends across explicit commits in the same call. A later rejection
 cannot undo an earlier successful commit.
 
+### Deferred timers at their own fire time
+
+A handler can request another delivery at the original time of a deferred
+application timer. A retry can occur much later. Compare the requested
+time with the original fire time.
+
+Recover committed sends and keyed state before retrying the timer.
+Use the original tag for deduplication. A context commit leaves the
+current delivery eligible. Only final settlement retires that delivery.
+
+The [timer store](deferred-timer-replacement.md) owns the successor.
+Keep the original row and tag until settlement. Record at most one
+successor there. On success, replace the tag in place or remove the
+completed timer. Never add the successor to `pending_sends`. The same
+rule must work when the handler sends nothing.
+
+[Issue #242](https://github.com/prosody-events/prosody/issues/242)
+tracks this fix in parallel. A crash after the decision can still lose
+a successor held only in memory. Until the candidate passes the
+[timer checks](deferred-timer-replacement.md#verification), exclude
+workloads that rely on that successor from activation.
+
 ## Deduplication and ownership
 
 The decision tells the owner which batch to finish. A message dedup ID
