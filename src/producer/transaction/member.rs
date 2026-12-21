@@ -27,14 +27,14 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 use tracing::Span;
 use uuid::Uuid;
-use thiserror::Error;
-use validator::Validate;
+use validator::{Validate, ValidationErrors};
 
 /// A member that returned this long ago leaves the pool at the next scan.
 pub(super) const IDLE: Duration = Duration::from_mins(5);

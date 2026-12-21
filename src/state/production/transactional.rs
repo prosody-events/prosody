@@ -35,7 +35,7 @@ pub(crate) type PartitionSends<C, S> = Recovering<KafkaFactory<C>, Assignment, O
 /// still opens its segment row once before admission. An idle row lets the
 /// partition continue, and a decided row stops it until a client with
 /// producers finishes the batch.
-pub(crate) struct ClientSends<C, S> {
+pub(crate) struct ClientSends<C: Codec, S> {
     /// The transactional producers, or `None` for a client without them.
     pub(crate) transactions: Option<Arc<Transactions<KafkaFactory<C>>>>,
     /// The source topics whose handlers send transactionally.
@@ -47,7 +47,7 @@ pub(crate) struct ClientSends<C, S> {
     pub(crate) group: ConsumerGroup,
 }
 
-impl<C, S: Clone> Clone for ClientSends<C, S> {
+impl<C: Codec, S: Clone> Clone for ClientSends<C, S> {
     fn clone(&self) -> Self {
         Self {
             transactions: self.transactions.clone(),

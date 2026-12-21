@@ -17,16 +17,19 @@ use crate::state::publisher::Routes;
 use crate::state::{MemoryBackend, PartitionBackend, StateBackendFactory};
 use crate::timers::store::TriggerStore;
 use crate::{Partition, Topic};
+use educe::Educe;
 use tokio::sync::watch;
 
 mod transactional;
 
-pub(crate) use transactional::{ClientSends, PartitionSends};
+pub(crate) use transactional::{ClientSends, PartitionSends, SendInputs};
 
 /// Creates Cassandra stores and a cache slot for each partition assignment.
 /// The slot's keyspace holds the committed cache and admission checks until
 /// revocation. Stores use Cassandra alone until the keyspace exists.
-pub(crate) struct CassandraStateBackendFactory<DP, C> {
+#[derive(Educe)]
+#[educe(Clone(bound = "DP: Clone"))]
+pub(crate) struct CassandraStateBackendFactory<DP, C: Codec> {
     client: FjallClient,
     cell: CassandraCellResources,
     identity: CassandraDescriptorIdentityStore,
@@ -36,7 +39,7 @@ pub(crate) struct CassandraStateBackendFactory<DP, C> {
     sends: ClientSends<C, CassandraDecisionStore>,
 }
 
-impl<DP, C> CassandraStateBackendFactory<DP, C> {
+impl<DP, C: Codec> CassandraStateBackendFactory<DP, C> {
     /// Creates the factory with shared cells, identities, dedup stores,
     /// routes, and transactional sends.
     #[must_use]
@@ -98,7 +101,9 @@ where
 
 /// Shares memory cells and identities across partitions.
 /// Memory assignments have no keyspace and admit each event.
-pub(crate) struct MemoryStateBackendFactory<DP, C> {
+#[derive(Educe)]
+#[educe(Clone(bound = "DP: Clone"))]
+pub(crate) struct MemoryStateBackendFactory<DP, C: Codec> {
     cells: MemoryCells,
     identity: MemoryDescriptorIdentityStore,
     dedup: DP,
@@ -107,7 +112,7 @@ pub(crate) struct MemoryStateBackendFactory<DP, C> {
     sends: ClientSends<C, MemoryDecisionStore>,
 }
 
-impl<DP, C> MemoryStateBackendFactory<DP, C> {
+impl<DP, C: Codec> MemoryStateBackendFactory<DP, C> {
     /// Creates the factory over a shared memory cell map and identity store.
     #[must_use]
     pub(crate) fn new(

@@ -38,9 +38,9 @@ pub use kafka::{
     KafkaLoader, KafkaLoaderConfigError, KafkaLoaderConfiguration, KafkaLoaderError,
     LoaderConfiguration,
 };
-pub(crate) use kafka::{
-    Outcome, OutcomeError, OutcomeReader, RawRecord, Reason, Replay, Targets,
-};
+pub(crate) use kafka::{Outcome, OutcomeError, OutcomeReader, RawRecord, Targets};
+#[cfg(test)]
+pub(crate) use kafka::{Reason, Replay};
 pub use memory::{MemoryLoader, MemoryLoaderError};
 
 #[derive(Clone, Copy)]
