@@ -22,21 +22,20 @@ use std::time::Duration;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use tokio::select;
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::super::crash::owner;
 use super::super::leaf::{Script, Step};
-use super::super::{Adapter, drain, events, tracker};
+use super::super::{drain, events, tracker};
 use super::resume::resume;
 use super::selected::{self, Decisions, Stall, check_log};
-use super::{Commit, Expect, GUARD, Leave, Plan, Publisher, Tally, filter};
+use super::{Commit, Expect, GUARD, Leave, Plan, Publisher, Shared, Tally, filter};
 use crate::batch::CallLimitError;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
-use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::decision::limits::TRANSACTION;
@@ -44,7 +43,6 @@ use crate::error::ErrorCategory;
 use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::tests::transactional::broker::Broker;
-use crate::timers::TimerManager;
 use crate::timers::test_support::setup_timer_manager;
 
 /// The delivery delay of the broker in a case that `delays`.
@@ -225,6 +223,28 @@ fn prop_a_commit_in_a_run_publishes_the_held_sends() {
     QuickCheck::new().quickcheck((|case| paused(commit_in_run(case))) as fn(Case) -> Result<()>);
 }
 
+/// One fixed case of the property: call 2 of a run of two messages commits,
+/// then sends over the call limit, and succeeds in its second attempt. Each
+/// run of this case sends over the limit after a commit.
+#[test]
+fn a_send_over_the_limit_after_a_commit_keeps_the_commit() -> Result<()> {
+    let plan = Plan {
+        at: 1,
+        commit: Commit::Whole,
+        heals: 2,
+        crash: false,
+        overflows: true,
+    };
+    paused(commit_in_run(Case {
+        length: 2,
+        plan,
+        selected: true,
+        stalls: None,
+        rejects: false,
+        delays: false,
+    }))
+}
+
 async fn commit_in_run(case: Case) -> Result<()> {
     let Case {
         length,
@@ -400,10 +420,10 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
     };
     let overflows = if plan.overflows { plan.heals - 1 } else { 0 };
     let expected = vec![over.to_string(); overflows];
-    let refused = tally.refused.lock().clone();
+    let limited = tally.refused.lock().clone();
     ensure!(
-        refused == expected,
-        "after its commits, the call limit refused {refused:?}, expected {expected:?}"
+        limited == expected,
+        "after its commits, the call limit refused {limited:?}, expected {expected:?}"
     );
     // Recovery of a stalled commit clears its decision before the next owner
     // admits a key, and each later decision clears after its commit.
@@ -449,26 +469,6 @@ fn check_recovered(case: &Case, tally: &Tally, ids: &[Uuid]) -> Result<()> {
         |index| (calls(index), if refused { 0 } else { calls(index) }),
         |index| ids[index],
     )
-}
-
-/// The timers, the shutdown signal and the partition stop that each owner
-/// of the partition shares.
-struct Shared {
-    timers: TimerManager<Adapter>,
-    shutdown_rx: watch::Receiver<ShutdownPhase>,
-    stop: Stop,
-}
-
-impl Shared {
-    /// The services of an owner whose state manager is `manager`.
-    fn services<'a, M>(&'a self, manager: &'a M) -> Services<'a, Adapter, M> {
-        Services {
-            shutdown_rx: &self.shutdown_rx,
-            timer_manager: &self.timers,
-            state_manager: manager,
-            stop: &self.stop,
-        }
-    }
 }
 
 /// Drives the first owner until `process` ends or the committing call

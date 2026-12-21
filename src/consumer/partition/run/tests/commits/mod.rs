@@ -22,10 +22,10 @@ use color_eyre::eyre::{Result, bail, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::select;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
-use super::COUNT;
+use super::{Adapter, COUNT};
 use crate::Topic;
 use crate::batch::tests::held::model::Model as Producer;
 use crate::codec::JsonCodec;
@@ -38,6 +38,8 @@ use crate::consumer::middleware::deduplication::{
 };
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
+use crate::consumer::partition::dispatch::Services;
+use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::consumer::startup::FlushBudget;
 use crate::decision::Decision;
 use crate::decision::limits::TRANSACTION;
@@ -45,7 +47,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::record::{RecordId, Sender};
 use crate::state::descriptor::{Registered, value_state};
 use crate::tests::transactional::broker::Broker;
-use crate::timers::{TimerType, Trigger};
+use crate::timers::{TimerManager, TimerType, Trigger};
 use selected::{Log, check_commit_run};
 
 mod checkpoint;
@@ -176,6 +178,26 @@ struct Expect {
     /// The events that the decision of the commit names, and its record
     /// count. `None` when the commit saves no decision.
     decision: Option<(Range<usize>, usize)>,
+}
+
+/// The timers, the shutdown signal and the partition stop that each owner
+/// of the partition shares.
+pub(super) struct Shared {
+    pub(super) timers: TimerManager<Adapter>,
+    pub(super) shutdown_rx: watch::Receiver<ShutdownPhase>,
+    pub(super) stop: Stop,
+}
+
+impl Shared {
+    /// The services of an owner whose state manager is `manager`.
+    pub(super) fn services<'a, M>(&'a self, manager: &'a M) -> Services<'a, Adapter, M> {
+        Services {
+            shutdown_rx: &self.shutdown_rx,
+            timer_manager: &self.timers,
+            state_manager: manager,
+            stop: &self.stop,
+        }
+    }
 }
 
 impl Tally {

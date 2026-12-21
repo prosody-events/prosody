@@ -38,10 +38,11 @@ use crate::decision::limits::{DECISION_BYTES, Limits, TRANSACTION};
 use crate::decision::{Decision, Destination, Run, Source, Stage};
 use crate::error::ErrorCategory;
 use crate::loader::{MemoryLoader, RawRecord};
+use crate::producer::transaction::Transactions;
 use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::tests::transactional::broker::{Owner, client, coordinator};
+use crate::tests::transactional::broker::{Broker, Owner, client, coordinator};
 use crate::tests::transactional::probes::Watched;
 use crate::timers::Trigger;
 use crate::timers::test_support::setup_timer_manager;
@@ -59,9 +60,9 @@ const HALF: usize = TRANSACTION.records / 2 + 1;
 /// leaves less room than this in one transaction.
 const PADDED: usize = 4_096;
 
-/// The bytes that a reservation counts for the trace headers of a record
-/// with no trace parent: a W3C `traceparent` and an empty `tracestate`. The
-/// model broker writes no trace header.
+/// The trace allowance of a record with no trace parent: `header_bytes`
+/// counts the name and the 55-byte value of a W3C `traceparent`, and the name
+/// of an empty `tracestate`, which the model broker never writes.
 const TRACE: usize = "traceparent".len() + 55 + "tracestate".len();
 
 /// A run of three messages whose calls each send [`HALF`] records. Each call
@@ -75,7 +76,7 @@ fn a_full_transaction_settles_the_earlier_calls_first() -> Result<()> {
     paused(async {
         const LENGTH: usize = 3;
         let outcome = dispatch(KEY, &[Shape::records(HALF); LENGTH]).await?;
-        let refused = outcome.refused.lock().clone();
+        let refused = outcome.flood.refused.lock().clone();
         let run = CallLimitError::Run.to_string();
         ensure!(
             refused == [(1, run)],
@@ -110,13 +111,13 @@ fn a_large_call_between_small_calls_waits_for_the_earlier_call() -> Result<()> {
     ] {
         paused(async {
             let outcome = dispatch(KEY, &shapes).await?;
-            let refused = outcome.refused.lock().clone();
+            let refused = outcome.flood.refused.lock().clone();
             let run = CallLimitError::Run.to_string();
             ensure!(
                 refused == [(1, run)],
                 "the calls {shapes:?} were refused {refused:?}, expected one refusal of call 2"
             );
-            let decided: Vec<usize> = (outcome.tally.decisions.lock().iter())
+            let decided: Vec<usize> = (outcome.flood.tally.decisions.lock().iter())
                 .map(|logged| outputs(&logged.decision))
                 .collect();
             ensure!(
@@ -147,7 +148,7 @@ fn a_run_over_its_metadata_splits_into_single_messages() -> Result<()> {
         let key = "k".repeat(run + (alone - run).div_ceil(2));
 
         let outcome = dispatch(&key, &[Shape::records(1); LENGTH]).await?;
-        let refused = outcome.refused.lock().clone();
+        let refused = outcome.flood.refused.lock().clone();
         ensure!(refused.is_empty(), "the held work refused {refused:?}");
         outcome.check(|_| 2).await
     })
@@ -171,13 +172,16 @@ struct Flood {
     tally: Tally,
     /// The event index and the error of each refused call.
     refused: Arc<Mutex<Vec<(usize, String)>>>,
+    /// The client of the partition, which counts its reservations.
+    transactions: Arc<Transactions<Broker>>,
+    /// The reservations and the decisions of the partition when each call
+    /// started.
+    started: Arc<Mutex<Vec<(usize, usize)>>>,
 }
 
 /// What one dispatch of [`Flood`] left.
 struct Outcome {
-    shapes: Arc<[Shape]>,
-    tally: Tally,
-    refused: Arc<Mutex<Vec<(usize, String)>>>,
+    flood: Flood,
     aborts: usize,
     tracker: OffsetTracker,
 }
@@ -187,16 +191,16 @@ impl Outcome {
     /// event published the records of its shape once, in event order, and
     /// that every offset committed. No transaction aborted, and each decision
     /// holds at most the records of one call. The reservation of each record
-    /// counted the bytes that the broker holds.
+    /// counted the bytes that the broker holds. Each run reserved once.
     async fn check(self, calls: impl Fn(usize) -> usize) -> Result<()> {
-        let published = self.tally.published();
+        let published = self.flood.tally.published();
         let mut tags: Vec<u8> = published.iter().map(|(tag, _)| *tag).collect();
         tags.dedup();
         ensure!(
             tags.is_sorted(),
             "a later call overtook an earlier one: the broker published the tags {tags:?}"
         );
-        for raw in self.tally.broker.committed() {
+        for raw in self.flood.tally.broker.committed() {
             let (stored, reserved) = (stored(&raw), reserved(&raw)?);
             ensure!(
                 reserved == stored + TRACE,
@@ -204,8 +208,23 @@ impl Outcome {
                  {reserved}, not {stored} and {TRACE} for the trace headers"
             );
         }
-        let made = self.tally.calls.lock().clone();
-        for (index, shape) in self.shapes.iter().enumerate() {
+        // A run reserves once, at its end. Between its calls it holds no
+        // scheduler permit and no reservation.
+        let started = self.flood.started.lock().clone();
+        ensure!(
+            started
+                .iter()
+                .all(|(reserved, decided)| reserved == decided),
+            "a call started while a run held a reservation with no decision: {started:?}"
+        );
+        let decided = self.flood.tally.decisions.lock().len();
+        let reserved = self.flood.transactions.reservations();
+        ensure!(
+            reserved == decided,
+            "the runs made {reserved} reservations for {decided} decisions"
+        );
+        let made = self.flood.tally.calls.lock().clone();
+        for (index, shape) in self.flood.shapes.iter().enumerate() {
             let sends = shape.records;
             let tag = u8::try_from(index)?;
             let ran = made.iter().filter(|&&by| by == index).count();
@@ -228,11 +247,11 @@ impl Outcome {
 
         ensure!(self.aborts == 0, "{} transactions aborted", self.aborts);
         let limit = TRANSACTION.records;
-        for logged in self.tally.decisions.lock().iter() {
+        for logged in self.flood.tally.decisions.lock().iter() {
             let held = outputs(&logged.decision);
             ensure!(held <= limit, "a decision holds {held} of {limit} records");
         }
-        let last = i64::try_from(self.shapes.len())? - 1;
+        let last = i64::try_from(self.flood.shapes.len())? - 1;
         ensure!(
             self.tracker.shutdown().await == Some(last),
             "an offset never committed"
@@ -256,6 +275,8 @@ impl Flood {
     {
         let index = usize::try_from(message.offset()).map_err(terminal)?;
         self.tally.calls.lock().push(index);
+        let decided = self.tally.decisions.lock().len();
+        (self.started.lock()).push((self.transactions.reservations(), decided));
         let shape = self.shapes[index];
         for at in 0..shape.records {
             let key = format!("{index}-{at:0>width$}", width = shape.key);
@@ -331,10 +352,12 @@ async fn dispatch(key: &str, shapes: &[Shape]) -> Result<Outcome> {
         shapes: Arc::from(shapes),
         tally: tally.clone(),
         refused: Arc::default(),
+        transactions: client(&tally.broker, Limits::DEFAULT)?,
+        started: Arc::default(),
     };
     let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
     let coordinator = coordinator(
-        client(&tally.broker, Limits::DEFAULT)?,
+        flood.transactions.clone(),
         Owner::default(),
         decisions,
         row(),
@@ -369,9 +392,7 @@ async fn dispatch(key: &str, shapes: &[Shape]) -> Result<Outcome> {
     drain(queue, Runs::new(length), &handler, services).await;
 
     Ok(Outcome {
-        shapes: flood.shapes,
-        tally,
-        refused: flood.refused,
+        flood,
         aborts: seen.aborts(),
         tracker,
     })
