@@ -32,7 +32,7 @@ use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, SOURCE_SYSTEM_HEADER, Topic};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
-use std::future::Future;
+use std::future::{Future, ready};
 use std::mem::take;
 use std::str::from_utf8;
 use std::sync::Arc;
@@ -287,6 +287,11 @@ impl Broker {
         self.log.aborts.load(Ordering::SeqCst)
     }
 
+    /// The destination checks that the broker answers.
+    pub(in crate::tests::transactional) fn checker(&self) -> &verify::Verify {
+        &self.log.verify
+    }
+
     /// Stops each abort until the guard drops.
     pub(super) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
         self.log.hold.clone().write_owned().await
@@ -403,8 +408,12 @@ impl Factory for Broker {
         &self.source
     }
 
-    async fn verify(&self, topic: Topic, _: Duration) -> Result<(), DestinationError> {
-        self.log.verify.check(topic)
+    fn verify(
+        &self,
+        topic: Topic,
+        _: Duration,
+    ) -> impl Future<Output = Result<(), DestinationError>> + Send {
+        ready(self.log.verify.check(topic))
     }
 }
 

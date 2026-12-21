@@ -20,7 +20,7 @@ use opentelemetry::{Context, KeyValue};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use std::collections::VecDeque;
-use std::future::Ready;
+use std::future::{Future, Ready, ready};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -172,8 +172,12 @@ impl Factory for Scripts {
         })
     }
 
-    async fn verify(&self, _: Topic, _: Duration) -> Result<(), DestinationError> {
-        Ok(())
+    fn verify(
+        &self,
+        _: Topic,
+        _: Duration,
+    ) -> impl Future<Output = Result<(), DestinationError>> + Send {
+        ready(Ok(()))
     }
 
     fn source_system(&self) -> &str {
