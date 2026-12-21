@@ -45,7 +45,7 @@ fn prop_waiting_hint_covers_each_request(calls: Vec<(u8, bool, u16)>) -> Result<
 
 #[test]
 fn a_full_hint_cannot_wrap() -> Result<()> {
-    let max = WaitingHint::new((-1_i32, 0_i32), Some(60))?;
+    let max = WaitingHint::new((-1_i32, 0_i32), Some(60_i32))?;
     assert!(
         matches!(
             request(Some(max), CompactDateTime::MIN, 60, false),
