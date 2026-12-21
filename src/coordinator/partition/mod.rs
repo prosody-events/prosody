@@ -261,30 +261,43 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
     /// Joins a later batch after another member's failure released this
     /// member before its decision. The handler of the member does not run
     /// again. A `Transient` failure retries after a delay. Any other failure
-    /// means that the client lost the partition or closed, so the member
-    /// gives up its decision.
+    /// makes the member give up its decision, and settle abandons the event.
     async fn rejoin(&self, sends: &Arc<Sends>, planned: usize) -> Result<Link, Undecided> {
         loop {
             let error = match self.join_until_sent(sends, planned).await {
                 Ok(link) => return Ok(link),
                 Err(error) => error,
             };
-            if error.classify_error() != ErrorCategory::Transient {
-                debug!(
+            match error.classify_error() {
+                ErrorCategory::Transient => warn!(
                     segment = ?self.inner.segment,
                     %error,
                     "A transactional send cannot join a new batch after another send of its \
-                     batch failed. Prosody restores its keyed state. The event runs again after \
-                     the partition is assigned again."
-                );
-                return Err(Undecided::Aborted);
+                     batch failed. Prosody retries every second."
+                ),
+                // The client lost the partition or closed.
+                ErrorCategory::Terminal => {
+                    debug!(
+                        segment = ?self.inner.segment,
+                        %error,
+                        "A transactional send cannot join a new batch after another send of \
+                         its batch failed, because the partition stopped. Prosody restores its \
+                         keyed state. The event runs again after the partition is assigned again."
+                    );
+                    return Err(Undecided::Aborted);
+                }
+                ErrorCategory::Permanent => {
+                    error!(
+                        segment = ?self.inner.segment,
+                        %error,
+                        "A transactional send failed permanently when it joined a new batch \
+                         after another send of its batch failed. Prosody restores its keyed state \
+                         and abandons the event. The event runs again only after the partition is \
+                         assigned again. Check the destination topics and their access rights."
+                    );
+                    return Err(Undecided::Aborted);
+                }
             }
-            warn!(
-                segment = ?self.inner.segment,
-                %error,
-                "A transactional send cannot join a new batch after another send of its batch \
-                 failed. Prosody retries every second."
-            );
             sleep(DURABILITY_RETRY_DELAY).await;
         }
     }
