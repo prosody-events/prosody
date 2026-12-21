@@ -45,6 +45,10 @@ where
         Ok(Record::new(topic, key, None, id))
     }
 
+    fn bytes(&self, record: &Record) -> usize {
+        record.bytes(&self.source_system)
+    }
+
     fn send_timeout(&self) -> Option<Duration> {
         match self.send_timeout {
             Timeout::After(timeout) => Some(timeout),

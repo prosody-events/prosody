@@ -4,7 +4,8 @@
 //! broker of `docker-compose.yaml`.
 
 use super::{
-    Factory, Failure, Member, Ownership, SendError, TransactionConfiguration, Transactions,
+    Coordinates, Factory, Failure, Member, Ownership, SendError, TransactionConfiguration,
+    Transactions,
 };
 use crate::batch::{EnqueueError, Record};
 use crate::decision::limits::{Budget, CLIENT};
@@ -280,6 +281,22 @@ impl Ownership for Owner {
 /// The partition of `key`: its length modulo [`PARTITIONS`].
 fn partition_of(key: &str) -> usize {
     key.len() % PARTITIONS
+}
+
+/// Whether each of `placed` is the place of its record in `records`. The
+/// partition of a record follows its key, and its offset is the count of
+/// earlier records of that partition in call order.
+fn in_call_order(records: &[Record], placed: &[Coordinates]) -> bool {
+    let mut next = [0 as Offset; PARTITIONS];
+    records.len() == placed.len()
+        && records.iter().zip(placed).all(|(record, placed)| {
+            let partition = partition_of(&record.key);
+            let offset = next[partition];
+            next[partition] += 1;
+            placed.topic() == record.topic
+                && placed.partition() == partition as i32
+                && placed.offset() == offset
+        })
 }
 
 /// The settings of a test pool of `size` producers.

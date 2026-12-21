@@ -2,9 +2,11 @@
 
 use super::{Keyed, Prove, Recovery, RecoveryError};
 use crate::SegmentId;
-use crate::batch::{CancelSignal, Sends};
+use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::coordinator::{Completes, Coordinator, Decide, SessionStage, Settings, Transactional};
+use crate::coordinator::{
+    Completes, Coordinator, SessionStage, Settings, Transactional, Undecided,
+};
 use crate::decision::SegmentKey;
 use crate::decision::store::DecisionStore;
 use crate::error::{ClassifyError, ErrorCategory};
@@ -15,34 +17,53 @@ use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
+use std::convert::Infallible;
 use std::error::Error;
-use std::future::Future;
+use std::future::{Future, ready};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 /// The coordinator of a partition.
 type Inner<F, O, S> = Coordinator<F, O, S>;
 
+/// The transactional producers of a client, and whether the handlers of
+/// one source partition send through them.
+pub(crate) enum Sending<F: Factory> {
+    /// The client has no producer. Recovery finishes only an idle row, and
+    /// stops on a decided batch.
+    NoProducer,
+    /// The handlers send through the ordinary producer. Recovery finishes a
+    /// decided batch of an earlier owner, and the partition then makes no
+    /// transaction.
+    Unselected(Arc<Transactions<F>>),
+    /// The handlers send transactionally.
+    Selected(Arc<Transactions<F>>),
+}
+
 /// The transactional sends of one source partition. Recovery finishes the
 /// pending batch of an earlier owner, and only then creates the coordinator
-/// over the writer of the idle row.
+/// of a selected partition over the writer of the idle row.
 ///
 /// **Invariant:** the coordinator exists only after recovery succeeded. Until
 /// then, each prepare fails, so no new decision can replace the pending one.
+/// A later recovery runs only when a batch lost the writer, and it refills
+/// the writer before the next decide.
 pub(crate) struct Recovering<F: Factory, O, P, S> {
     parts: Arc<Parts<F, O, P, S>>,
 }
 
 /// What recovery and the coordinator share.
 struct Parts<F: Factory, O, P, S> {
-    transactions: Arc<Transactions<F>>,
+    sending: Sending<F>,
     owner: O,
     prover: P,
     store: S,
     segment: SegmentKey,
     settings: Settings,
     registry: Arc<CollectionDefRegistry>,
-    coordinator: OnceLock<Inner<F, O, S>>,
+    /// Set by the first recovery that succeeds: the coordinator of a
+    /// selected partition, and `None` for any other partition.
+    recovered: OnceLock<Option<Inner<F, O, S>>>,
 }
 
 impl<F: Factory, O, P, S> Clone for Recovering<F, O, P, S> {
@@ -61,7 +82,7 @@ where
 {
     /// The sends of the partition of `segment`, whose row lives in `store`.
     pub(crate) fn new(
-        transactions: Arc<Transactions<F>>,
+        sending: Sending<F>,
         owner: O,
         prover: P,
         store: S,
@@ -71,24 +92,28 @@ where
     ) -> Self {
         Self {
             parts: Arc::new(Parts {
-                transactions,
+                sending,
                 owner,
                 prover,
                 store,
                 segment,
                 settings,
                 registry,
-                coordinator: OnceLock::new(),
+                recovered: OnceLock::new(),
             }),
         }
     }
 
-    /// The coordinator, after recovery succeeded.
+    /// The coordinator of a selected partition, after recovery succeeded.
     fn coordinator(&self) -> Option<&Inner<F, O, S>> {
-        self.parts.coordinator.get()
+        self.parts.recovered.get()?.as_ref()
     }
 }
 
+/// The first call recovers the partition. A later call costs one load for a
+/// partition that is not selected, and one atomic load for a selected one
+/// whose writer is in its slot. Only a batch that lost the writer makes it
+/// recover again.
 impl<F, O, P, S, C, D> Recover<C, D> for Recovering<F, O, P, S>
 where
     F: Factory,
@@ -108,11 +133,14 @@ where
         timers: &TimerManager<T>,
     ) -> Result<(), Self::Error> {
         let parts = &*self.parts;
-        if parts.coordinator.get().is_some() {
-            return Ok(());
-        }
+        let transactions = match &parts.sending {
+            Sending::NoProducer => None,
+            Sending::Unselected(transactions) | Sending::Selected(transactions) => {
+                Some(&**transactions)
+            }
+        };
         let recovery = Recovery {
-            transactions: &parts.transactions,
+            transactions,
             owner: parts.owner.clone(),
             prover: &parts.prover,
             settings: &parts.settings,
@@ -124,18 +152,51 @@ where
                 timers,
             },
         };
-        let writer = recovery.recover(parts.store.clone(), parts.segment).await?;
-        let coordinator = Coordinator::new(
-            parts.transactions.clone(),
-            parts.owner.clone(),
-            writer,
-            parts.segment,
-            parts.settings.clone(),
-        );
+        let recover = || recovery.recover(parts.store.clone(), parts.segment);
+
+        match parts.recovered.get() {
+            Some(Some(coordinator)) => return coordinator.refill(recover).await,
+            Some(None) => return Ok(()),
+            None => {}
+        }
+        let writer = recover().await?;
+        let coordinator = match &parts.sending {
+            Sending::Selected(transactions) => Some(Coordinator::new(
+                transactions.clone(),
+                parts.owner.clone(),
+                writer,
+                parts.segment,
+                parts.settings.clone(),
+            )),
+            Sending::NoProducer | Sending::Unselected(_) => None,
+        };
         // The partition recovers once for each assignment, and the check
         // above found the cell empty, so the set succeeds.
-        drop(parts.coordinator.set(coordinator));
+        drop(parts.recovered.set(coordinator));
         Ok(())
+    }
+}
+
+/// A coordinator starts over the writer of an idle row, so it has no batch
+/// to recover.
+impl<F, O, S, C, D> Recover<C, D> for Coordinator<F, O, S>
+where
+    F: Factory,
+    O: Send + Sync,
+    S: DecisionStore,
+    C: CellStore,
+    D: DeduplicationStore,
+{
+    type Error = Infallible;
+
+    fn recover<'a, T: TriggerStore>(
+        &'a self,
+        _cell: &'a C,
+        _segment: SegmentId,
+        _dedup: &'a D,
+        _timers: &'a TimerManager<T>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a {
+        ready(Ok(()))
     }
 }
 
@@ -153,8 +214,8 @@ where
     type Error = Unrecovered<<Inner<F, O, S> as Transactional>::Error>;
     type Prepared = <Inner<F, O, S> as Transactional>::Prepared;
 
-    fn selected(&self) -> bool {
-        true
+    fn call_limit(&self) -> Option<Weight> {
+        self.coordinator()?.call_limit()
     }
 
     fn prepare<'a>(
@@ -162,6 +223,9 @@ where
         sends: Sends,
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<Self::Prepared, Self::Error>> + Send + 'a, Sends> {
+        if !matches!(self.parts.sending, Sending::Selected(_)) {
+            return Err(sends);
+        }
         Ok(async move {
             let coordinator = self.coordinator().ok_or(Unrecovered::Pending)?;
             match coordinator.prepare(sends, cancel) {
@@ -181,9 +245,9 @@ where
         &'a self,
         prepared: Self::Prepared,
         session: &'a L,
-        stage: SessionStage<L>,
+        stage: &'a SessionStage<L>,
         completes: Completes<'a>,
-    ) -> Decide<Self::Decided, L>
+    ) -> Result<Self::Decided, Undecided>
     where
         L: StateLifecycle + MarkerIdentity,
     {
@@ -193,7 +257,7 @@ where
                     .decide(prepared, session, stage, completes)
                     .await
             }
-            None => Err(Some(stage)),
+            None => Err(Undecided::Aborted),
         }
     }
 

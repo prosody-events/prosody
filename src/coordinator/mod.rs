@@ -24,7 +24,7 @@
 //! the event again. A failure then leaves the decision to recovery, and the
 //! partition publishes nothing more until the next assignment.
 
-use crate::batch::{CancelSignal, EarlierCalls, Sends};
+use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::error::ClassifyError;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
@@ -40,14 +40,16 @@ pub(crate) use publish::{Unpublished, decide_and_promote};
 /// The stage result of the session `L`.
 pub type SessionStage<L> = StageResult<<L as StateLifecycle>::Cell, <L as StateLifecycle>::Checks>;
 
-/// The end of a decide.
-///
-/// `Ok` holds the decided batch and the stage result to promote.
-/// `Err(Some(stage))` means that the decision write did not start. The
-/// transaction aborted, and the caller restores the stage. `Err(None)` means
-/// that the write started and the loss of the partition stopped it. Recovery
-/// then owns the batch.
-pub type Decide<D, L> = Result<(D, SessionStage<L>), Option<SessionStage<L>>>;
+/// A decide that made no decision durable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undecided {
+    /// The decision write did not start, and the transaction aborted. The
+    /// caller restores the stage.
+    Aborted,
+    /// The decision write started, and the loss of the partition stopped it.
+    /// Recovery owns the batch.
+    Lost,
+}
 
 /// The calls that a flush completes. A decision names them as the sources
 /// that recovery may retire.
@@ -87,8 +89,14 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// The failure of a prepare.
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
+    /// The records and bytes that one handler call of the source partition
+    /// can hold. `None` when its handlers do not send transactionally.
+    fn call_limit(&self) -> Option<Weight>;
+
     /// Whether the handlers of the source partition send transactionally.
-    fn selected(&self) -> bool;
+    fn selected(&self) -> bool {
+        self.call_limit().is_some()
+    }
 
     /// Sends `sends` in a new transaction when the source partition sends
     /// transactionally. Returns `sends` when it does not.
@@ -124,15 +132,19 @@ pub trait Transactional: Clone + Send + Sync + 'static {
 
     /// Saves the decision of `prepared`, a transaction of `session` whose
     /// stage result is `stage`. The decision names the calls of `completes`.
-    /// See [`Decide`].
+    /// The caller keeps the stage, and promotes or restores it by the result.
     /// The write retries until it succeeds or the client loses the partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Undecided`] when no decision became durable.
     fn decide<'a, L>(
         &'a self,
         prepared: Self::Prepared,
         session: &'a L,
-        stage: SessionStage<L>,
+        stage: &'a SessionStage<L>,
         completes: Completes<'a>,
-    ) -> impl Future<Output = Decide<Self::Decided, L>> + Send + 'a
+    ) -> impl Future<Output = Result<Self::Decided, Undecided>> + Send + 'a
     where
         L: StateLifecycle + MarkerIdentity;
 
@@ -159,8 +171,8 @@ impl Transactional for () {
     type Error = Infallible;
     type Prepared = Infallible;
 
-    fn selected(&self) -> bool {
-        false
+    fn call_limit(&self) -> Option<Weight> {
+        None
     }
 
     fn prepare<'a>(
@@ -179,9 +191,9 @@ impl Transactional for () {
         &'a self,
         _prepared: Infallible,
         _session: &'a L,
-        _stage: SessionStage<L>,
+        _stage: &'a SessionStage<L>,
         _completes: Completes<'a>,
-    ) -> impl Future<Output = Decide<Infallible, L>> + Send + 'a
+    ) -> impl Future<Output = Result<Infallible, Undecided>> + Send + 'a
     where
         L: StateLifecycle + MarkerIdentity,
     {

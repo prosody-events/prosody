@@ -1,14 +1,14 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
-use super::checkpoint::{Extent, checkpoint};
+use super::checkpoint::{Extent, checkpoint, publish};
 use super::sealed::DecisionRun;
 use super::sealed::{
     Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, Reload, StageResult, StageStatus,
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
-use crate::batch::{AttemptView, CallScope, CancelSignal, HandleScope, Sends};
+use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::coordinator::Completes;
@@ -199,12 +199,30 @@ where
     {
         let access = self.attempt_view().lock_accesses().await;
         let permit = self.mutate_permit().await?;
-        let emptied = self.attempt_view().flush(access, &permit).await?;
-        let completed = checkpoint(&self.inner, emptied, Extent::Whole).await?;
+        let emptied = (self.attempt_view())
+            .flush(access, &permit, CommitKind::Whole)
+            .await;
+        // The serve of this flush leaves the open transaction of its sends in
+        // the slot. The permit keeps it there until the take.
+        let prepared = self.take_prepared(&permit);
+        let emptied = match emptied {
+            Ok(emptied) => emptied,
+            Err(error) => {
+                self.inner.transactional.abort_open(prepared).await;
+                return Err(error);
+            }
+        };
+        let (completed, batch) = match prepared {
+            Some(prepared) => {
+                let (completed, batch) = publish(self, prepared, emptied).await?;
+                (completed, Some(batch))
+            }
+            None => (checkpoint(&self.inner, emptied, Extent::Whole).await?, None),
+        };
         Ok(Checkpoint {
             _permit: permit,
             completed,
-            batch: None,
+            batch,
         })
     }
 

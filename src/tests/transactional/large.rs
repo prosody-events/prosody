@@ -12,6 +12,7 @@ use crate::decision::store::Pending;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use tokio::select;
 use tokio::time::timeout;
 
 /// The records of the call above the grouping target.
@@ -76,31 +77,53 @@ fn a_large_call_publishes_as_one_batch() -> Result<()> {
     })
 }
 
-/// A call over its call limit fails `Permanent` at its prepare. It reserves
-/// no capacity, begins no transaction, writes no decision, promotes nothing,
-/// and sends nothing through the ordinary outbox.
+/// The handler calls that show a retry of the key.
+const RETRIES: usize = 3;
+
+/// A call over its call limit, in records or in bytes, fails `Transient` at
+/// the send that breaks the limit. Its prepare never runs, so it reserves no
+/// capacity and begins no transaction. The key retries with backoff. While
+/// the limit holds, no decision is written, nothing publishes or promotes,
+/// and the source does not commit.
 #[test]
-fn an_impossible_call_fails_before_its_decision() -> Result<()> {
+fn a_call_over_its_limit_retries_before_its_prepare() -> Result<()> {
     init_test_logging();
-    TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        let mut setup = Setup::new("tx_large_impossible", broker.clone());
+    let records: fn(&mut Setup) = |setup| {
         setup.sends = TRANSACTION.records + 1;
         setup.keys = Keys::Index;
-        let after = expect([&setup.call()]);
-        let mut dispatch = Dispatch::start(setup).await?;
-        dispatch.finished().await?;
+    };
+    let bytes: fn(&mut Setup) = |setup| {
+        setup.sends = TRANSACTION.records / 2;
+        setup.keys = Keys::State;
+        setup.key = "k".repeat(TRANSACTION.bytes / (TRANSACTION.records / 4));
+    };
+    TEST_RUNTIME.block_on(async {
+        for (name, over) in [("tx_large_records", records), ("tx_large_bytes", bytes)] {
+            let mut setup = Setup::new(name, Broker::default());
+            over(&mut setup);
+            let after = expect([&setup.call()]);
+            let mut dispatch = Dispatch::start(setup).await?;
+            let mut called = dispatch.calls.clone();
+            let retried = async {
+                select! {
+                    biased;
+                    _ = called.wait_for(|calls| *calls >= RETRIES) => Ok(()),
+                    _ = &mut dispatch.handle => bail!("{name}: the call settled without a retry"),
+                }
+            };
+            timeout(GUARD, retried)
+                .await
+                .map_err(|_| eyre!("{name}: the key did not retry"))??;
 
-        let hooks = dispatch.writer.hooks();
-        ensure!(
-            hooks == [false],
-            "the apply hooks were {hooks:?}, not one failure"
-        );
-        unpublished(&dispatch, &after, 0).await?;
-        ensure!(
-            dispatch.source().await.is_some(),
-            "the source of a permanent failure did not commit"
-        );
+            unpublished(&dispatch, &after, 0).await?;
+            let prepares = dispatch.seen.prepares();
+            ensure!(prepares == 0, "{name}: the call ran {prepares} prepares");
+            ensure!(
+                dispatch.tracker.watermark().is_none(),
+                "{name}: the source committed"
+            );
+            dispatch.handle.abort();
+        }
         Ok(())
     })
 }

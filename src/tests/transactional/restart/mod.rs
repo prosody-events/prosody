@@ -15,6 +15,7 @@
 //! committed state of the call, exactly one visible copy of the original
 //! record, the dedup id of the event, an idle row, and one handler call.
 
+mod selection;
 mod stop;
 
 use super::broker::{Broker, Owner};
@@ -24,11 +25,12 @@ use super::handler::Keys;
 use super::oracle::expect;
 use super::probes::{Decisions, Lost};
 use crate::coordinator::Settings;
+use crate::coordinator::Transactional;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::decision::{Decision, Destination, SegmentKey, TopicId};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
-use crate::recovery::Recovering;
+use crate::recovery::{Recovering, Sending};
 use crate::state::manager::Recover;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
@@ -66,6 +68,17 @@ enum Crash {
     Committed,
 }
 
+/// The producer of a recovering client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// The client has no producer.
+    NoProducer,
+    /// The handlers of the partition send through the ordinary producer.
+    Unselected,
+    /// The handlers of the partition send transactionally.
+    Selected,
+}
+
 /// Where a recovery that resends crashes.
 #[derive(Clone, Copy, Debug)]
 enum Interrupt {
@@ -82,17 +95,22 @@ struct Gated {
     inner: Decisions,
     /// The limits of the client that owns the row.
     limits: Limits,
+    /// The producer of the client that owns the row.
+    mode: Mode,
+    reads: Arc<AtomicUsize>,
     writes: Arc<AtomicUsize>,
     hold: Arc<RwLock<()>>,
     writing: Arc<Notify>,
 }
 
 impl Gated {
-    /// A store over `inner`, for a client with `limits`.
+    /// A store over `inner`, for a selected client with `limits`.
     fn over(inner: Decisions, limits: Limits) -> Self {
         Self {
             inner,
             limits,
+            mode: Mode::Selected,
+            reads: Arc::default(),
             writes: Arc::default(),
             hold: Arc::default(),
             writing: Arc::default(),
@@ -104,6 +122,7 @@ impl DecisionStore for Gated {
     type Error = Lost;
 
     async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Lost> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read(key).await
     }
 
@@ -315,10 +334,14 @@ async fn interrupted(
 /// transaction gives an unresolved proof, the test checks that the row keeps
 /// its decision and then lets Kafka abort the transaction.
 ///
-/// The owner derives dedup ids with `version`. When `stop` completes first,
-/// the recovery stops as at a crash, and the function returns what `stop`
-/// returned. Otherwise the recovery must succeed, and the function returns
-/// `None`.
+/// The owner derives dedup ids with `version`, and has the producer of the
+/// mode of `store`. When `stop` completes first, the recovery stops as at a
+/// crash, and the function returns what `stop` returned. Otherwise the
+/// recovery must succeed, and the function returns `None`.
+///
+/// After a success, the function calls the hook once more, as before the
+/// next dispatch. That call must read no row, write no row and begin no
+/// transaction. Only a selected client then sends transactionally.
 async fn recover<H>(
     dispatch: &Dispatch,
     broker: &Broker,
@@ -344,8 +367,14 @@ async fn recover<H>(
         window: CompactDuration::new(WINDOW),
         limits,
     };
+    let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
+    let sending = match store.mode {
+        Mode::NoProducer => Sending::NoProducer,
+        Mode::Unselected => Sending::Unselected(transactions),
+        Mode::Selected => Sending::Selected(transactions),
+    };
     let recovering = Recovering::new(
-        Arc::new(Transactions::new(broker.clone(), config)?),
+        sending,
         Owner::default(),
         broker.clone(),
         store.clone(),
@@ -377,9 +406,33 @@ async fn recover<H>(
     };
     match timeout(GUARD, select(pin!(recover), pin!(stop))).await {
         Err(_) => bail!("the recovery never finished"),
-        Ok(Either::Left((recovered, _))) => recovered.map(|()| None),
-        Ok(Either::Right((stopped, _))) => stopped.map(Some),
+        Ok(Either::Left((recovered, _))) => recovered?,
+        Ok(Either::Right((stopped, _))) => return stopped.map(Some),
     }
+
+    let cost = || {
+        let (reads, writes) = (&store.reads, &store.writes);
+        let count = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
+        (count(reads), count(writes), broker.begins())
+    };
+    let before = cost();
+    let again = recovering.recover(&restarted.cell, restarted.segment, restarted.dedup, &timers);
+    again
+        .await
+        .map_err(|error| eyre!("the next dispatch did not recover: {error}"))?;
+    ensure!(
+        cost() == before,
+        "the hook before the next dispatch changed the reads, writes and begins from {before:?} \
+         to {:?}",
+        cost()
+    );
+    let selected = recovering.call_limit().is_some();
+    ensure!(
+        selected == (store.mode == Mode::Selected),
+        "a {:?} client has a call limit: {selected}",
+        store.mode
+    );
+    Ok(None)
 }
 
 /// The decision in the row of `segment`.

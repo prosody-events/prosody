@@ -10,10 +10,12 @@ use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, KEY, Setup, sent};
 use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::{State, expect};
+use crate::decision::store::Pending;
 use crate::error::ErrorCategory;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::select;
 use tokio::time::timeout;
 
@@ -168,6 +170,45 @@ fn a_failed_kafka_commit_stops_the_partition() -> Result<()> {
             "the state is {committed:?} and not {after:?}"
         );
         stops(&dispatch).await
+    })
+}
+
+/// A refill of the writer slot restarts a partition that a failed Kafka
+/// commit stopped. Recovery runs once, and a refill of a full slot runs no
+/// recovery. The next event then begins a transaction and decides again.
+#[test]
+fn a_refill_restarts_a_stopped_partition() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        broker.fail_commits();
+        let mut dispatch = Dispatch::start(Setup::new("tx_failure_refill", broker.clone())).await?;
+        dispatch.abandoned().await?;
+
+        let runs = AtomicUsize::new(0);
+        let recover = || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            dispatch.recover()
+        };
+        let coordinator = dispatch.coordinator.inner();
+        coordinator.refill(recover).await?;
+        coordinator.refill(recover).await?;
+        let runs = runs.load(Ordering::SeqCst);
+        ensure!(runs == 1, "recovery ran {runs} times, not once");
+
+        let begins = broker.begins();
+        let next = dispatch.again(EVENT + 1).await?;
+        timeout(GUARD, next)
+            .await
+            .map_err(|_| eyre!("the next event never finished"))??;
+        ensure!(
+            broker.begins() == begins + 1,
+            "the refilled partition began no transaction"
+        );
+        let Pending::Decided(_) = dispatch.pending().await? else {
+            bail!("the refilled partition wrote no decision");
+        };
+        Ok(())
     })
 }
 

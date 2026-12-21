@@ -32,9 +32,12 @@ use tracing::field::debug;
 
 mod config;
 mod error;
+mod header;
 mod injector;
 mod outbox;
 pub(crate) mod transaction;
+
+pub(crate) use header::header_bytes;
 
 use config::client_config;
 pub use config::{

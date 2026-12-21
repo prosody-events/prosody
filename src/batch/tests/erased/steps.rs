@@ -103,12 +103,17 @@ async fn a_failed_size_read_ends_the_run() -> Result<()> {
             .run_view()
             .open_run(&RunIds::for_test());
 
-        let called = run_call(&tables, &(), context.clone(), |holding| async move {
-            DynEventContext::batch(&holding, &handles[0])
-                .await
-                .map(drop)
-                .map_err(|_| ProbeError(ErrorCategory::Transient))
-        })
+        let called = Box::pin(run_call(
+            &tables,
+            &(),
+            context.clone(),
+            |holding| async move {
+                DynEventContext::batch(&holding, &handles[0])
+                    .await
+                    .map(drop)
+                    .map_err(|_| ProbeError(ErrorCategory::Transient))
+            },
+        ))
         .await;
         ensure!(called.is_ok(), "the call failed");
         let full = context

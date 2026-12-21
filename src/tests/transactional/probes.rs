@@ -3,8 +3,8 @@
 //! counts prepares and signals each awaited abort.
 
 use super::broker::Owner;
-use crate::batch::{CancelSignal, Sends};
-use crate::coordinator::{Completes, Decide, SessionStage, Transactional};
+use crate::batch::{CancelSignal, Sends, Weight};
+use crate::coordinator::{Completes, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -108,6 +108,11 @@ impl<T> Watched<T> {
         }
     }
 
+    /// The observed coordinator.
+    pub(super) fn inner(&self) -> &T {
+        &self.inner
+    }
+
     /// The observations, which every clone shares.
     pub(super) fn seen(&self) -> Arc<Seen> {
         self.seen.clone()
@@ -137,8 +142,8 @@ impl<T: Transactional> Transactional for Watched<T> {
     type Error = T::Error;
     type Prepared = T::Prepared;
 
-    fn selected(&self) -> bool {
-        self.inner.selected()
+    fn call_limit(&self) -> Option<Weight> {
+        self.inner.call_limit()
     }
 
     fn prepare<'a>(
@@ -160,9 +165,9 @@ impl<T: Transactional> Transactional for Watched<T> {
         &'a self,
         prepared: T::Prepared,
         session: &'a L,
-        stage: SessionStage<L>,
+        stage: &'a SessionStage<L>,
         completes: Completes<'a>,
-    ) -> impl Future<Output = Decide<T::Decided, L>> + Send + 'a
+    ) -> impl Future<Output = Result<T::Decided, Undecided>> + Send + 'a
     where
         L: StateLifecycle + MarkerIdentity,
     {

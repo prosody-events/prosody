@@ -23,8 +23,8 @@ use capacity::{Capacity, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
 use lease::Held;
 pub(crate) use lease::{Failure, Lease};
-use member::{Blocking, Members};
 pub(crate) use member::{Factory, KafkaFactory, Member};
+use member::{Members, run_blocking};
 pub(crate) use outgoing::Outgoing;
 use rdkafka::error::KafkaError;
 use std::num::NonZeroU16;
@@ -211,18 +211,15 @@ impl<F: Factory, O: Ownership> Requester<F, O> {
         // A failed or abandoned begin drops the member before its slot, on a
         // blocking thread. So the permit of the slot returns only after the
         // producer has closed.
-        let (member, slot) = spawn_blocking(move || match member.begin() {
-            Ok(()) => Ok(Blocking::new((member, slot))),
+        let (member, slot) = run_blocking(move || match member.begin() {
+            Ok(()) => Ok((member, slot)),
             Err(error) => {
                 drop(member);
                 drop(slot);
                 Err(error)
             }
         })
-        .await
-        .map_err(|_| KafkaError::Canceled)??
-        .into_inner()
-        .ok_or(KafkaError::Canceled)?;
+        .await?;
         Ok(Lease::new(Held {
             member,
             slot,

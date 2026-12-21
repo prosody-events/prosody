@@ -1,6 +1,7 @@
 //! The errors of a batch definition, of batch access, of a mid-handler
 //! commit, and of the end of an attempt.
 
+use super::held::Excess;
 use super::set::{MAX_DEFINITIONS, MAX_GROUP_CAPACITY};
 use crate::error::{ClassifyError, ErrorCategory};
 use humantime::format_duration;
@@ -121,6 +122,19 @@ pub enum BatchAccessError {
          access of the same batch."
     )]
     Reentered,
+
+    /// The sends of the handler call exceed the limit of one call of an
+    /// input that sends transactionally. The call holds no more records, and
+    /// its attempt fails even when the handler ignores the error. The limit
+    /// does not match the handler, and no data is corrupt, so the key retries
+    /// until the limit or the handler changes.
+    #[error(
+        "the sends of this handler call need {} records and {} bytes, over the transactional \
+         call limit of {} records and {} bytes. Raise max_transactional_sends_per_call or \
+         max_transactional_bytes_per_call, or send fewer or smaller records in one call.",
+        .0.needed.records, .0.needed.bytes, .0.limit.records, .0.limit.bytes
+    )]
+    CallLimit(Excess),
 }
 
 /// A failed [`send`](crate::consumer::event_context::EventContext::send).

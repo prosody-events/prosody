@@ -58,8 +58,8 @@ struct Broker {
     /// The tags that the producer accepted, one list for each flush. A flush
     /// reads the send timeout once at its start, so that read starts a list.
     flushes: Vec<Vec<u8>>,
-    /// The tags of the records that the broker confirmed.
-    confirmed: Vec<u8>,
+    /// The tag and the identity of each record that the broker confirmed.
+    confirmed: Vec<(u8, RecordId)>,
     /// The tags of the answers that the flushes delivered.
     answered: Vec<u8>,
 }
@@ -78,6 +78,17 @@ impl Model {
     }
 
     pub(crate) fn confirmed(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .confirmed
+            .iter()
+            .map(|(tag, _)| *tag)
+            .collect()
+    }
+
+    /// The tag and the identity of each confirmed record, in confirmation
+    /// order.
+    pub(crate) fn published(&self) -> Vec<(u8, RecordId)> {
         self.0.lock().confirmed.clone()
     }
 
@@ -125,6 +136,10 @@ impl Outbox<Value> for Model {
         Ok(Record::new(topic, key, None, id))
     }
 
+    fn bytes(&self, record: &Record) -> usize {
+        record.bytes("")
+    }
+
     fn send_timeout(&self) -> Option<Duration> {
         let mut broker = self.0.lock();
         broker.flushes.push(Vec::new());
@@ -162,7 +177,8 @@ impl Outbox<Value> for Model {
             if !delivers {
                 return Err(ModelError::Lost);
             }
-            self.0.lock().confirmed.extend(tag);
+            let id = record.id.clone();
+            self.0.lock().confirmed.extend(tag.map(|tag| (tag, id)));
             Ok(())
         })
     }

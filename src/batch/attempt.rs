@@ -1,7 +1,6 @@
 //! The leaf handler's run of one attempt: the handler call, the commits that
 //! it asks for, and the two phases at its end.
 
-use super::Flushed;
 use super::context::HoldingContext;
 use super::error::{AttemptError, PhaseFailure};
 use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt};
@@ -9,6 +8,7 @@ use super::held::{Outbox, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
 use super::tables::{Stage, Tables, phases};
+use super::{CommitKind, Flushed};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
@@ -169,7 +169,7 @@ where
     let stage = Stage {
         rejects: !list.is_empty() || unflushed.transactional(context),
         start: || end_attempt(context, list),
-        settles: true,
+        publishes: true,
     };
     let failure =
         flush_all::<T, _, _, _, _>(&mut held, unflushed, facts, context, outbox, floor, stage)
@@ -224,7 +224,7 @@ where
             let stage = Stage {
                 start: || ready(StageStatus::Ready),
                 rejects: false,
-                settles: false,
+                publishes: ticket.kind == CommitKind::Whole,
             };
             let (facts, floor) = (JoinFacts::default(), Duration::ZERO);
             let failure = flush_all::<T, _, _, _, _>(
@@ -281,7 +281,7 @@ where
     let cancel = canceller.signal();
     // The held flush is most of the size of an attempt's future. Every
     // middleware layer above holds that future, so the heap keeps the flush.
-    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel, stage.settles));
+    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel, stage.publishes));
     let phases = pin!(phases::<T, _, _, _>(
         held,
         facts,
