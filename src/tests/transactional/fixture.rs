@@ -215,6 +215,11 @@ impl Fixture {
         })
     }
 
+    /// The dedup store of the sessions.
+    pub(super) fn dedup(&self) -> MemoryDeduplicationStore {
+        self.dedup.clone()
+    }
+
     /// Whether the dedup store recorded event `event`.
     pub(super) async fn recorded(&self, event: u128) -> Result<bool> {
         Ok(self.dedup.exists(Uuid::from_u128(event)).await?)

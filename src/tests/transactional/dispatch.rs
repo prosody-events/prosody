@@ -35,6 +35,7 @@ use tokio::spawn;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 /// The topic of the held records.
 pub(super) const TOPIC: &str = "effects";
@@ -177,6 +178,8 @@ impl Dispatch {
         if setup.loses {
             decisions.lose_decisions();
         }
+        let seen = coordinator.seen();
+        seen.witness(fixture.dedup(), Uuid::from_u128(EVENT));
 
         let (calls, called) = watch::channel(0);
         let writer = Writer {
@@ -217,7 +220,7 @@ impl Dispatch {
             limits: setup.limits,
             tracker,
             calls: called,
-            seen: coordinator.seen(),
+            seen,
             writer,
             outbox,
             coordinator,
