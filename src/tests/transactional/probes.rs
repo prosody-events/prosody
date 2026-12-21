@@ -108,6 +108,11 @@ impl<T> Watched<T> {
         }
     }
 
+    /// The observed coordinator.
+    pub(super) fn inner(&self) -> &T {
+        &self.inner
+    }
+
     /// The observations, which every clone shares.
     pub(super) fn seen(&self) -> Arc<Seen> {
         self.seen.clone()

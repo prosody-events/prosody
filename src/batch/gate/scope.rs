@@ -1,5 +1,6 @@
 //! The lifecycle of one event's state, and the check that every handle takes.
 
+use super::serve::CommitKind;
 use super::{AttemptGate, State};
 use std::mem::take;
 
@@ -76,6 +77,9 @@ pub(super) struct Tickets {
     pub(super) asked: u32,
     /// The last ticket that a serve answered. It only grows.
     pub(super) done: u32,
+    /// The commit of the last ticket. The session gate lets one commit
+    /// flush at a time, so each ticket has one kind.
+    pub(super) kind: CommitKind,
 }
 
 /// The guard of one handler call. Its drop ends the call on every exit: a

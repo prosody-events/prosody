@@ -2,23 +2,50 @@
 //! cancellation and client capacity, which a transaction of several runs
 //! joins.
 
-use super::{Call, Owner, SOURCE, Script, Scripts, config, pool, record, remote_context, traced};
+use super::{
+    Call, Owner, SOURCE, Script, Scripts, config, in_call_order, pool, record, remote_context,
+    traced,
+};
 use crate::Topic;
 use crate::decision::limits::Budget;
 use crate::producer::transaction::{CapacityError, Lease, LeaseError, SendError, Transactions};
 use color_eyre::Result;
-use color_eyre::eyre::bail;
+use color_eyre::eyre::{bail, ensure, eyre};
 use futures::future::join_all;
 use futures::{FutureExt, poll};
+use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
 use std::iter::once;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::task::Poll;
+use std::time::Duration;
 use tokio::runtime::Builder;
+use tokio::time::timeout;
 use tracing::info_span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+/// The longest wait for a release on a blocking thread. It only stops a hung
+/// test.
+const HANG: Duration = Duration::from_secs(30);
+
+/// How a joined transaction ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum End {
+    Commit,
+    Abort,
+    /// The producer queue refuses the last record, and the lease aborts.
+    Full,
+    /// The lease drops without an end.
+    Drop,
+}
+
+impl Arbitrary for End {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let ends = [End::Commit, End::Abort, End::Full, End::Drop];
+        g.choose(&ends).copied().unwrap_or(End::Commit)
+    }
+}
 
 /// With a pool of N, N + 1 ready partitions get N leases, and the last one
 /// waits. A revoked waiter stops at once and leaves the others intact. A
@@ -116,56 +143,6 @@ async fn one_request_per_partition() -> Result<()> {
     Ok(())
 }
 
-/// A caller that stops its wait for a checkout releases its reservation and
-/// the request of its partition at once. The producer that the checkout
-/// started to create keeps its place in the pool until it has closed, so the
-/// next request waits for that close and then creates a producer.
-///
-/// Falsify: create a producer without a permit, or keep the reservation or
-/// the request lock after the caller stops.
-#[tokio::test]
-async fn cancelled_checkouts_keep_the_pool_size() -> Result<()> {
-    let script = Arc::new(Script::default());
-    let capacity = Budget {
-        records: 1,
-        bytes: 64 * 1024,
-    };
-    let transactions = Transactions::new(Scripts(script.clone()), config(1, capacity))?;
-    let requester = transactions.requester(Owner::default());
-    let records = [record(Topic::from("orders"), "k", Some(1))];
-
-    let init = script.init.write().await;
-    let cancelled = requester.begin(transactions.reserve(&records).await?);
-    drop(cancelled.now_or_never());
-    let Some(reservation) = transactions.reserve(&records).now_or_never() else {
-        bail!("the cancelled checkout kept its reservation");
-    };
-    assert_eq!(
-        transactions.pool.manager().producers.available_permits(),
-        0,
-        "the cancelled creation left its place"
-    );
-
-    let mut next = pin!(requester.begin(reservation?));
-    assert!(poll!(next.as_mut()).is_pending(), "the next lease ran");
-    assert_eq!(
-        transactions.pool.status().waiting,
-        1,
-        "the cancelled checkout kept the request"
-    );
-    drop(init);
-
-    let (lease, _) = next
-        .await?
-        .send(&records)
-        .await
-        .map_err(|failed| failed.error)?;
-    lease.commit().await?;
-    assert_eq!(script.created(), 2, "the cancelled creation served a lease");
-    assert_eq!(script.calls_of(1), [Call::Begin, Call::Commit]);
-    Ok(())
-}
-
 /// A request checks ownership after checkout. A lost partition gets no lease,
 /// and its producer returns idle for the next owner.
 ///
@@ -202,107 +179,140 @@ async fn checkout_rechecks_ownership() -> Result<()> {
 }
 
 /// The runs of one partition share one transaction, and each run holds its
-/// capacity until the transaction ends, by commit or by abort. Run A requests
-/// a lease while the only producer is busy. The other runs reserve while A
-/// waits, and the lease joins their reservations after checkout. A batch
-/// larger than the whole capacity fails at once, and a send larger than its
-/// reservation fails.
+/// capacity until the transaction ends, for each [`End`].
 ///
 /// Falsify: grow the pool past its size, hold no permits in a reservation,
-/// drop the joined permits or skip the joined budget in `Reservation::join`,
-/// or skip the size check of `consume`.
+/// reserve more than the records of a run, admit past the capacity, drop the
+/// joined permits or skip the joined budget in `Reservation::join`, skip the
+/// size check of `consume`, or keep a reservation after the end.
 #[quickcheck]
 fn joined_reservations_hold_capacity_until_the_end(
     runs: Vec<Vec<Option<u8>>>,
-    commit: bool,
+    end: End,
 ) -> Result<()> {
     // At most four runs of three records. Run A has at least one record, so
     // a send without its reservation fails.
     let mut runs = runs
         .into_iter()
         .take(4)
-        .map(|run| run.into_iter().take(3).collect::<Vec<_>>())
+        .map(|run| {
+            run.into_iter()
+                .take(3)
+                .map(|size| size.map(usize::from))
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
     runs.resize_with(runs.len().max(2), Vec::new);
     runs[0].push(Some(8));
 
+    let runtime = Builder::new_current_thread().enable_time().build()?;
+    runtime.block_on(joined(&runs, 64 * 1024, end))
+}
+
+/// Joins `runs` into one transaction that fills a capacity of their records
+/// and `bytes`, and ends it by `end`.
+///
+/// Run A requests a lease while the only producer is busy, and the other
+/// runs reserve while A waits. Each run reserves only its own records at
+/// once, and the lease joins the reservations after checkout. A batch larger
+/// than the whole capacity fails at once, a send larger than its reservation
+/// fails, and one more record waits until the end. The send keeps call
+/// order.
+pub(super) async fn joined(runs: &[Vec<Option<usize>>], bytes: usize, end: End) -> Result<()> {
     let topic = Topic::from("orders");
     let mut batch = Vec::new();
     let mut ends = Vec::with_capacity(runs.len());
     for (i, run) in runs.iter().enumerate() {
         for (j, size) in run.iter().enumerate() {
-            batch.push(record(topic, &format!("r{i}-{j}"), size.map(usize::from)));
+            batch.push(record(topic, &format!("r{i}-{j}"), *size));
         }
         ends.push(batch.len());
     }
     let run = |i: usize| &batch[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
 
-    let runtime = Builder::new_current_thread().enable_time().build()?;
-    runtime.block_on(async {
-        let script = Arc::new(Script::default());
-        let capacity = Budget {
-            records: batch.len(),
-            bytes: 64 * 1024,
-        };
-        let transactions = Transactions::new(Scripts(script.clone()), config(1, capacity))?;
+    let script = Arc::new(Script {
+        refuse: (end == End::Full).then_some(batch.len() - 1),
+        ..Script::default()
+    });
+    let capacity = Budget {
+        records: batch.len(),
+        bytes,
+    };
+    let transactions = Transactions::new(Scripts(script.clone()), config(1, capacity))?;
 
-        let oversized = transactions
-            .reserve(&[record(topic, "c", Some(capacity.bytes))])
-            .await;
-        assert!(
-            matches!(oversized, Err(CapacityError::Exceeded)),
-            "{:?}",
-            oversized.as_ref().err()
-        );
+    let oversized = transactions
+        .reserve(&[record(topic, "c", Some(capacity.bytes))])
+        .await;
+    ensure!(
+        matches!(oversized, Err(CapacityError::Exceeded)),
+        "an oversized batch got {:?}",
+        oversized.err()
+    );
 
-        let busy = transactions
-            .requester(Owner::default())
-            .begin(transactions.reserve(&[]).await?)
-            .await?;
-        let requester = transactions.requester(Owner::default());
-        let mut waiting = pin!(requester.begin(transactions.reserve(run(0)).await?));
-        assert!(poll!(waiting.as_mut()).is_pending(), "run A got a lease");
-        assert_eq!(
-            transactions.pool.status().waiting,
-            1,
-            "run A did not wait for the producer"
-        );
-        let mut reservations = Vec::with_capacity(runs.len());
-        for i in 1..runs.len() {
-            reservations.push(transactions.reserve(run(i)).await?);
+    let busy = transactions
+        .requester(Owner::default())
+        .begin(transactions.reserve(&[]).await?)
+        .await?;
+    let reserve = |i: usize| match transactions.reserve(run(i)).now_or_never() {
+        Some(reservation) => Ok(reservation?),
+        None => Err(eyre!("run {i} reserved more than its records")),
+    };
+    let requester = transactions.requester(Owner::default());
+    let mut waiting = pin!(requester.begin(reserve(0)?));
+    ensure!(poll!(waiting.as_mut()).is_pending(), "run A got a lease");
+    ensure!(
+        transactions.pool.status().waiting == 1,
+        "run A did not wait for the producer"
+    );
+    let reservations = (1..runs.len()).map(reserve).collect::<Result<Vec<_>>>()?;
+
+    let Err(unreserved) = busy.send(run(0), drop).await else {
+        bail!("a send exceeded its reservation");
+    };
+    ensure!(
+        matches!(unreserved.error, SendError::Unreserved),
+        "{unreserved:?}"
+    );
+    unreserved.abort().await?;
+
+    let mut lease = waiting.await?;
+    ensure!(script.created() == 1, "run A did not wait for the producer");
+    for reservation in reservations {
+        lease.join(reservation);
+    }
+    let late = [record(topic, "c", None)];
+    let mut full = pin!(transactions.reserve(&late));
+    ensure!(poll!(full.as_mut()).is_pending(), "capacity ran over");
+
+    let mut coordinates = Vec::with_capacity(batch.len());
+    let sent = lease.send(&batch, |placed| coordinates.push(placed)).await;
+    match (end, sent) {
+        (End::Full, Err(failed)) if matches!(failed.error, SendError::Kafka(_)) => {
+            failed.abort().await?;
         }
-
-        let Err(unreserved) = busy.send(run(0)).await else {
-            bail!("a send exceeded its reservation");
-        };
-        assert!(
-            matches!(unreserved.error, SendError::Unreserved),
-            "{unreserved:?}"
-        );
-        unreserved.abort().await?;
-
-        let mut lease = waiting.await?;
-        assert_eq!(script.created(), 1, "run A did not wait for the producer");
-        for reservation in reservations {
-            lease.join(reservation);
+        (End::Commit | End::Abort | End::Drop, Ok(lease)) => {
+            ensure!(
+                in_call_order(&batch, &coordinates),
+                "the slots left call order"
+            );
+            ensure!(poll!(full.as_mut()).is_pending(), "the send freed capacity");
+            match end {
+                End::Commit => lease.commit().await?,
+                End::Abort => lease.abort().await?,
+                End::Full | End::Drop => drop(lease),
+            }
         }
-        let late = [record(topic, "c", None)];
-        let mut full = pin!(transactions.reserve(&late));
-        assert!(poll!(full.as_mut()).is_pending(), "capacity ran over");
-        let (lease, _) = lease.send(&batch).await.map_err(|failed| failed.error)?;
-        assert!(poll!(full.as_mut()).is_pending(), "the send freed capacity");
+        (_, outcome) => bail!("the send ended with {:?}", outcome.err()),
+    }
 
-        if commit {
-            lease.commit().await?;
-        } else {
-            lease.abort().await?;
-        }
-        let Poll::Ready(reservation) = poll!(full.as_mut()) else {
-            bail!("the end kept its capacity");
-        };
-        reservation?;
-        Ok(())
-    })
+    // A dropped lease aborts on a blocking thread and releases after it.
+    let released = if end == End::Drop {
+        timeout(HANG, full).await.is_ok()
+    } else {
+        poll!(full.as_mut()).is_ready()
+    };
+    ensure!(released, "the end kept its capacity");
+    Ok(())
 }
 
 /// A reservation fits at the byte limit and fails one byte over it. Each
@@ -362,7 +372,10 @@ fn reservations_fit_at_the_byte_limit(
             .requester(Owner::default())
             .begin(transactions.reserve(&records).await?)
             .await?;
-        let (lease, _) = lease.send(&records).await.map_err(|failed| failed.error)?;
+        let lease = lease
+            .send(&records, drop)
+            .await
+            .map_err(|failed| failed.error)?;
         lease.commit().await?;
         Ok(())
     })

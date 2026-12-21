@@ -11,8 +11,8 @@ use crate::decision::{
 };
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
-    CapacityError, Factory, Lease, LeaseError, Ownership, Requester, SendError, TransactionError,
-    Transactions,
+    CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, Requester, SendError,
+    TransactionError, Transactions,
 };
 use crate::state::session::sealed::{DecisionRun, MarkerIdentity, Persisted, StateLifecycle};
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
@@ -35,7 +35,7 @@ use tracing::{error, warn};
 /// **Invariant:** the writer slot is empty only while a batch holds the
 /// writer, or after a decided batch did not retire. In the second case the
 /// partition stops: each later prepare fails `Terminal` before it sends.
-/// Recovery finishes the batch after the next assignment.
+/// Recovery finishes the batch and fills the slot through [`Self::refill`].
 pub(crate) struct Coordinator<F: Factory, O, S> {
     inner: Arc<Inner<F, O, S>>,
 }
@@ -98,6 +98,30 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
     }
 }
 
+impl<F: Factory, O, S> Coordinator<F, O, S> {
+    /// Fills an empty writer slot with the writer that `recover` returns.
+    ///
+    /// A full slot returns at once and runs no I/O. An empty slot runs
+    /// `recover`, which must finish the batch that left the slot empty. The
+    /// call holds the slot lock throughout, so a concurrent decide waits for
+    /// recovery. A running batch holds the lock until it retires, so the call
+    /// also waits for that batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `recover`. The slot then stays empty.
+    pub(crate) async fn refill<E, Fut>(&self, recover: impl FnOnce() -> Fut) -> Result<(), E>
+    where
+        Fut: Future<Output = Result<DecisionWriter<S>, E>>,
+    {
+        let mut slot = self.inner.writer.lock().await;
+        if slot.is_none() {
+            *slot = Some(recover().await?);
+        }
+        Ok(())
+    }
+}
+
 impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F, O, S> {
     /// The coordinator of the partition of `segment`, which `owner` tracks.
     /// `writer` is the writer of the segment row, which the assignment read
@@ -135,36 +159,37 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         self.writer.try_lock().is_ok_and(|writer| writer.is_none())
     }
 
-    /// The outputs of `records`, in call order, before Kafka places them.
+    /// The verified destination of `topic`.
+    fn destination(&self, topic: Topic) -> Result<Destination, PartitionError> {
+        (self.settings.destinations.iter())
+            .find(|destination| destination.name == topic)
+            .copied()
+            .ok_or(PartitionError::Unverified(topic))
+    }
+
+    /// The distinct destinations of `records`, in the order of first use.
     /// Checks each destination and the limits that the records decide. A
     /// call over its limits fails before it reserves capacity.
-    fn outputs(&self, records: &[Record]) -> Result<Vec<Output>, PartitionError> {
+    fn destinations(
+        &self,
+        records: &[Record],
+    ) -> Result<SmallVec<[Destination; 4]>, PartitionError> {
         let limit = self.settings.limits.call().records;
         if records.len() > limit {
             let count = records.len();
             return Err(InvalidDecision::Records { count, limit }.into());
         }
-        let mut destinations = SmallVec::<[Destination; 4]>::new();
-        let mut outputs = Vec::with_capacity(records.len());
+        let mut destinations = SmallVec::new();
         for record in records {
-            let destination = (self.settings.destinations.iter())
-                .find(|destination| destination.name == record.topic)
-                .copied()
-                .ok_or(PartitionError::Unverified(record.topic))?;
+            let destination = self.destination(record.topic)?;
             if !destinations.contains(&destination) {
                 destinations.push(destination);
             }
-            outputs.push(Output {
-                destination,
-                partition: 0,
-                offset: 0,
-                record: RecordFingerprint::from(&record.id),
-            });
         }
         if destinations.len() > DESTINATIONS {
             return Err(InvalidDecision::Destinations(destinations.len()).into());
         }
-        Ok(outputs)
+        Ok(destinations)
     }
 
     /// Reserves capacity for `records`, leases a producer, and sends them.
@@ -180,7 +205,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         if self.stopped() {
             return Err(PartitionError::Stopped);
         }
-        let mut outputs = self.outputs(records)?;
+        let destinations = self.destinations(records)?;
         let lease = async {
             let reservation = self.transactions.reserve(records).await?;
             Ok::<_, PartitionError>(self.requester.begin(reservation).await?)
@@ -201,8 +226,25 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
                     return Err(clock.into());
                 }
             };
-        let (lease, placed) = match lease.send(records).await {
-            Ok(sent) => sent,
+        // Kafka places each record on the topic of the record, in call order.
+        let mut outputs = Vec::with_capacity(records.len());
+        let mut unplaced = records.iter();
+        let place = |placed: Coordinates| {
+            let Some(record) = unplaced.next() else {
+                return;
+            };
+            let destination = destinations.iter().find(|d| d.name == record.topic);
+            if let Some(&destination) = destination {
+                outputs.push(Output {
+                    destination,
+                    partition: placed.partition(),
+                    offset: placed.offset(),
+                    record: RecordFingerprint::from(&record.id),
+                });
+            }
+        };
+        let lease = match lease.send(records, place).await {
+            Ok(lease) => lease,
             Err(mut failed) => {
                 let error = replace(&mut failed.error, SendError::Unreserved);
                 abort(failed.abort()).await;
@@ -213,10 +255,9 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
             abort(lease.abort()).await;
             return Err(PartitionError::Cancelled);
         }
-        // Kafka places each record on the topic of the record.
-        for (output, placed) in outputs.iter_mut().zip(&placed) {
-            output.partition = placed.partition();
-            output.offset = placed.offset();
+        if outputs.len() != records.len() {
+            abort(lease.abort()).await;
+            return Err(PartitionError::Unplaced);
         }
         Ok(Prepared {
             lease,
@@ -384,6 +425,10 @@ pub(crate) enum PartitionError {
     #[error(transparent)]
     Send(SendError),
 
+    /// The lease did not place each record once. This is a defect.
+    #[error("the producer did not place each record of the transaction once")]
+    Unplaced,
+
     /// The cancel signal of the attempt stopped the prepare.
     #[error("the attempt stopped before every record arrived")]
     Cancelled,
@@ -399,12 +444,16 @@ impl ClassifyError for PartitionError {
         match self {
             Self::Unverified(_)
             | Self::Stopped
+            | Self::Unplaced
             | Self::Lease(LeaseError::Revoked)
             | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
+            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
+                ErrorCategory::Permanent
+            }
+            // A call or a decision over its limits shows a limit that does not
+            // match the handler. No data is corrupt, so the key retries.
             Self::Invalid(_)
-            | Self::Capacity(CapacityError::Exceeded)
-            | Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
-            Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
+            | Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
             | Self::Clock(_)
             | Self::Cancelled
             | Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => {

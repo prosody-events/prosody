@@ -1,8 +1,8 @@
 //! The call limit of the coordinator: the limit that the held work of each
 //! call checks, and the record check of one call at its prepare.
 
-use super::broker::{Broker, Owner};
-use super::dispatch::{TOPIC, coordinator};
+use super::broker::{Broker, Owner, coordinator};
+use super::dispatch::TOPIC;
 use super::probes::Decisions;
 use crate::batch::{Canceller, Record, Sends, Weight};
 use crate::coordinator::{Coordinator, Transactional};
@@ -36,8 +36,9 @@ fn the_call_limit_is_the_client_limit() -> Result<()> {
     })
 }
 
-/// One call with one record more than the call limit fails its prepare
-/// `Permanent`, with the record check of its decision.
+/// One call with one record more than the call limit fails its prepare with
+/// the record check of its decision. The failure is `Transient`, because a
+/// larger limit lets the same call pass.
 #[test]
 fn a_call_over_the_limit_fails_its_prepare() -> Result<()> {
     TEST_RUNTIME.block_on(async {
@@ -60,12 +61,15 @@ fn a_call_over_the_limit_fails_its_prepare() -> Result<()> {
         let expected = InvalidDecision::Records { count, limit };
         ensure!(
             error.to_string() == expected.to_string()
-                && error.classify_error() == ErrorCategory::Permanent,
+                && error.classify_error() == ErrorCategory::Transient,
             "the prepare of {count} records failed with {error}, not {expected}"
         );
         Ok(())
     })
 }
+
+/// The recovery window of the coordinators, in seconds.
+const WINDOW: u32 = 60;
 
 /// A coordinator with `limits` whose decisions go to a new idle row.
 async fn build(name: &str, limits: Limits) -> Result<Coordinator<Broker, Owner, Decisions>> {
@@ -73,5 +77,6 @@ async fn build(name: &str, limits: Limits) -> Result<Coordinator<Broker, Owner, 
     let decisions = Decisions::new(owner.clone());
     let segment = SegmentKey::new(TOPIC.into(), 0, name);
     decisions.write(segment, Bytes::new()).await?;
-    coordinator(&Broker::default(), owner, &decisions, segment, limits).await
+    let broker = Broker::default();
+    coordinator(&broker, owner, decisions, segment, TOPIC, WINDOW, limits).await
 }

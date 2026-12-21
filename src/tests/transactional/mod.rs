@@ -5,7 +5,7 @@
 //! memory cell store. The oracle computes the state that a correct run
 //! leaves, so a fixture compares the real run with it.
 
-mod broker;
+pub(crate) mod broker;
 mod dispatch;
 mod failures;
 mod fixture;

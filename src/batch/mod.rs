@@ -144,8 +144,8 @@ pub use error::{
     FlushError, Method, MissingMethod, PhaseFailure, SendError,
 };
 pub(crate) use gate::{
-    Access, AttemptGate, AttemptView, CallScope, EarlierCalls, Emptied, HandleScope, RunView,
-    phase_start, with_run_view,
+    Access, AttemptGate, AttemptView, CallScope, CommitKind, EarlierCalls, Emptied, HandleScope,
+    RunView, phase_start, with_run_view,
 };
 pub use held::CallLimitError;
 #[cfg(test)]

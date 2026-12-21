@@ -6,7 +6,9 @@ use super::super::held::HeldWork;
 use super::super::table::{BatchRegistration, Row};
 use super::run::RunState;
 use super::scope::Lifecycle;
-use super::{Access, Accesses, AttemptGate, AttemptStatus, Emptied, HandleScope, RunView};
+use super::{
+    Access, Accesses, AttemptGate, AttemptStatus, CommitKind, Emptied, HandleScope, RunView,
+};
 use crate::state::access::StateAccessError;
 use crate::state::session::OpPermit;
 use std::marker::PhantomData;
@@ -139,18 +141,21 @@ impl<'a> AttemptView<'a> {
     /// serve of its ticket, which releases them once it has taken the
     /// objects. The permit proves that the flush runs under the exclusive
     /// session-gate permit. Any permit serves, because write admission
-    /// belongs to the write.
+    /// belongs to the write. `kind` tells the serve whether a transaction
+    /// can publish the held sends.
     ///
     /// # Errors
     ///
     /// `Terminated` for a commit outside the running call. It also fails this
     /// way when the call returns before the commit sees the serve of its
     /// ticket. [`StateAccessError::Flush`] when that serve or an earlier one
-    /// failed.
+    /// failed, and before any ticket when a transactional collection commit
+    /// finds held sends.
     pub(crate) async fn flush<'p>(
         &self,
         access: Accesses,
         _permit: &'p OpPermit<'_>,
+        kind: CommitKind,
     ) -> Result<Emptied<'p>, StateAccessError> {
         let gate = self.gate;
         let mut ticket = None;
@@ -177,9 +182,18 @@ impl<'a> AttemptView<'a> {
                 if let Some(error) = &open.failed {
                     return Err(error.clone().into());
                 }
+                if ticket.is_none()
+                    && kind
+                        == (CommitKind::Collection {
+                            transactional: true,
+                        })
+                {
+                    state.held.refuse_sends()?;
+                }
                 let ticket = *ticket.get_or_insert_with(|| {
                     if open.used != 0 || !state.held.is_empty() {
                         tickets.asked += 1;
+                        tickets.kind = kind;
                     }
                     tickets.asked
                 });

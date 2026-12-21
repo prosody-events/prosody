@@ -50,8 +50,8 @@ struct Trace {
 /// and key.
 #[derive(Default)]
 struct CallModel {
-    /// The topic and the bytes of each record that the call held, also the
-    /// ones that a commit took.
+    /// The topic and the bytes of each record that the call held since its
+    /// last commit.
     held: Vec<(u8, usize)>,
     /// The unflushed records of the call since its layer started.
     layer: usize,
@@ -98,11 +98,11 @@ impl Arbitrary for Trace {
 /// Each send of a call gets the count of the earlier sends of the call to
 /// its topic and key, also after the counts move into an index. A call of a
 /// partition that sends transactionally holds at most its limit and
-/// [`DESTINATIONS`] topics. The first record over a limit fails with that
-/// limit, and each later send of the call fails with the same error before
-/// it gets a position. The call then holds none of its records since the
-/// layer started, and the next flush fails with the error. A discard drops
-/// the count of the call, and clears the refusal.
+/// [`DESTINATIONS`] topics since its last commit. The first record over a
+/// limit fails with that limit, and each later send of the call fails with
+/// the same error before it gets a position. The call then holds none of its
+/// records since the layer started, and the next flush fails with the error.
+/// A discard drops the count of the call, and clears the refusal.
 #[test]
 fn prop_calls_count_their_sends_within_the_limit() {
     QuickCheck::new().quickcheck((|trace| check(&trace)) as fn(Trace) -> TestResult);
@@ -141,6 +141,7 @@ fn check(trace: &Trace) -> TestResult {
                 unflushed.clear();
                 refused = None;
                 call.layer = 0;
+                call.held.clear();
             }
             Op::Discard => {
                 held.discard_call();
