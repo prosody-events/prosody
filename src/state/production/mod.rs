@@ -1,6 +1,7 @@
 //! Creates Cassandra and memory dependencies for partition assignments.
 
 use crate::ConsumerGroup;
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
 use crate::state::cached::Cached;
 use crate::state::cassandra::{
@@ -17,6 +18,7 @@ use crate::state::{MemoryBackend, PartitionBackend, StateBackendFactory};
 use crate::timers::store::TriggerStore;
 use crate::{Partition, Topic};
 use std::sync::Arc;
+use tokio::sync::watch;
 
 /// Creates Cassandra stores and a cache slot for each partition assignment.
 /// The slot's keyspace holds the committed cache and admission checks until
@@ -70,7 +72,13 @@ where
         CassandraPublicationStore,
     >;
 
-    fn for_partition(&self, topic: Topic, partition: Partition, _triggers: S) -> Self::Backend {
+    fn for_partition(
+        &self,
+        topic: Topic,
+        partition: Partition,
+        _triggers: S,
+        _phase: watch::Receiver<ShutdownPhase>,
+    ) -> Self::Backend {
         let slot = self.client.slot();
         let dedup = self
             .dedup
@@ -124,7 +132,13 @@ where
 {
     type Backend = MemoryBackend<DP::Store, MemoryCellStore>;
 
-    fn for_partition(&self, topic: Topic, partition: Partition, _triggers: S) -> Self::Backend {
+    fn for_partition(
+        &self,
+        topic: Topic,
+        partition: Partition,
+        _triggers: S,
+        _phase: watch::Receiver<ShutdownPhase>,
+    ) -> Self::Backend {
         let dedup = self
             .dedup
             .create_store(topic, partition, &self.consumer_group);

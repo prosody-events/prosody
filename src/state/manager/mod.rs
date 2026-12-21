@@ -238,7 +238,8 @@ pub trait PartitionStateProvider<T>: Clone + Send + Sync + 'static {
 
     /// Acquires the manager for `(topic, partition)` and validates descriptor
     /// identities against the group-wide identity table.
-    /// Passes the partition's `triggers` handle to the backend factory.
+    /// Passes the partition's `triggers` handle and its shutdown `phase` to
+    /// the backend factory.
     ///
     /// # Errors
     ///
@@ -249,6 +250,7 @@ pub trait PartitionStateProvider<T>: Clone + Send + Sync + 'static {
         topic: Topic,
         partition: Partition,
         triggers: T,
+        phase: watch::Receiver<ShutdownPhase>,
     ) -> impl Future<Output = Result<Self::Manager, Self::AcquireError>> + Send + use<'_, Self, T>;
 }
 

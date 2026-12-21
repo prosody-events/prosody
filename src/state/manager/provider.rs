@@ -1,6 +1,7 @@
 //! The process-wide provider that acquires a partition's state manager.
 
 use super::{IdentityErr, PartitionStateProvider, Recover, StateManager, StateManagerInner};
+use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::segment::partition_segment_id;
 use crate::state::descriptor_identity::{DescriptorIdentityError, acquire_descriptor_identities};
@@ -12,7 +13,7 @@ use crate::{Partition, Topic};
 use std::error::Error;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 
 /// Process-wide [`PartitionStateProvider`] over a
 /// `StateBackendFactory`: acquisition validates descriptor identities before
@@ -85,9 +86,10 @@ where
         topic: Topic,
         partition: Partition,
         triggers: T,
+        phase: watch::Receiver<ShutdownPhase>,
     ) -> Result<Self::Manager, Self::AcquireError> {
         let segment_id = partition_segment_id(topic, partition, &self.consumer_group);
-        let backend = self.backend.for_partition(topic, partition, triggers);
+        let backend = self.backend.for_partition(topic, partition, triggers, phase);
         let dedup = backend.dedup();
         // Invariant: no state op executes under an unvalidated identity —
         // the manager does not exist until the registered descriptors match

@@ -5,7 +5,7 @@ use crate::Key;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
-use crate::timers::store::{Segment, StoredSegment};
+use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
 use crate::timers::{TimerType, Trigger};
 use async_stream::try_stream;
 use futures::TryStreamExt;
@@ -55,6 +55,15 @@ impl TriggerOperations for InMemoryTriggerStore {
 
         let watermark = self.inner.slab_watermarks.read_async(&id, |_, w| *w).await;
         Ok(Some(StoredSegment::new(segment, watermark)))
+    }
+
+    async fn update_segment_version(&self, version: SegmentVersion) -> Result<(), Self::Error> {
+        let id = self.segment.id;
+        self.inner
+            .segments
+            .update_async(&id, |_, (_, _, stored)| *stored = version)
+            .await;
+        Ok(())
     }
 
     async fn delete_segment(&self) -> Result<(), Self::Error> {
