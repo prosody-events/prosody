@@ -1,7 +1,7 @@
 //! A decision store that counts its operations.
 
 use crate::decision::SegmentKey;
-use crate::decision::store::DecisionStore;
+use crate::decision::store::{DecisionStore, Stored};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -48,7 +48,7 @@ impl Log {
 impl<S: DecisionStore> DecisionStore for Counted<S> {
     type Error = S::Error;
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {
+    async fn read(&self, key: SegmentKey) -> Result<Stored, Self::Error> {
         self.log.lock().reads += 1;
         self.store.read(key).await
     }
