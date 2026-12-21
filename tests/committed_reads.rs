@@ -1,4 +1,5 @@
-//! An aborted transaction between readable records.
+//! An open transaction blocks later records on its partition.
+//! Both read paths resume after Kafka commits or aborts it.
 //!
 //! The records and the marker of an aborted transaction leave offsets without
 //! a readable record. The loader answers each such offset with the next
@@ -23,13 +24,14 @@ use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
 use rdkafka::{ClientConfig, TopicPartitionList};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::select;
 use tokio::sync::Notify;
-use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::spawn_blocking;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 use tracing::error;
 use uuid::Uuid;
 
@@ -40,6 +42,13 @@ const PARTITION: i32 = 0;
 
 /// The hang-guard for every wait that must end.
 const HANG_GUARD: Duration = Duration::from_secs(30);
+
+/// How the producer ends the transaction.
+#[derive(Clone, Copy)]
+enum End {
+    Commit,
+    Abort,
+}
 
 /// Forwards the offset of each message, then commits it. A message with a
 /// `hold` payload waits for the gate before it commits.
@@ -91,15 +100,10 @@ impl EventHandler for GatedHandler {
     async fn shutdown(self) {}
 }
 
-/// Writes a free record and a held record on one key, then an aborted
-/// transaction of two records. After the abort marker, it writes a record on
-/// another key. The handler holds the second record while the last record
-/// finishes. The loader answers each gap offset with the offset of the last
-/// record. The committed offset equals the held record while the gate is
-/// closed, and passes the gap after it opens. No aborted record reaches the
-/// handler.
+/// Check both outcomes of an open transaction. Then hold one source
+/// across an aborted transaction on the same partition.
 #[tokio::test]
-async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
+async fn consumer_and_loader_wait_for_open_transactions_and_cross_gaps() -> Result<()> {
     init_test_logging();
 
     let (offsets_tx, mut offsets) = channel(8);
@@ -141,42 +145,36 @@ async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
                 .create()?,
         );
 
+        let producer = transactional.clone();
+        spawn_blocking(move || producer.init_transactions(HANG_GUARD)).await??;
+        check_open_transactions(
+            topic,
+            &ordinary,
+            &transactional,
+            &committed,
+            &loader,
+            &mut offsets,
+        )
+        .await?;
+
         let free = send(&ordinary, topic, "held", json!({})).await?;
         let held = send(&ordinary, topic, "held", json!({ "hold": true })).await?;
-        let producer = transactional.clone();
-        spawn_blocking(move || {
-            producer.init_transactions(HANG_GUARD)?;
-            producer.begin_transaction()
-        })
-        .await??;
+        transactional.begin_transaction()?;
         send(&transactional, topic, "aborted", json!({})).await?;
         let aborted = send(&transactional, topic, "aborted", json!({})).await?;
         let producer = transactional.clone();
         spawn_blocking(move || producer.abort_transaction(HANG_GUARD)).await??;
-        let marker = aborted + 1;
-        await_high_watermark(&committed, topic, marker + 1).await?;
-        let last = send(&ordinary, topic, "after", json!({})).await?;
-        ensure!(
-            last == marker + 1,
-            "record {last} is not the offset after the abort marker"
-        );
+        let last = after_marker(&ordinary, &committed, topic, aborted + 1).await?;
 
-        let readable = BTreeSet::from([free, held, last]);
-        let mut seen = BTreeSet::new();
-        for _ in &readable {
-            seen.insert(expect_event(&mut offsets, HANG_GUARD).await?);
+        // The last record has a different key. It can finish before the held
+        // record.
+        let mut seen = [0; 3];
+        for offset in &mut seen {
+            *offset = expect_event(&mut offsets, HANG_GUARD).await?;
         }
-        ensure!(seen == readable, "handled {seen:?}");
-
-        for offset in free..=last {
-            let expected = if readable.contains(&offset) {
-                Ok(offset)
-            } else {
-                Err(last)
-            };
-            let answer = load(&loader, topic, offset).await?;
-            ensure!(answer == expected, "offset {offset} loaded {answer:?}");
-        }
+        seen.sort_unstable();
+        ensure!(seen == [free, held, last], "handled {seen:?}");
+        check_loads(&loader, topic, free, &[free, held, last]).await?;
 
         await_committed(&committed, topic, held).await?;
         gate.notify_one();
@@ -194,6 +192,101 @@ async fn consumer_and_loader_pass_an_aborted_transaction() -> Result<()> {
     gate.notify_one();
     env.shutdown().await;
     outcome
+}
+
+/// Both readers must see the earlier record while the later load waits.
+/// The group commit confirms progress. One key keeps the handler calls in
+/// partition order.
+async fn check_open_transactions(
+    topic: Topic,
+    ordinary: &FutureProducer,
+    transactional: &FutureProducer,
+    committed: &Arc<BaseConsumer>,
+    loader: &KafkaLoader<JsonCodec>,
+    offsets: &mut Receiver<Offset>,
+) -> Result<()> {
+    for end in [End::Commit, End::Abort] {
+        let before = send(ordinary, topic, "mixed", json!({})).await?;
+        transactional.begin_transaction()?;
+        let inside = send(transactional, topic, "mixed", json!({})).await?;
+        let later = send(ordinary, topic, "mixed", json!({})).await?;
+
+        let first = expect_event(offsets, HANG_GUARD).await?;
+        ensure!(first == before, "handled {first} instead of {before}");
+        let mut waiting = pin!(load(loader, topic, later));
+        select! {
+            biased;
+            answer = &mut waiting => bail!("loaded {answer:?} past the open transaction"),
+            early = offsets.recv() => bail!("handled {early:?} past the open transaction"),
+            progress = async {
+                let answer = load(loader, topic, before).await?;
+                ensure!(answer == Ok(before), "the earlier load answered {answer:?}");
+                await_committed(committed, topic, inside).await
+            } => progress?,
+        }
+
+        let producer = transactional.clone();
+        spawn_blocking(move || match end {
+            End::Commit => producer.commit_transaction(HANG_GUARD),
+            End::Abort => producer.abort_transaction(HANG_GUARD),
+        })
+        .await??;
+        let answer = waiting.await?;
+        ensure!(answer == Ok(later), "the waiting load answered {answer:?}");
+
+        let last = after_marker(ordinary, committed, topic, later + 1).await?;
+        let readable: &[Offset] = match end {
+            End::Commit => &[inside, later, last],
+            End::Abort => &[later, last],
+        };
+        for &expected in readable {
+            let actual = expect_event(offsets, HANG_GUARD).await?;
+            ensure!(actual == expected, "handled {actual} instead of {expected}");
+        }
+        check_loads(loader, topic, inside, readable).await?;
+
+        await_committed(committed, topic, last + 1).await?;
+        let extra = offsets.try_recv();
+        ensure!(extra.is_err(), "the handler got {extra:?}");
+    }
+    Ok(())
+}
+
+/// Write an ordinary record immediately after the transaction marker.
+async fn after_marker(
+    producer: &FutureProducer,
+    committed: &Arc<BaseConsumer>,
+    topic: Topic,
+    marker: Offset,
+) -> Result<Offset> {
+    await_high_watermark(committed, topic, marker + 1).await?;
+    let last = send(producer, topic, "mixed", json!({})).await?;
+    ensure!(
+        last == marker + 1,
+        "record {last} did not follow marker {marker}"
+    );
+    Ok(last)
+}
+
+/// Every gap must point to the next readable record.
+async fn check_loads(
+    loader: &KafkaLoader<JsonCodec>,
+    topic: Topic,
+    mut start: Offset,
+    readable: &[Offset],
+) -> Result<()> {
+    for &next in readable {
+        for offset in start..=next {
+            let expected = if offset == next { Ok(next) } else { Err(next) };
+            let answer = load(loader, topic, offset).await?;
+            ensure!(
+                answer == expected,
+                "offset {offset} loaded {answer:?} instead of {expected:?}"
+            );
+        }
+        start = next + 1;
+    }
+    Ok(())
 }
 
 /// Sends one record and returns its offset.
@@ -222,7 +315,7 @@ async fn load(
     topic: Topic,
     offset: Offset,
 ) -> Result<Result<Offset, Offset>> {
-    match loader.load_message(topic, PARTITION, offset).await {
+    match timeout(HANG_GUARD, loader.load_message(topic, PARTITION, offset)).await? {
         Ok(ConsumerRecord::Message(message)) => Ok(Ok(message.offset())),
         Ok(ConsumerRecord::Excise(excise)) => bail!("offset {} loaded an excise", excise.offset()),
         Err(KafkaLoaderError::OffsetDeleted { next_offset, .. }) => Ok(Err(next_offset)),
@@ -231,8 +324,8 @@ async fn load(
 }
 
 /// Waits until the high watermark of the partition reaches `expected`. The
-/// broker can answer an abort before it writes the abort marker, so the test
-/// waits for the marker before it writes the next record.
+/// broker can answer before it writes the transaction marker. Wait for
+/// the marker before the next ordinary record.
 async fn await_high_watermark(
     consumer: &Arc<BaseConsumer>,
     topic: Topic,
