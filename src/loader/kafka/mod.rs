@@ -136,17 +136,13 @@ impl<P> Waiter<P> {
 
 mod config;
 mod error;
-// Partition recovery will call this module. Until then, only its tests compile
-// it, as with `crate::decision`.
-#[cfg(test)]
 mod outcome;
 mod request;
 mod worker;
 
 pub use config::{KafkaLoaderConfigError, KafkaLoaderConfiguration, LoaderConfiguration};
 pub use error::KafkaLoaderError;
-#[cfg(test)]
-pub(crate) use outcome::{At, Outcome, OutcomeError, RawRecord, Reason};
+pub(crate) use outcome::{At, Outcome, OutcomeError, OutcomeReader, RawRecord, Reason, Targets};
 pub type KafkaLoaderConfigurationBuilder = config::KafkaLoaderConfigurationBuilder;
 use worker::Lifecycle;
 

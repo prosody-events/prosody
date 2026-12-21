@@ -1,10 +1,4 @@
-//! The transactional sends of a source partition that the consumer may or may
-//! not select.
-//!
-//! The backend of each partition holds an `Option`. A selected input holds
-//! `Some` coordinator, and every other input holds `None`. `None` behaves as
-//! `()` does. Only `Some` prepares, so only `Some` receives a transaction or a
-//! batch.
+//! The transactional sends of a source partition, by its selection.
 
 use super::{Completes, Decide, SessionStage, Transactional};
 use crate::SegmentId;
@@ -17,14 +11,40 @@ use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
 use std::future::Future;
 
-impl<T: Transactional> Transactional for Option<T> {
+/// The transactional state of one source partition.
+///
+/// Only [`Self::Selected`] prepares, so only it receives a transaction or a
+/// batch. [`Self::Draining`] finishes the pending batch of an input that left
+/// the selection, and then sends nothing transactionally.
+#[derive(Clone)]
+pub(crate) enum Selection<T> {
+    /// The input is not selected, and its segment has no `pending_sends` row.
+    Off,
+    /// The input left the selection, but its segment has a `pending_sends`
+    /// row. Recovery finishes its pending batch.
+    Draining(T),
+    /// The input is selected.
+    Selected(T),
+}
+
+impl<T> Selection<T> {
+    /// The coordinator of a partition with a `pending_sends` row.
+    fn active(&self) -> Option<&T> {
+        match self {
+            Self::Off => None,
+            Self::Draining(inner) | Self::Selected(inner) => Some(inner),
+        }
+    }
+}
+
+impl<T: Transactional> Transactional for Selection<T> {
     type Committed = T::Committed;
     type Decided = T::Decided;
     type Error = T::Error;
     type Prepared = T::Prepared;
 
     fn selected(&self) -> bool {
-        self.as_ref().is_some_and(T::selected)
+        matches!(self, Self::Selected(inner) if inner.selected())
     }
 
     fn prepare<'a>(
@@ -33,13 +53,13 @@ impl<T: Transactional> Transactional for Option<T> {
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<T::Prepared, T::Error>> + Send + 'a, Sends> {
         match self {
-            Some(inner) => inner.prepare(sends, cancel),
-            None => Err(sends),
+            Self::Selected(inner) => inner.prepare(sends, cancel),
+            Self::Off | Self::Draining(_) => Err(sends),
         }
     }
 
     async fn abort(&self, prepared: T::Prepared) {
-        if let Some(inner) = self {
+        if let Some(inner) = self.active() {
             inner.abort(prepared).await;
         }
     }
@@ -54,7 +74,7 @@ impl<T: Transactional> Transactional for Option<T> {
     where
         L: StateLifecycle + MarkerIdentity,
     {
-        match self {
+        match self.active() {
             Some(inner) => inner.decide(prepared, session, stage, completes).await,
             None => Err(Some(stage)),
         }
@@ -65,21 +85,21 @@ impl<T: Transactional> Transactional for Option<T> {
         decided: T::Decided,
         promoted: &'a Persisted,
     ) -> Option<T::Committed> {
-        match self {
+        match self.active() {
             Some(inner) => inner.commit(decided, promoted).await,
             None => None,
         }
     }
 
     async fn retire(&self, committed: T::Committed) {
-        if let Some(inner) = self {
+        if let Some(inner) = self.active() {
             inner.retire(committed).await;
         }
     }
 }
 
-/// Only a selected partition has a pending batch to finish.
-impl<T, C, D> Recover<C, D> for Option<T>
+/// Only a partition with a `pending_sends` row can have a batch to finish.
+impl<T, C, D> Recover<C, D> for Selection<T>
 where
     T: Recover<C, D>,
     C: CellStore,
@@ -94,7 +114,7 @@ where
         dedup: &'a D,
         timers: &'a TimerManager<S>,
     ) -> Result<(), T::Error> {
-        match self {
+        match self.active() {
             Some(inner) => inner.recover(cell, segment, dedup, timers).await,
             None => Ok(()),
         }

@@ -37,6 +37,7 @@ mod publish;
 mod selection;
 pub(crate) use partition::{Coordinator, Settings};
 pub(crate) use publish::{Unpublished, decide_and_promote};
+pub(crate) use selection::Selection;
 
 /// The stage result of the session `L`.
 pub type SessionStage<L> = StageResult<<L as StateLifecycle>::Cell, <L as StateLifecycle>::Checks>;

@@ -81,6 +81,9 @@ pub enum SegmentVersion {
     /// run. A release that does not know V5 refuses the partition, because
     /// it would see only the first message of a run as saved.
     V5 = 5,
+    /// The segment has a `pending_sends` row. A release that does not know
+    /// V6 refuses the partition, because it would ignore a decided batch.
+    V6 = 6,
 }
 
 impl From<SegmentVersion> for i8 {
@@ -99,6 +102,7 @@ impl TryFrom<i8> for SegmentVersion {
             3 => Ok(Self::V3),
             4 => Ok(Self::V4),
             5 => Ok(Self::V5),
+            6 => Ok(Self::V6),
             _ => Err(InvalidSegmentVersionError(value)),
         }
     }

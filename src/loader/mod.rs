@@ -5,9 +5,8 @@
 //!
 //! # Implementations
 //!
-//! - **[`KafkaLoader`]**: Production loader. It reads a record through a
-//!   memory tier, a Cassandra tier, and then Kafka, which is the source of
-//!   truth.
+//! - **[`KafkaLoader`]**: Production loader. It reads a record through a memory
+//!   tier, a Cassandra tier, and then Kafka, which is the source of truth.
 //! - **[`MemoryLoader`]**: Loads messages from an in-memory map.
 //!
 //! # Architecture
@@ -35,8 +34,7 @@ mod kafka;
 mod memory;
 mod tiered;
 
-#[cfg(test)]
-pub(crate) use kafka::{At, Outcome, OutcomeError, RawRecord, Reason};
+pub(crate) use kafka::{At, Outcome, OutcomeError, OutcomeReader, RawRecord, Reason, Targets};
 pub use kafka::{
     KafkaLoader, KafkaLoaderConfigError, KafkaLoaderConfiguration, KafkaLoaderError,
     LoaderConfiguration,

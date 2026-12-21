@@ -1,7 +1,7 @@
-//! The selection of a partition follows its `Option`.
+//! Only a selected partition sends transactionally.
 
 use crate::batch::{CancelSignal, Sends};
-use crate::coordinator::{Completes, Decide, SessionStage, Transactional};
+use crate::coordinator::{Completes, Decide, Selection, SessionStage, Transactional};
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use quickcheck_macros::quickcheck;
 use std::convert::Infallible;
@@ -59,11 +59,16 @@ impl Transactional for Fixed {
     }
 }
 
-/// A partition sends transactionally exactly when it holds a coordinator that
-/// is selected. `None` never sends.
+/// A partition sends transactionally exactly when it is selected and its
+/// coordinator is selected. A draining partition never sends.
 ///
-/// Falsify: report every `Some` as selected.
+/// Falsify: report a draining partition as selected.
 #[quickcheck]
-fn prop_selection_follows_the_coordinator(partition: Option<bool>) -> bool {
-    partition.map(Fixed).selected() == (partition == Some(true))
+fn prop_only_a_selected_partition_sends(state: u8, inner: bool) -> bool {
+    let (partition, expected) = match state % 3 {
+        0 => (Selection::Off, false),
+        1 => (Selection::Draining(Fixed(inner)), false),
+        _ => (Selection::Selected(Fixed(inner)), inner),
+    };
+    partition.selected() == expected
 }
