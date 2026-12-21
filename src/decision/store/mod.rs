@@ -29,12 +29,8 @@ pub(crate) trait DecisionStore: Send + Sync + 'static {
     /// The error of a store operation.
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
-    /// Reads the recovery data of the row at `key`, or `None` when the row
-    /// does not exist.
-    fn read(
-        &self,
-        key: SegmentKey,
-    ) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> + Send;
+    /// Reads the row at `key`.
+    fn read(&self, key: SegmentKey) -> impl Future<Output = Result<Stored, Self::Error>> + Send;
 
     /// Overwrites the recovery data of the row at `key`, with no TTL.
     fn write(
@@ -42,6 +38,18 @@ pub(crate) trait DecisionStore: Send + Sync + 'static {
         key: SegmentKey,
         pending: Bytes,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// A segment row as the store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stored {
+    /// The row does not exist.
+    Missing,
+    /// The row exists, and its recovery data is null. Only Cassandra can hold
+    /// a null value.
+    Null,
+    /// The recovery data of the row.
+    Value(Bytes),
 }
 
 /// The pending work of a segment.
@@ -95,32 +103,35 @@ impl<S: DecisionStore> DecisionWriter<S> {
         key: SegmentKey,
         limits: Limits,
     ) -> Result<(Self, Pending), OpenError<S::Error>> {
-        let bytes = store.read(key).await.map_err(OpenError::Store)?;
-        let bytes = bytes.ok_or(OpenError::Missing)?;
-        let pending = if bytes.is_empty() {
-            Pending::Idle
-        } else {
-            Pending::Decided(Decision::decode(bytes, limits)?)
-        };
+        let stored = store.read(key).await.map_err(OpenError::Store)?;
+        let pending = pending(stored, limits)?;
         Ok((Self { store, key }, pending))
     }
 
-    /// Writes an idle row for a segment that starts to send transactionally.
-    /// Call it only before the segment version enables the mode, because it
-    /// overwrites the row.
+    /// Opens the row of a segment that starts to send transactionally. It
+    /// writes an idle row only when the row is missing, and opens an existing
+    /// row like [`Self::open`], so it never resets a decision. One owner per
+    /// segment makes the read and the write safe without a condition.
     ///
     /// # Errors
     ///
-    /// Returns [`Unresolved`] when shutdown stops the write.
+    /// Returns [`OpenError`] when the read fails, when an existing row does
+    /// not open, or when shutdown stops the write.
     pub(crate) async fn initialize(
         store: S,
         key: SegmentKey,
+        limits: Limits,
         alert: &RetryAlert,
         shutdown: impl Fn() -> bool,
-    ) -> Result<Self, Unresolved> {
-        Self { store, key }
-            .write(Update::CLEAR, alert, shutdown)
-            .await
+    ) -> Result<(Self, Pending), OpenError<S::Error>> {
+        match store.read(key).await.map_err(OpenError::Store)? {
+            Stored::Missing => {
+                let writer = Self { store, key };
+                let writer = writer.write(Update::CLEAR, alert, shutdown).await?;
+                Ok((writer, Pending::Idle))
+            }
+            stored => Ok((Self { store, key }, pending(stored, limits)?)),
+        }
     }
 
     /// Writes `update`, and repeats the same bytes every second after each
@@ -146,11 +157,22 @@ impl<S: DecisionStore> DecisionWriter<S> {
             log_at!(
                 alert.level(error.classify_error()),
                 segment = %self.key.0,
-                "Prosody cannot save the pending batch of a partition: {error:#}. Later events \
-                 of the partition wait while Prosody retries every second.",
+                "Prosody cannot write the pending sends row of a partition: {error:#}. Prosody \
+                 retries every second, and later events of the partition wait. If this \
+                 continues, check the health of the Cassandra cluster.",
             );
             sleep(DURABILITY_RETRY_DELAY).await;
         }
+    }
+}
+
+/// The pending work that `stored` holds under `limits`.
+fn pending<E>(stored: Stored, limits: Limits) -> Result<Pending, OpenError<E>> {
+    match stored {
+        Stored::Missing => Err(OpenError::Missing),
+        Stored::Null => Err(OpenError::Null),
+        Stored::Value(bytes) if bytes.is_empty() => Ok(Pending::Idle),
+        Stored::Value(bytes) => Ok(Pending::Decided(Decision::decode(bytes, limits)?)),
     }
 }
 
@@ -160,6 +182,12 @@ pub(crate) enum OpenError<E> {
     /// The segment sends transactionally, but its row does not exist.
     #[error("the segment row is missing")]
     Missing,
+    /// The row exists, and its recovery data is null.
+    #[error("the segment row has no recovery data")]
+    Null,
+    /// Shutdown stopped the write of an idle row.
+    #[error(transparent)]
+    Unresolved(#[from] Unresolved),
     /// The row does not hold a decision that this release can read.
     #[error(transparent)]
     Decode(#[from] DecodeError),
@@ -174,10 +202,12 @@ pub(crate) enum OpenError<E> {
 pub(crate) struct Unresolved(SegmentKey);
 
 impl<E: ClassifyError> ClassifyError for OpenError<E> {
-    /// A missing row is lost evidence, so it is permanent, like corrupt bytes.
+    /// A missing row or a null value is lost evidence, so it is permanent,
+    /// like corrupt bytes. A write that shutdown stopped is terminal.
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Missing => ErrorCategory::Permanent,
+            Self::Missing | Self::Null => ErrorCategory::Permanent,
+            Self::Unresolved(_) => ErrorCategory::Terminal,
             Self::Decode(error) => error.classify_error(),
             Self::Store(error) => error.classify_error(),
         }

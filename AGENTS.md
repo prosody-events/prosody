@@ -10,6 +10,7 @@ Verify the GitHub assignee on both the issue and the PR before review.
 Keep the PR in draft during [Automated review](DELIVERY.md#automated-review).
 Complete [Decomplect](DELIVERY.md#decomplect-review) for nontrivial code, including fixes.
 Check correctness, simplicity and runtime cost. Report the findings for the reviewed revision.
+For the final feature PR, also [check how the components work together](DELIVERY.md#feature-composition).
 
 Move to [Human review](DELIVERY.md#human-review) only after the review and required checks pass on the current commit.
 Respond to maintainer feedback. Preserve explicit draft holds.

@@ -1,0 +1,171 @@
+//! The promotion fixture: keyed-state sessions over the memory cell store,
+//! gates on the promotion of each collection, and a reader of committed
+//! state.
+
+use super::oracle::{Call, Field, Op, State};
+use crate::loader::MemoryLoader;
+use crate::state::cached::Cached;
+use crate::state::descriptor::map::entry_cell_for;
+use crate::state::descriptor::{
+    MapDescriptor, StateDescriptor, ValueDescriptor, map_state, value_state,
+};
+use crate::state::fjall::test_db;
+use crate::state::memory::{MemoryCellStore, MemoryCells};
+use crate::state::order_codec::{OrderedKeyCodec, Utf8KeyCodec};
+use crate::state::registry::{CollectionDef, CollectionDefRegistry};
+use crate::state::session::StageResult;
+use crate::state::session::sealed::Staged;
+use crate::state::tests::cell_suite::value_cell;
+use crate::state::tests::support::{
+    HoldingCellStore, Holds, MemoryDeduplicationStore, SessionOver, probe, promote_fully,
+    session_over, stage_one_attempt,
+};
+use crate::state::{CollectionId, STATE_FANOUT_CONCURRENCY, StateKey, StateName, StateType};
+use color_eyre::eyre::{Report, Result, bail, eyre};
+use futures::stream::{self, StreamExt, TryStreamExt};
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::coop::cooperative;
+use uuid::Uuid;
+
+/// The value collection that each call sets.
+pub(super) const LEDGER: &str = "tx_ledger";
+
+/// The map collection that each call sets or clears.
+pub(super) const INDEX: &str = "tx_index";
+
+/// The hang-guard of each wait. It detects a hang and is never the assertion.
+pub(super) const GUARD: Duration = Duration::from_mins(1);
+
+/// The cell store of the sessions: the production cache over the gates over
+/// the memory store.
+type Store = Cached<HoldingCellStore<MemoryCellStore>>;
+
+/// Keyed-state sessions over the memory cell store for one fresh segment.
+pub(super) struct Fixture {
+    store: Store,
+    /// The gates of the store. [`Holds::promotion`] parks the promotion of
+    /// one collection before it reaches the memory store.
+    pub(super) holds: Arc<Holds>,
+    registry: Arc<CollectionDefRegistry>,
+    dedup: MemoryDeduplicationStore,
+    /// The cells under the store, which a reader outside the owner reads.
+    cells: MemoryCells,
+    segment: Uuid,
+}
+
+impl Fixture {
+    /// A fixture over fresh memory cells, with the fjall database keyspace
+    /// `name`. The ledger and the index are `ReadCommitted` collections
+    /// without a TTL.
+    pub(super) fn new(name: &str) -> Result<Self> {
+        let mut registry = CollectionDefRegistry::default();
+        registry.register(&ledger(), CollectionDef::new(None))?;
+        registry.register(&index(), CollectionDef::new(None))?;
+
+        let cells = MemoryCells::new();
+        let holding = HoldingCellStore::new(MemoryCellStore::new(cells.clone()));
+        let holds = holding.holds();
+        Ok(Self {
+            store: Cached::new(test_db::cache(name)?, holding),
+            holds,
+            registry: Arc::new(registry),
+            dedup: MemoryDeduplicationStore::default(),
+            cells,
+            segment: Uuid::new_v4(),
+        })
+    }
+
+    /// Runs the state changes of `call` as event `event`, and stages them.
+    pub(super) async fn stage(&self, call: &Call, event: u128) -> Result<Staged<Store, ()>> {
+        let session = self.session(&call.key, event);
+        let ledger = ledger()
+            .bind(&session)
+            .map_err(|error| eyre!("bind the ledger: {error}"))?;
+        let index = index()
+            .bind(&session)
+            .map_err(|error| eyre!("bind the index: {error}"))?;
+        for op in &call.ops {
+            match op {
+                Op::Ledger(value) => ledger.set(value.clone()).await?,
+                Op::Index(entry, value) => index.set(entry.as_str(), value.clone()).await?,
+                Op::ClearIndex => index.clear().await?,
+            }
+        }
+        match stage_one_attempt(&session).await? {
+            StageResult::Staged(staged) => Ok(staged),
+            StageResult::Clean(_) => bail!("the call changed no `ReadCommitted` collection"),
+            StageResult::Rejected(_) | StageResult::Abandoned => {
+                bail!("the stage failed on a healthy store")
+            }
+        }
+    }
+
+    /// Stages and promotes `call` as event `event`, with no gate armed.
+    pub(super) async fn commit(&self, call: &Call, event: u128) -> Result<()> {
+        promote_fully(self.stage(call, event).await?).await
+    }
+
+    /// The committed value of each field of `fields`, as a reader outside
+    /// the owner sees it. The reads run concurrently.
+    pub(super) async fn committed<'a>(
+        &self,
+        fields: impl IntoIterator<Item = &'a Field>,
+    ) -> Result<State> {
+        stream::iter(fields)
+            .map(|field| {
+                cooperative(
+                    async move { Ok::<_, Report>((field.clone(), self.read(field).await?)) },
+                )
+            })
+            .buffer_unordered(STATE_FANOUT_CONCURRENCY)
+            .try_collect()
+            .await
+    }
+
+    /// The committed value of `field`.
+    async fn read(&self, field: &Field) -> Result<Option<Value>> {
+        let (key, name, cell) = match field {
+            Field::Ledger(key) => (key, LEDGER, value_cell()),
+            Field::Index(key, entry) => (key, INDEX, entry_cell_for(&Utf8KeyCodec::encode(entry))),
+        };
+        let id = CollectionId::new(
+            self.state_key(key),
+            StateType::Application,
+            StateName::try_new(name)?,
+        );
+        let bytes = self.cells.read_committed(&id, cell.as_ref()).await;
+        Ok(bytes
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?)
+    }
+
+    /// A session of event `event` for `key`.
+    fn session(&self, key: &str, event: u128) -> SessionOver<Store> {
+        session_over(
+            self.store.clone(),
+            self.dedup.clone(),
+            MemoryLoader::new(),
+            &self.registry,
+            self.state_key(key),
+            probe(event),
+            Arc::default(),
+        )
+    }
+
+    /// The state key of `key` in the segment of the fixture.
+    fn state_key(&self, key: &str) -> StateKey {
+        StateKey::new(self.segment, Arc::from(key))
+    }
+}
+
+/// The ledger collection.
+fn ledger() -> ValueDescriptor {
+    value_state(LEDGER)
+}
+
+/// The index collection.
+fn index() -> MapDescriptor<Utf8KeyCodec> {
+    map_state(INDEX)
+}

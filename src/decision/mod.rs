@@ -23,13 +23,14 @@ use xxhash_rust::xxh3::xxh3_128;
 
 mod check;
 mod codec;
+mod decode;
 pub(crate) mod limits;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use check::InvalidDecision;
-pub(crate) use codec::DecodeError;
+pub(crate) use decode::DecodeError;
 
 /// The key of the segment row of a source partition: the `UUIDv5`
 /// [`partition_segment_id`] of the partition.
@@ -40,23 +41,17 @@ pub(crate) struct SegmentKey(Uuid);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BatchId(Uuid);
 
-/// The Kafka id of a topic. A topic that Kafka deletes and creates again gets
-/// a new id under the same name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TopicId(Uuid);
-
 /// The 128-bit XXH3 hash of the text of a [`RecordId`]. Recovery compares it
 /// with the `record-id` header of the record at a saved offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecordFingerprint(u128);
 
-/// A topic that a batch sends to.
+/// A topic that a batch sends to. It is a type of its own, apart from the
+/// source [`Topic`], because a destination and a source are distinct concepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Destination {
     /// The topic name.
     pub(crate) name: Topic,
-    /// The Kafka id of the topic when the batch sent to it.
-    pub(crate) id: TopicId,
 }
 
 /// The address of one record that a batch sent.
@@ -130,8 +125,8 @@ pub(crate) struct Run {
 /// outputs.
 ///
 /// **Invariant:** a decision has at least one run and fits the batch limits.
-/// Each staged run names a collection, each output has a partition and an
-/// offset of zero or more, and each topic name has one topic id. Only
+/// Each run has an output, each staged run names a collection, and each
+/// output has a partition and an offset of zero or more. Only
 /// [`Decision::new`] and the decoder create a decision, and both check this
 /// invariant, so recovery reads only checked values.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,12 +154,6 @@ impl BatchId {
     /// share an identity.
     pub(crate) fn new() -> Self {
         Self(Uuid::new_v4())
-    }
-}
-
-impl From<Uuid> for TopicId {
-    fn from(id: Uuid) -> Self {
-        Self(id)
     }
 }
 

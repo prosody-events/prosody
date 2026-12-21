@@ -5,8 +5,12 @@
 //! cache. Each statement uses the session consistency, `LOCAL_QUORUM`, and
 //! the driver stamps each write. A write binds a blob, never `NULL`, so it
 //! writes no tombstone.
+//!
+//! The timestamp generator is per session, so the writes of two successive
+//! owners order by their wall clocks. Keyed state makes the same assumption
+//! about clock skew: see [`crate::state`].
 
-use super::DecisionStore;
+use super::{DecisionStore, Stored};
 use crate::cassandra::errors::CassandraStoreError;
 use crate::cassandra::{CassandraStore, TABLE_PENDING_SENDS};
 use crate::cassandra_queries;
@@ -58,7 +62,7 @@ impl CassandraDecisionStore {
 impl DecisionStore for CassandraDecisionStore {
     type Error = CassandraStoreError;
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {
+    async fn read(&self, key: SegmentKey) -> Result<Stored, Self::Error> {
         let result = self
             .store
             .session()
@@ -67,7 +71,11 @@ impl DecisionStore for CassandraDecisionStore {
         let row = result
             .into_rows_result()?
             .maybe_first_row::<(Option<Bytes>,)>()?;
-        Ok(row.and_then(|(pending,)| pending))
+        Ok(match row {
+            None => Stored::Missing,
+            Some((None,)) => Stored::Null,
+            Some((Some(bytes),)) => Stored::Value(bytes),
+        })
     }
 
     async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Self::Error> {

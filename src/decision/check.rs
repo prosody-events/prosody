@@ -2,27 +2,33 @@
 //!
 //! [`Decision::new`] and the decoder check the same invariants with the same
 //! functions, so the memory store and the Cassandra store reject the same
-//! bytes. A decision that a caller holds always satisfies them.
+//! bytes. A decision that a caller holds always satisfies them. The shape
+//! check is the same for every client. The call limit differs by client.
 
-use super::limits::{DESTINATIONS, Limits, RUNS};
-use super::{Decision, Stage};
+use super::limits::{DESTINATIONS, Limits, RUNS, needed_records};
+use super::{Decision, Destination, Stage};
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::{Offset, Partition, Topic};
+use crate::{Offset, Partition};
 use thiserror::Error;
 
-/// Checks the limits first and then the invariants, in the order that the
-/// decoder meets them.
+/// Checks the shape of `decision`, and then the call limit of `limits`.
 pub(super) fn check(decision: &Decision, limits: Limits) -> Result<(), InvalidDecision> {
     let destinations = decision.destinations();
-    check_bytes(decision.size(&destinations), limits)?;
+    check_shape(decision, &destinations)?;
+    let records = decision.runs.iter().map(|run| run.outputs.len()).sum();
+    check_limits(decision.size(&destinations), records, limits)?;
+    Ok(())
+}
+
+/// Checks the fixed ceilings and the invariants of `decision`, whose distinct
+/// destinations are `destinations`. Every release reads a decision of this
+/// shape.
+pub(super) fn check_shape(
+    decision: &Decision,
+    destinations: &[Destination],
+) -> Result<(), InvalidDecision> {
     check_destinations(destinations.len())?;
     check_runs(decision.runs.len())?;
-    let mut records = 0;
-    for run in &decision.runs {
-        records += run.outputs.len();
-        check_records(records, limits)?;
-    }
-
     if decision.runs.is_empty() {
         return Err(InvalidDecision::Empty);
     }
@@ -44,25 +50,16 @@ pub(super) fn check(decision: &Decision, limits: Limits) -> Result<(), InvalidDe
             }
         }
     }
-
-    // The list holds distinct destinations, so a repeated name has another
-    // topic id.
-    for (index, destination) in destinations.iter().enumerate() {
-        if destinations[..index]
-            .iter()
-            .any(|earlier| earlier.name == destination.name)
-        {
-            return Err(InvalidDecision::TopicIds(destination.name));
-        }
-    }
     Ok(())
 }
 
-/// Checks the size of an encoding.
-pub(super) fn check_bytes(len: usize, limits: Limits) -> Result<(), InvalidDecision> {
-    let limit = limits.decision();
-    if len > limit {
-        return Err(InvalidDecision::Bytes { len, limit });
+/// Checks that a call limit of `limits` admits a decision of `len` bytes with
+/// `records` outputs.
+pub(super) fn check_limits(len: usize, records: usize, limits: Limits) -> Result<(), OverLimit> {
+    let needed = needed_records(len, records);
+    let limit = limits.call().records;
+    if needed > limit {
+        return Err(OverLimit { needed, limit });
     }
     Ok(())
 }
@@ -83,43 +80,29 @@ pub(super) fn check_runs(count: usize) -> Result<(), InvalidDecision> {
     Ok(())
 }
 
-/// Checks the count of outputs of the runs so far. Both paths check after
-/// each run, so they find the same count.
-pub(super) fn check_records(count: usize, limits: Limits) -> Result<(), InvalidDecision> {
-    let limit = limits.call().records;
-    if count > limit {
-        return Err(InvalidDecision::Records { count, limit });
-    }
-    Ok(())
+/// A valid decision that needs a larger call limit than the client has.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("a batch decision needs a call limit of {needed} records, more than the limit of {limit}")]
+pub(crate) struct OverLimit {
+    /// The least call limit, in records, that admits the decision.
+    pub(crate) needed: usize,
+    /// The call limit of the client, in records.
+    pub(crate) limit: usize,
 }
 
 /// A decision that exceeds a batch limit or breaks an invariant. A count
 /// over a limit is the count that the check found.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub(crate) enum InvalidDecision {
-    /// The encoding exceeds [`Limits::decision`].
-    #[error("a batch decision needs {len} bytes, more than the limit of {limit}")]
-    Bytes {
-        /// The size of the encoding.
-        len: usize,
-        /// The decision limit.
-        limit: usize,
-    },
+    /// The decision exceeds the call limit of the client.
+    #[error(transparent)]
+    Over(#[from] OverLimit),
     /// The distinct destinations exceed [`DESTINATIONS`].
     #[error("a batch sends to {0} topics, more than the limit of {DESTINATIONS}")]
     Destinations(usize),
     /// The runs exceed [`RUNS`].
     #[error("a batch has {0} runs, more than the limit of {RUNS}")]
     Runs(usize),
-    /// The outputs of the runs up to the first run over the limit exceed the
-    /// records of one call.
-    #[error("a batch has at least {count} outputs, more than the limit of {limit}")]
-    Records {
-        /// The outputs of the runs up to the first run over the limit.
-        count: usize,
-        /// The records of one call.
-        limit: usize,
-    },
     /// The decision has no runs.
     #[error("a batch decision has no runs")]
     Empty,
@@ -141,9 +124,6 @@ pub(crate) enum InvalidDecision {
         /// The offset of the output.
         offset: Offset,
     },
-    /// Two destinations have the same topic name and different topic ids.
-    #[error("topic {0} has more than one topic id in a batch decision")]
-    TopicIds(Topic),
 }
 
 impl ClassifyError for InvalidDecision {
