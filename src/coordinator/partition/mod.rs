@@ -50,17 +50,17 @@ use error::PartitionError;
 /// batch can send while the earlier batch retires. It writes its decision
 /// only after the earlier batch retired fully.
 ///
-/// **Invariant:** the writer slot is empty only while a batch holds the
-/// writer, or after a decided batch lost it: the batch released the slot
-/// lock without putting the writer back. In the second case the partition
-/// stops: each later prepare fails `Terminal` before it sends. Recovery
-/// finishes the batch and fills the slot through [`Self::refill`].
+/// **Invariant:** a publish that gives up is the last transactional work of
+/// the assignment. A batch that releases the slot lock without the writer
+/// stops the partition. So does a member that gives up its decision. The stop
+/// is set before any member can learn of the failure, and nothing clears it.
+/// Each later prepare fails `Terminal` before it sends, and the next call of
+/// `Recovering::recover` fails. The partition then admits no event, so no
+/// later event of a key runs before an abandoned event of that key. The next
+/// owner recovers the batch before its first admission.
 ///
 /// **Lock order:** a batch task takes the request lock of its lease, then
-/// the slot lock. A refill takes the refill lock, then a producer for its
-/// resend, then the slot lock. It never holds the slot lock while it waits
-/// for a producer. So a batch that holds the only producer and waits for
-/// the slot finds it empty, aborts, and frees the producer.
+/// the slot lock.
 pub(crate) struct Coordinator<F: Factory, O, S> {
     inner: Arc<Inner<F, O, S>>,
 }
@@ -96,12 +96,8 @@ struct Inner<F: Factory, O, S> {
     /// The count of the prepares that joined a batch, for tests.
     #[cfg(test)]
     placed: watch::Sender<usize>,
-    /// Whether a batch lost the writer. Only a holder of the slot lock changes
-    /// it, so a clear flag shows a slot that is full or that a running batch
-    /// holds.
-    lost: Arc<AtomicBool>,
-    /// Lets one refill run at a time. See [`Coordinator`] for the lock order.
-    refills: Mutex<()>,
+    /// Whether the partition stopped. Nothing clears it. See [`Coordinator`].
+    stopped: Arc<AtomicBool>,
     segment: SegmentKey,
     settings: Settings,
 }
@@ -145,10 +141,10 @@ pub(crate) struct Retiring {
 }
 
 /// The slot lock that a batch holds while it takes the writer. Its release
-/// with an empty slot marks the writer lost, so the next refill recovers.
+/// with an empty slot stops the partition.
 struct Slot<S> {
     guard: OwnedMutexGuard<Option<Idle<S>>>,
-    lost: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
@@ -172,42 +168,6 @@ impl<F: Factory, O, S> Coordinator<F, O, S> {
     pub(crate) async fn placed(&self, members: usize) -> bool {
         let mut placed = self.inner.placed.subscribe();
         placed.wait_for(|placed| *placed >= members).await.is_ok()
-    }
-
-    /// Fills the writer slot that a batch lost with the writer that `recover`
-    /// returns.
-    ///
-    /// Unless a batch lost the writer, the call costs one atomic load, with
-    /// no lock and no I/O. A running batch that holds the writer does not
-    /// make it wait. After a loss, refills run one at a time, and `recover`
-    /// must finish the batch that lost the writer. The call takes the slot
-    /// lock only to put the writer back, as [`Coordinator`] orders the locks.
-    /// A decide that waits for the slot meanwhile finds it empty and aborts.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of `recover`. The writer then stays lost.
-    pub(crate) async fn refill<E, Fut>(&self, recover: impl FnOnce() -> Fut) -> Result<(), E>
-    where
-        Fut: Future<Output = Result<DecisionWriter<S>, E>>,
-    {
-        let lost = || self.inner.lost.load(Ordering::Acquire);
-        if !lost() {
-            return Ok(());
-        }
-        let _refill = self.inner.refills.lock().await;
-        // An earlier refill can have filled the slot while this one waited.
-        if !lost() {
-            return Ok(());
-        }
-        let writer = recover().await?;
-        let mut slot = self.inner.writer.lock().await;
-        *slot = Some(Idle {
-            writer,
-            row: Row::Clear,
-        });
-        self.inner.lost.store(false, Ordering::Release);
-        Ok(())
     }
 }
 
@@ -236,12 +196,16 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 }))),
                 #[cfg(test)]
                 placed: watch::channel(0).0,
-                lost: Arc::new(AtomicBool::new(false)),
-                refills: Mutex::new(()),
+                stopped: Arc::new(AtomicBool::new(false)),
                 segment,
                 settings,
             }),
         }
+    }
+
+    /// Whether the partition stopped. See [`Coordinator`].
+    pub(crate) fn stopped(&self) -> bool {
+        self.inner.stopped()
     }
 
     /// Joins batches with `sends`, whose run takes `planned` bytes before
@@ -261,7 +225,8 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
     /// Joins a later batch after another member's failure released this
     /// member before its decision. The handler of the member does not run
     /// again. A `Transient` failure retries after a delay. Any other failure
-    /// makes the member give up its decision, and settle abandons the event.
+    /// makes the member give up its decision, which stops the partition, and
+    /// settle abandons the event.
     async fn rejoin(&self, sends: &Arc<Sends>, planned: usize) -> Result<Link, Undecided> {
         loop {
             let error = match self.join_until_sent(sends, planned).await {
@@ -292,13 +257,57 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                         %error,
                         "A transactional send failed permanently when it joined a new batch \
                          after another send of its batch failed. Prosody restores its keyed state \
-                         and abandons the event. The event runs again only after the partition is \
-                         assigned again. Check the destination topics and their access rights."
+                         and abandons the event. The partition processes no more events in this \
+                         assignment. The event runs again after the next assignment. Check the \
+                         destination topics and their access rights."
                     );
                     return Err(Undecided::Aborted);
                 }
             }
             sleep(DURABILITY_RETRY_DELAY).await;
+        }
+    }
+
+    /// Saves the decision of `prepared` in its batch, and joins later
+    /// batches while other members' failures release it.
+    async fn decide_in_batches<L>(
+        &self,
+        prepared: Prepared,
+        session: &L,
+        stage: &SessionStage<L>,
+        completes: Completes<'_>,
+    ) -> Result<Decided, Undecided>
+    where
+        L: StateLifecycle + MarkerIdentity,
+    {
+        let Prepared {
+            mut link,
+            sends,
+            planned,
+        } = prepared;
+        let Some(DecisionRun(mut run)) = session.decision_run(stage, completes) else {
+            link.abort().await;
+            return Err(Undecided::Aborted);
+        };
+        // The prepare checked a run of this size, so the batch fits its
+        // limits. A run of another size is a defect.
+        if run.encoded_len() != planned {
+            link.abort().await;
+            error!(
+                segment = ?self.inner.segment,
+                "The decision of a transactional send does not match the decision that its \
+                 prepare checked. This is a defect. Prosody aborts the send, restores its \
+                 keyed state, and abandons the event. Report this defect."
+            );
+            return Err(Undecided::Aborted);
+        }
+        loop {
+            match link.decided(run).await {
+                Outcome::Decided => return Ok(Decided { link }),
+                Outcome::Undecided(undecided) => return Err(undecided),
+                Outcome::Again(again) => run = again,
+            }
+            link = self.rejoin(&sends, planned).await?;
         }
     }
 }
@@ -309,10 +318,9 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
         !self.owner.owned()
     }
 
-    /// Whether a decided batch lost the writer. A held writer belongs to a
-    /// running batch, so the partition still runs.
+    /// Whether the partition stopped. See [`Coordinator`].
     fn stopped(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+        self.stopped.load(Ordering::Acquire)
     }
 
     /// Checks that `topic` keeps its records for the recovery window, and
@@ -438,6 +446,8 @@ where
         prepared.link.abort().await;
     }
 
+    /// A member that gives up its decision stops the partition before its
+    /// settle learns of it. See [`Coordinator`].
     async fn decide<'a, L>(
         &'a self,
         prepared: Prepared,
@@ -448,35 +458,13 @@ where
     where
         L: StateLifecycle + MarkerIdentity,
     {
-        let Prepared {
-            mut link,
-            sends,
-            planned,
-        } = prepared;
-        let Some(DecisionRun(mut run)) = session.decision_run(stage, completes) else {
-            link.abort().await;
-            return Err(Undecided::Aborted);
-        };
-        // The prepare checked a run of this size, so the batch fits its
-        // limits. A run of another size is a defect.
-        if run.encoded_len() != planned {
-            link.abort().await;
-            error!(
-                segment = ?self.inner.segment,
-                "The decision of a transactional send does not match the decision that its \
-                 prepare checked. This is a defect. Prosody aborts the send, restores its \
-                 keyed state, and abandons the event. Report this defect."
-            );
-            return Err(Undecided::Aborted);
+        let decided = self
+            .decide_in_batches(prepared, session, stage, completes)
+            .await;
+        if matches!(decided, Err(Undecided::Aborted)) {
+            self.inner.stopped.store(true, Ordering::Release);
         }
-        loop {
-            match link.decided(run).await {
-                Outcome::Decided => return Ok(Decided { link }),
-                Outcome::Undecided(undecided) => return Err(undecided),
-                Outcome::Again(again) => run = again,
-            }
-            link = self.rejoin(&sends, planned).await?;
-        }
+        decided
     }
 
     async fn commit(&self, publishable: Publishable<Decided>) -> Option<Retiring> {
@@ -492,7 +480,7 @@ where
 impl<S> Drop for Slot<S> {
     fn drop(&mut self) {
         if self.guard.is_none() {
-            self.lost.store(true, Ordering::Release);
+            self.stopped.store(true, Ordering::Release);
         }
     }
 }

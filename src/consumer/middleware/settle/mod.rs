@@ -261,7 +261,8 @@ where
         ) => match publish(&lifecycle, prepared, stage, &alert, shutdown).await {
             Ok(recorded) => Some(recorded),
             // The event runs again after redelivery: admission or recovery
-            // first resolves what it left.
+            // first resolves what it left. The coordinator stopped the
+            // partition, so no later event of the key runs first.
             Err(Unpublished::Restored) => None,
             Err(Unpublished::Stopped) => {
                 lifecycle.give_to_recovery();

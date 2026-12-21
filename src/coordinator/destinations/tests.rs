@@ -1,7 +1,9 @@
-//! The check of a destination topic against the recovery window.
+//! The check of a destination topic against the recovery window, and the
+//! bound of the cache of verified topics.
 
-use super::{DestinationError, TopicSettings};
+use super::{CAPACITY, DestinationError, Destinations, TopicSettings};
 use crate::Topic;
+use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use std::time::Duration;
@@ -97,4 +99,28 @@ fn prop_check_names_the_first_unsafe_setting(case: Case) -> TestResult {
     TestResult::error(format!(
         "the check of {settings:?} over {window_ms} ms named {actual:?}, expected {expected:?}"
     ))
+}
+
+/// The cache of verified topics never keeps more than [`CAPACITY`] names.
+/// After four times as many distinct topics, it still keeps at least half of
+/// its capacity.
+///
+/// Falsify: create the cache with four times its capacity.
+#[test]
+fn the_verified_topics_stay_within_the_capacity() -> Result<()> {
+    let destinations = Destinations::new();
+    let topic = |at: usize| Topic::from(format!("verified-{at}").as_str());
+    let inserted = 4 * CAPACITY;
+    for at in 0..inserted {
+        destinations.insert(topic(at));
+    }
+
+    let kept = (0..inserted)
+        .filter(|&at| destinations.verified(topic(at)))
+        .count();
+    ensure!(
+        (CAPACITY / 2..=CAPACITY).contains(&kept),
+        "the cache kept {kept} of {inserted} topics, with a capacity of {CAPACITY}"
+    );
+    Ok(())
 }

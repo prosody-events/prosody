@@ -6,19 +6,19 @@
 //! transaction in place of the abort never sends that signal, so each test
 //! waits for the signal or for the step that must not come first.
 
-use super::broker::{Broker, Owner};
+use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, KEY, Setup, sent};
 use super::fixture::{GUARD, INDEX, LEDGER};
-use super::oracle::{State, expect};
-use crate::decision::store::Pending;
+use super::oracle::{Op, State, expect};
 use crate::error::ErrorCategory;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::Notify;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use serde_json::json;
+use std::sync::Arc;
+use tokio::select;
 use tokio::time::timeout;
-use tokio::{join, select};
 
 /// A failed attempt with an open transaction aborts it before retry runs
 /// the handler again. The broker holds the abort. The handler runs again
@@ -160,7 +160,7 @@ fn a_failed_kafka_commit_stops_the_partition() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let broker = Broker::default();
-        broker.fail_commits();
+        broker.fail_commits(true);
         let setup = Setup::new("tx_failure_commit", broker.clone());
         let after = expect([&setup.call()]);
         let mut dispatch = Dispatch::start(setup).await?;
@@ -171,105 +171,6 @@ fn a_failed_kafka_commit_stops_the_partition() -> Result<()> {
             "the state is {committed:?} and not {after:?}"
         );
         stops(&dispatch).await
-    })
-}
-
-/// A refill of the writer slot restarts a partition that a failed Kafka
-/// commit stopped. Recovery runs once, and a refill of a full slot runs no
-/// recovery. The next event then begins a transaction and decides again.
-#[test]
-fn a_refill_restarts_a_stopped_partition() -> Result<()> {
-    init_test_logging();
-    TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        broker.fail_commits();
-        let mut dispatch = Dispatch::start(Setup::new("tx_failure_refill", broker.clone())).await?;
-        dispatch.abandoned().await?;
-
-        let runs = AtomicUsize::new(0);
-        let recover = || {
-            runs.fetch_add(1, Ordering::SeqCst);
-            dispatch.recover()
-        };
-        let coordinator = dispatch.coordinator.inner();
-        coordinator.refill(recover).await?;
-        coordinator.refill(recover).await?;
-        let runs = runs.load(Ordering::SeqCst);
-        ensure!(runs == 1, "recovery ran {runs} times, not once");
-
-        let begins = broker.begins();
-        let next = dispatch.again(EVENT + 1).await?;
-        timeout(GUARD, next)
-            .await
-            .map_err(|_| eyre!("the next event never finished"))??;
-        ensure!(
-            broker.begins() == begins + 1,
-            "the refilled partition began no transaction"
-        );
-        let Pending::Decided(_) = dispatch.pending().await? else {
-            bail!("the refilled partition wrote no decision");
-        };
-        Ok(())
-    })
-}
-
-/// A refill does not wait for a batch that waits for the refill. The client
-/// has one producer. Batch B of another key holds it, and the decide of B
-/// waits for the writer slot after batch A lost the writer. The resend of
-/// the refill needs the producer, so the refill must not hold the slot lock
-/// while it waits. B then finds the slot empty, aborts, and frees the
-/// producer, and the refill fills the slot.
-#[test]
-fn a_refill_never_waits_for_a_batch_that_waits_for_the_slot() -> Result<()> {
-    init_test_logging();
-    TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        let mut setup = Setup::new("tx_failure_refill_order", broker.clone());
-        setup.gated = &[LEDGER];
-        let mut dispatch = Dispatch::start(setup).await?;
-        let gate = dispatch.gate(LEDGER)?;
-        timeout(GUARD, gate.entered())
-            .await
-            .map_err(|_| eyre!("batch A never reached its promotion"))?;
-
-        // B joins the next batch, and the stage of its member waits. B begins
-        // on the only producer after the commit of A fails.
-        let holds = dispatch.fixture.holds.clone();
-        holds.stage().arm(1);
-        let (later, _) = dispatch.other("later", EVENT + 1, None).await?;
-        dispatch.placed(2).await?;
-        let enqueued = broker.enqueued();
-        broker.fail_commits();
-        gate.release();
-        dispatch.abandoned().await?;
-        timeout(GUARD, enqueued)
-            .await
-            .map_err(|_| eyre!("batch B never sent"))?;
-
-        // The resend of the refill waits for the producer that B holds. Then
-        // the member of B decides.
-        let recovering = Notify::new();
-        let transactions = dispatch.coordinator.inner().transactions();
-        let recover = || async {
-            recovering.notify_one();
-            let reservation = transactions.reserve(&[]).await?;
-            let requester = transactions.requester(Owner::default());
-            requester.begin(reservation).await?.abort().await?;
-            dispatch.recover().await
-        };
-        let refill = dispatch.coordinator.inner().refill(recover);
-        let decide = async {
-            recovering.notified().await;
-            holds.stage().release();
-        };
-        let (refilled, ()) = timeout(GUARD, async { join!(refill, decide) })
-            .await
-            .map_err(|_| eyre!("the refill and the decide of batch B wait for each other"))?;
-        refilled?;
-        timeout(GUARD, later)
-            .await
-            .map_err(|_| eyre!("the member of batch B never finished"))??;
-        Ok(())
     })
 }
 
@@ -335,9 +236,97 @@ fn an_event_of_recovery_never_runs_again() -> Result<()> {
     })
 }
 
-/// Checks that the partition of `dispatch` stopped: the next event begins
-/// no transaction and leaves its source uncommitted.
+/// A member that another member's failure released after the send joins a
+/// later batch. When that join fails, only a `Transient` failure retries:
+/// member A then publishes with no second handler call. A `Terminal` or a
+/// `Permanent` failure abandons the event and stops the partition, and no
+/// record of A is visible.
+///
+/// Member B of another key fails at its stage after the first batch sent, so
+/// member A rejoins at its decide. The next enqueue, which is the send of
+/// the rejoin, fails once with the error of each category.
+#[test]
+fn a_rejoin_retries_only_a_transient_failure() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let failures = [
+            (ErrorCategory::Transient, RDKafkaErrorCode::QueueFull),
+            (ErrorCategory::Terminal, RDKafkaErrorCode::Fatal),
+            (
+                ErrorCategory::Permanent,
+                RDKafkaErrorCode::MessageSizeTooLarge,
+            ),
+        ];
+        for (category, code) in failures {
+            rejoined(category, code)
+                .await
+                .map_err(|error| eyre!("{category:?}: {error:#}"))?;
+        }
+        Ok(())
+    })
+}
+
+/// Fails the rejoin of member A once with `code`, of `category`.
+async fn rejoined(category: ErrorCategory, code: RDKafkaErrorCode) -> Result<()> {
+    let name = format!("tx_failure_rejoin_{category:?}");
+    let broker = Broker::default();
+    let begins = broker.hold_begins().await;
+    let mut setup = Setup::new(&name, broker.clone());
+    // Member A has a clean stage, so the stage gate parks only member B.
+    setup.ops = Vec::new();
+    let mut dispatch = Dispatch::start(setup).await?;
+    let holds = dispatch.fixture.holds.clone();
+    holds.stage().arm(1);
+    dispatch.placed(1).await?;
+    let ops = Arc::from([Op::Index("event".to_owned(), json!(1_i32))]);
+    let (member, _) = dispatch.member("test-key-1", ops, EVENT + 1, None).await?;
+    dispatch.placed(2).await?;
+    drop(begins);
+    timeout(GUARD, dispatch.seen.prepared())
+        .await
+        .map_err(|_| eyre!("the first batch never sent"))?;
+    timeout(GUARD, holds.stage().entered())
+        .await
+        .map_err(|_| eyre!("member B never staged"))?;
+
+    broker.fail_next_send(KafkaError::MessageProduction(code));
+    dispatch.fixture.reject_stages(INDEX)?;
+    holds.stage().release();
+    dispatch.finished().await?;
+    timeout(GUARD, member)
+        .await
+        .map_err(|_| eyre!("member B never finished"))??;
+
+    let calls = *dispatch.calls.borrow();
+    ensure!(calls == 1, "member A ran its handler {calls} times");
+    let published = broker.visible() == [sent()];
+    let transient = category == ErrorCategory::Transient;
+    ensure!(
+        published == transient,
+        "the failed rejoin of member A published is {published}, not {transient}"
+    );
+    let stopped = dispatch.coordinator.inner().stopped();
+    ensure!(
+        stopped != transient,
+        "the coordinator stop is {stopped} after a failed rejoin"
+    );
+    // The first batch, the failed rejoin and, after a retry, the next one.
+    let batches = if transient { 3 } else { 2 };
+    ensure!(
+        broker.begins() == batches,
+        "{} transactions began, not {batches}",
+        broker.begins()
+    );
+    Ok(())
+}
+
+/// Checks that the coordinator of `dispatch` stopped the partition: the next
+/// event begins no transaction and leaves its source uncommitted.
 async fn stops(dispatch: &Dispatch) -> Result<()> {
+    ensure!(
+        dispatch.coordinator.inner().stopped(),
+        "the coordinator stop is false on a stopped partition"
+    );
     let begins = dispatch.broker.begins();
     let next = dispatch.again(EVENT + 1).await?;
     timeout(GUARD, next)

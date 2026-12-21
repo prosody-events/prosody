@@ -1,7 +1,8 @@
 //! Recovery for each producer of a client: none, an ordinary one, or a
 //! transactional one. Every assignment reads its row once. An idle row then
-//! costs no write and no transaction. A decided batch finishes whenever the
-//! client has a producer, also after its input left the selection.
+//! costs no write, no reservation and no transaction. A decided batch
+//! finishes whenever the client has a producer, also after its input left
+//! the selection.
 
 use super::super::broker::{Broker, Owner};
 use super::super::dispatch::{Dispatch, EVENT, Setup};
@@ -16,13 +17,15 @@ use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure};
 use std::future::pending;
+use std::num::NonZeroU16;
 use std::sync::atomic::Ordering;
 
 /// The producers of a client.
 const MODES: [Mode; 3] = [Mode::NoProducer, Mode::Unselected, Mode::Selected];
 
-/// For each producer, an idle row costs one read, no write and no
-/// transaction. A decided batch stops a client without a producer and keeps
+/// For each producer, an idle row costs one read, no write, no reservation
+/// and no transaction, also when the client can run two transactions at
+/// once. A decided batch stops a client without a producer and keeps
 /// its row. A client whose input left the selection finishes the batch, and
 /// a selected owner after it finds the idle row.
 #[test]
@@ -46,23 +49,7 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
             bail!("the first owner saved no decision");
         };
 
-        for mode in MODES {
-            let store = Gated {
-                mode,
-                ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
-            };
-            let alert = RetryAlert::default();
-            DecisionWriter::initialize(
-                store.inner.clone(),
-                segment,
-                Limits::DEFAULT,
-                &alert,
-                || false,
-            )
-            .await?;
-            let case = format!("{name}_idle_{mode:?}").to_lowercase();
-            settles(&dispatch, &owner, &store, &case).await?;
-        }
+        idle_rows(&dispatch, &owner, name).await?;
 
         let store = Gated {
             mode: Mode::NoProducer,
@@ -125,6 +112,38 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
         let store = Gated::over(dispatch.decisions.clone(), Limits::DEFAULT);
         settles(&dispatch, &owner, &store, &format!("{name}_reassigned")).await
     })
+}
+
+/// Recovers an idle row for each producer of a client that can run two
+/// transactions at once. Each row costs what [`settles`] checks, and no
+/// reservation.
+async fn idle_rows(dispatch: &Dispatch, owner: &Broker, name: &str) -> Result<()> {
+    let concurrency = NonZeroU16::MIN.saturating_add(1);
+    for mode in MODES {
+        let mut store = Gated {
+            mode,
+            ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
+        };
+        let client = store.producers(owner, concurrency)?;
+        store.client = Some(client.clone());
+        let alert = RetryAlert::default();
+        DecisionWriter::initialize(
+            store.inner.clone(),
+            dispatch.segment,
+            Limits::DEFAULT,
+            &alert,
+            || false,
+        )
+        .await?;
+        let case = format!("{name}_idle_{mode:?}").to_lowercase();
+        settles(dispatch, owner, &store, &case).await?;
+        let reserved = client.reservations();
+        ensure!(
+            reserved == 0,
+            "{case}: an idle row made {reserved} reservations"
+        );
+    }
+    Ok(())
 }
 
 /// Recovers the idle row of `store` and checks its cost: one read, no write

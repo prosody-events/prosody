@@ -97,7 +97,7 @@ where
         };
         let mut slot = Slot {
             guard: self.writer.clone().lock_owned().await,
-            lost: self.lost.clone(),
+            stopped: self.stopped.clone(),
         };
         let Some(Idle { writer, .. }) = slot.guard.take() else {
             confirm(lease.abort().await);
@@ -112,6 +112,8 @@ where
                 "The client lost the partition during the decision write of a transactional \
                  batch. Prosody stops the batch. The next owner of the partition finishes it."
             );
+            // The partition stops before a member learns of the failure.
+            drop(slot);
             return batch.release(progress, &members, undecided(Undecided::Lost));
         };
         progress.send_replace(Progress::Decided);
@@ -233,7 +235,8 @@ where
     }
 
     /// Commits the Kafka transaction of a decided batch after every member
-    /// promoted its stage. Returns whether Kafka committed.
+    /// promoted its stage. Returns whether Kafka committed. Only a complete
+    /// send returns `lease`, so no record publishes before every delivery.
     async fn publish(&self, batch: &Batch, members: &Members, lease: Lease<F>) -> bool {
         if !batch.gather(members, Step::Promoted).await {
             return false;
@@ -244,9 +247,8 @@ where
         error!(
             segment = ?self.segment,
             %failure,
-            "Kafka did not commit a decided transaction. Prosody stops the transactional sends \
-             of the partition. Recovery publishes the batch again when the partition is \
-             reassigned."
+            "Kafka did not commit a decided transaction. The partition processes no more events \
+             in this assignment. The next owner publishes the batch."
         );
         false
     }
@@ -270,7 +272,7 @@ where
     async fn finish(&self) {
         let mut slot = Slot {
             guard: self.writer.clone().lock_owned().await,
-            lost: self.lost.clone(),
+            stopped: self.stopped.clone(),
         };
         let last = self.batches.fetch_sub(1, Ordering::AcqRel) == 1;
         let retired = matches!(

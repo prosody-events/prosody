@@ -322,7 +322,7 @@ async fn a_stopped_recovery_processes_no_events() -> Result<()> {
 /// same key that waited for the failed event releases its offset too. The
 /// stall detection reports the partition.
 #[tokio::test]
-async fn a_failed_refill_stops_the_partition() -> Result<()> {
+async fn a_recovery_error_before_an_admission_stops_the_partition() -> Result<()> {
     init_test_logging();
     let (handler, mut shutdown) = signalling();
     let (partition, records, gate) = start_gated(handler.clone());

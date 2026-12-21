@@ -2,12 +2,16 @@
 
 use super::{
     CallLimitError, ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalSendLimits,
+    decision_limits,
 };
-use crate::ByteSize;
+use crate::batch::{Admission, Size, admit};
+use crate::decision::limits::Budget;
 use crate::test_util::kafka::{consumer, near_bound};
+use crate::{ByteSize, Topic};
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
 use quickcheck_macros::quickcheck;
+use smallvec::smallvec;
 use std::env;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::process::Command;
@@ -120,11 +124,11 @@ fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result
 #[test]
 fn the_defaults_validate() -> Result<()> {
     let config = consumer().build()?;
-    config.validate()?;
     assert!(
         config.transactional_sends_from_topics.is_empty(),
         "no selection"
     );
+    config.validate()?;
     assert_eq!(
         config.max_concurrent_transactions.get(),
         2,
@@ -350,5 +354,55 @@ fn large_calls_resolve_the_design_figures() -> Result<()> {
         "16,384 sends"
     );
     assert_eq!(limits.call_bytes, 16 << 20_u32, "16 MiB");
+    Ok(())
+}
+
+/// At the candidate ceilings of 16,384 records and 16 MiB, the preflight
+/// `check_call` and admission give the same answer. A call at both ceilings
+/// fits. One record more, or one byte more, fails before any decision, with
+/// the required and the available amount.
+///
+/// Falsify: let the preflight allow one record more than admission.
+#[test]
+fn the_candidate_ceilings_agree_with_admission() -> Result<()> {
+    let (records, bytes) = (16_384_usize, 16_usize << 20_u32);
+    let config = consumer()
+        .max_transactional_sends_per_call(records)
+        .max_transactional_bytes_per_call("16 MiB".parse::<ByteSize>()?)
+        .build()?;
+    config.validate()?;
+    let preflight = config.transactional_send_limits()?;
+    let limits = decision_limits(&config)?;
+
+    let over_records = CallLimitError::Records {
+        required: records + 1,
+        available: records,
+    };
+    let over_bytes = CallLimitError::Bytes {
+        required: bytes + 1,
+        available: bytes,
+    };
+    let cases = [
+        (records, bytes, Ok(())),
+        (records + 1, bytes, Err(over_records)),
+        (records, bytes + 1, Err(over_bytes)),
+    ];
+    for (records, bytes, expected) in cases {
+        let run = Size::run(
+            Budget { records, bytes },
+            0,
+            smallvec![Topic::from("notifications")],
+        );
+        let admitted = match admit(limits, &Size::empty(), run) {
+            Admission::Reject(error) => Err(error),
+            Admission::Alone(_) | Admission::Queue(_) | Admission::Join(_) => Ok(()),
+        };
+        let checked = preflight.check_call(records, bytes, 1);
+        ensure!(
+            checked == expected && admitted == expected,
+            "{records} records of {bytes} bytes: the preflight gave {checked:?}, admission \
+             {admitted:?}, expected {expected:?}"
+        );
+    }
     Ok(())
 }
