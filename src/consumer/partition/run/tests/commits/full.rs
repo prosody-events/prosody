@@ -418,7 +418,7 @@ async fn events(key: &str, length: usize, tracker: &OffsetTracker) -> Result<Vec
 }
 
 /// The records that `decision` publishes.
-fn outputs(decision: &Decision) -> usize {
+pub(super) fn outputs(decision: &Decision) -> usize {
     decision.runs().iter().map(|run| run.outputs.len()).sum()
 }
 

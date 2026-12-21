@@ -277,6 +277,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
         plan,
         writes: true,
         ids: ids.clone(),
+        shapes: Arc::from([]),
         dedup: dedup.clone(),
         tally: tally.clone(),
     };
@@ -420,7 +421,7 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
         available: TRANSACTION.records,
     };
     let overflows = if plan.overflows { plan.heals - 1 } else { 0 };
-    let expected = vec![over.to_string(); overflows];
+    let expected = vec![(at, over.to_string()); overflows];
     let limited = tally.refused.lock().clone();
     ensure!(
         limited == expected,
