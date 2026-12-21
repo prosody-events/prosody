@@ -22,6 +22,7 @@
 //! remove timers permanently; aborts deactivate them in-memory while preserving
 //! persistent state for potential reloading.
 
+use crate::consumer::middleware::Recorded;
 use crate::consumer::{Keyed, Uncommitted};
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::otel::SpanRelation;
@@ -100,7 +101,7 @@ where
 
     /// Transaction state and coordination with [`TimerManager`].
     #[educe(Debug(ignore))]
-    uncommitted: UncommittedTrigger<T>,
+    uncommitted: UncommittedTriggerGuard<T>,
 }
 
 /// Timer currently being processed by a handler.
@@ -118,26 +119,12 @@ where
 
     /// Transaction state and coordination with [`TimerManager`].
     #[educe(Debug(ignore))]
-    uncommitted: UncommittedTrigger<T>,
+    uncommitted: UncommittedTriggerGuard<T>,
 }
 
-/// A wrapper around `UncommittedTrigger` that implements [`Uncommitted`].
-///
-/// This wrapper is necessary because `UncommittedTrigger` implements [`Drop`]
-/// and [`Uncommitted`] requires consuming `self`.
+/// Holds the timer permit until settlement releases the guard.
+/// A transactional delivery can retire its tag while it still holds the permit.
 pub struct UncommittedTriggerGuard<T>
-where
-    T: TriggerStore,
-{
-    /// The wrapped uncommitted trigger.
-    inner: Option<UncommittedTrigger<T>>,
-}
-
-/// Internal transaction state for an uncommitted timer.
-///
-/// Tracks whether the timer has been completed and delegates commit/abort
-/// operations to the [`TimerManager`].
-struct UncommittedTrigger<T>
 where
     T: TriggerStore,
 {
@@ -180,7 +167,7 @@ where
     #[must_use]
     pub fn new(trigger: Trigger, manager: TimerManager<T>, permit: OwnedSemaphorePermit) -> Self {
         Self {
-            uncommitted: UncommittedTrigger {
+            uncommitted: UncommittedTriggerGuard {
                 key: trigger.key.clone(),
                 time: trigger.time,
                 timer_type: trigger.timer_type,
@@ -206,7 +193,7 @@ where
 
     /// Aborts a queued source when admission stops on shutdown.
     pub(crate) fn abandon(mut self) {
-        self.uncommitted.abort();
+        self.uncommitted.deactivate();
     }
 
     /// Transition this timer to the firing state.
@@ -292,20 +279,12 @@ impl<T> Uncommitted for FiringTimer<T>
 where
     T: TriggerStore,
 {
-    /// Commit this timer after successful processing.
-    ///
-    /// Repeated calls are ignored. Blocks until the underlying storage
-    /// removal succeeds, retrying on errors.
-    async fn commit(mut self) {
+    async fn commit(self) {
         self.uncommitted.commit().await;
     }
 
-    /// Abort this timer without deleting persistent data.
-    ///
-    /// The timer is deactivated in-memory; it may be reloaded later.
-    fn abort(mut self) -> impl Future<Output = ()> + Send {
-        self.uncommitted.abort();
-        ready(())
+    fn abort(self) -> impl Future<Output = ()> + Send {
+        self.uncommitted.abort()
     }
 }
 
@@ -333,63 +312,38 @@ where
     }
 }
 
-impl<T> UncommittedTriggerGuard<T>
-where
-    T: TriggerStore,
-{
-    /// Create a new guard wrapping an uncommitted trigger.
-    fn new(trigger: UncommittedTrigger<T>) -> Self {
-        Self {
-            inner: Some(trigger),
-        }
+impl<T: TriggerStore> Uncommitted for UncommittedTriggerGuard<T> {
+    async fn retire_timer(&mut self, _: &Recorded) -> bool {
+        self.complete().await
     }
-}
 
-impl<T> Uncommitted for UncommittedTriggerGuard<T>
-where
-    T: TriggerStore,
-{
-    /// Commit this timer after successful processing.
     async fn commit(mut self) {
-        if let Some(mut trigger) = self.inner.take() {
-            trigger.commit().await;
+        if !self.completed {
+            self.complete().await;
         }
     }
 
-    /// Abort this timer without deleting persistent data.
     fn abort(mut self) -> impl Future<Output = ()> + Send {
-        if let Some(mut trigger) = self.inner.take() {
-            trigger.abort();
+        if !self.completed {
+            self.deactivate();
         }
         ready(())
     }
 }
 
-impl<T> UncommittedTrigger<T>
-where
-    T: TriggerStore,
-{
-    /// Permanently remove the timer from storage and deactivate it.
-    ///
-    /// Retries indefinitely on failures, waiting `RETRY_DURATION` between
-    /// attempts. Multiple commits or aborts are ignored.
-    async fn commit(&mut self) {
-        if self.completed {
-            warn!("timer already marked as completed; ignoring commit");
-            return;
-        }
-
-        // Retry loop: ensure TimerManager::complete eventually succeeds.
+impl<T: TriggerStore> UncommittedTriggerGuard<T> {
+    /// Remove this attempt or keep its replacement. A stopped scheduler
+    /// leaves the durable attempt for the next owner.
+    async fn complete(&mut self) -> bool {
         let alert = RetryAlert::default();
-        loop {
+        let retired = loop {
             match self
                 .manager
                 .complete(&self.key, self.time, self.timer_type, self.tag)
                 .await
             {
-                // A stopped scheduler means that the partition stopped. The
-                // stored timer fires again after the next assignment.
-                Ok(()) | Err(TimerManagerError::Scheduler(TimerSchedulerError::Shutdown)) => break,
+                Ok(()) => break true,
+                Err(TimerManagerError::Scheduler(TimerSchedulerError::Shutdown)) => break false,
                 // A schema fault or a corrupt trigger does not clear by retry.
                 Err(error) => {
                     let (topic, partition) = self.manager.partition();
@@ -406,21 +360,13 @@ where
                 }
             }
             sleep(RETRY_DURATION).await;
-        }
-
+        };
         self.completed = true;
+        retired
     }
 
-    /// Deactivate the timer in-memory without removing from storage.
-    ///
-    /// The timer can fire again if reloaded. Multiple aborts or commits
-    /// are ignored.
-    fn abort(&mut self) {
-        if self.completed {
-            warn!("timer already marked as completed; ignoring abort");
-            return;
-        }
-
+    /// Release the delivery without a store write.
+    fn deactivate(&mut self) {
         self.manager
             .abort(&self.key, self.time, self.timer_type, self.tag);
         self.completed = true;
@@ -452,11 +398,11 @@ where
 
     /// Decompose into the raw [`Trigger`] and the commit guard.
     fn into_inner(self) -> (Trigger, Self::CommitGuard) {
-        (self.trigger, UncommittedTriggerGuard::new(self.uncommitted))
+        (self.trigger, self.uncommitted)
     }
 }
 
-impl<T> Drop for UncommittedTrigger<T>
+impl<T> Drop for UncommittedTriggerGuard<T>
 where
     T: TriggerStore,
 {
@@ -465,7 +411,7 @@ where
     fn drop(&mut self) {
         if !self.completed {
             warn!("timer was dropped without committing or aborting; aborting it");
-            self.abort();
+            self.deactivate();
         }
     }
 }

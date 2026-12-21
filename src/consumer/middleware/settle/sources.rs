@@ -43,6 +43,12 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     /// The result that classifies the sources.
     fn result(&self) -> Result<&O, &E>;
 
+    /// Retire the timer after Kafka commits and all required dedup writes
+    /// succeed. A run of messages has no timer.
+    fn retire_timer(&mut self, _: &Recorded) -> impl Future<Output = bool> + Send {
+        ready(true)
+    }
+
     /// Commits each source in offset order. Returns the result of each call
     /// that settles, and the result of a discarded call, which settles no
     /// event.
@@ -91,6 +97,10 @@ where
 
     fn result(&self) -> Result<&O, &E> {
         self.1.as_ref()
+    }
+
+    fn retire_timer(&mut self, recorded: &Recorded) -> impl Future<Output = bool> + Send {
+        self.0.retire_timer(recorded)
     }
 
     async fn commit(self, _: Recorded) -> (Self::Results, Option<Result<O, E>>) {
