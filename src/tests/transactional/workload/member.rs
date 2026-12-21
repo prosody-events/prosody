@@ -33,6 +33,8 @@ pub(super) struct TimedMember<M> {
     /// Set after an injected abort, so the abort that the lease sends next
     /// succeeds without a second request to the broker.
     aborted: AtomicBool,
+    /// The transaction that runs on this producer.
+    open: Mutex<Option<Transaction>>,
 }
 
 /// What the producers of one [`Timed`] factory observed.
@@ -40,14 +42,8 @@ pub(super) struct TimedMember<M> {
 pub(super) struct Probe {
     /// The next commit aborts on the broker instead.
     abort_next: AtomicBool,
-    state: Mutex<Observed>,
-}
-
-/// The transactions that ended, and the one that runs.
-#[derive(Default)]
-struct Observed {
-    open: Option<Transaction>,
-    ended: Vec<Transaction>,
+    /// The transactions that ended, in end order.
+    ended: Mutex<Vec<Transaction>>,
 }
 
 /// One transaction of a producer.
@@ -58,7 +54,7 @@ pub(super) struct Transaction {
     /// The measured bytes of those records, as the reservation counts them.
     pub(super) bytes: usize,
     /// When the transaction began.
-    begun: Instant,
+    pub(super) begun: Instant,
     /// The time from the begin to the end of the commit or the abort.
     pub(super) duration: Duration,
     /// How the transaction ended.
@@ -76,6 +72,8 @@ pub(super) enum End {
     Aborted,
     /// The broker aborted it in place of the commit.
     Injected,
+    /// The commit failed, after the broker aborted the transaction.
+    Failed,
 }
 
 impl<F> Timed<F> {
@@ -93,11 +91,13 @@ impl Probe {
 
     /// The transactions that ended, in end order.
     pub(super) fn ended(&self) -> Vec<Transaction> {
-        self.state.lock().ended.clone()
+        self.ended.lock().clone()
     }
+}
 
-    fn begin(&self) {
-        self.state.lock().open = Some(Transaction {
+impl<M> TimedMember<M> {
+    fn opened(&self) {
+        *self.open.lock() = Some(Transaction {
             records: 0,
             bytes: 0,
             begun: Instant::now(),
@@ -107,18 +107,18 @@ impl Probe {
     }
 
     fn enqueued(&self, bytes: usize) {
-        if let Some(open) = &mut self.state.lock().open {
+        if let Some(open) = &mut *self.open.lock() {
             open.records += 1;
             open.bytes += bytes;
         }
     }
 
+    /// Records the end of the running transaction, if any.
     fn end(&self, end: End) {
-        let mut state = self.state.lock();
-        if let Some(mut open) = state.open.take() {
+        if let Some(mut open) = self.open.lock().take() {
             open.duration = open.begun.elapsed();
             open.end = end;
-            state.ended.push(open);
+            self.probe.ended.lock().push(open);
         }
     }
 }
@@ -132,6 +132,7 @@ impl<F: Factory> Factory for Timed<F> {
             probe: self.probe.clone(),
             source_system: self.factory.source_system().into(),
             aborted: AtomicBool::new(false),
+            open: Mutex::default(),
         })
     }
 
@@ -143,7 +144,7 @@ impl<F: Factory> Factory for Timed<F> {
 impl<M: Member> Member for TimedMember<M> {
     fn begin(&self) -> KafkaResult<()> {
         self.member.begin()?;
-        self.probe.begin();
+        self.opened();
         Ok(())
     }
 
@@ -153,12 +154,17 @@ impl<M: Member> Member for TimedMember<M> {
         if self.probe.abort_next.swap(false, Ordering::SeqCst) {
             self.member.abort()?;
             self.aborted.store(true, Ordering::SeqCst);
-            self.probe.end(End::Injected);
+            self.end(End::Injected);
             return Err(Failure::Abortable(KafkaError::Canceled));
         }
-        self.member.commit()?;
-        self.probe.end(End::Committed);
-        Ok(())
+        let committed = self.member.commit();
+        let end = if committed.is_ok() {
+            End::Committed
+        } else {
+            End::Failed
+        };
+        self.end(end);
+        committed
     }
 
     fn abort(&self) -> Result<(), Failure> {
@@ -166,7 +172,7 @@ impl<M: Member> Member for TimedMember<M> {
             return Ok(());
         }
         self.member.abort()?;
-        self.probe.end(End::Aborted);
+        self.end(End::Aborted);
         Ok(())
     }
 
@@ -178,7 +184,7 @@ impl<M: Member> Member for TimedMember<M> {
         impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
         EnqueueError<SendError>,
     > {
-        self.probe.enqueued(record.bytes(&self.source_system));
+        self.enqueued(record.bytes(&self.source_system));
         self.member.enqueue(record, span)
     }
 }

@@ -14,7 +14,7 @@ use super::Case;
 use super::counted::{Counted, Log};
 use super::kafka::{Kafka, SOURCE};
 use super::member::{Probe, Timed, Transaction};
-use super::reader::{ORDINARY, Ordinary, Reader, Seen, delay};
+use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, delay, joined};
 use crate::codec::JsonCodec;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
@@ -50,7 +50,7 @@ use std::process::{Command, id};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::task::{block_in_place, spawn};
+use tokio::task::{JoinError, JoinHandle, block_in_place, spawn};
 use tokio::time::timeout;
 use tokio::{pin, select};
 use uuid::Uuid;
@@ -70,13 +70,33 @@ const WINDOW: u32 = 600;
 /// The transaction timeout of the producers.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The handler of the workload.
-#[derive(Clone)]
-struct Writer {
-    destination: Topic,
-    case: Case,
-    calls: Arc<AtomicUsize>,
+/// The transaction timeout of a run whose broker aborts by timeout.
+const EXPIRY: Duration = Duration::from_secs(3);
+
+/// How the broker ends the transaction of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fault {
+    /// The transaction commits.
+    None,
+    /// The broker aborts the transaction in place of its commit.
+    Abort,
+    /// The transaction outlives its [`EXPIRY`] while a promotion holds, so the
+    /// broker aborts it. The commit then fails.
+    Timeout,
 }
+
+/// The handler of the workload. Each call sends the outputs of `case` with
+/// the keys of `lane`.
+#[derive(Clone)]
+pub(super) struct Writer {
+    pub(super) destination: Topic,
+    pub(super) case: Case,
+    pub(super) lane: usize,
+    pub(super) calls: Arc<AtomicUsize>,
+}
+
+/// The transactional producers of one client.
+pub(super) type Pool = Arc<Transactions<Timed<Kafka>>>;
 
 /// Everything that one run observed.
 #[derive(Debug)]
@@ -133,7 +153,7 @@ impl FallibleHandler for Writer {
         for n in 0..self.case.records {
             let payload = json!({ "n": n, "pad": pad.clone() });
             context
-                .send(self.destination, &output_key(n), payload)
+                .send(self.destination, &output_key(self.lane, n), payload)
                 .map_err(failed)?;
         }
         Ok(())
@@ -167,9 +187,9 @@ impl FallibleHandler for Writer {
 }
 
 /// Runs `case` once over `store`, on new destination and control topics,
-/// and deletes both topics on every path. When `abort` is set, the broker
-/// aborts the transaction after the decision.
-pub(super) async fn run<S>(case: Case, store: S, abort: bool) -> Result<Observed>
+/// and deletes both topics on every path. `fault` decides how the broker ends
+/// the transaction after the decision.
+pub(super) async fn run<S>(case: Case, store: S, fault: Fault) -> Result<Observed>
 where
     S: DecisionStore + Clone,
 {
@@ -178,7 +198,7 @@ where
     create_topic(&destination, 1).await?;
     let observed = async {
         create_topic(&control, 1).await?;
-        let observed = Box::pin(dispatch(case, store, abort, &destination, &control)).await;
+        let observed = Box::pin(dispatch(case, store, fault, &destination, &control)).await;
         delete_topic(&control).await?;
         observed
     }
@@ -191,7 +211,7 @@ where
 async fn dispatch<S>(
     case: Case,
     store: S,
-    abort: bool,
+    fault: Fault,
     destination: &str,
     control: &str,
 ) -> Result<Observed>
@@ -203,38 +223,40 @@ where
     let gate = fixture.holds.promotion(&StateName::try_new(LEDGER)?);
     gate.arm(1);
 
+    // Both readers return a first record before the call starts, so their
+    // startup is outside each delay.
+    let ordinary = Ordinary::new()?;
+    let (outputs, control_read) = (Reader::open(destination)?, Reader::open(control)?);
+    for (topic, reader) in [(destination, &outputs), (control, &control_read)] {
+        ordinary.send(topic, WARM).await?;
+        reader.until(WARM, 1).await?;
+    }
+
     let decisions = Counted::new(store);
     let segment = SegmentKey::new("test-topic".into(), 0, &Uuid::new_v4().to_string());
     decisions.write(segment, Bytes::new()).await?;
     let probe = Arc::new(Probe::default());
-    if abort {
+    if fault == Fault::Abort {
         probe.abort_next();
     }
     let limits = case.limits()?;
-    let coordinator = coordinator(limits, topic, &probe, &decisions, segment).await?;
+    let expiry = if fault == Fault::Timeout {
+        EXPIRY
+    } else {
+        TIMEOUT
+    };
+    let pool = pool(limits, expiry, NonZeroU16::MIN, &probe)?;
+    let coordinator = coordinator(limits, pool, topic, &decisions, segment).await?;
 
     let calls = Arc::new(AtomicUsize::new(0));
     let writer = Writer {
         destination: topic,
         case,
+        lane: 0,
         calls: calls.clone(),
     };
-    let leaf = LeafHandler::with_tables(writer, (), outbox()?, FlushBudget::DEFAULT);
-    let handler = retry(leaf)?;
-    let tracker = OffsetTracker::new(
-        "test-topic".into(),
-        0,
-        10,
-        Duration::from_mins(1),
-        Arc::new(CachePadded::new(AtomicUsize::new(0))),
-    );
-    let message = create_test_message()?.into_uncommitted(tracker.take(0).await?);
-    let context = MockEventContext::new().with_session(fixture.session(KEY, EVENT, coordinator));
-
     let before = rss()?;
-    let handle = spawn(async move {
-        EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
-    });
+    let (handle, tracker) = start(&fixture, coordinator, writer, KEY, EVENT).await?;
     pin!(handle);
     let entered = gate.entered();
     pin!(entered);
@@ -248,23 +270,29 @@ where
     .map_err(|_| eyre!("the call neither decided nor ended"))??;
     let open = rss()?;
 
-    let ordinary = Ordinary::new()?;
-    let (outputs, control_read) = (Reader::open(destination)?, Reader::open(control)?);
-    let sent = ordinary.send(destination).await?;
-    let control_sent = ordinary.send(control).await?;
-    let control_delay = delay(&control_read.until(ORDINARY, 1).await?, control_sent)?;
-    let read = spawn(async move { outputs.until(ORDINARY, case.records + 1).await });
-    gate.release();
-    if decided {
-        timeout(GUARD, handle)
-            .await
-            .map_err(|_| eyre!("the dispatch never finished"))??;
-    }
-    let mut read = timeout(GUARD, read)
-        .await
-        .map_err(|_| eyre!("the destination reader never finished"))???;
+    let read = spawn(async move { outputs.until(ORDINARY, case.records + 2).await });
+    let control_read = spawn(async move { control_read.until(ORDINARY, 1).await });
+    let sent = ordinary.send(destination, ORDINARY).await?;
+    let control_sent = ordinary.send(control, ORDINARY).await?;
+    let control_delay = delay(&joined(control_read).await?, control_sent)?;
+
+    // A broker abort by timeout ends the transaction while the gate holds, and
+    // lets the ordinary record through. The delay is then the wait for that
+    // abort. Otherwise the gate opens now.
+    let mut read = if fault == Fault::Timeout && decided {
+        let read = joined(read).await?;
+        gate.release();
+        finished(handle).await?;
+        read
+    } else {
+        gate.release();
+        if decided {
+            finished(handle).await?;
+        }
+        joined(read).await?
+    };
     let delay = delay(&read, sent)?;
-    read.retain(|seen| seen.key != ORDINARY);
+    read.retain(|seen| seen.key != ORDINARY && seen.key != WARM);
 
     let log = decisions.log();
     let (_, pending) = DecisionWriter::open(decisions, segment, limits).await?;
@@ -285,22 +313,60 @@ where
     })
 }
 
-/// A coordinator under `limits` that publishes to `topic` and saves its
-/// decisions in the idle row `segment` of `decisions`.
-async fn coordinator<S: DecisionStore + Clone>(
+/// Starts one event for the source `key` as event `event`. Its partition
+/// sends through `coordinator`, and `writer` handles it. Returns the dispatch
+/// task and the offsets of its source partition.
+pub(super) async fn start<S: DecisionStore + Clone>(
+    fixture: &Fixture,
+    coordinator: Coordinator<Timed<Kafka>, Owner, Counted<S>>,
+    writer: Writer,
+    key: &str,
+    event: u128,
+) -> Result<(JoinHandle<()>, OffsetTracker)> {
+    let leaf = LeafHandler::with_tables(writer, (), outbox()?, FlushBudget::DEFAULT);
+    let handler = retry(leaf)?;
+    let tracker = OffsetTracker::new(
+        "test-topic".into(),
+        0,
+        10,
+        Duration::from_mins(1),
+        Arc::new(CachePadded::new(AtomicUsize::new(0))),
+    );
+    let message = create_test_message()?.into_uncommitted(tracker.take(0).await?);
+    let context = MockEventContext::new().with_session(fixture.session(key, event, coordinator));
+    let handle = spawn(async move {
+        EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
+    });
+    Ok((handle, tracker))
+}
+
+/// A pool of at most `leases` producers under `limits`, whose transactions
+/// expire after `expiry`. Its producers report to `probe`.
+pub(super) fn pool(
     limits: Limits,
-    topic: Topic,
+    expiry: Duration,
+    leases: NonZeroU16,
     probe: &Arc<Probe>,
+) -> Result<Pool> {
+    let config = TransactionConfiguration {
+        max_concurrent_transactions: leases,
+        timeout: expiry,
+        capacity: limits.queue(),
+    };
+    let factory = Timed::new(Kafka::new(expiry), probe.clone());
+    Ok(Arc::new(Transactions::new(factory, config)?))
+}
+
+/// A coordinator under `limits` over the producers of `transactions`. It
+/// publishes to `topic` and saves its decisions in the idle row `segment` of
+/// `decisions`.
+pub(super) async fn coordinator<S: DecisionStore + Clone>(
+    limits: Limits,
+    transactions: Pool,
+    topic: Topic,
     decisions: &Counted<S>,
     segment: SegmentKey,
 ) -> Result<Coordinator<Timed<Kafka>, Owner, Counted<S>>> {
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: TIMEOUT,
-        capacity: limits.queue(),
-    };
-    let factory = Timed::new(Kafka::new(TIMEOUT), probe.clone());
-    let transactions = Arc::new(Transactions::new(factory, config)?);
     let destination = Destination {
         name: topic,
         id: TopicId::from(Uuid::new_v4()),
@@ -322,6 +388,14 @@ async fn coordinator<S: DecisionStore + Clone>(
         segment,
         settings,
     ))
+}
+
+/// Waits for the dispatch `handle` under the hang-guard.
+pub(super) async fn finished(handle: impl Future<Output = Result<(), JoinError>>) -> Result<()> {
+    timeout(GUARD, handle)
+        .await
+        .map_err(|_| eyre!("the dispatch never finished"))??;
+    Ok(())
 }
 
 /// The producer that builds the held records of the handler.
@@ -348,9 +422,9 @@ fn call(case: Case) -> Call {
     }
 }
 
-/// The key of output `n`.
-pub(super) fn output_key(n: usize) -> String {
-    format!("out-{n:05}")
+/// The key of output `n` of `lane`.
+pub(super) fn output_key(lane: usize, n: usize) -> String {
+    format!("out-{lane}-{n:05}")
 }
 
 /// The resident memory of this process, in KiB.

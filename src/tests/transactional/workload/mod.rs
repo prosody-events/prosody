@@ -20,10 +20,14 @@
 
 use crate::decision::limits::{Budget, DECISION_BYTES, Limits, TRANSACTION};
 use color_eyre::eyre::{Result, ensure};
+use std::fmt::Write as _;
+use std::io::{Write as _, stdout};
 
+mod contention;
 mod counted;
 mod dispatch;
 mod kafka;
+mod lanes;
 mod member;
 mod reader;
 mod tests;
@@ -104,4 +108,15 @@ impl Case {
 /// 10,000 records gives 352,768 bytes.
 fn decision_bytes(call: Budget) -> usize {
     DECISION_BYTES + POINTER * call.records.saturating_sub(TRANSACTION.records)
+}
+
+/// Writes one `tx-workload` line of `fields` on stdout, which CI keeps. Each
+/// field is `key=value` with a stable key.
+fn emit(fields: &[(&str, String)]) -> Result<()> {
+    let mut line = String::from("tx-workload");
+    for (key, value) in fields {
+        write!(line, " {key}={value}")?;
+    }
+    writeln!(stdout().lock(), "{line}")?;
+    Ok(())
 }

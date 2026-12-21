@@ -6,9 +6,9 @@
 //! The numbers of a local run are rehearsal data only: they cannot set a
 //! supported limit.
 
-use super::Case;
-use super::dispatch::{Observed, output_key, run};
+use super::dispatch::{Fault, Observed, output_key, run};
 use super::member::End;
+use super::{Case, emit};
 use crate::decision::store::{MemoryDecisionStore, Pending};
 use crate::decision::{Decision, RecordFingerprint};
 use crate::record::RecordId;
@@ -16,8 +16,6 @@ use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
-use std::fmt::Write as _;
-use std::io::{Write as _, stdout};
 
 /// A call at the record target publishes in one transaction under one
 /// decision. Each key is visible once, at the offset and with the fingerprint
@@ -30,7 +28,7 @@ fn a_call_at_the_record_target_publishes_once() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let case = Case::TARGET;
-        let observed = run(case, MemoryDecisionStore::default(), false).await?;
+        let observed = run(case, MemoryDecisionStore::default(), Fault::None).await?;
         report("published", case, &observed)?;
         published(case, &observed)
     })
@@ -53,9 +51,28 @@ fn a_broker_abort_after_the_decision_keeps_the_decision() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let case = Case::TARGET;
-        let observed = run(case, MemoryDecisionStore::default(), true).await?;
+        let observed = run(case, MemoryDecisionStore::default(), Fault::Abort).await?;
         report("aborted", case, &observed)?;
-        kept(case, &observed)
+        kept(case, &observed, End::Injected)
+    })
+}
+
+/// A transaction that outlives its timeout while a promotion holds is
+/// aborted by the broker after the decision. The broker abort lets the
+/// ordinary record through before the commit, so its delay is the wait for
+/// the abort. The failed commit then keeps the decision, as the injected
+/// abort does.
+///
+/// Falsify: let the gate open before the broker aborts, so the transaction
+/// commits.
+#[test]
+fn a_transaction_timeout_after_the_decision_keeps_the_decision() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let case = Case::TARGET;
+        let observed = run(case, MemoryDecisionStore::default(), Fault::Timeout).await?;
+        report("expired", case, &observed)?;
+        kept(case, &observed, End::Failed)
     })
 }
 
@@ -69,7 +86,7 @@ fn a_call_over_the_limit_is_rejected_before_the_decision() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let case = Case::OVER;
-        let observed = run(case, MemoryDecisionStore::default(), false).await?;
+        let observed = run(case, MemoryDecisionStore::default(), Fault::None).await?;
         report("rejected", case, &observed)?;
         rejected(&observed)
     })
@@ -84,19 +101,19 @@ fn ten_thousand_outputs_publish_in_one_transaction() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let case = Case::REQUIRED;
-        let observed = Box::pin(run(case, MemoryDecisionStore::default(), false)).await?;
+        let observed = Box::pin(run(case, MemoryDecisionStore::default(), Fault::None)).await?;
         report("published", case, &observed)?;
         published(case, &observed)?;
 
-        let observed = Box::pin(run(case, MemoryDecisionStore::default(), true)).await?;
+        let observed = Box::pin(run(case, MemoryDecisionStore::default(), Fault::Abort)).await?;
         report("aborted", case, &observed)?;
-        kept(case, &observed)?;
+        kept(case, &observed, End::Injected)?;
 
         let over = Case {
             records: case.records + 1,
             ..case
         };
-        let observed = Box::pin(run(over, MemoryDecisionStore::default(), false)).await?;
+        let observed = Box::pin(run(over, MemoryDecisionStore::default(), Fault::None)).await?;
         report("rejected", over, &observed)?;
         rejected(&observed)
     })
@@ -110,7 +127,7 @@ fn the_candidate_maximum_publishes_in_one_transaction() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         for case in [Case::BETWEEN, Case::CORNER] {
-            let observed = Box::pin(run(case, MemoryDecisionStore::default(), false)).await?;
+            let observed = Box::pin(run(case, MemoryDecisionStore::default(), Fault::None)).await?;
             report("published", case, &observed)?;
             published(case, &observed)?;
         }
@@ -151,8 +168,8 @@ fn published(case: Case, observed: &Observed) -> Result<()> {
 }
 
 /// Checks a call of `case` whose transaction the broker aborted after the
-/// decision.
-fn kept(case: Case, observed: &Observed) -> Result<()> {
+/// decision. The transaction ended as `end`.
+fn kept(case: Case, observed: &Observed, end: End) -> Result<()> {
     ensure!(observed.decided, "the call never reached its decision");
     ensure!(
         observed.calls == 1,
@@ -174,7 +191,7 @@ fn kept(case: Case, observed: &Observed) -> Result<()> {
         "the row took {} writes, not the idle row and the decision",
         observed.log.writes.len()
     );
-    transaction(case, observed, End::Injected)?;
+    transaction(case, observed, end)?;
     ensure!(observed.state == observed.expected, "{:?}", observed.state);
     ensure!(observed.source.is_none(), "the source committed");
     Ok(())
@@ -242,7 +259,7 @@ fn outputs(case: Case, decision: &Decision, observed: &Observed) -> Result<()> {
             .as_deref()
             .ok_or_else(|| eyre!("{} has no id", seen.key))?;
         ensure!(
-            seen.key == output_key(n)
+            seen.key == output_key(0, n)
                 && output.partition == 0_i32
                 && output.offset == seen.offset
                 && output.record == RecordFingerprint::from(&RecordId::from(id)),
@@ -305,12 +322,7 @@ fn report(outcome: &str, case: Case, observed: &Observed) -> Result<()> {
         ("row_reads", observed.log.reads.to_string()),
         ("calls", observed.calls.to_string()),
     ];
-    let mut line = String::from("tx-workload");
-    for (key, value) in fields {
-        write!(line, " {key}={value}")?;
-    }
-    writeln!(stdout().lock(), "{line}")?;
-    Ok(())
+    emit(&fields)
 }
 
 /// The text of `value`, or `-` when it is missing.

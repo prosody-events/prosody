@@ -13,11 +13,15 @@ use rdkafka::message::{Headers, Message};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{Offset as Position, TopicPartitionList};
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 /// The key of the ordinary record that measures the delay.
 pub(super) const ORDINARY: &str = "ordinary";
+
+/// The key of the record that starts a reader before the measured call.
+pub(super) const WARM: &str = "warm";
 
 /// A `read_committed` reader of partition 0 of one topic, from its start.
 pub(super) struct Reader(StreamConsumer);
@@ -72,6 +76,15 @@ impl Reader {
         })
     }
 
+    /// Reads the next `count` records, in offset order.
+    pub(super) async fn take(&self, count: usize) -> Result<Vec<Seen>> {
+        let mut read = Vec::with_capacity(count);
+        while read.len() < count {
+            read.push(self.next().await?);
+        }
+        Ok(read)
+    }
+
     /// Reads up to and including the first record with key `last`. Returns
     /// each record that it read, in offset order.
     pub(super) async fn until(&self, last: &str, capacity: usize) -> Result<Vec<Seen>> {
@@ -93,19 +106,23 @@ impl Ordinary {
         Ok(Self(base_config(BOOTSTRAP.to_owned(), None).create()?))
     }
 
-    /// Sends one ordinary record to partition 0 of `topic`. Returns when the
-    /// broker acknowledged it.
-    pub(super) async fn send(&self, topic: &str) -> Result<Instant> {
-        let record = FutureRecord::to(topic)
-            .partition(0)
-            .key(ORDINARY)
-            .payload("{}");
+    /// Sends one ordinary record with `key` to partition 0 of `topic`.
+    /// Returns when the broker acknowledged it.
+    pub(super) async fn send(&self, topic: &str, key: &str) -> Result<Instant> {
+        let record = FutureRecord::to(topic).partition(0).key(key).payload("{}");
         self.0
             .send(record, GUARD)
             .await
             .map_err(|(error, _)| error)?;
         Ok(Instant::now())
     }
+}
+
+/// The records of a reader task, under the hang-guard.
+pub(super) async fn joined(read: JoinHandle<Result<Vec<Seen>>>) -> Result<Vec<Seen>> {
+    timeout(GUARD, read)
+        .await
+        .map_err(|_| eyre!("a reader never saw its last record"))??
 }
 
 /// The delay from `sent` to the arrival of the ordinary record in `read`.
