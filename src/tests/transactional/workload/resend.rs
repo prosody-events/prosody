@@ -35,11 +35,14 @@ use crate::timers::test_support::setup_timer_manager;
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use std::fmt::Display;
+use std::future::Future;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
-use tokio::task::spawn;
+use tokio::task::{JoinHandle, spawn};
 use tokio::time::timeout;
 use tokio::{pin, select};
 use uuid::Uuid;
@@ -176,36 +179,18 @@ where
     let limits = case.limits()?;
     let leases = NonZeroU16::MIN;
     let fixture = Fixture::new(&format!("tx_resend_{}", Uuid::new_v4().simple()))?;
-    let decisions = Counted::new(store.clone());
     let segment = SegmentKey::new("test-topic".into(), 0, &Uuid::new_v4().to_string());
-    decisions.write(segment, Bytes::new()).await?;
     let calls = Arc::new(AtomicUsize::new(0));
-
-    // The first owner: the broker aborts its transaction after the decision.
     let before = rss()?;
-    let first = Arc::new(Probe::default());
-    first.abort_next();
-    let transactions = pool(limits, TIMEOUT, leases, &first)?;
-    let coordinator = coordinator(limits, transactions, &decisions, segment).await?;
     let writer = Writer {
         destination: topic,
         case,
         lane: 0,
         calls: calls.clone(),
     };
-    let started = start(&fixture, coordinator, writer, KEY, EVENT).await?;
-    finished(started.handle).await?;
+    let (first, decision) =
+        abort_first(&fixture, writer, Counted::new(store.clone()), segment).await?;
     let aborted = rss()?;
-    ensure!(
-        matches!(
-            DecisionWriter::open(store.clone(), segment, limits)
-                .await?
-                .1,
-            Pending::Decided(_)
-        ),
-        "the row lost its decision after the broker abort"
-    );
-    let decision = decisions.log().decisions().next().map_or(0, Bytes::len);
 
     // The new owner: recovery proves the abort and resends the batch. The
     // commit of the resend waits while the ordinary records go out.
@@ -229,26 +214,9 @@ where
 
     let begun = Instant::now();
     let recover = recovering.recover(&restarted.cell, restarted.segment, restarted.dedup, &timers);
-    pin!(recover);
-    let measured = timeout(GUARD, async {
-        select! {
-            recovered = &mut recover => {
-                recovered.map_err(|error| eyre!("the recovery failed: {error}"))?;
-                bail!("the recovery ended without a held commit");
-            }
-            () = second.committing() => {}
-        }
-        let open = rss()?;
-        let sent = ordinary.send(destination, ORDINARY).await?;
-        let control_sent = ordinary.send(control, ORDINARY).await?;
-        let control = delay(&joined(control_read).await?, control_sent)?;
-        drop(release);
-        (&mut recover)
-            .await
-            .map_err(|error| eyre!("the recovery failed: {error}"))?;
-        Ok::<_, color_eyre::Report>((open, sent, control))
-    });
-    let (open, sent, control) = measured
+    let topics = [destination, control];
+    let behind = behind(recover, &second, release, &ordinary, topics, control_read);
+    let (open, sent, control) = timeout(GUARD, behind)
         .await
         .map_err(|_| eyre!("the recovery never finished"))??;
     let recovery = begun.elapsed();
@@ -278,6 +246,66 @@ where
         control,
         rss: [before, aborted, open, rss()?],
     })
+}
+
+/// Runs the call of `writer` as the first owner of the idle row `segment`
+/// in `decisions`. The broker aborts its transaction after the decision.
+/// Returns the probe of its producers and the encoded bytes of the decision.
+async fn abort_first<S: DecisionStore + Clone>(
+    fixture: &Fixture,
+    writer: Writer,
+    decisions: Counted<S>,
+    segment: SegmentKey,
+) -> Result<(Arc<Probe>, usize)> {
+    let limits = writer.case.limits()?;
+    decisions.write(segment, Bytes::new()).await?;
+    let first = Arc::new(Probe::default());
+    first.abort_next();
+    let transactions = pool(limits, TIMEOUT, NonZeroU16::MIN, &first)?;
+    let coordinator = coordinator(limits, transactions, &decisions, segment).await?;
+    let started = start(fixture, coordinator, writer, KEY, EVENT).await?;
+    finished(started.handle).await?;
+    let (_, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
+    ensure!(
+        matches!(pending, Pending::Decided(_)),
+        "the row lost its decision after the broker abort"
+    );
+    let decision = decisions.log().decisions().next().map_or(0, Bytes::len);
+    Ok((first, decision))
+}
+
+/// Runs `recover` until the held commit of `probe` waits. Meanwhile it sends
+/// one ordinary record to each of `topics`, the destination and then the
+/// control topic, and reads the control record. It then releases the
+/// commit and finishes `recover`.
+///
+/// Returns the resident memory while the commit waits, the send time of the
+/// destination record, and the control delay.
+async fn behind<E: Display>(
+    recover: impl Future<Output = Result<(), E>>,
+    probe: &Probe,
+    release: SyncSender<()>,
+    ordinary: &Ordinary,
+    [destination, control]: [&str; 2],
+    control_read: JoinHandle<Result<Vec<Seen>>>,
+) -> Result<(u64, Instant, Duration)> {
+    pin!(recover);
+    select! {
+        recovered = &mut recover => {
+            recovered.map_err(|error| eyre!("the recovery failed: {error}"))?;
+            bail!("the recovery ended without a held commit");
+        }
+        () = probe.committing() => {}
+    }
+    let open = rss()?;
+    let sent = ordinary.send(destination, ORDINARY).await?;
+    let control_sent = ordinary.send(control, ORDINARY).await?;
+    let control = delay(&joined(control_read).await?, control_sent)?;
+    drop(release);
+    recover
+        .await
+        .map_err(|error| eyre!("the recovery failed: {error}"))?;
+    Ok((open, sent, control))
 }
 
 /// Checks that the new owner published each output of `case` exactly once,
