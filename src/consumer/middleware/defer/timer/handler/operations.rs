@@ -4,8 +4,7 @@ use tracing::{Instrument, debug, error, info};
 
 use super::super::context::TimerDeferContext;
 use super::super::replacement::Replacement;
-use super::super::store::TimerDeferStore;
-use super::completion::dequeue;
+use super::super::store::{TimerDeferStore, TimerRetryCompletionResult};
 use super::{Completion, TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
 use crate::consumer::DemandType;
@@ -27,21 +26,6 @@ where
     S: TimerDeferStore,
     D: DeferralDecider,
 {
-    /// Removes the timer from the queue after a permanent failure or a
-    /// corrupted entry. The timer write covers the next entry before the
-    /// queue advances.
-    pub(super) async fn complete_and_advance<C>(
-        &self,
-        context: &C,
-        trigger: &Trigger,
-    ) -> Result<(), DeferError<S::Error, T::Error>>
-    where
-        C: EventContext<Payload = T::Payload>,
-    {
-        self.schedule_retry_timer(context, 0).await?;
-        dequeue(self, context, &trigger.key, trigger.time).await
-    }
-
     /// Handles an `Application` timer, deferring on transient failure if
     /// enabled.
     ///
@@ -436,6 +420,51 @@ where
                 Err(DeferError::Handler(error))
             }
         }
+    }
+
+    /// Removes the timer from the queue after a permanent failure or a
+    /// corrupted entry. The timer write covers the next entry before the
+    /// queue advances.
+    pub(super) async fn complete_and_advance<C>(
+        &self,
+        context: &C,
+        trigger: &Trigger,
+    ) -> Result<(), DeferError<S::Error, T::Error>>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        self.schedule_retry_timer(context, 0).await?;
+        self.dequeue(context, &trigger.key, trigger.time).await
+    }
+
+    /// Removes the timer at `time` from the queue of `key`. A covering retry
+    /// timer exists already. An empty queue clears the timer, so a drained
+    /// queue pays one timer insert and one clear. A stray retry timer on an
+    /// empty queue reloads nothing. The fire consumes it, and the handler
+    /// deletes the key.
+    pub(super) async fn dequeue<C>(
+        &self,
+        context: &C,
+        key: &Key,
+        time: CompactDateTime,
+    ) -> Result<(), DeferError<S::Error, T::Error>>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        let result = self
+            .store
+            .complete_retry_success(key, time)
+            .await
+            .map_err(DeferError::Store)?;
+
+        if matches!(result, TimerRetryCompletionResult::Completed) {
+            context
+                .clear_scheduled(TimerType::DeferredTimer)
+                .await
+                .map_err(|e| DeferError::Timer(Box::new(e)))?;
+        }
+
+        Ok(())
     }
 
     /// Schedules a `DeferredTimer` timer with backoff based on retry count.

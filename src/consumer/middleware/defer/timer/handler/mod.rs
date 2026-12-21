@@ -196,19 +196,20 @@ where
     {
         // Apply-hook routing (see module docs):
         // - Inner(o):     inner ran and succeeded         -> after_commit(Ok)
-        // - Reloaded(o, c): a reload succeeded -> remove its entry,
-        //   after_commit(Ok)
+        // - Reloaded(o):  a reload succeeded              -> dequeue, after_commit(Ok)
         // - NoInner:      no inner dispatch happened      -> suppress
         // - Deferred(e):  inner ran, transient err swallowed by defer ->
         //   after_abort(Err(e)) (a retry is coming)
         // - Handler(e):   inner ran and surfaced an error -> after_commit(Err)
-        // - Store/Timer/...: defer-layer error before/after inner work; no
-        //   inner apply work to forward -> suppress.
+        // - Store/Timer/...: defer-layer error before/after inner work; no inner apply
+        //   work to forward -> suppress.
         match result {
             Ok(TimerDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(TimerDeferOutput::Reloaded(output, completion)) => {
+                // A reload is rare, so the removal runs before the inner hook,
+                // not beside it.
                 completion.finish(self, &context).await;
                 self.handler.after_commit(context, Ok(output)).await;
             }

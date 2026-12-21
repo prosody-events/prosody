@@ -1,7 +1,6 @@
 use tokio::join;
 use tracing::{Instrument, debug, error, info, warn};
 
-use super::completion::dequeue;
 use super::{Completion, MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
@@ -10,7 +9,9 @@ use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::defer::calculate_backoff;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::{DeferError, DeferResult};
-use crate::consumer::middleware::defer::message::store::MessageDeferStore;
+use crate::consumer::middleware::defer::message::store::{
+    MessageDeferStore, MessageRetryCompletionResult,
+};
 use crate::consumer::middleware::handler::HandlerMethod;
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -27,22 +28,6 @@ where
     L: MessageLoader + 'static,
     D: DeferralDecider,
 {
-    /// Removes the message from the queue after a permanent failure or a
-    /// corrupted entry. The timer write covers the next message before the
-    /// queue advances.
-    pub(super) async fn complete_and_advance<C>(
-        &self,
-        context: &C,
-        message_key: &Key,
-        offset: Offset,
-    ) -> DeferResult<(), M::Error, T::Error, L::Error>
-    where
-        C: EventContext<Payload = T::Payload>,
-    {
-        self.schedule_retry_timer(context, 0).await?;
-        dequeue(self, context, message_key, offset).await
-    }
-
     /// Returns `now + backoff(retry_count)`; used for scheduling timers.
     pub(super) fn next_retry_time(
         &self,
@@ -76,6 +61,52 @@ where
             partition = self.partition,
             "Scheduled defer retry timer"
         );
+
+        Ok(())
+    }
+
+    /// Removes the message from the queue after a permanent failure or a
+    /// corrupted entry. The timer write covers the next message before the
+    /// queue advances.
+    pub(super) async fn complete_and_advance<C>(
+        &self,
+        context: &C,
+        message_key: &Key,
+        offset: Offset,
+    ) -> DeferResult<(), M::Error, T::Error, L::Error>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        self.schedule_retry_timer(context, 0).await?;
+        self.dequeue(context, message_key, offset).await
+    }
+
+    /// Removes the message at `offset` from the queue of `message_key`. A
+    /// covering retry timer exists already. An empty queue clears the timer,
+    /// so a drained queue pays one timer insert and one clear. A stray retry
+    /// timer on an empty queue reloads nothing. The fire consumes it, and the
+    /// handler deletes the key.
+    pub(super) async fn dequeue<C>(
+        &self,
+        context: &C,
+        message_key: &Key,
+        offset: Offset,
+    ) -> DeferResult<(), M::Error, T::Error, L::Error>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        let result = self
+            .store
+            .complete_retry_success(message_key, offset)
+            .await
+            .map_err(DeferError::Store)?;
+
+        if matches!(result, MessageRetryCompletionResult::Completed) {
+            context
+                .clear_scheduled(TimerType::DeferredMessage)
+                .await
+                .map_err(|e| DeferError::Timer(Box::new(e)))?;
+        }
 
         Ok(())
     }

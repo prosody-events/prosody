@@ -4,25 +4,21 @@ use std::sync::Arc;
 
 use tracing::{error, warn};
 
-use super::super::context::TimerDeferContext;
 use super::super::replacement::Replacement;
-use super::super::store::{TimerDeferStore, TimerRetryCompletionResult};
+use super::super::store::TimerDeferStore;
 use super::TimerDeferHandler;
 use crate::Key;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
-use crate::consumer::middleware::defer::error::DeferError;
-use crate::timers::TimerType;
-use crate::timers::datetime::CompactDateTime;
 
 /// The queue entry of a deferred timer whose reload succeeded. It waits for
 /// the commit of the reload.
 ///
-/// **Invariant:** the queue keeps the entry of a reload until the source of
-/// that reload commits. Only a successful reload makes a `Completion`, and
-/// only `after_commit` spends it. An attempt that ends without a commit drops
-/// it, and the entry runs again.
+/// **Invariant:** the queue keeps the entry of a successful reload until the
+/// source of that reload commits. Only a successful reload makes a
+/// `Completion`, and only `after_commit` spends it. An attempt that ends
+/// without a commit drops it, and the entry runs again.
 #[derive(Debug)]
 pub struct Completion {
     key: Key,
@@ -49,7 +45,7 @@ impl Completion {
     {
         let Self { key, replacement } = self;
         let time = replacement.time();
-        if let Err(error) = dequeue(handler, context, &key, time).await {
+        if let Err(error) = handler.dequeue(context, &key, time).await {
             warn!(
                 key = %key,
                 original_time = %time,
@@ -61,11 +57,7 @@ impl Completion {
             );
         }
 
-        let Some(change) = replacement.change() else {
-            return;
-        };
-        let timers = TimerDeferContext::new(context.clone(), handler.store.clone(), key.clone());
-        if let Err(error) = timers.apply_timers(&change).await {
+        if let Err(error) = replacement.apply(context, &handler.store, &key).await {
             error!(
                 key = %key,
                 time = %time,
@@ -77,36 +69,4 @@ impl Completion {
             );
         }
     }
-}
-
-/// Removes the timer at `time` from the queue of `key`. A covering retry
-/// timer exists already. An empty queue clears the timer, so a drained queue
-/// pays one timer insert and one clear. A stray retry timer on an empty queue
-/// reloads nothing. The fire consumes it, and the handler deletes the key.
-pub(super) async fn dequeue<T, S, D, C>(
-    handler: &TimerDeferHandler<T, S, D>,
-    context: &C,
-    key: &Key,
-    time: CompactDateTime,
-) -> Result<(), DeferError<S::Error, T::Error>>
-where
-    T: FallibleHandler,
-    S: TimerDeferStore,
-    D: DeferralDecider,
-    C: EventContext<Payload = T::Payload>,
-{
-    let result = handler
-        .store
-        .complete_retry_success(key, time)
-        .await
-        .map_err(DeferError::Store)?;
-
-    if matches!(result, TimerRetryCompletionResult::Completed) {
-        context
-            .clear_scheduled(TimerType::DeferredTimer)
-            .await
-            .map_err(|e| DeferError::Timer(Box::new(e)))?;
-    }
-
-    Ok(())
 }

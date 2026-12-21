@@ -3,6 +3,10 @@
 use opentelemetry::Context;
 use parking_lot::Mutex;
 
+use super::context::{TimerDeferContext, TimerDeferContextError};
+use super::store::TimerDeferStore;
+use crate::Key;
+use crate::consumer::event_context::EventContext;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 
@@ -44,12 +48,26 @@ impl Replacement {
         self.schedule.lock().take();
     }
 
-    /// The change that schedules the recorded timer, or `None` when the
-    /// handler kept no schedule.
-    pub(super) fn change(&self) -> Option<TimerChange> {
-        let context = self.schedule.lock().take()?;
+    /// Schedules the recorded timer of `key` through a defer context without
+    /// a reload. The completion calls it after it removed the reloaded row.
+    /// A replacement without a schedule writes nothing.
+    pub(super) async fn apply<C, S>(
+        &self,
+        context: &C,
+        store: &S,
+        key: &Key,
+    ) -> Result<(), TimerDeferContextError<C::Error, S::Error>>
+    where
+        C: EventContext,
+        S: TimerDeferStore,
+    {
+        let Some(schedule) = self.schedule.lock().take() else {
+            return Ok(());
+        };
         let mut change = TimerChange::default();
-        change.schedule(self.time, context);
-        Some(change)
+        change.schedule(self.time, schedule);
+        TimerDeferContext::new(context.clone(), store.clone(), key.clone())
+            .apply_timers(&change)
+            .await
     }
 }
