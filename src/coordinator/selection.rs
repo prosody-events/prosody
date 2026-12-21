@@ -7,8 +7,14 @@
 //! batch.
 
 use super::{Completes, Decide, SessionStage, Transactional};
+use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends};
+use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::state::manager::Recover;
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
+use crate::state::store::CellStore;
+use crate::timers::TimerManager;
+use crate::timers::store::TriggerStore;
 use std::future::Future;
 
 impl<T: Transactional> Transactional for Option<T> {
@@ -68,6 +74,29 @@ impl<T: Transactional> Transactional for Option<T> {
     async fn retire(&self, committed: T::Committed) {
         if let Some(inner) = self {
             inner.retire(committed).await;
+        }
+    }
+}
+
+/// Only a selected partition has a pending batch to finish.
+impl<T, C, D> Recover<C, D> for Option<T>
+where
+    T: Recover<C, D>,
+    C: CellStore,
+    D: DeduplicationStore,
+{
+    type Error = T::Error;
+
+    async fn recover<'a, S: TriggerStore>(
+        &'a self,
+        cell: &'a C,
+        segment: SegmentId,
+        dedup: &'a D,
+        timers: &'a TimerManager<S>,
+    ) -> Result<(), T::Error> {
+        match self {
+            Some(inner) => inner.recover(cell, segment, dedup, timers).await,
+            None => Ok(()),
         }
     }
 }
