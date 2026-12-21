@@ -3,9 +3,15 @@
 //! under larger call limits.
 
 use super::*;
+use crate::decision::check::OverLimit;
 use crate::decision::limits::{
-    Budget, CLIENT, DECISION_BYTES, DESTINATIONS, LimitsError, RUNS, TRANSACTION,
+    Budget, CLIENT, DECISION_BYTES, DESTINATIONS, LimitsError, RUNS, TRANSACTION, needed_records,
 };
+use crate::decision::store::{
+    DecisionStore, DecisionWriter, MemoryDecisionStore, OpenError, Pending, Stored,
+};
+use crate::error::{ClassifyError, ErrorCategory};
+use tokio::runtime::Builder;
 
 /// A decision whose version text pads the encoding to `size` bytes. It has
 /// `runs` runs and `records` outputs in all, which go in turn to each run and
@@ -15,7 +21,6 @@ fn padded(size: usize, runs: usize, records: usize, destinations: usize) -> Deci
     let topics: Vec<Destination> = (0..destinations)
         .map(|index| Destination {
             name: Topic::from(&*format!("t{index}")),
-            id: TopicId::from(Uuid::from_u128(index as u128)),
         })
         .collect();
     let mut runs: Vec<Run> = (0..runs)
@@ -79,6 +84,11 @@ fn client_limits() -> Result<()> {
         "one record over the default"
     );
     assert_eq!(call(10_000)?.decision(), 352_768, "the large call");
+    for limits in tiers()? {
+        let (records, len) = (limits.call().records, limits.decision());
+        assert_eq!(needed_records(len, records), records, "a full decision");
+        assert_eq!(needed_records(len + 1, 1), records + 1, "one byte over");
+    }
 
     let mut run = padded(0, 1, 1, 1).runs.remove(0);
     let one = run.encoded_len();
@@ -126,8 +136,9 @@ fn client_limits() -> Result<()> {
 }
 
 /// A decision with every record of a call that fills the decision limit is
-/// valid, and one byte more is rejected. The decoder checks the size before
-/// it reads a field, so a decision over smaller limits never decodes.
+/// valid, and one byte more needs a call limit one record larger. Under
+/// smaller limits the decoder reports a valid decision as incompatible,
+/// which is transient, and malformed bytes as invalid, which is permanent.
 #[test]
 fn decision_bytes_limit() -> Result<()> {
     for limits in tiers()? {
@@ -136,22 +147,56 @@ fn decision_bytes_limit() -> Result<()> {
         assert_eq!(full.encode().len(), limit, "the full decision");
 
         let over = rebuild(&padded(limit + 1, 1, records, 1), limits)?;
-        let error = InvalidDecision::Bytes {
-            len: limit + 1,
-            limit,
+        let error = OverLimit {
+            needed: records + 1,
+            limit: records,
         };
-        assert_eq!(over, Err(error), "one byte over {limit}");
+        assert_eq!(over, Err(error.into()), "one byte over {limit}");
 
         if limits != Limits::DEFAULT {
             let smaller = Decision::decode(full.encode(), Limits::DEFAULT);
-            let error = InvalidDecision::Bytes {
-                len: limit,
-                limit: DECISION_BYTES,
+            let error = OverLimit {
+                needed: records,
+                limit: TRANSACTION.records,
             };
             assert_eq!(smaller, Err(error.into()), "under the default limits");
+            let category = smaller.err().map(|error| error.classify_error());
+            assert_eq!(category, Some(ErrorCategory::Transient), "incompatible");
         }
     }
+    let invalid = DecodeError::Invalid(InvalidDecision::Empty).classify_error();
+    assert_eq!(invalid, ErrorCategory::Permanent, "invalid");
     Ok(())
+}
+
+/// A row with a decision over the call limit of the client does not open,
+/// and keeps its bytes. An owner with the larger limit opens it.
+#[test]
+fn incompatible_row_waits_for_larger_limits() -> Result<()> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let large = call(10_000)?;
+        let decision = rebuild(&padded(large.decision(), 1, 10_000, 1), large)??;
+        let store = MemoryDecisionStore::default();
+        let key = SegmentKey::new(Topic::from("t"), 0, "group");
+        let Ok(()) = store.write(key, decision.encode()).await;
+
+        let opened = DecisionWriter::open(store.clone(), key, Limits::DEFAULT).await;
+        let error = OverLimit {
+            needed: 10_000,
+            limit: TRANSACTION.records,
+        };
+        assert!(
+            matches!(opened, Err(OpenError::Decode(DecodeError::Incompatible(over))) if over == error),
+            "opened {opened:?}"
+        );
+        let Ok(row) = store.read(key).await;
+        assert_eq!(row, Stored::Value(decision.encode()), "the row changed");
+
+        let (_, pending) = DecisionWriter::open(store, key, large).await?;
+        assert_eq!(pending, Pending::Decided(decision), "the larger limits");
+        Ok(())
+    })
 }
 
 /// Each offset of a full decision replaced with the largest offset keeps the
@@ -178,32 +223,13 @@ fn records_limit() -> Result<()> {
     for limits in tiers()? {
         let limit = limits.call().records;
         rebuild(&padded(0, 2, limit, 1), limits)??;
-        let over = rebuild(&padded(0, 1, limit + 1, 1), limits)?;
-        let error = InvalidDecision::Records {
-            count: limit + 1,
+        let over = rebuild(&padded(0, 2, limit + 1, 1), limits)?;
+        let error = OverLimit {
+            needed: limit + 1,
             limit,
         };
-        assert_eq!(over, Err(error), "one record over {limit}");
+        assert_eq!(over, Err(error.into()), "one record over {limit}");
     }
-    Ok(())
-}
-
-/// When a run before the last crosses the records limit, both paths report
-/// the count at the end of that run.
-#[test]
-fn records_limit_counts_each_run() -> Result<()> {
-    let limit = TRANSACTION.records;
-    let per_run = limit / 2 + 1;
-    let over = rebuild(&padded(0, 3, 3 * per_run, 1), Limits::DEFAULT)?;
-    let error = InvalidDecision::Records {
-        count: 2 * per_run,
-        limit,
-    };
-    assert_eq!(
-        over,
-        Err(error),
-        "the second of three runs crosses the limit"
-    );
     Ok(())
 }
 
