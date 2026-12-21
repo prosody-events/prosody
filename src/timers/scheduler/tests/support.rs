@@ -12,7 +12,7 @@ use crate::timers::active::Timers;
 use crate::timers::duration::CompactDuration;
 use crate::timers::manager::{TimerManager, TimerManagerConfig};
 use crate::timers::slab::Slab;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
 use crate::timers::store::operations::TriggerOperations;
@@ -68,7 +68,7 @@ impl Actor {
             telemetry: telemetry.partition_sender(Topic::from("actor"), 0),
             source: Arc::from("actor"),
         };
-        TimerManager::assemble(config, self.scheduler())
+        TimerManager::assemble(config, self.scheduler(), SegmentVersion::V5)
     }
 
     /// Serves commands until `call` ends, and then the commands that remain.

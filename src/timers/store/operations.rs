@@ -10,7 +10,7 @@ use crate::Key;
 use crate::error::ClassifyError;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::slab::{Slab, SlabId};
-use crate::timers::store::{Segment, StoredSegment};
+use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
 use crate::timers::{TimerType, Trigger};
 use futures::Stream;
 use smallvec::SmallVec;
@@ -56,6 +56,13 @@ pub trait TriggerOperations: Clone + Send + Sync + 'static {
     fn get_segment(
         &self,
     ) -> impl Future<Output = Result<Option<StoredSegment>, Self::Error>> + Send;
+
+    /// Writes the version of this store's segment: the commit point of a
+    /// version change.
+    fn update_segment_version(
+        &self,
+        version: SegmentVersion,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Deletes this store's segment and all associated metadata.
     fn delete_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
