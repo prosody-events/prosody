@@ -19,7 +19,7 @@ fn the_send_overlaps_the_stage() -> Result<()> {
     TEST_RUNTIME.block_on(async {
         let broker = Broker::default();
         let mut setup = Setup::new("tx_order_overlap", broker.clone());
-        setup.holds_stage = true;
+        setup.parked_stages = 1;
         let after = expect([&setup.call()]);
         let dispatch = Dispatch::start(setup).await?;
 

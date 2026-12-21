@@ -18,6 +18,7 @@
 //! current message. The record of one completed id can stall. Admission then
 //! records it from the Committed row.
 
+use std::collections::VecDeque;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,11 +33,12 @@ use uuid::Uuid;
 use super::leaf::fire_time;
 use super::shutdown::Signal;
 use super::{
-    Adapter, COUNT, IDENTITY, Leaf, Script, Step, drain, events, one_run, registry, stack, tracker,
+    Adapter, COUNT, Event, IDENTITY, Leaf, Script, Step, drain, events, one_run, registry, stack,
+    tracker,
 };
 use crate::Key;
 use crate::consumer::EventHandler;
-use crate::consumer::message::UncommittedEvent;
+use crate::consumer::message::{ConsumerMessage, UncommittedEvent};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
@@ -223,23 +225,16 @@ async fn crash_checkpoint(
     let script = Arc::new(Script::one_key(&steps, length));
     let tracker = tracker(length);
     let ([queue, ..], ids) = events(&script, &tracker).await?;
-    let clones: Vec<_> = queue
-        .iter()
-        .filter_map(|event| match event {
-            UncommittedEvent::Message(message) => Some(message.message().clone()),
-            _ => None,
-        })
-        .collect();
+    let clones = messages(&queue);
     let blocking = Stalled {
         inner: dedup.clone(),
         blocked: if runs { ids[stalled] } else { Uuid::nil() },
     };
     let first = owner(&raw, blocking.clone(), segment)?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown_rx = shutdown.subscribe();
     let handler = stack(Leaf::new(script.clone(), None), blocking)?;
     let services = Services {
-        shutdown_rx: &shutdown_rx,
+        shutdown_rx: &shutdown.subscribe(),
         timer_manager: &timers,
         state_manager: &first,
         stop: &Stop::new("test-topic".into(), 0),
@@ -344,6 +339,18 @@ pub(super) fn owner<D: DeduplicationStore>(
         (),
         loader,
     ))
+}
+
+/// A clone of the message of each message event of `queue`. A clone shares
+/// the permit of its event, so it shows when the event released it.
+fn messages(queue: &VecDeque<Event>) -> Vec<ConsumerMessage<Value>> {
+    queue
+        .iter()
+        .filter_map(|event| match event {
+            UncommittedEvent::Message(message) => Some(message.message().clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The sorted indices that the count of `state` lists.
