@@ -21,7 +21,7 @@ use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::expect;
 use super::probes::{Decisions, Lost};
 use crate::coordinator::Settings;
-use crate::decision::limits::Limits;
+use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::decision::{Decision, Destination, SegmentKey, TopicId};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
@@ -138,9 +138,9 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
 }
 
 /// A row that no batch can explain stops recovery before any change: a
-/// missing row, damaged bytes, an unsupported format, or a decision of
-/// another dedup version. The row keeps its bytes, and the next owner with
-/// the expected row finishes the batch.
+/// missing row, damaged bytes, an unsupported format, a decision of another
+/// dedup version, or a decision over the limits of the client. The row keeps
+/// its bytes, and the next owner with the expected row finishes the batch.
 #[test]
 fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
     init_test_logging();
@@ -197,13 +197,13 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
     if let Some(format) = unsupported.first_mut() {
         *format = 99;
     }
-    let rows: [(&str, Option<Bytes>, &str, &str); 5] = [
+    let rows: [(&str, Option<Bytes>, &str, &str); 6] = [
         ("missing", None, VERSION, "the segment row is missing"),
         (
             "truncated",
             Some(saved.slice(..saved.len() / 2)),
             VERSION,
-            "the batch decision is truncated",
+            "the batch decision ends inside a field",
         ),
         (
             "unsupported",
@@ -222,6 +222,12 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
             Some(saved.clone()),
             "v2",
             "the decided batch uses dedup version v1",
+        ),
+        (
+            "limits",
+            Some(wider(saved)?),
+            VERSION,
+            "more than the limit of 65536",
         ),
     ];
     for (case, row, version, reason) in rows {
@@ -247,6 +253,33 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
         ensure!(kept == row, "{case}: the stopped recovery changed the row");
     }
     Ok(())
+}
+
+/// `saved` with 2,100 copies of its first output, which take more than
+/// 64 KiB. Only a client whose call
+/// limit allows 10,000 records writes it. The default limits reject it.
+fn wider(saved: &Bytes) -> Result<Bytes> {
+    let large = Limits::new(Budget {
+        records: 10_000,
+        bytes: TRANSACTION.bytes,
+    })?;
+    let decision = Decision::decode(saved.clone(), Limits::DEFAULT)?;
+    let mut runs = decision.runs().to_vec();
+    let Some(run) = runs.first_mut() else {
+        bail!("the decision has no run");
+    };
+    let Some(&output) = run.outputs.first() else {
+        bail!("the first run has no output");
+    };
+    run.outputs = vec![output; 2_100];
+    let wide = Decision::new(
+        decision.batch(),
+        decision.version().clone(),
+        decision.deadline(),
+        runs,
+        large,
+    )?;
+    Ok(wide.encode())
 }
 
 /// Runs the first owner until `crash`. With `interrupt`, the next owner
