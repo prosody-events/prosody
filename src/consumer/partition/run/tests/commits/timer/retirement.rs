@@ -9,12 +9,13 @@ use tokio::select;
 use tokio::time::timeout;
 use tracing::Span;
 
-use super::super::selected::{self, Decisions, Stall};
-use super::super::{Commit, GUARD, KEY, Plan, Publisher, Tally, filter};
+use super::super::selected::{self, Cells, Decisions, Stall};
+use super::super::{Adapter, Commit, Filter, GUARD, KEY, Plan, Publisher, Tally, filter};
 use super::dispatch;
 use crate::Key;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
+use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::ShutdownPhase;
@@ -28,6 +29,15 @@ use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerType, Trigger};
 
+/// The stores and observations that survive each owner.
+struct Fixture {
+    store: Adapter,
+    cells: Cells,
+    dedup: MemoryDeduplicationStore,
+    tally: Tally,
+}
+
+#[derive(Clone, Copy)]
 enum Stop {
     Cleared,
     Shutdown,
@@ -49,33 +59,49 @@ fn scheduler_shutdown_keeps_the_timer_decision_for_recovery() -> Result<()> {
 }
 
 fn restart(stop: Stop) -> Result<()> {
-    let store = memory_store(test_segment("retirement", 300_u32));
-    let segment = store.segment_id();
-    let cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?;
-    let dedup = MemoryDeduplicationStore::new();
-    let tally = Tally::default();
-    let publisher = Publisher {
-        plan: Plan {
-            at: 1,
-            commit: Commit::Whole,
-            heals: 1,
-            crash: false,
-            overflows: false,
-        },
-        writes: false,
-        reschedule: false,
-        ids: Arc::from([]),
-        shapes: Arc::from([]),
-        dedup: dedup.clone(),
-        tally: tally.clone(),
+    let fixture = Fixture {
+        store: memory_store(test_segment("retirement", 300_u32)),
+        cells: selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?,
+        dedup: MemoryDeduplicationStore::new(),
+        tally: Tally::default(),
     };
-    let handler = retry(filter(publisher, dedup.clone()))?;
-    let key = Key::from(KEY);
-    let kind = TimerType::Application;
-
     // Drop the runtime at the crash so no task can finish the delivery.
-    let (decisions, original) = paused(async {
-        let time = own_past_slabs(&store).await?;
+    let (decisions, original) = paused(fixture.first(stop))?;
+    paused(fixture.next(&decisions, original))
+}
+
+impl Fixture {
+    fn handler(&self) -> Result<RetryHandler<Filter<MemoryDeduplicationStore>>> {
+        let publisher = Publisher {
+            plan: Plan {
+                at: 1,
+                commit: Commit::Whole,
+                heals: 1,
+                crash: false,
+                overflows: false,
+            },
+            writes: false,
+            reschedule: false,
+            ids: Arc::from([]),
+            shapes: Arc::from([]),
+            dedup: self.dedup.clone(),
+            tally: self.tally.clone(),
+        };
+        retry(filter(publisher, self.dedup.clone()))
+    }
+
+    async fn first(&self, stop: Stop) -> Result<(Decisions, TimerEventRef)> {
+        let Self {
+            store,
+            cells,
+            dedup,
+            tally,
+        } = self;
+        let segment = store.segment_id();
+        let handler = self.handler()?;
+        let key = Key::from(KEY);
+        let kind = TimerType::Application;
+        let time = own_past_slabs(store).await?;
         let (stream, timers, shutdown) = setup_timer_manager_with_store(
             store.clone(),
             ShutdownPhase::default(),
@@ -83,12 +109,12 @@ fn restart(stop: Stop) -> Result<()> {
         )
         .await?;
         let mut stream = pin!(stream);
-        let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
+        let decisions = Decisions::new(cells, tally.decisions.clone()).await?;
         let first = match stop {
             Stop::Cleared => decisions.stalling(Stall::Cleared, tally.crashed.clone()),
             Stop::Shutdown => decisions.clone(),
         };
-        let owner = selected::owner(&cells, dedup.clone(), segment, &tally.broker, first)?;
+        let owner = selected::owner(cells, dedup.clone(), segment, &tally.broker, first)?;
         timers
             .schedule_trigger(Trigger::new(key.clone(), time, kind, Span::current()))
             .await?;
@@ -98,7 +124,7 @@ fn restart(stop: Stop) -> Result<()> {
         let original = TimerEventRef::new(kind, time, pending.trigger().tag);
         let event = UncommittedEvent::Timer(pending);
         let rx = shutdown.subscribe();
-        let process = dispatch(event, &handler, &timers, &owner, &rx, &tally);
+        let process = dispatch(event, &handler, &timers, &owner, &rx, tally);
         match stop {
             Stop::Cleared => {
                 ensure!(
@@ -143,11 +169,21 @@ fn restart(stop: Stop) -> Result<()> {
             "the first owner did not commit once"
         );
         Ok((decisions, original))
-    })?;
+    }
 
-    paused(async {
+    async fn next(&self, decisions: &Decisions, original: TimerEventRef) -> Result<()> {
+        let Self {
+            store,
+            cells,
+            dedup,
+            tally,
+        } = self;
+        let segment = store.segment_id();
+        let handler = self.handler()?;
+        let key = Key::from(KEY);
+        let kind = original.timer_type;
         let broker = tally.broker.restarted();
-        let owner = selected::owner(&cells, dedup, segment, &broker, decisions.clone())?;
+        let owner = selected::owner(cells, dedup.clone(), segment, &broker, decisions.clone())?;
         let (stream, timers, shutdown) = setup_timer_manager_with_store(
             store.clone(),
             ShutdownPhase::default(),
@@ -177,7 +213,7 @@ fn restart(stop: Stop) -> Result<()> {
             );
             let event = UncommittedEvent::Timer(pending);
             let rx = shutdown.subscribe();
-            let ended = dispatch(event, &handler, &timers, &owner, &rx, &tally).await;
+            let ended = dispatch(event, &handler, &timers, &owner, &rx, tally).await;
             ensure!(ended == Some(false), "the second delivery did not finish");
         }
         shutdown.send_replace(ShutdownPhase::Cancelling);
@@ -185,5 +221,5 @@ fn restart(stop: Stop) -> Result<()> {
         ensure!(row.is_none(), "the cleared decision left a slab row");
         ensure!(tag.is_none(), "the cleared decision left timer tag {tag:?}");
         Ok(())
-    })
+    }
 }

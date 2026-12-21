@@ -271,8 +271,8 @@ impl Link {
         self.wait(ended).await == Some(Progress::Committed)
     }
 
-    /// Reports that the member recorded its dedup ids, and waits until the
-    /// batch ended.
+    /// Reports that the member recorded its dedup IDs and retired any fired
+    /// timer. Waits for the batch to end.
     pub(super) async fn retired(&self) {
         self.report(|entry| entry.step = Step::Retired);
         self.wait(|progress| progress == Progress::Ended).await;
