@@ -34,18 +34,58 @@ pub(crate) enum Admission {
     /// first. Then run this one alone, and close its batch to further joins.
     Alone(Admitted),
     /// Only the combination exceeds a target. Finish the current batch, and
-    /// leave the run queued.
-    Queue,
+    /// start the next batch with the run.
+    Queue(Admitted),
     /// The complete run joins the batch.
     Join(Admitted),
 }
 
 /// A run that admission accepted, with its checked size. Only [`admit`]
-/// makes it, so only admitted work can reserve capacity.
+/// makes it, so only admitted work can join or start a batch.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Admitted(pub(super) Size);
 
+impl Admitted {
+    /// The checked size of the run.
+    pub(crate) fn into_size(self) -> Size {
+        self.0
+    }
+}
+
 impl Size {
+    /// The size of one run: its records and bytes, the size of its decision
+    /// alone, and its distinct destination topics.
+    pub(crate) fn run(budget: Budget, decision: usize, topics: SmallVec<[Topic; 4]>) -> Self {
+        Self {
+            budget,
+            decision,
+            runs: 1,
+            topics,
+        }
+    }
+
+    /// The size of a batch with no run.
+    pub(crate) fn empty() -> Self {
+        Self {
+            budget: Budget {
+                records: 0,
+                bytes: 0,
+            },
+            decision: 0,
+            runs: 0,
+            topics: SmallVec::new(),
+        }
+    }
+
+    /// Adds `run`, which [`admit`] let join this batch. Admission checked
+    /// this join, so it never overflows. `Join` keeps the size of the run,
+    /// not of the joined batch, so one property checks each admitted size.
+    pub(crate) fn add(&mut self, run: &Admitted) {
+        if let Some(joined) = self.join(&run.0) {
+            *self = joined;
+        }
+    }
+
     /// The size of this batch with `run`, or `None` when a count overflows.
     fn join(&self, run: &Self) -> Option<Self> {
         let mut topics = self.topics.clone();
@@ -98,6 +138,6 @@ pub(crate) fn admit(limits: Limits, batch: &Size, run: Size) -> Admission {
     }
     match batch.join(&run) {
         Some(joined) if joined.targeted() => Admission::Join(Admitted(run)),
-        _ => Admission::Queue,
+        _ => Admission::Queue(Admitted(run)),
     }
 }

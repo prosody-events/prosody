@@ -9,6 +9,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
+#[cfg(test)]
+use tokio::sync::watch;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 /// The reservations that one reservation holds without a heap allocation.
@@ -32,6 +34,10 @@ pub(super) struct Capacity {
     /// that a refusal comes before any reservation.
     #[cfg(test)]
     pub(super) reservations: AtomicUsize,
+    /// The count of the reservations that found too little free capacity
+    /// and waited. Tests wait for it to see a reservation wait.
+    #[cfg(test)]
+    pub(super) waits: watch::Sender<usize>,
 }
 
 /// The capacity that the runs of one transaction hold, and the part of it
@@ -63,6 +69,8 @@ impl Capacity {
             source_system,
             #[cfg(test)]
             reservations: AtomicUsize::new(0),
+            #[cfg(test)]
+            waits: watch::Sender::new(0),
         }
     }
 
@@ -85,6 +93,12 @@ impl Capacity {
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.limit) {
             return Err(CapacityError::Exceeded);
+        }
+        #[cfg(test)]
+        if self.records.available_permits() < weight.records
+            || self.bytes.available_permits() < weight.bytes
+        {
+            self.waits.send_modify(|waits| *waits += 1);
         }
         let permits = |count: usize| u32::try_from(count).map_err(|_| CapacityError::Exceeded);
         let records = self
@@ -132,7 +146,10 @@ impl Reservation {
     ///
     /// Returns [`SendError::Unreserved`] when the records do not fit in the
     /// unused part. The reservation then stays the same.
-    pub(super) fn consume<R: Outgoing>(&mut self, records: &[R]) -> Result<(), SendError> {
+    pub(super) fn consume<'r, R: Outgoing + 'r>(
+        &mut self,
+        records: impl IntoIterator<Item = &'r R>,
+    ) -> Result<(), SendError> {
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.unused) {
             return Err(SendError::Unreserved);
@@ -144,8 +161,13 @@ impl Reservation {
         Ok(())
     }
 
+    /// The records and bytes that no send used yet. Before the first send,
+    /// this is the measure of the reserved records.
+    pub(crate) fn budget(&self) -> Budget {
+        self.unused
+    }
+
     /// Adds `other` to this reservation: its permits, and its unused part.
-    #[cfg(test)]
     pub(super) fn join(&mut self, other: Self) {
         let Self {
             _permits: permits,
@@ -166,14 +188,20 @@ impl Reservation {
 }
 
 /// The budget of `records`. Its bytes are those of [`Outgoing::size`].
-fn weight<R: Outgoing>(records: &[R], source_system: &str) -> Budget {
-    Budget {
-        records: records.len(),
-        bytes: records
-            .iter()
-            .map(|record| record.size(source_system))
-            .sum(),
-    }
+fn weight<'r, R: Outgoing + 'r>(
+    records: impl IntoIterator<Item = &'r R>,
+    source_system: &str,
+) -> Budget {
+    records.into_iter().fold(
+        Budget {
+            records: 0,
+            bytes: 0,
+        },
+        |budget, record| Budget {
+            records: budget.records + 1,
+            bytes: budget.bytes + record.size(source_system),
+        },
+    )
 }
 
 /// Whether both counts of `budget` are at most those of `limit`. A

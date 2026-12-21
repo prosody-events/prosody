@@ -20,24 +20,29 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The coordinator of the source partition of `segment` over `broker`, which
-/// `owner` holds. It sends under `limits`, saves its decisions in
-/// `decisions`, and gives recovery `window` seconds from the first send. The
-/// segment row must be idle.
+/// A client over `broker` with one producer and the capacity of `limits`.
+/// Each coordinator of the client shares it.
+pub(crate) fn client(broker: &Broker, limits: Limits) -> Result<Arc<Transactions<Broker>>> {
+    let config = TransactionConfiguration {
+        max_concurrent_transactions: NonZeroU16::MIN,
+        timeout: Duration::from_secs(10),
+        capacity: limits.queue(),
+    };
+    Ok(Arc::new(Transactions::new(broker.clone(), config)?))
+}
+
+/// The coordinator of the source partition of `segment` on the client
+/// `transactions`, which `owner` holds. It sends under `limits`, saves its
+/// decisions in `decisions`, and gives recovery `window` seconds from the
+/// first send. The segment row must be idle.
 pub(crate) async fn coordinator<S: DecisionStore>(
-    broker: &Broker,
+    transactions: Arc<Transactions<Broker>>,
     owner: Owner,
     decisions: S,
     segment: SegmentKey,
     window: u32,
     limits: Limits,
 ) -> Result<Coordinator<Broker, Owner, S>> {
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: Duration::from_secs(10),
-        capacity: limits.queue(),
-    };
-    let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
     let (writer, pending) = DecisionWriter::open(decisions, segment, limits).await?;
     ensure!(pending == Pending::Idle, "the segment row is not idle");
     let settings = Settings {

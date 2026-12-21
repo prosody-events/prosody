@@ -16,16 +16,20 @@
 //! 3. [`Transactional::commit`] commits the transaction. The dedup records of
 //!    the completed calls are written beside it for a promoted stage, and after
 //!    it for a clean stage.
-//! 4. [`Transactional::retire`] clears the decision. It takes the [`Recorded`]
-//!    proof of the dedup records.
+//! 4. [`Transactional::retire`] retires the run from its batch. It takes the
+//!    [`Recorded`] proof of the dedup records.
 //! 5. Settle commits the sources.
 //!
-//! A `read_committed` reader can see a record only after every promotion of
-//! its stage. Every other end of the attempt calls [`Transactional::abort`]
-//! and waits for it. After the decision write starts, no handler call runs for
-//! the event again. A failure then leaves the decision to recovery. The
-//! partition recovers the batch before its next admission. When that recovery
-//! fails, the partition processes no events until its next assignment.
+//! One batch holds the runs of several keys of the partition. Each caller
+//! takes these steps for its own run, and the batch takes each shared step
+//! once: one Kafka transaction, one decision write and one commit. A
+//! `read_committed` reader can see a record only after every promotion of
+//! every run of its batch. Every other end of the attempt calls
+//! [`Transactional::abort`] and waits for it. After the decision write starts,
+//! no handler call runs for the event again. A failure then leaves the decision
+//! to recovery. The partition recovers the batch before its next admission.
+//! When that recovery fails, the partition processes no events until its next
+//! assignment.
 
 use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::consumer::middleware::Recorded;
@@ -92,9 +96,9 @@ pub enum Plan {
 ///
 /// The state backend of a partition supplies it. `()` never sends
 /// transactionally, so a partition without a selected input pays nothing.
-/// One batch runs at a time on a partition. Its prepare waits until the
-/// transaction of the earlier batch ends, and its decide waits until the
-/// earlier batch retires.
+/// The prepares of several keys can share one batch. The transactions of a
+/// partition run one at a time, and a decision waits until the earlier
+/// batch retired.
 pub trait Transactional: Clone + Send + Sync + 'static {
     /// An open transaction that delivered every record of one attempt, with
     /// the recovery deadline of its batch. Only [`Self::decide`] and
@@ -180,17 +184,20 @@ pub trait Transactional: Clone + Send + Sync + 'static {
         L: StateLifecycle + MarkerIdentity;
 
     /// Commits the transaction of `publishable`, a decided batch whose
-    /// promotions finished. Returns `None` when Kafka did not commit.
-    /// Recovery then owns the batch.
+    /// promotions finished. The batch commits once, after every run of the
+    /// batch promoted. Returns `None` when Kafka did not commit. Recovery
+    /// then owns the batch.
     fn commit(
         &self,
         publishable: Publishable<Self::Decided>,
     ) -> impl Future<Output = Option<Self::Committed>> + Send + '_;
 
-    /// Clears the decision of `committed`, before its sources commit.
-    /// `recorded` shows that each dedup id that the batch completes is
-    /// recorded. The partition can then decide its next batch. The write
-    /// retries until it succeeds or the client loses the partition.
+    /// Retires the run of `committed` from its batch, before its sources
+    /// commit. `recorded` shows that each dedup id that the run completes is
+    /// recorded. It waits until every run of the batch retired. The partition
+    /// can then decide its next batch, whose decision replaces this one. When
+    /// no later batch runs, the decision clears. The write retries until it
+    /// succeeds or the client loses the partition.
     fn retire<'a>(
         &'a self,
         committed: Self::Committed,

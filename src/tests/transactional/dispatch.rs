@@ -5,7 +5,7 @@
 //! broker, the committed state, the dedup record, the segment row and the
 //! source offset. It shares no step with the coordinator.
 
-use super::broker::{Broker, Owner, Seen, coordinator};
+use super::broker::{Broker, Owner, Seen, client, coordinator};
 use super::fixture::{Fixture, GUARD};
 use super::handler::{Keys, Writer};
 use super::oracle::{Call, Op, State};
@@ -22,6 +22,7 @@ use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Update};
 use crate::error::{ErrorCategory, RetryAlert};
+use crate::producer::transaction::Transactions;
 use crate::state::StateName;
 use crate::state::tests::support::Hold;
 use bytes::Bytes;
@@ -85,6 +86,9 @@ pub(super) struct Setup<'a> {
     pub(super) loses: bool,
     /// The limits of the client.
     pub(super) limits: Limits,
+    /// The client of another partition to share, or `None` for a new client
+    /// with one producer and the capacity of `limits`.
+    pub(super) client: Option<Arc<Transactions<Broker>>>,
     /// The key of the state and of the records.
     pub(super) key: String,
     /// The keys of the records.
@@ -131,6 +135,7 @@ impl<'a> Setup<'a> {
             rejects: None,
             loses: false,
             limits: Limits::DEFAULT,
+            client: None,
             key: KEY.to_owned(),
             keys: Keys::State,
         }
@@ -163,9 +168,13 @@ impl Dispatch {
         let decisions = Decisions::new(owner.clone());
         let segment = SegmentKey::new(TOPIC.into(), 0, setup.name);
         decisions.write(segment, Bytes::new()).await?;
+        let transactions = match setup.client {
+            Some(transactions) => transactions,
+            None => client(&setup.broker, setup.limits)?,
+        };
         let coordinator = Watched::new(
             coordinator(
-                &setup.broker,
+                transactions,
                 owner,
                 decisions.clone(),
                 segment,
@@ -241,6 +250,61 @@ impl Dispatch {
             None,
         )
         .await
+    }
+
+    /// Dispatches event `event` of another key, `key`, over the same
+    /// coordinator. Its handler makes the same call and counts its own
+    /// calls, which the receiver shows. `failure` fails the timer call of
+    /// its first attempt.
+    pub(super) async fn other(
+        &self,
+        key: &str,
+        event: u128,
+        failure: Option<ErrorCategory>,
+    ) -> Result<(JoinHandle<()>, watch::Receiver<usize>)> {
+        let ops = self.writer.ops.clone();
+        self.member(key, ops, event, failure).await
+    }
+
+    /// Dispatches event `event` of another key, `key`, as [`Self::other`]
+    /// does, with the state changes `ops`.
+    pub(super) async fn member(
+        &self,
+        key: &str,
+        ops: Arc<[Op]>,
+        event: u128,
+        failure: Option<ErrorCategory>,
+    ) -> Result<(JoinHandle<()>, watch::Receiver<usize>)> {
+        let (calls, called) = watch::channel(0);
+        let writer = Writer {
+            key: Arc::from(key),
+            calls: Arc::new(calls),
+            ops,
+            schedules: failure.is_some(),
+            ..self.writer.clone()
+        };
+        let failures = failure.map(|category| (1, category));
+        let handle = dispatch(
+            &self.fixture,
+            &self.coordinator,
+            &self.tracker,
+            writer,
+            &self.outbox,
+            event,
+            failures,
+        )
+        .await?;
+        Ok((handle, called))
+    }
+
+    /// Waits until `members` prepares joined a batch of the coordinator.
+    pub(super) async fn placed(&self, members: usize) -> Result<()> {
+        let placed = timeout(GUARD, self.coordinator.inner().placed(members)).await;
+        ensure!(
+            placed.is_ok_and(|changes| changes),
+            "{members} prepares never joined a batch"
+        );
+        Ok(())
     }
 
     /// The promotion gate of the collection `name`.

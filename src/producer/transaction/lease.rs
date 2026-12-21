@@ -63,6 +63,9 @@ pub(crate) enum Failure {
 pub(crate) struct Failed<F: Factory> {
     /// The failure of the send.
     pub(crate) error: SendError,
+    /// The position of the record that failed, or the count of the records
+    /// when no single record failed.
+    pub(crate) at: usize,
     /// Boxed, so a failed send returns a small error.
     lease: Box<Lease<F>>,
 }
@@ -98,15 +101,19 @@ impl<F: Factory> Lease<F> {
     /// Returns [`Failed`] with [`SendError::Unreserved`] when the records do
     /// not fit in the rest of the reservation, and otherwise with the first
     /// failure. The transaction can then only abort.
-    pub(crate) async fn send<R: Outgoing>(
+    pub(crate) async fn send<'r, R: Outgoing + 'r, I>(
         mut self,
-        records: &[R],
+        records: I,
         place: impl FnMut(Coordinates),
-    ) -> Result<Self, Failed<F>> {
-        match self.deliver(records, place).await {
+    ) -> Result<Self, Failed<F>>
+    where
+        I: IntoIterator<Item = &'r R, IntoIter: Clone>,
+    {
+        match self.deliver(records.into_iter(), place).await {
             Ok(()) => Ok(self),
-            Err(error) => Err(Failed {
+            Err((at, error)) => Err(Failed {
                 error,
+                at,
                 lease: Box::new(self),
             }),
         }
@@ -115,37 +122,37 @@ impl<F: Factory> Lease<F> {
     /// Adds the capacity of `reservation` to the transaction. It never waits,
     /// because the reservation already holds its capacity. That capacity
     /// stays reserved until the transaction ends, by commit or by abort.
-    #[cfg(test)]
     pub(crate) fn join(&mut self, reservation: Reservation) {
         if let Some(held) = &mut self.held {
             held.reservation.join(reservation);
         }
     }
 
-    async fn deliver<R: Outgoing>(
+    /// Sends `records`, as [`Self::send`] does. A failure names the position
+    /// of its record, or the count of the records when no single record
+    /// failed.
+    async fn deliver<'r, R: Outgoing + 'r>(
         &mut self,
-        records: &[R],
+        records: impl Iterator<Item = &'r R> + Clone,
         mut place: impl FnMut(Coordinates),
-    ) -> Result<(), SendError> {
-        let held = self
-            .held
-            .as_mut()
-            .ok_or(SendError::Kafka(KafkaError::Canceled))?;
-        held.reservation.consume(records)?;
+    ) -> Result<(), (usize, SendError)> {
+        let count = records.clone().count();
+        let held = (self.held.as_mut()).ok_or((count, SendError::Kafka(KafkaError::Canceled)))?;
+        (held.reservation.consume(records.clone())).map_err(|error| (count, error))?;
 
-        let mut deliveries = SmallVec::<[_; 1]>::with_capacity(records.len());
-        for record in records {
+        let mut deliveries = SmallVec::<[_; 1]>::with_capacity(count);
+        for (at, record) in records.enumerate() {
             let span = record.send_span();
             match record.enqueue(&held.member, &span) {
                 Ok(delivery) => deliveries.push((record.topic(), delivery, span)),
                 Err(EnqueueError::Full(error) | EnqueueError::Failed(error)) => {
                     mark_failed(&span, &error);
-                    return Err(error);
+                    return Err((at, error));
                 }
             }
         }
 
-        for (topic, delivery, span) in deliveries {
+        for (at, (topic, delivery, span)) in deliveries.into_iter().enumerate() {
             let placed = cooperative(delivery)
                 .await
                 .and_then(|(partition, offset)| Coordinates::new(topic, partition, offset));
@@ -153,7 +160,7 @@ impl<F: Factory> Lease<F> {
                 Ok(placed) => place(placed),
                 Err(error) => {
                     mark_failed(&span, &error);
-                    return Err(error);
+                    return Err((at, error));
                 }
             }
         }
@@ -210,7 +217,7 @@ impl<F: Factory> Failed<F> {
     pub(crate) fn abort(
         self,
     ) -> impl Future<Output = (SendError, Result<(), TransactionError>)> + Send {
-        let Self { error, lease } = self;
+        let Self { error, lease, .. } = self;
         let abort = lease.abort();
         async move { (error, abort.await) }
     }

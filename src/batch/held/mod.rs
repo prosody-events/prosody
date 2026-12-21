@@ -3,8 +3,6 @@
 //! handler holds them while the handler runs, and flushes them in phase 1
 //! beside the user's objects.
 
-// The coordinator of transactional batches will call this module. Until
-// then, only its tests compile it.
 mod admission;
 mod answer;
 mod call;
@@ -13,7 +11,7 @@ mod send;
 mod tests;
 
 pub use admission::CallLimitError;
-pub(crate) use admission::check_call;
+pub(crate) use admission::{Admission, Size, admit, check_call};
 pub use answer::Answer;
 pub(crate) use answer::{Unsent, hold_answer};
 pub(crate) use call::Weight;

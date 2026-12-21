@@ -18,8 +18,8 @@ use crate::coordinator::DestinationError;
 use crate::decision::limits::Budget;
 use crate::loader::RawRecord;
 use crate::{Offset, Partition, Topic};
-pub(crate) use capacity::CapacityError;
-use capacity::{Capacity, Reservation};
+use capacity::Capacity;
+pub(crate) use capacity::{CapacityError, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
 #[cfg(test)]
 pub(crate) use lease::Failure;
@@ -167,6 +167,15 @@ impl<F: Factory> Transactions<F> {
     #[cfg(test)]
     pub(crate) fn reservations(&self) -> usize {
         self.capacity.reservations.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `count` reservations found too little free capacity and
+    /// waited for it, for tests. Returns `false` if the count can no longer
+    /// change.
+    #[cfg(test)]
+    pub(crate) async fn waited(&self, count: usize) -> bool {
+        let mut waits = self.capacity.waits.subscribe();
+        waits.wait_for(|waits| *waits >= count).await.is_ok()
     }
 
     /// Checks through the factory that `topic` keeps each record for at

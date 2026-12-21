@@ -4,10 +4,11 @@
 //! each send of a call with it while the handler runs, and admission checks
 //! each run with it before the batch takes the run.
 
-#[cfg(test)]
 mod runs;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use runs::{Admission, Size, admit};
 
 use super::Weight;
 use crate::decision::limits::Budget;

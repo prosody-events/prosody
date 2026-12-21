@@ -36,7 +36,7 @@ use crate::error::ErrorCategory;
 use crate::loader::MemoryLoader;
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::tests::transactional::broker::{Owner, coordinator};
+use crate::tests::transactional::broker::{Owner, client, coordinator};
 use crate::tests::transactional::probes::Watched;
 use crate::timers::Trigger;
 use crate::timers::test_support::setup_timer_manager;
@@ -250,7 +250,7 @@ async fn dispatch(key: &str, length: usize, sends: usize) -> Result<Outcome> {
     };
     let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
     let coordinator = coordinator(
-        &tally.broker,
+        client(&tally.broker, Limits::DEFAULT)?,
         Owner::default(),
         decisions,
         row(),

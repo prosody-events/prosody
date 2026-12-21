@@ -19,6 +19,7 @@
 //! promotion.
 
 mod owner;
+mod retired;
 mod revoke;
 mod selection;
 mod stop;

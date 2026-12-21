@@ -133,7 +133,7 @@ fn a_call_over_its_limits_retries_before_any_reservation() -> Result<()> {
             unpublished(&dispatch, &after, 0).await?;
             let ran = dispatch.seen.prepares();
             ensure!((ran > 0) == prepares, "{name}: the call ran {ran} prepares");
-            let reserved = dispatch.coordinator.inner().reservations();
+            let reserved = dispatch.coordinator.inner().transactions().reservations();
             ensure!(
                 reserved == 0,
                 "{name}: the call made {reserved} reservations"

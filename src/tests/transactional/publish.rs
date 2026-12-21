@@ -93,7 +93,7 @@ fn only_a_send_does_transactional_work() -> Result<()> {
             let sends = usize::from(tombstone);
             // The setup writes the idle row. A batch decides and clears it.
             let writes = 1 + 2 * sends;
-            let reserved = coordinator.inner().reservations();
+            let reserved = coordinator.inner().transactions().reservations();
             ensure!(
                 seen.prepares() == sends && reserved == sends && broker.begins() == sends,
                 "{sends} sends made {} prepares, {reserved} reservations and {} transactions",

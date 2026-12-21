@@ -1,10 +1,12 @@
 //! The failure of a prepare.
 
+use crate::batch::CallLimitError;
 use crate::coordinator::DestinationError;
 use crate::decision::InvalidDecision;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::producer::transaction::{CapacityError, LeaseError, SendError};
 use crate::timers::datetime::CompactDateTimeError;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// A failed prepare.
@@ -23,7 +25,9 @@ pub(crate) enum PartitionError {
     #[error("a prepare broke a limit that each send checks: {0}")]
     Unchecked(InvalidDecision),
 
-    /// The records do not fit in the client capacity.
+    /// The records do not wait for the client capacity, or exceed it. The
+    /// queue of a client holds at least one call, so a checked call that
+    /// exceeds it is a defect.
     #[error(transparent)]
     Capacity(#[from] CapacityError),
 
@@ -51,23 +55,34 @@ pub(crate) enum PartitionError {
     /// publishes nothing more until recovery finishes the batch.
     #[error("a decided batch of the partition waits for recovery")]
     Stopped,
+
+    /// The run exceeds the limits of one call. The held work refuses such a
+    /// call first, so this shows a defect.
+    #[error(transparent)]
+    Refused(CallLimitError),
+
+    /// The batch of the run failed. Every member of the batch that the
+    /// failure concerns gets the same error.
+    #[error(transparent)]
+    Shared(Arc<PartitionError>),
 }
 
 impl ClassifyError for PartitionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Destination(error) => error.classify_error(),
+            // A capacity excess is a defect, and a closed capacity means
+            // that the client stopped.
             Self::Unchecked(_)
+            | Self::Capacity(CapacityError::Exceeded | CapacityError::Closed(_))
             | Self::Stopped
             | Self::Unplaced
-            | Self::Lease(LeaseError::Revoked)
-            | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
-            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
-                ErrorCategory::Permanent
-            }
+            | Self::Lease(LeaseError::Revoked) => ErrorCategory::Terminal,
+            Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
             // A call or a decision over its limits shows a limit that does not
             // match the handler. No data is corrupt, so the key retries.
             Self::Invalid(_)
+            | Self::Refused(_)
             | Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
             | Self::Clock(_)
             | Self::Cancelled
@@ -75,6 +90,7 @@ impl ClassifyError for PartitionError {
                 ErrorCategory::Transient
             }
             Self::Send(SendError::Kafka(error)) => error.classify_error(),
+            Self::Shared(error) => error.classify_error(),
         }
     }
 }

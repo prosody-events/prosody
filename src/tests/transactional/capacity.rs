@@ -1,0 +1,201 @@
+//! The capacity of a client. The partitions of a client share it, and a
+//! member reserves its share before its batch requests a producer, so no
+//! lease waits for queue space. A cancelled member returns its reservation
+//! when its batch ends, and the other members of its batch publish.
+
+use super::broker::Broker;
+use super::dispatch::{Dispatch, EVENT, Setup, sent};
+use super::fixture::GUARD;
+use super::oracle::Op;
+use crate::decision::limits::{Budget, TRANSACTION};
+use crate::decision::store::Pending;
+use crate::producer::transaction::{TransactionConfiguration, Transactions};
+use crate::test_util::TEST_RUNTIME;
+use crate::tracing::init_test_logging;
+use color_eyre::eyre::{Result, ensure, eyre};
+use serde_json::json;
+use std::fmt::{self, Display, Formatter};
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
+
+/// Where a test cancels a member of a batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Point {
+    /// While the batch waits for its producer.
+    Checkout,
+    /// While the member stages, after every record of the batch arrived.
+    Decide,
+}
+
+impl Display for Point {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Checkout => "checkout",
+            Self::Decide => "decide",
+        })
+    }
+}
+
+/// Two partitions share a client with two producers and the capacity of one
+/// call. The transaction of partition 0 holds the capacity until its Kafka
+/// commit. Partition 1 then waits for capacity and holds no producer, though
+/// one is free. After the commit, partition 1 begins and publishes.
+#[test]
+fn the_partitions_of_a_client_share_its_capacity() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let config = TransactionConfiguration {
+            max_concurrent_transactions: NonZeroU16::MIN.saturating_add(1),
+            timeout: Duration::from_secs(10),
+            capacity: Budget {
+                records: 1,
+                bytes: TRANSACTION.bytes,
+            },
+        };
+        let client = Arc::new(Transactions::new(broker.clone(), config)?);
+        let commits = broker.hold_commits().await;
+        let mut first = partition("tx_capacity_first", &broker, &client).await?;
+        timeout(GUARD, broker.committing())
+            .await
+            .map_err(|_| eyre!("partition 0 never requested its commit"))?;
+
+        let mut second = partition("tx_capacity_second", &broker, &client).await?;
+        let waited = timeout(GUARD, client.waited(1)).await;
+        ensure!(
+            waited.is_ok_and(|waited| waited),
+            "partition 1 never waited for capacity"
+        );
+        ensure!(
+            broker.begins() == 1,
+            "partition 1 began a transaction while it waited for queue space"
+        );
+        drop(commits);
+
+        first.finished().await?;
+        second.finished().await?;
+        ensure!(
+            broker.begins() == 2 && broker.commits() == 2,
+            "two partitions made {} transactions and {} commits",
+            broker.begins(),
+            broker.commits()
+        );
+        ensure!(
+            broker.visible() == [sent(), sent()],
+            "a reader sees {:?}, not one record of each partition",
+            broker.visible()
+        );
+        Ok(())
+    })
+}
+
+/// A member cancelled at checkout or at decide leaves its batch. The other
+/// member publishes once with no second handler call. After the batch, the
+/// client holds no reservation, and the cancelled member recorded nothing.
+#[test]
+fn a_cancelled_member_returns_its_reservation() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        for point in [Point::Checkout, Point::Decide] {
+            cancelled(point)
+                .await
+                .map_err(|error| eyre!("cancelled at {point}: {error:#}"))?;
+        }
+        Ok(())
+    })
+}
+
+/// Starts the event of a partition of `name` on `client`.
+async fn partition(
+    name: &str,
+    broker: &Broker,
+    client: &Arc<Transactions<Broker>>,
+) -> Result<Dispatch> {
+    let mut setup = Setup::new(name, broker.clone());
+    setup.client = Some(client.clone());
+    Dispatch::start(setup).await
+}
+
+/// Cancels member B of a batch with member A at `point`.
+async fn cancelled(point: Point) -> Result<()> {
+    let name = format!("tx_capacity_cancelled_{point}");
+    let broker = Broker::default();
+    let begins = broker.hold_begins().await;
+    let mut setup = Setup::new(&name, broker.clone());
+    // Member A has a clean stage, so the stage hold parks only member B.
+    setup.ops = Vec::new();
+    let mut dispatch = Dispatch::start(setup).await?;
+    let holds = dispatch.fixture.holds.clone();
+    if point == Point::Decide {
+        holds.stage().arm(1);
+    }
+    dispatch.placed(1).await?;
+    let ops = [
+        Op::Ledger(json!(1_i32)),
+        Op::Index("event".to_owned(), json!(1_i32)),
+    ];
+    let (member, _) = dispatch
+        .member("test-key-1", Arc::from(ops), EVENT + 1, None)
+        .await?;
+    dispatch.placed(2).await?;
+    // At checkout, member B leaves before the batch takes its producer.
+    let begins = match point {
+        Point::Checkout => Some(begins),
+        // At decide, member B leaves after every record of the batch
+        // arrived. The stage runs beside the send, so the test waits for both.
+        Point::Decide => {
+            drop(begins);
+            timeout(GUARD, dispatch.seen.prepared())
+                .await
+                .map_err(|_| eyre!("the batch never sent"))?;
+            timeout(GUARD, holds.stage().entered())
+                .await
+                .map_err(|_| eyre!("member B never staged"))?;
+            None
+        }
+    };
+    member.abort();
+    ensure!(
+        member.await.is_err_and(|error| error.is_cancelled()),
+        "member B finished before its cancel"
+    );
+    drop(begins);
+
+    timeout(GUARD, &mut dispatch.handle)
+        .await
+        .map_err(|_| eyre!("member A never finished after member B was cancelled"))??;
+    let calls = *dispatch.calls.borrow();
+    ensure!(calls == 1, "member A ran its handler {calls} times");
+    ensure!(
+        broker.visible() == [sent()],
+        "a reader sees {:?}, not the record of member A",
+        broker.visible()
+    );
+    let (begun, aborted) = match point {
+        Point::Checkout => (1, 0),
+        Point::Decide => (2, 1),
+    };
+    ensure!(
+        broker.begins() == begun && broker.aborts() == aborted && broker.commits() == 1,
+        "{} transactions made {} aborts and {} commits, not {begun}, {aborted} and 1",
+        broker.begins(),
+        broker.aborts(),
+        broker.commits()
+    );
+    let idle = timeout(GUARD, dispatch.coordinator.inner().transactions().idle()).await;
+    ensure!(
+        idle.is_ok_and(|idle| idle),
+        "the reservation of member B never returned"
+    );
+    ensure!(
+        !dispatch.fixture.recorded(EVENT + 1).await?,
+        "member B recorded its dedup id"
+    );
+    ensure!(
+        dispatch.pending().await? == Pending::Idle,
+        "the batch did not clear the row"
+    );
+    Ok(())
+}
