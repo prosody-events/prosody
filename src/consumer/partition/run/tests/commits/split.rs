@@ -20,7 +20,7 @@ use crate::decision::limits::Limits;
 use crate::loader::MemoryLoader;
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::tests::transactional::broker::{Owner, coordinator};
+use crate::tests::transactional::broker::{Owner, client, coordinator};
 use crate::tests::transactional::probes::Watched;
 use crate::timers::test_support::setup_timer_manager;
 
@@ -61,7 +61,7 @@ async fn split_run() -> Result<()> {
     let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
     let owner = Owner::default();
     let coordinator = coordinator(
-        &tally.broker,
+        client(&tally.broker, Limits::DEFAULT)?,
         owner,
         decisions,
         row(),
