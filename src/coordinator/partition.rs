@@ -3,7 +3,7 @@
 
 use super::{Completes, Decide, SessionStage, Transactional};
 use crate::Topic;
-use crate::batch::{CancelSignal, Record, Sends};
+use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::decision::limits::{DESTINATIONS, Limits};
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{
@@ -237,8 +237,12 @@ where
     type Error = PartitionError;
     type Prepared = Prepared<F>;
 
-    fn selected(&self) -> bool {
-        true
+    fn call_limit(&self) -> Option<Weight> {
+        let call = self.inner.settings.limits.call();
+        Some(Weight {
+            records: call.records,
+            bytes: call.bytes,
+        })
     }
 
     fn prepare<'a>(

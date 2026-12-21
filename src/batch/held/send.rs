@@ -80,6 +80,9 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     /// Returns `Unregistered` without a producer.
     fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError>;
 
+    /// The bytes of `record` that this outbox sends. See [`Record::bytes`].
+    fn bytes(&self, record: &Record) -> usize;
+
     /// The longest wait of one flush for room in the producer queue. `None`
     /// waits until the signal fires.
     fn send_timeout(&self) -> Option<Duration>;
@@ -165,9 +168,6 @@ impl Record {
     /// It always counts a trace parent and a trace state, because the send
     /// span can start a trace that the call context lacks, and a reservation
     /// must never undercount.
-    // The transactional producer measures records with it. Until the consumer
-    // sends transactions, only its tests compile it.
-    #[cfg(test)]
     pub(crate) fn bytes(&self, source_system: &str) -> usize {
         use crate::SOURCE_SYSTEM_HEADER;
         use crate::propagator::new_propagator;
@@ -316,6 +316,11 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
         _sender: Sender,
     ) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
+    }
+
+    /// No record reaches it, because each hold fails.
+    fn bytes(&self, record: &Record) -> usize {
+        record.bytes("")
     }
 
     fn send_timeout(&self) -> Option<Duration> {
