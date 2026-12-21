@@ -217,7 +217,7 @@ impl<F: Factory> Failed<F> {
     pub(crate) fn abort(
         self,
     ) -> impl Future<Output = (SendError, Result<(), TransactionError>)> + Send {
-        let Self { error, lease } = self;
+        let Self { error, lease, .. } = self;
         let abort = lease.abort();
         async move { (error, abort.await) }
     }

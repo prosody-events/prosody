@@ -5,7 +5,7 @@
 use super::batch::{Batch, End, INLINE, Progress, Step};
 use super::error::PartitionError;
 use super::{Idle, Inner, Row, Settings, Slot, confirm};
-use crate::batch::Sends;
+use crate::batch::{Record, Sends};
 use crate::coordinator::Undecided;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint};
@@ -146,7 +146,7 @@ where
         members: &Members,
         lease: Lease<F>,
     ) -> Option<(Lease<F>, SmallVec<[Output; 1]>)> {
-        let records = members.iter().flat_map(|(_, sends)| sends.records());
+        let records = members.iter().flat_map(records);
         let count: usize = members.iter().map(|(_, sends)| sends.len()).sum();
         let mut outputs = SmallVec::with_capacity(count);
         let mut unplaced = records.clone();
@@ -325,4 +325,9 @@ fn owner(members: &Members, at: usize) -> Option<usize> {
 /// The indices of `members`.
 fn indices(members: &Members) -> SmallVec<[usize; INLINE]> {
     members.iter().map(|(at, _)| *at).collect()
+}
+
+/// The records of one member of `members`.
+fn records((_, sends): &(usize, Arc<Sends>)) -> &[Record] {
+    sends.records()
 }

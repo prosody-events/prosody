@@ -1,0 +1,279 @@
+//! The ready runs of several keys of one partition share one batch: one
+//! Kafka transaction and one decision. A batch that fails before its
+//! decision releases its other members, and they publish in a later batch
+//! with no second handler call.
+//!
+//! Each test holds the first lease of the partition, so every member joins
+//! while it waits.
+
+use super::broker::{Broker, Seen};
+use super::dispatch::{Dispatch, EVENT, KEY, Setup, TAG, TOPIC};
+use super::fixture::GUARD;
+use super::handler::Keys;
+use super::oracle::{Call, expect};
+use crate::Key;
+use crate::decision::limits::TRANSACTION;
+use crate::decision::store::Pending;
+use crate::error::ErrorCategory;
+use crate::test_util::TEST_RUNTIME;
+use crate::tracing::init_test_logging;
+use color_eyre::eyre::{Result, bail, ensure, eyre};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+/// The records of each call of the counting trace. Two such calls exceed
+/// the record target of one transaction.
+const HALF: usize = TRANSACTION.records / 2 + 1;
+
+/// The batches of the counting trace.
+const BATCHES: usize = 3;
+
+/// The dispatch of each member after the first, with the count of its
+/// handler calls.
+type Members = Vec<(JoinHandle<()>, watch::Receiver<usize>)>;
+
+/// The calls of several keys, ready while the first lease waits, share one
+/// batch. The batch begins one transaction, writes one decision with one run
+/// for each key, and commits once. Then the row clears.
+///
+/// While the Kafka commit waits, no member settles, and no source commits.
+/// A clean stage records its dedup id only after the Kafka commit.
+#[test]
+fn ready_keys_share_one_batch() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        for (members, clean) in [(2, false), (5, true)] {
+            one_batch(members, clean)
+                .await
+                .map_err(|error| eyre!("{members} members, clean {clean}: {error:#}"))?;
+        }
+        Ok(())
+    })
+}
+
+/// Calls that cannot share a batch take one batch each. B batches begin B
+/// transactions and write B decisions. Each batch leaves its decision for
+/// the next one to replace, so the row clears once, after the last batch.
+/// Admission queues each call for the next batch, and the call reserves its
+/// capacity once.
+#[test]
+fn consecutive_batches_clear_the_row_once() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let begins = broker.hold_begins().await;
+        let mut setup = Setup::new("tx_batches_consecutive", broker.clone());
+        setup.sends = HALF;
+        setup.keys = Keys::Index;
+        let calls = calls(&setup, BATCHES);
+        let mut dispatch = Dispatch::start(setup).await?;
+        let others = join(&dispatch, BATCHES, None).await?;
+        drop(begins);
+
+        let handled = finish(&mut dispatch, others).await?;
+        ensure!(handled == [1; BATCHES], "the handler calls are {handled:?}");
+        let reserved = dispatch.coordinator.inner().reservations();
+        ensure!(
+            broker.begins() == BATCHES && broker.commits() == BATCHES && reserved == BATCHES,
+            "{BATCHES} batches made {} transactions, {} commits and {reserved} reservations",
+            broker.begins(),
+            broker.commits()
+        );
+        // The setup writes the idle row. Each batch decides, and the last
+        // one clears.
+        let writes = BATCHES + 2;
+        ensure!(
+            dispatch.decisions.writes() == writes,
+            "{BATCHES} batches made {} row writes, not {writes}",
+            dispatch.decisions.writes()
+        );
+        published(&dispatch, &calls, HALF, Keys::Index).await
+    })
+}
+
+/// A member whose attempt fails after its records arrived aborts the
+/// transaction of its batch. The other member joins a later batch with the
+/// same records, and publishes once with no second handler call. The failed
+/// member runs again and publishes.
+#[test]
+fn a_failed_member_releases_the_others() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let begins = broker.hold_begins().await;
+        let setup = Setup::new("tx_batches_failed", broker.clone());
+        let calls = calls(&setup, 2);
+        let mut dispatch = Dispatch::start(setup).await?;
+        let others = join(&dispatch, 2, Some(1)).await?;
+        drop(begins);
+
+        let handled = finish(&mut dispatch, others).await?;
+        ensure!(handled == [1, 2], "the handler calls are {handled:?}");
+        ensure!(
+            broker.aborts() == 1 && broker.commits() + 1 == broker.begins(),
+            "{} transactions made {} commits and {} aborts",
+            broker.begins(),
+            broker.commits(),
+            broker.aborts()
+        );
+        published(&dispatch, &calls, 1, Keys::State).await
+    })
+}
+
+/// Runs `members` calls in one batch, each with a promoted stage or, when
+/// `clean`, with a clean stage.
+async fn one_batch(members: usize, clean: bool) -> Result<()> {
+    let name = format!("tx_batches_one_{members}_{clean}");
+    let broker = Broker::default();
+    let begins = broker.hold_begins().await;
+    let commits = broker.hold_commits().await;
+    let mut setup = Setup::new(&name, broker.clone());
+    if clean {
+        setup.ops = Vec::new();
+    }
+    let calls = calls(&setup, members);
+    let mut dispatch = Dispatch::start(setup).await?;
+    let others = join(&dispatch, members, None).await?;
+    drop(begins);
+    timeout(GUARD, broker.committing())
+        .await
+        .map_err(|_| eyre!("the batch never committed"))?;
+
+    let Pending::Decided(decision) = dispatch.pending().await? else {
+        bail!("no decision is saved while the commit waits");
+    };
+    let outputs: Vec<usize> = (decision.runs().iter())
+        .map(|run| run.outputs.len())
+        .collect();
+    ensure!(
+        outputs == vec![1; members],
+        "the decision has outputs {outputs:?}"
+    );
+    let settled =
+        dispatch.handle.is_finished() || others.iter().any(|(handle, _)| handle.is_finished());
+    ensure!(!settled, "a member settled before the Kafka commit");
+    ensure!(
+        dispatch.tracker.watermark().is_none(),
+        "a source committed before the Kafka commit"
+    );
+    if clean {
+        for index in 0..members {
+            ensure!(
+                !dispatch.fixture.recorded(event(index)?).await?,
+                "member {index} recorded its dedup id before the Kafka commit"
+            );
+        }
+    }
+    drop(commits);
+
+    let handled = finish(&mut dispatch, others).await?;
+    ensure!(
+        handled == vec![1; members],
+        "the handler calls are {handled:?}"
+    );
+    ensure!(
+        broker.begins() == 1 && broker.commits() == 1 && dispatch.decisions.writes() == 3,
+        "{} transactions, {} commits and {} row writes",
+        broker.begins(),
+        broker.commits(),
+        dispatch.decisions.writes()
+    );
+    published(&dispatch, &calls, 1, Keys::State).await
+}
+
+/// The key of member `index`. Member 0 is the call of the dispatch.
+fn key(index: usize) -> String {
+    if index == 0 {
+        KEY.to_owned()
+    } else {
+        format!("{KEY}-{index}")
+    }
+}
+
+/// The event of member `index`.
+fn event(index: usize) -> Result<u128> {
+    Ok(EVENT + u128::try_from(index)?)
+}
+
+/// The call of `setup` for the key of each of `members` members.
+fn calls(setup: &Setup, members: usize) -> Vec<Call> {
+    (0..members)
+        .map(|index| Call {
+            key: key(index),
+            ops: setup.ops.clone(),
+        })
+        .collect()
+}
+
+/// Dispatches members 1 to `members - 1`, each after the one before it
+/// joined a batch. The first attempt of member `failing` fails.
+async fn join(dispatch: &Dispatch, members: usize, failing: Option<usize>) -> Result<Members> {
+    let mut others = Vec::with_capacity(members);
+    dispatch.placed(1).await?;
+    for index in 1..members {
+        let failure = (failing == Some(index)).then_some(ErrorCategory::Transient);
+        others.push(dispatch.other(&key(index), event(index)?, failure).await?);
+        dispatch.placed(index + 1).await?;
+    }
+    Ok(others)
+}
+
+/// Waits for every member, and returns the handler calls of each member in
+/// member order.
+async fn finish(dispatch: &mut Dispatch, others: Members) -> Result<Vec<usize>> {
+    dispatch.finished().await?;
+    let mut calls = vec![*dispatch.calls.borrow()];
+    for (handle, called) in others {
+        timeout(GUARD, handle)
+            .await
+            .map_err(|_| eyre!("a member never finished"))??;
+        calls.push(*called.borrow());
+    }
+    Ok(calls)
+}
+
+/// Checks that each call published once: a reader sees each of the `sends`
+/// records of every call once, the state of every call is committed, each
+/// event recorded, and the row is idle.
+async fn published(dispatch: &Dispatch, calls: &[Call], sends: usize, keys: Keys) -> Result<()> {
+    let mut expected: Vec<Seen> = (calls.iter())
+        .flat_map(|call| {
+            (0..sends).map(move |index| {
+                let key = match keys {
+                    Keys::State => call.key.clone(),
+                    Keys::Index => index.to_string(),
+                };
+                let payload: Box<[u8]> = Box::from([TAG].as_slice());
+                (TOPIC.into(), Key::from(key), Some(payload))
+            })
+        })
+        .collect();
+    expected.sort_by(|left, right| left.1.cmp(&right.1));
+    let mut visible = dispatch.broker.visible();
+    visible.sort_by(|left, right| left.1.cmp(&right.1));
+    ensure!(
+        visible == expected,
+        "a reader sees {} records, not one copy of each of the {} records",
+        visible.len(),
+        expected.len()
+    );
+
+    let state = expect(calls);
+    let committed = dispatch.fixture.committed(state.keys()).await?;
+    ensure!(
+        committed == state,
+        "the committed state is {committed:?}, not {state:?}"
+    );
+    for index in 0..calls.len() {
+        ensure!(
+            dispatch.fixture.recorded(event(index)?).await?,
+            "member {index} has no dedup record"
+        );
+    }
+    ensure!(
+        dispatch.pending().await? == Pending::Idle,
+        "the last batch did not clear the row"
+    );
+    Ok(())
+}

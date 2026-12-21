@@ -29,6 +29,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::select;
+#[cfg(test)]
+use tokio::sync::watch;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -85,6 +87,9 @@ struct Inner<F: Factory, O, S> {
     batches: AtomicUsize,
     /// The writer of the segment row. See [`Coordinator`].
     writer: Arc<Mutex<Option<Idle<S>>>>,
+    /// The count of the prepares that joined a batch, for tests.
+    #[cfg(test)]
+    placed: watch::Sender<usize>,
     /// Whether a batch lost the writer. Only a holder of the slot lock changes
     /// it, so a clear flag shows a slot that is full or that a running batch
     /// holds.
@@ -153,6 +158,14 @@ impl<F: Factory, O, S> Coordinator<F, O, S> {
         self.inner.transactions.reservations()
     }
 
+    /// Waits until `members` prepares joined a batch, for tests. Returns
+    /// `false` if the count can no longer change.
+    #[cfg(test)]
+    pub(crate) async fn placed(&self, members: usize) -> bool {
+        let mut placed = self.inner.placed.subscribe();
+        placed.wait_for(|placed| *placed >= members).await.is_ok()
+    }
+
     /// Fills the writer slot that a batch lost with the writer that `recover`
     /// returns.
     ///
@@ -209,6 +222,8 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                     writer,
                     row: Row::Clear,
                 }))),
+                #[cfg(test)]
+                placed: watch::channel(0).0,
                 lost: Arc::new(AtomicBool::new(false)),
                 segment,
                 settings,

@@ -59,6 +59,8 @@ where
         let topics = destinations.iter().map(|destination| destination.name);
         let size = Size::run(reservation.budget(), decision, topics.collect());
         let link = self.place(sends, reservation, size)?;
+        #[cfg(test)]
+        self.placed.send_modify(|placed| *placed += 1);
         match link.sent().await {
             Ok(()) => Ok(Some(link)),
             Err(None) => Ok(None),

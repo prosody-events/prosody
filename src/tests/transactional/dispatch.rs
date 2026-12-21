@@ -243,6 +243,47 @@ impl Dispatch {
         .await
     }
 
+    /// Dispatches event `event` of another key, `key`, over the same
+    /// coordinator. Its handler makes the same call and counts its own
+    /// calls, which the receiver shows. `failure` fails the timer call of
+    /// its first attempt.
+    pub(super) async fn other(
+        &self,
+        key: &str,
+        event: u128,
+        failure: Option<ErrorCategory>,
+    ) -> Result<(JoinHandle<()>, watch::Receiver<usize>)> {
+        let (calls, called) = watch::channel(0);
+        let writer = Writer {
+            key: Arc::from(key),
+            calls: Arc::new(calls),
+            schedules: failure.is_some(),
+            ..self.writer.clone()
+        };
+        let failures = failure.map(|category| (1, category));
+        let handle = dispatch(
+            &self.fixture,
+            &self.coordinator,
+            &self.tracker,
+            writer,
+            &self.outbox,
+            event,
+            failures,
+        )
+        .await?;
+        Ok((handle, called))
+    }
+
+    /// Waits until `members` prepares joined a batch of the coordinator.
+    pub(super) async fn placed(&self, members: usize) -> Result<()> {
+        let placed = timeout(GUARD, self.coordinator.inner().placed(members)).await;
+        ensure!(
+            placed.is_ok_and(|changes| changes),
+            "{members} prepares never joined a batch"
+        );
+        Ok(())
+    }
+
     /// The promotion gate of the collection `name`.
     pub(super) fn gate(&self, name: &str) -> Result<Arc<Hold>> {
         Ok(self.fixture.holds.promotion(&StateName::try_new(name)?))
