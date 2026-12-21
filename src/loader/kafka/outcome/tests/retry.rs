@@ -2,13 +2,18 @@
 
 use super::super::read::{POLL, Window, ask_again, retried};
 use color_eyre::Result;
+use color_eyre::eyre::OptionExt;
 use rdkafka::error::KafkaError;
 use rdkafka::types::RDKafkaErrorCode;
-use std::time::{Duration, Instant as WallInstant};
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
-use tokio::time::{Instant, sleep};
+use tokio::time::{advance, sleep};
+
+/// The least step of the timer of the paused clock.
+const ONE_MS: Duration = Duration::from_millis(1);
 
 /// A failed connection, a timeout, or no reachable broker proves nothing, so
 /// a read asks again. Every other error ends the proof, from a poll and from
@@ -44,51 +49,72 @@ fn asks_again_only_after_errors_that_prove_nothing() {
     }
 }
 
+/// What the read of a test did, in order.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Ask,
+    Wait(Duration),
+}
+
+/// The next step of the read of a test.
+async fn next(steps: &mut UnboundedReceiver<Step>) -> Result<Step> {
+    steps.recv().await.ok_or_eyre("the read ended")
+}
+
 /// An error that a read asks again after can return at once. The read then
-/// waits one poll interval, and asks again when that interval ends. The read
-/// waits on a blocking thread, so the test waits there on the paused clock.
-/// A wait of any other length, or no wait, changes the gap between requests.
+/// waits one poll interval before it asks again. The read runs on a blocking
+/// thread, and the test moves the paused clock while the read waits.
 #[tokio::test(start_paused = true)]
 async fn waits_one_poll_interval_before_asking_again() -> Result<()> {
     let handle = Handle::current();
-    let gaps = spawn_blocking(move || {
+    let (asked, mut steps) = mpsc::unbounded_channel();
+    let waited = asked.clone();
+    let read = spawn_blocking(move || {
         let (answer, _receiver) = oneshot::channel();
         let window = Window {
-            deadline: WallInstant::now() + Duration::from_hours(1),
+            deadline: Instant::now() + Duration::from_hours(1),
             answer: &answer,
         };
-        let mut asks = Vec::new();
+        let mut asks = 0;
         ask_again(
             &window,
             |_| {
-                asks.push(Instant::now());
-                match asks.len() {
-                    1..=3 => Err(KafkaError::MetadataFetch(RDKafkaErrorCode::AllBrokersDown)),
-                    _ => Ok(()),
+                asks += 1;
+                let _ = asked.send(Step::Ask);
+                if asks < 3 {
+                    Err(KafkaError::MetadataFetch(RDKafkaErrorCode::AllBrokersDown))
+                } else {
+                    Ok(())
                 }
             },
-            |pause| handle.block_on(sleep(pause)),
-        )?;
-        Ok::<_, KafkaError>(
-            asks.iter()
-                .zip(asks.iter().skip(1))
-                .map(|(before, after)| after.duration_since(*before))
-                .collect::<Vec<_>>(),
+            |pause| {
+                // The deadline starts here, before the test sees the wait.
+                let sleeping = sleep(pause);
+                let _ = waited.send(Step::Wait(pause));
+                handle.block_on(sleeping);
+            },
         )
-    })
-    .await??;
+    });
 
-    // The timer of the paused clock rounds up to a millisecond.
-    assert_eq!(gaps.len(), 3, "the read asked {} times", gaps.len() + 1);
-    for gap in gaps {
-        assert!(
-            gap >= POLL,
-            "the read asked again after {gap:?}, before one poll interval"
+    assert_eq!(next(&mut steps).await?, Step::Ask);
+    for _ in 0..2 {
+        assert_eq!(
+            next(&mut steps).await?,
+            Step::Wait(POLL),
+            "the read asked again before one poll interval passed",
         );
+        advance(POLL - ONE_MS).await;
         assert!(
-            gap <= POLL + Duration::from_millis(1),
-            "the read asked again after {gap:?}, later than one poll interval",
+            steps.try_recv().is_err(),
+            "the read asked again before one poll interval passed",
+        );
+        advance(ONE_MS).await;
+        assert_eq!(
+            next(&mut steps).await?,
+            Step::Ask,
+            "the read did not ask again after one poll interval",
         );
     }
+    assert_eq!(read.await??, Some(()));
     Ok(())
 }
