@@ -30,7 +30,7 @@ impl Injector for Count {
 
 /// The bytes of the headers that the producer adds to one record: the name
 /// and value of the source system, the record id, and the trace headers of
-/// `context`. Each record and each allowance for these headers uses it.
+/// `context`. [`Record::bytes`](crate::batch::Record::bytes) uses it.
 ///
 /// It never undercounts. When `context` has no trace parent, it still counts
 /// a trace parent and an empty trace state, because the send span can start
