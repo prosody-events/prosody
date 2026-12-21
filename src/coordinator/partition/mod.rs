@@ -53,7 +53,9 @@ use error::PartitionError;
 /// **Invariant:** a publish that gives up is the last transactional work of
 /// the assignment. A batch that releases the slot lock without the writer
 /// stops the partition. So does a member that gives up its decision. The stop
-/// is set before any member can learn of the failure, and nothing clears it.
+/// is set before any member can learn of the failure, except when a shutdown
+/// stops the dedup record of a member in the retirement. The batch task then
+/// sets the stop after the batch ended. Nothing clears the stop.
 /// Each later prepare fails `Terminal` before it sends, and the next call of
 /// `Recovering::recover` fails. The partition then admits no event, so no
 /// later event of a key runs before an abandoned event of that key. The next
@@ -240,8 +242,8 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                     "A transactional send cannot join a new batch after another send of its \
                      batch failed. Prosody retries every second."
                 ),
-                // The client lost the partition or closed.
-                ErrorCategory::Terminal => {
+                // The owner of the first cause of the stop logs it.
+                ErrorCategory::Terminal if error.reports_stop() => {
                     debug!(
                         segment = ?self.inner.segment,
                         %error,
@@ -251,14 +253,14 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                     );
                     return Err(Undecided::Aborted);
                 }
-                ErrorCategory::Permanent => {
+                ErrorCategory::Terminal | ErrorCategory::Permanent => {
                     error!(
                         segment = ?self.inner.segment,
                         %error,
-                        "A transactional send failed permanently when it joined a new batch \
-                         after another send of its batch failed. Prosody restores its keyed state \
-                         and abandons the event. The partition processes no more events in this \
-                         assignment. The event runs again after the next assignment. Check the \
+                        "A transactional send failed when it joined a new batch after another \
+                         send of its batch failed. Prosody restores its keyed state and abandons \
+                         the event. The partition processes no more events in this assignment. \
+                         The event runs again after the next assignment. Check the error, the \
                          destination topics and their access rights."
                     );
                     return Err(Undecided::Aborted);
