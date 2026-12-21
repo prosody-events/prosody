@@ -2,10 +2,10 @@
 //! only after its event commits.
 //!
 //! The reload runs the real defer handler outside the dedup filter, on a
-//! partition that sends transactionally. A crash before the decision runs the
+//! selected or ordinary partition. A crash before the decision runs the
 //! reload again. A crash after the decision lets recovery record the dedup id
 //! of the reload, so the next retry skips the handler. In each case the event
-//! publishes one copy of its record, and the commit hook empties the queue.
+//! publishes each held record once. The commit hook empties the queue.
 //!
 //! A handler that writes keyed state leaves a stage whose evidence also
 //! names the dedup id, and admission records it. A handler that writes no
@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::super::IDENTITY;
 use super::selected::{self, Decisions, Stall, check_log};
-use super::{Commit, Filter, GUARD, KEY, Plan, Publisher, Tally, filter};
+use super::{Commit, Filter, GUARD, KEY, Plan, Publisher, SENDS, Shape, Tally, filter};
 use crate::consumer::EventHandler;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{
@@ -59,29 +59,33 @@ use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store
 use crate::timers::{PendingTimer, TimerManager, TimerType, Trigger};
 use crate::{Key, Topic};
 
-/// A deferred message or timer reloads under each crash point of its
-/// decision.
-///
-/// - With no crash, the handler runs once, and the commit hook empties the
-///   queue.
-/// - A crash before the decision aborts the Kafka transaction. The retry runs
-///   the handler again, and that run commits.
-/// - A crash after the decision lets recovery publish the record and record the
-///   dedup id. The retry skips the handler, and its hook empties the queue.
-///
-/// Each case runs with a handler that writes keyed state, and with one that
-/// writes none. Each publishes one copy of the record with the identity of
-/// the reload, and records its dedup id. A timer handler schedules a
-/// replacement at its own time. After a commit that runs the hook of that
-/// handler, one timer stays at that time. A crash after the decision loses
-/// the replacement, because the hook of that handler never runs.
+/// Each reload sends through the producer of its input partition.
+/// Selecting only the output topic must leave the send ordinary.
+#[derive(Clone, Copy, Debug)]
+enum Traffic {
+    Ordinary,
+    Commit,
+    Empty,
+    Selected(Option<Stall>),
+}
+
+/// A retry after the decision skips the committed handler. A retry
+/// before the decision repeats it. Both publish one copy with the
+/// original source ID.
 #[test]
 fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
     for timer in [false, true] {
         for writes in [true, false] {
-            for stall in [None, Some(Stall::Deciding), Some(Stall::Decided)] {
-                paused(reload(timer, writes, stall))
-                    .wrap_err_with(|| format!("timer {timer}, writes {writes}, crash {stall:?}"))?;
+            for traffic in [
+                Traffic::Ordinary,
+                Traffic::Commit,
+                Traffic::Empty,
+                Traffic::Selected(None),
+                Traffic::Selected(Some(Stall::Deciding)),
+                Traffic::Selected(Some(Stall::Decided)),
+            ] {
+                paused(reload(timer, writes, traffic))
+                    .wrap_err_with(|| format!("timer {timer}, writes {writes}, {traffic:?}"))?;
             }
         }
     }
@@ -90,6 +94,7 @@ fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
 
 /// What one reload fixture shares.
 struct Fixture<S: TriggerStore> {
+    traffic: Traffic,
     key: Key,
     /// The time of the queued entry and of its retry timer.
     past: CompactDateTime,
@@ -100,13 +105,14 @@ struct Fixture<S: TriggerStore> {
     tally: Tally,
 }
 
-async fn reload(timer: bool, writes: bool, stall: Option<Stall>) -> Result<()> {
+async fn reload(timer: bool, writes: bool, traffic: Traffic) -> Result<()> {
     let store = memory_store(test_segment("deferred", 300_u32));
     let past = own_past_slabs(&store).await?;
     let (stream, timers, shutdown) =
         setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new()).await?;
     let stream = pin!(stream);
     let fixture = Fixture {
+        traffic,
         key: Key::from(KEY),
         past,
         segment: Uuid::new_v4(),
@@ -116,9 +122,8 @@ async fn reload(timer: bool, writes: bool, stall: Option<Stall>) -> Result<()> {
         tally: Tally::default(),
     };
     let publisher = Publisher {
-        // Event 0 never commits inside its call.
         plan: Plan {
-            at: 1,
+            at: usize::from(!matches!(traffic, Traffic::Commit)),
             commit: Commit::Whole,
             heals: 1,
             crash: false,
@@ -126,28 +131,29 @@ async fn reload(timer: bool, writes: bool, stall: Option<Stall>) -> Result<()> {
         },
         writes,
         ids: Arc::from([]),
-        shapes: Arc::from([]),
+        shapes: if matches!(traffic, Traffic::Empty) {
+            Arc::from([Shape::Zero])
+        } else {
+            Arc::from([])
+        },
         dedup: fixture.dedup.clone(),
         tally: fixture.tally.clone(),
     };
     let inner = filter(publisher, fixture.dedup.clone());
     if timer {
-        fixture.reload_timer(inner, stall, stream).await?;
+        fixture.reload_timer(inner, stream).await?;
     } else {
-        fixture.reload_message(inner, stall, stream).await?;
+        fixture.reload_message(inner, stream).await?;
     }
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
 }
 
 impl<S: TriggerStore> Fixture<S> {
-    /// Queues an application timer and reloads it through the timer defer
-    /// handler over `inner`. Then checks that one timer stays at its time,
-    /// unless a crash after the decision lost the replacement.
+    /// Check whether the commit hook can still apply the schedule.
     async fn reload_timer<St>(
         &self,
         inner: Filter<MemoryDeduplicationStore>,
-        stall: Option<Stall>,
         stream: Pin<&mut St>,
     ) -> Result<()>
     where
@@ -175,23 +181,17 @@ impl<S: TriggerStore> Fixture<S> {
         let event = TimerEventRef::new(stored.timer_type, stored.time, stored.tag);
         let source = timer_source(self.segment, KEY, event);
         let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
-        self.run(
-            &handler,
-            TimerType::DeferredTimer,
-            source,
-            stall,
-            stream,
-            queued,
-        )
-        .await?;
+        self.run(&handler, TimerType::DeferredTimer, source, stream, queued)
+            .await?;
 
         let replacement = (self.timers)
             .current_timer_tag(&self.key, self.past, TimerType::Application)
             .await?;
         ensure!(
-            replacement.is_some() == (stall != Some(Stall::Decided)),
-            "after a commit with {stall:?}, the timer manager holds {replacement:?} at the \
-             reloaded time, so the hook lost or kept the replacement"
+            replacement.is_some()
+                != matches!(self.traffic, Traffic::Selected(Some(Stall::Decided))),
+            "after a commit, the timer manager holds {replacement:?} at the reloaded time, so the \
+             hook lost or kept the replacement"
         );
         Ok(())
     }
@@ -201,7 +201,6 @@ impl<S: TriggerStore> Fixture<S> {
     async fn reload_message<St>(
         &self,
         inner: Filter<MemoryDeduplicationStore>,
-        stall: Option<Stall>,
         stream: Pin<&mut St>,
     ) -> Result<()>
     where
@@ -234,28 +233,16 @@ impl<S: TriggerStore> Fixture<S> {
             0,
         );
         let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
-        self.run(
-            &handler,
-            TimerType::DeferredMessage,
-            source,
-            stall,
-            stream,
-            queued,
-        )
-        .await
+        self.run(&handler, TimerType::DeferredMessage, source, stream, queued)
+            .await
     }
 
-    /// Fires the retry timer of type `retry` for the queued entry, and
-    /// dispatches it to `handler`. With `stall`, the first owner stops at a
-    /// decision write, and the next owner dispatches the next retry. Then
-    /// checks the calls, the copies, the dedup record of `source`, and that
-    /// `queued` reports an empty queue.
+    /// A crash must preserve the queue entry until the next owner commits it.
     async fn run<H, St>(
         &self,
         handler: &H,
         retry: TimerType,
         source: Uuid,
-        stall: Option<Stall>,
         mut stream: Pin<&mut St>,
         queued: impl AsyncFn() -> Result<bool>,
     ) -> Result<()>
@@ -270,15 +257,28 @@ impl<S: TriggerStore> Fixture<S> {
         let raw = MemoryCellStore::new(MemoryCells::new());
         let cells = selected::cells(&raw, false)?;
         let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
+        let (inputs, stall) = match self.traffic {
+            Traffic::Ordinary => (Some(SENDS.into()), None),
+            Traffic::Commit => (None, None),
+            Traffic::Empty => (Some(IDENTITY.topic.into()), None),
+            Traffic::Selected(stall) => (Some(IDENTITY.topic.into()), stall),
+        };
         let first = match stall {
             Some(stall) => decisions.stalling(stall, tally.crashed.clone()),
             None => decisions.clone(),
         };
-        let owner = selected::owner(&cells, dedup.clone(), self.segment, &tally.broker, first)?;
+        let owner = selected::partition(
+            &cells,
+            dedup.clone(),
+            self.segment,
+            &tally.broker,
+            first,
+            inputs,
+        )?;
         let event = fired(stream.as_mut(), retry).await?;
-        let crashed = self.dispatch(event, handler, &owner).await;
+        let crashed = self.dispatch(event, handler, &owner).await?;
         ensure!(
-            crashed == Some(stall.is_some()),
+            crashed == stall.is_some(),
             "the first owner ended with {crashed:?}, expected a stop at {stall:?}"
         );
         ensure!(
@@ -291,12 +291,26 @@ impl<S: TriggerStore> Fixture<S> {
             broker.expire();
             let next = selected::owner(&cells, dedup.clone(), self.segment, &broker, decisions)?;
             let event = fired(stream, retry).await?;
-            let ended = self.dispatch(event, handler, &next).await;
-            ensure!(ended == Some(false), "the retry ended with {ended:?}");
+            let ended = self.dispatch(event, handler, &next).await?;
+            ensure!(!ended, "the retry stopped before completion");
         }
 
         let expected = if stall == Some(Stall::Deciding) { 2 } else { 1 };
-        tally.check(1, |_| (expected, 1), |_| source)?;
+        let copies = usize::from(!matches!(self.traffic, Traffic::Empty));
+        tally.check(1, |_| (expected, copies), |_| source)?;
+        let transactional = matches!(self.traffic, Traffic::Selected(_));
+        ensure!(
+            tally.broker.commits() == usize::from(transactional),
+            "the reload used the wrong producer for {:?}",
+            self.traffic
+        );
+        if matches!(self.traffic, Traffic::Commit) {
+            let seen = tally.seen.lock();
+            ensure!(
+                matches!(&seen[..], [commit] if commit.outcome == Ok(()) && commit.published.len() == 1 && commit.decisions.is_empty()),
+                "the ordinary commit saw {seen:?}"
+            );
+        }
         check_log(&tally.decisions, &tally.broker)?;
         ensure!(
             dedup.exists(source).await?,
@@ -310,9 +324,8 @@ impl<S: TriggerStore> Fixture<S> {
     }
 
     /// Dispatches `event` to `handler` on the partition of `manager`. Returns
-    /// whether the dispatch stopped at a crash point first, or `None` when
-    /// the hang guard ended it.
-    async fn dispatch<H, M>(&self, event: PendingTimer<S>, handler: &H, manager: &M) -> Option<bool>
+    /// whether the dispatch stopped at a crash point.
+    async fn dispatch<H, M>(&self, event: PendingTimer<S>, handler: &H, manager: &M) -> Result<bool>
     where
         H: EventHandler<Payload = Value>,
         M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
@@ -332,7 +345,7 @@ impl<S: TriggerStore> Fixture<S> {
                 () = self.tally.crashed.notified() => true,
             }
         };
-        timeout(GUARD, crashed).await.ok()
+        Ok(timeout(GUARD, crashed).await?)
     }
 }
 

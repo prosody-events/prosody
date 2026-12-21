@@ -19,8 +19,9 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::super::{COUNT, registry};
+use super::super::{COUNT, IDENTITY, registry};
 use super::{KEY, SENDS};
+use crate::Topic;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::coordinator::{Destinations, Settings};
 use crate::decision::limits::Limits;
@@ -29,10 +30,11 @@ use crate::decision::{Decision, Run, SegmentKey, Source, Stage};
 use crate::error::ErrorCategory;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
-use crate::recovery::{Recovering, Sending};
+use crate::recovery::Recovering;
 use crate::state::StateName;
 use crate::state::manager::{PartitionStateManager, transactional_test_manager};
 use crate::state::memory::MemoryCellStore;
+use crate::state::production::sending;
 use crate::state::session::{EventSession, MessageMarker};
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::tests::support::CountingCellStore;
@@ -173,6 +175,27 @@ pub(super) fn owner<D: DeduplicationStore>(
     decisions: Decisions,
 ) -> Result<impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>>
 {
+    partition(
+        cells,
+        dedup,
+        segment,
+        broker,
+        decisions,
+        Some(IDENTITY.topic.into()),
+    )
+}
+
+/// Runs the production selection rule for the source topic. Every case
+/// has a pool with one lease, including a client with no selected topics.
+pub(super) fn partition<D: DeduplicationStore>(
+    cells: &Cells,
+    dedup: D,
+    segment: Uuid,
+    broker: &Broker,
+    decisions: Decisions,
+    inputs: Option<Topic>,
+) -> Result<impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>>
+{
     let limits = Limits::DEFAULT;
     let config = TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::MIN,
@@ -186,8 +209,9 @@ pub(super) fn owner<D: DeduplicationStore>(
         limits,
     };
     let registry = registry()?;
+    let pool = Arc::new(Transactions::new(broker.clone(), config)?);
     let recovering = Recovering::new(
-        Sending::Selected(Arc::new(Transactions::new(broker.clone(), config)?)),
+        sending(Some(&pool), inputs.as_slice(), IDENTITY.topic.into()),
         Owner::default(),
         broker.clone(),
         decisions,

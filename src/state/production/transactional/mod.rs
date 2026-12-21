@@ -133,7 +133,7 @@ where
 /// How a partition of `topic` sends. Every partition of the client shares
 /// `transactions`. Selection decides only new sends, so recovery of an
 /// unselected partition can still finish a decided batch.
-fn sending<F: Factory>(
+pub(crate) fn sending<F: Factory>(
     transactions: Option<&Arc<Transactions<F>>>,
     selected: &[Topic],
     topic: Topic,
