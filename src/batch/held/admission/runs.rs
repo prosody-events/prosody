@@ -41,7 +41,7 @@ pub(crate) enum Admission {
 }
 
 /// A run that admission accepted, with its checked size. Only [`admit`]
-/// makes it, so only admitted work can reserve capacity.
+/// makes it, so only admitted work can join or start a batch.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Admitted(pub(super) Size);
 
@@ -77,7 +77,9 @@ impl Size {
         }
     }
 
-    /// Adds `run`, which [`admit`] let join this batch.
+    /// Adds `run`, which [`admit`] let join this batch. Admission checked
+    /// this join, so it never overflows. `Join` keeps the size of the run,
+    /// not of the joined batch, so one property checks each admitted size.
     pub(crate) fn add(&mut self, run: &Admitted) {
         if let Some(joined) = self.join(&run.0) {
             *self = joined;

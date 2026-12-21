@@ -63,9 +63,11 @@ fn the_partitions_of_a_client_share_its_capacity() -> Result<()> {
             .map_err(|_| eyre!("partition 0 never requested its commit"))?;
 
         let mut second = partition("tx_capacity_second", &broker, &client).await?;
-        timeout(GUARD, client.waited(1))
-            .await
-            .map_err(|_| eyre!("partition 1 never waited for capacity"))?;
+        let waited = timeout(GUARD, client.waited(1)).await;
+        ensure!(
+            waited.is_ok_and(|waited| waited),
+            "partition 1 never waited for capacity"
+        );
         ensure!(
             broker.begins() == 1,
             "partition 1 began a transaction while it waited for queue space"

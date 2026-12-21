@@ -73,11 +73,8 @@ where
         let link = self.place(sends, reservation, size)?;
         #[cfg(test)]
         self.placed.send_modify(|placed| *placed += 1);
-        match link.sent().await {
-            Ok(()) => Ok(Some(link)),
-            Err(None) => Ok(None),
-            Err(Some(error)) => Err(PartitionError::Shared(error)),
-        }
+        let sent = link.sent().await?;
+        Ok(sent.then_some(link))
     }
 
     /// Places the member with `sends`, `reservation` and `size` in a batch.

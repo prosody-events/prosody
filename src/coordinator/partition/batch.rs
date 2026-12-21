@@ -18,6 +18,9 @@ use tokio::sync::{Notify, watch};
 /// The members that a batch holds without a heap allocation.
 pub(super) const INLINE: usize = 4;
 
+/// A member of a frozen batch: its index and its held sends.
+pub(super) type Member = (usize, Arc<Sends>);
+
 /// The state that the task of a batch shares with its members.
 pub(super) struct Batch {
     entries: Mutex<SmallVec<[Entry; INLINE]>>,
@@ -145,11 +148,11 @@ impl Batch {
 
     /// Waits until each member of `members` reported `step`, or one of them
     /// left. Returns `false` when one left.
-    pub(super) async fn gather(&self, members: &[usize], step: Step) -> bool {
+    pub(super) async fn gather(&self, members: &[Member], step: Step) -> bool {
         loop {
             let reached = self.with(|entries| {
                 let mut all = true;
-                for &at in members {
+                for &(at, _) in members {
                     match entries.get(at) {
                         Some(entry) if !entry.left => all &= entry.step >= step,
                         _ => return Some(false),
@@ -170,11 +173,11 @@ impl Batch {
     pub(super) fn release(
         &self,
         progress: &watch::Sender<Progress>,
-        members: &[usize],
+        members: &[Member],
         mut end: impl FnMut(usize) -> End,
     ) {
         self.with(|entries| {
-            for &at in members {
+            for &(at, _) in members {
                 if let Some(entry) = entries.get_mut(at).filter(|entry| !entry.left) {
                     entry.end = Some(end(at));
                 }
@@ -214,21 +217,19 @@ impl Link {
         (self.batch).with(|entries| entries.get_mut(self.index)?.end.take())
     }
 
-    /// Waits until every record of the batch arrived.
+    /// Waits until every record of the batch arrived. Returns `false` when
+    /// the member must join a later batch.
     ///
     /// # Errors
     ///
-    /// Returns `None` when the member must join a later batch, and the
-    /// failure of the batch for this member otherwise.
-    pub(super) async fn sent(&self) -> Result<(), Option<Arc<PartitionError>>> {
+    /// Returns the failure of the batch for this member.
+    pub(super) async fn sent(&self) -> Result<bool, PartitionError> {
         let progress = self.wait(|progress| progress != Progress::Open).await;
         match (progress, self.end()) {
-            (_, Some(End::Again)) => Err(None),
-            (_, Some(End::Failed(error))) => Err(Some(error)),
-            (Some(_), None) => Ok(()),
-            (None, _) | (_, Some(End::Undecided(_))) => {
-                Err(Some(Arc::new(PartitionError::Stopped)))
-            }
+            (_, Some(End::Again)) => Ok(false),
+            (_, Some(End::Failed(error))) => Err(PartitionError::Shared(error)),
+            (Some(_), None) => Ok(true),
+            (None, _) | (_, Some(End::Undecided(_))) => Err(PartitionError::Stopped),
         }
     }
 

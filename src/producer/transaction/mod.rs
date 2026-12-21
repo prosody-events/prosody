@@ -170,12 +170,12 @@ impl<F: Factory> Transactions<F> {
     }
 
     /// Waits until `count` reservations found too little free capacity and
-    /// waited for it, for tests.
+    /// waited for it, for tests. Returns `false` if the count can no longer
+    /// change.
     #[cfg(test)]
-    pub(crate) async fn waited(&self, count: usize) {
+    pub(crate) async fn waited(&self, count: usize) -> bool {
         let mut waits = self.capacity.waits.subscribe();
-        // The sender lives as long as `self`, so the wait cannot fail.
-        let _ = waits.wait_for(|waits| *waits >= count).await;
+        waits.wait_for(|waits| *waits >= count).await.is_ok()
     }
 
     /// Checks through the factory that `topic` keeps each record for at

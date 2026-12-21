@@ -2,10 +2,10 @@
 //! that the batch takes once for all its members: the send, the decision
 //! write, the Kafka commit, and the return of the writer.
 
-use super::batch::{Batch, End, INLINE, Progress, Step};
+use super::batch::{Batch, End, INLINE, Member, Progress, Step};
 use super::error::PartitionError;
 use super::{Idle, Inner, Row, Settings, Slot, confirm};
-use crate::batch::{Record, Sends};
+use crate::batch::Record;
 use crate::coordinator::Undecided;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint};
@@ -19,9 +19,8 @@ use std::{ptr, slice};
 use tokio::sync::watch;
 use tracing::{error, warn};
 
-/// The members of a batch after its freeze: the index of each member and
-/// its sends, in member order.
-type Members = SmallVec<[(usize, Arc<Sends>); INLINE]>;
+/// The members of a batch after its freeze, in member order.
+type Members = SmallVec<[Member; INLINE]>;
 
 /// The records of the members of a batch, in member order.
 ///
@@ -29,7 +28,7 @@ type Members = SmallVec<[(usize, Arc<Sends>); INLINE]>;
 /// compiler then cannot prove that the spawned task of the batch is `Send`.
 #[derive(Clone)]
 struct Records<'a> {
-    members: slice::Iter<'a, (usize, Arc<Sends>)>,
+    members: slice::Iter<'a, Member>,
     records: slice::Iter<'a, Record>,
 }
 
@@ -88,13 +87,13 @@ where
         };
         progress.send_replace(Progress::Sent);
 
-        if !batch.gather(&indices(&members), Step::Decided).await {
+        if !batch.gather(&members, Step::Decided).await {
             confirm(lease.abort().await);
-            return batch.release(progress, &indices(&members), |_| End::Again);
+            return batch.release(progress, &members, |_| End::Again);
         }
         let Some(decision) = self.decision(batch, &members, &outputs, deadline) else {
             confirm(lease.abort().await);
-            return batch.release(progress, &indices(&members), undecided(Undecided::Aborted));
+            return batch.release(progress, &members, undecided(Undecided::Aborted));
         };
         let mut slot = Slot {
             guard: self.writer.clone().lock_owned().await,
@@ -102,7 +101,7 @@ where
         };
         let Some(Idle { writer, .. }) = slot.guard.take() else {
             confirm(lease.abort().await);
-            return batch.release(progress, &indices(&members), undecided(Undecided::Aborted));
+            return batch.release(progress, &members, undecided(Undecided::Aborted));
         };
         // From this write on, the batch belongs to recovery until it retires.
         let alert = RetryAlert::default();
@@ -113,7 +112,7 @@ where
                 "The client lost the partition during the decision write of a transactional \
                  batch. Prosody stops the batch. The next owner of the partition finishes it."
             );
-            return batch.release(progress, &indices(&members), undecided(Undecided::Lost));
+            return batch.release(progress, &members, undecided(Undecided::Lost));
         };
         progress.send_replace(Progress::Decided);
 
@@ -124,7 +123,7 @@ where
             return;
         }
         progress.send_replace(Progress::Committed);
-        if batch.gather(&indices(&members), Step::Retired).await {
+        if batch.gather(&members, Step::Retired).await {
             self.hand_back(&mut slot, writer).await;
         }
         progress.send_replace(Progress::Ended);
@@ -236,7 +235,7 @@ where
     /// Commits the Kafka transaction of a decided batch after every member
     /// promoted its stage. Returns whether Kafka committed.
     async fn publish(&self, batch: &Batch, members: &Members, lease: Lease<F>) -> bool {
-        if !batch.gather(&indices(members), Step::Promoted).await {
+        if !batch.gather(members, Step::Promoted).await {
             return false;
         }
         let Err(failure) = lease.commit().await else {
@@ -327,7 +326,7 @@ fn fail(
     error: PartitionError,
 ) {
     let error = Arc::new(error);
-    batch.release(progress, &indices(members), |at| match owner {
+    batch.release(progress, members, |at| match owner {
         Some(owner) if owner != at => End::Again,
         _ => End::Failed(error.clone()),
     });
@@ -349,9 +348,4 @@ fn owner(members: &Members, at: usize) -> Option<usize> {
         }
     }
     None
-}
-
-/// The indices of `members`.
-fn indices(members: &Members) -> SmallVec<[usize; INLINE]> {
-    members.iter().map(|(at, _)| *at).collect()
 }
