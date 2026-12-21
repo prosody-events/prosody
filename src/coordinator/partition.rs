@@ -4,10 +4,11 @@
 use super::{Completes, Plan, SessionStage, Transactional, Undecided};
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends, Weight};
-use crate::decision::limits::{DESTINATIONS, Limits};
+use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{
-    BatchId, Decision, Destination, InvalidDecision, Output, RecordFingerprint, SegmentKey,
+    BatchId, Decision, Destination, InvalidDecision, Output, OverLimit, RecordFingerprint,
+    SegmentKey, check_destinations,
 };
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
@@ -199,6 +200,10 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
     /// Checks each destination, and the limits of the decision of the
     /// records with a run of `run` bytes before its outputs. A decision over
     /// a limit fails before any capacity is reserved.
+    ///
+    /// The held work refuses each send over the call limit of records or of
+    /// topics, so a prepare over either is a defect. Only the key, the dedup
+    /// ids and the collection names can make a valid call exceed a limit.
     fn destinations(
         &self,
         records: &[Record],
@@ -211,12 +216,24 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
                 destinations.push(destination);
             }
         }
-        if destinations.len() > DESTINATIONS {
-            return Err(InvalidDecision::Destinations(destinations.len()).into());
-        }
         let Settings {
             version, limits, ..
         } = &self.settings;
+        let (needed, limit) = (records.len(), limits.call().records);
+        let checked = if needed > limit {
+            Err(InvalidDecision::from(OverLimit { needed, limit }))
+        } else {
+            check_destinations(destinations.len())
+        };
+        if let Err(invalid) = checked {
+            error!(
+                segment = ?self.segment,
+                %invalid,
+                "A transactional send reached its prepare over a limit that each send checks \
+                 first. This is a defect. Prosody abandons the event. Report this defect."
+            );
+            return Err(PartitionError::Unchecked(invalid));
+        }
         Decision::check_planned(version, &destinations, run, records.len(), *limits)
             .inspect_err(|over| {
                 error!(
@@ -473,6 +490,11 @@ pub(crate) enum PartitionError {
     #[error(transparent)]
     Invalid(#[from] InvalidDecision),
 
+    /// The records break a limit that each send checks before the prepare.
+    /// This is a defect.
+    #[error("a prepare broke a limit that each send checks: {0}")]
+    Unchecked(InvalidDecision),
+
     /// The records do not fit in the client capacity.
     #[error(transparent)]
     Capacity(#[from] CapacityError),
@@ -507,6 +529,7 @@ impl ClassifyError for PartitionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Unverified(_)
+            | Self::Unchecked(_)
             | Self::Stopped
             | Self::Unplaced
             | Self::Lease(LeaseError::Revoked)
