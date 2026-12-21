@@ -6,8 +6,8 @@ use crate::consumer::middleware::CloneProvider;
 use crate::consumer::middleware::tests::test_support::{ScriptedHandler, SilentHandler};
 use crate::consumer::startup::{MaxUncommitted, Producer, StartupRule, TRANSACTION_TIMEOUT};
 use crate::consumer::{
-    ConsumerError, ConsumerSetup, KeyedStateConfiguration, MAX_UNCOMMITTED, ProsodyConsumer,
-    StartupError, startup,
+    CommonConfiguration, ConsumerConfiguration, ConsumerError, ConsumerSetup,
+    KeyedStateConfiguration, MAX_UNCOMMITTED, ProsodyConsumer, StartupError, startup,
 };
 use crate::high_level::config::TriggerStoreConfiguration;
 use crate::high_level::mode::Mode;
@@ -21,6 +21,7 @@ use humantime::format_duration;
 use itertools::Itertools;
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
+use std::array;
 use std::time::Duration;
 
 /// The clock margin of the model: five minutes.
@@ -31,7 +32,7 @@ const COLLECTIONS: [&str; 3] = ["c0", "c1", "c2"];
 
 /// A startup configuration near the edges of each startup rule. Durations
 /// count whole nanoseconds, so a quarter can truncate to zero.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Startup {
     stall: Duration,
     /// `None` takes the default timeout of the stall threshold.
@@ -49,9 +50,9 @@ struct Startup {
     selected: bool,
     /// The transactional producer of the consumer.
     producer: Producer,
-    /// For each registered collection: whether it is read-uncommitted, and
-    /// whether it has a TTL.
-    collections: Vec<(bool, bool)>,
+    /// For each name of [`COLLECTIONS`], `None` registers no collection.
+    /// Otherwise: whether it is read-uncommitted, and whether it has a TTL.
+    collections: [Option<(bool, bool)>; 3],
 }
 
 impl Arbitrary for Startup {
@@ -115,9 +116,10 @@ impl Arbitrary for Startup {
             2 => Producer::Present(Mode::BestEffort),
             _ => Producer::Present(Mode::Pipeline),
         };
-        let collections = (0..usize::from(u8::arbitrary(g)) % (COLLECTIONS.len() + 1))
-            .map(|_| (u8::arbitrary(g) % 4 == 0, u8::arbitrary(g) % 4 == 0))
-            .collect();
+        let collections = array::from_fn(|_| {
+            let rare = |g: &mut Gen| u8::arbitrary(g) % 4 == 0;
+            bool::arbitrary(g).then(|| (rare(g), rare(g)))
+        });
         Self {
             stall,
             timeout,
@@ -148,27 +150,7 @@ impl Arbitrary for Startup {
 /// Without scheduler settings it takes 64.
 #[quickcheck]
 fn prop_startup_check(input: Startup) -> Result<()> {
-    let mut consumer = consumer_config("startup-check")?;
-    consumer.stall_threshold = input.stall;
-    consumer.max_uncommitted = input.max_uncommitted;
-    consumer.transactional_recovery_window = input.window;
-    let mut common = common_config(None)?;
-    common.dedup.ttl = input.ttl;
-    common.timeout.timeout = input.timeout;
-    common.scheduler.max_run_length = input.run_length;
-    common.scheduler.max_concurrency = input.concurrency;
-    if input.selected {
-        consumer.transactional_sends_from_topics = consumer.subscribed_topics.clone();
-    }
-    let collections = input.collections;
-    for (name, &(uncommitted, ttl)) in COLLECTIONS.iter().zip(&collections) {
-        let mut definition = CollectionDef::new(ttl.then_some(CompactDuration::new(3_600)));
-        if uncommitted {
-            definition.commit_mode = CommitMode::ReadUncommitted;
-        }
-        let descriptor = value_state::<JsonCodec>(name).with_collection_def(definition);
-        let _ = common.keyed_state.register(descriptor);
-    }
+    let (consumer, common) = configure(input)?;
 
     let stall = input.stall;
     let timeout = common.timeout.effective(stall);
@@ -184,6 +166,7 @@ fn prop_startup_check(input: Startup) -> Result<()> {
         && run_length
             .checked_mul(2)
             .is_none_or(|twice| resolved < twice);
+    let [sends, collection] = selection_rules(input);
     let expected: Vec<StartupRule> = [
         (!merger).then_some(StartupRule::FlushBudget { timeout, stall }),
         runs.then_some(StartupRule::MaxUncommitted {
@@ -195,20 +178,8 @@ fn prop_startup_check(input: Startup) -> Result<()> {
                 window: input.window,
                 ttl: input.ttl,
             }),
-        match (input.selected, input.producer) {
-            (false, _) | (true, Producer::Present(Mode::Pipeline)) => None,
-            (true, Producer::Missing) => Some(StartupRule::NoProducer),
-            (true, Producer::Present(mode)) => Some(StartupRule::Mode(mode)),
-        },
-        COLLECTIONS
-            .iter()
-            .zip(&collections)
-            .filter(|_| input.selected)
-            .find_map(|(&name, &collection)| match collection {
-                (true, _) => Some(StartupRule::Uncommitted(name)),
-                (false, true) => Some(StartupRule::Ttl(name)),
-                (false, false) => None,
-            }),
+        sends,
+        collection,
     ]
     .into_iter()
     .flatten()
@@ -263,6 +234,56 @@ fn prop_startup_check(input: Startup) -> Result<()> {
         "a consumer without scheduler settings resolved {alone}"
     );
     Ok(())
+}
+
+/// The consumer and common configurations of `input`.
+fn configure(input: Startup) -> Result<(ConsumerConfiguration, CommonConfiguration)> {
+    let mut consumer = consumer_config("startup-check")?;
+    consumer.stall_threshold = input.stall;
+    consumer.max_uncommitted = input.max_uncommitted;
+    consumer.transactional_recovery_window = input.window;
+    if input.selected {
+        consumer.transactional_sends_from_topics = consumer.subscribed_topics.clone();
+    }
+    let mut common = common_config(None)?;
+    common.dedup.ttl = input.ttl;
+    common.timeout.timeout = input.timeout;
+    common.scheduler.max_run_length = input.run_length;
+    common.scheduler.max_concurrency = input.concurrency;
+    for (name, (uncommitted, ttl)) in registered(input) {
+        let mut definition = CollectionDef::new(ttl.then_some(CompactDuration::new(3_600)));
+        if uncommitted {
+            definition.commit_mode = CommitMode::ReadUncommitted;
+        }
+        let descriptor = value_state::<JsonCodec>(name).with_collection_def(definition);
+        let _ = common.keyed_state.register(descriptor);
+    }
+    Ok((consumer, common))
+}
+
+/// The registered collections of `input`, in registration order.
+fn registered(input: Startup) -> impl Iterator<Item = (&'static str, (bool, bool))> {
+    (COLLECTIONS.into_iter().zip(input.collections))
+        .filter_map(|(name, collection)| Some((name, collection?)))
+}
+
+/// The producer rule and the first collection rule that `input` breaks. A
+/// consumer without a selection breaks neither.
+fn selection_rules(input: Startup) -> [Option<StartupRule>; 2] {
+    if !input.selected {
+        return [None, None];
+    }
+    let producer = match input.producer {
+        Producer::Present(Mode::Pipeline) => None,
+        Producer::Missing => Some(StartupRule::NoProducer),
+        Producer::Present(mode) => Some(StartupRule::Mode(mode)),
+    };
+    let collection = registered(input).find_map(|(name, collection)| match collection {
+        (true, _) => Some(StartupRule::Uncommitted(name)),
+        (false, true) => Some(StartupRule::Ttl(name)),
+        (false, false) => None,
+    });
+    [producer, collection]
 }
 
 /// A pipeline constructor checks the range of the run length before the
