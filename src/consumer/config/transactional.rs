@@ -3,14 +3,16 @@
 
 use super::ConsumerConfiguration;
 use super::startup::{MaxUncommitted, Producer, StartupRule};
-use crate::ByteSize;
 use crate::batch::{CallLimitError, Weight, check_call};
 use crate::decision::limits::{
-    Budget, DECISION_BYTES, DESTINATIONS, Limits, LimitsError, RUNS, TRANSACTION,
+    Budget, DECISION_BYTES, DESTINATIONS, Limits, LimitsError, RUNS, TRANSACTION, metadata_budget,
 };
+use crate::decision::{Decision, Destination, Run, Stage, TransactionalSource};
 use crate::high_level::mode::Mode;
+use crate::state::StateName;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state::registry::CommitMode;
+use crate::{ByteSize, Key, Topic};
 use thiserror::Error;
 use validator::ValidationError;
 
@@ -80,18 +82,17 @@ impl TransactionalSendLimits {
         }
     }
 
-    /// Checks whether one call with `records` records of `bytes` bytes and
-    /// `destinations` distinct topics fits these limits, before any producer
-    /// exists. Count bytes as [`TransactionalSendLimits`] states, with every
-    /// framework header that the producer adds. Admission makes the same
-    /// comparison. A call that fits by count can still fail by bytes.
+    /// Checks the outputs of one call. Include each key, value and header
+    /// in `bytes`. Use [`transactional_header_bytes`](crate::producer::ProducerConfiguration::transactional_header_bytes)
+    /// for each record. Count each destination topic once.
+    ///
+    /// Also call [`Self::check_decision`] to check the source key and other
+    /// metadata. A call can fit the output limits and exceed the decision
+    /// limit.
     ///
     /// # Errors
     ///
-    /// [`CallLimitError`] for the first limit that the call exceeds, in the
-    /// order records, bytes, destinations. It reports the required and the
-    /// available amount. It never returns [`CallLimitError::Run`]. Only the
-    /// sends of a run cause that error, and they return the same type.
+    /// [`CallLimitError`] gives the first excess in records, bytes or topics.
     pub fn check_call(
         &self,
         records: usize,
@@ -103,6 +104,46 @@ impl TransactionalSendLimits {
             bytes: self.call_bytes,
         };
         check_call(limit, records, bytes, destinations)
+    }
+
+    /// Returns the spare bytes in the decision for one call that runs alone.
+    /// Check its outputs with [`Self::check_call`] first. A call without
+    /// outputs needs no decision and leaves the whole budget available.
+    ///
+    /// Supply the source key and deduplication version. List each destination
+    /// topic once. Include every collection that the call can stage.
+    /// Use the longest names and key that the call can use for a worst case.
+    ///
+    /// # Errors
+    ///
+    /// [`CallLimitError`] reports excess records, topics or metadata bytes.
+    pub fn check_decision(
+        &self,
+        records: usize,
+        source: TransactionalSource,
+        key: &Key,
+        version: &str,
+        destinations: &[Topic],
+        collections: &[StateName],
+    ) -> Result<usize, CallLimitError> {
+        self.check_call(records, 0, destinations.len())?;
+        if records == 0 {
+            return Ok(self.call_decision_bytes);
+        }
+
+        let available = metadata_budget(self.call_decision_bytes, records);
+        let run = Run::planned_len(key, source.encoded_len(), Stage::staged_len(collections));
+        let topics: usize = destinations
+            .iter()
+            .map(|&name| Destination { name }.encoded_len())
+            .sum();
+        let required = Decision::header_len(version) + topics + run;
+        available
+            .checked_sub(required)
+            .ok_or(CallLimitError::Metadata {
+                required,
+                available,
+            })
     }
 }
 

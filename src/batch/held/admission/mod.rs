@@ -100,6 +100,18 @@ pub enum CallLimitError {
         available: usize,
     },
 
+    /// The decision cannot fit its metadata after the output pointers.
+    #[error(
+        "the call needs {required} bytes of decision metadata, but only {available} bytes remain. \
+         Reduce the record count or the metadata."
+    )]
+    Metadata {
+        /// The number of bytes that the metadata needs.
+        required: usize,
+        /// The number of bytes left after the output pointers.
+        available: usize,
+    },
+
     /// The call fits alone, but with the sends of the earlier calls of its
     /// run it exceeds the limits of one transaction. The call fails, also
     /// when its handler ignores this error. Prosody then settles the earlier

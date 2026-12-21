@@ -109,6 +109,11 @@ impl Limits {
     }
 }
 
+/// The space left for metadata after the pointers of `records` outputs.
+pub(crate) fn metadata_budget(decision: usize, records: usize) -> usize {
+    decision.saturating_sub(records.saturating_mul(OUTPUT))
+}
+
 /// The least call limit, in records, whose limits admit a decision of `len`
 /// bytes with `records` outputs.
 pub(crate) fn needed_records(len: usize, records: usize) -> usize {

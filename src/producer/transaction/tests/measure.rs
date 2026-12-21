@@ -6,12 +6,18 @@ use super::{SOURCE, record, remote_context, traced};
 use crate::Topic;
 use crate::batch::Record;
 use crate::codec::JsonCodec;
+use crate::producer::header_bytes;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
+use crate::propagator::new_propagator;
+use crate::record::RecordId;
 use crate::telemetry::Telemetry;
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
+use opentelemetry::Context;
+use opentelemetry::propagation::TextMapPropagator;
 use quickcheck_macros::quickcheck;
 use rdkafka::message::{Headers, OwnedHeaders};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use tracing::info_span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -24,6 +30,42 @@ static PRODUCER: LazyLock<Result<ProsodyProducer<JsonCodec>>> = LazyLock::new(||
         .build()?;
     Ok(ProsodyProducer::new(&config, Telemetry::new().sender())?)
 });
+
+/// Preflight includes each header that admission counts for the same event.
+#[quickcheck]
+fn preflight_counts_the_headers(
+    event_id: Option<String>,
+    state: Option<u8>,
+    baggage: Vec<String>,
+) -> Result<()> {
+    let config = ProducerConfiguration::builder()
+        .bootstrap_servers(vec!["localhost:9094".to_owned()])
+        .source_system(SOURCE)
+        .build()?;
+
+    let context = match state {
+        Some(state) => remote_context(state, &baggage)?,
+        None => Context::new(),
+    };
+    let mut headers = HashMap::with_capacity(3);
+    new_propagator().inject_context(&context, &mut headers);
+    let value = |name: &str| headers.get(name).map_or("", String::as_str);
+
+    let id = event_id
+        .as_deref()
+        .map_or_else(RecordId::fresh, RecordId::from);
+    let checked = config.transactional_header_bytes(
+        event_id.as_deref(),
+        value("tracestate"),
+        value("baggage"),
+    );
+    assert_eq!(
+        checked,
+        header_bytes(SOURCE, &id, &context),
+        "header allowance"
+    );
+    Ok(())
+}
 
 /// The measure of each record equals the bytes of the record that the
 /// producer builds, when the send span exports its trace. That holds for a

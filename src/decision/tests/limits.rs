@@ -3,6 +3,7 @@
 //! under larger call limits.
 
 use super::*;
+use crate::consumer::CallLimitError;
 use crate::decision::check::OverLimit;
 use crate::decision::limits::{
     Budget, CLIENT, DECISION_BYTES, DESTINATIONS, LimitsError, RUNS, TRANSACTION, needed_records,
@@ -11,6 +12,7 @@ use crate::decision::store::{
     DecisionStore, DecisionWriter, MemoryDecisionStore, OpenError, Pending, Stored,
 };
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::test_util::kafka::consumer;
 use tokio::runtime::Builder;
 
 /// A decision whose version text pads the encoding to `size` bytes. It has
@@ -267,5 +269,85 @@ fn destinations_limit() -> Result<()> {
         Err(InvalidDecision::Destinations(DESTINATIONS + 1)),
         "one topic over"
     );
+    Ok(())
+}
+
+/// Preflight and prepare must agree at the longest key and one byte over.
+/// The encoded decision gives the metadata size for each source and stage.
+#[quickcheck]
+fn preflight_matches_prepare(mut decision: Decision, large: bool, fewer: u8) -> Result<()> {
+    let limit = if large { 10_000_usize } else { 1_024 };
+    let records = limit - usize::from(fewer);
+    let config = consumer().max_transactional_sends_per_call(limit).build()?;
+    let preflight = config.transactional_send_limits()?;
+
+    decision.runs.truncate(1);
+    let run = &mut decision.runs[0];
+    let source = match &mut run.source {
+        Source::Messages(ids) if ids.is_empty() => TransactionalSource::Commit,
+        Source::Messages(ids) => {
+            ids.truncate(1);
+            TransactionalSource::Message
+        }
+        Source::Timer { reload, .. } => match reload {
+            None => TransactionalSource::Timer,
+            Some(Reload::Message(_)) => TransactionalSource::DeferredMessage,
+            Some(Reload::Timer(_)) => TransactionalSource::DeferredTimer,
+        },
+    };
+    let names = match &run.stage {
+        Stage::Clean => vec![],
+        Stage::Staged { collections, .. } => {
+            collections.iter().map(|(_, name)| name.clone()).collect()
+        }
+    };
+
+    let variable = 32 * run.outputs.len() + run.key.len();
+    let fixed = run.encoded_len() - variable;
+    let metadata = decision.encode().len() - variable;
+    let available = 32_768 + 32 * usize::from(fewer);
+    let longest = available - metadata;
+    let destinations = decision.destinations();
+    let topics = destinations
+        .iter()
+        .map(|topic| topic.name)
+        .collect::<Vec<_>>();
+
+    for (count, length) in [
+        (records, longest - 1),
+        (records, longest),
+        (records, longest + 1),
+        (limit, 33 * 1024),
+        (limit, 40 * 1024),
+    ] {
+        let available = 32_768 + 32 * (limit - count);
+        let key = Key::from("k".repeat(length));
+        let checked =
+            preflight.check_decision(count, source, &key, &decision.version, &topics, &names);
+        let required = metadata + length;
+        let expected = available
+            .checked_sub(required)
+            .ok_or(CallLimitError::Metadata {
+                required,
+                available,
+            });
+        assert_eq!(
+            checked, expected,
+            "metadata for {count} outputs and a {length}-byte key"
+        );
+
+        let prepared = Decision::check_planned(
+            &decision.version,
+            &destinations,
+            fixed + length,
+            count,
+            call(limit)?,
+        );
+        assert_eq!(
+            checked.is_ok(),
+            prepared.is_ok(),
+            "prepare with a {length}-byte key"
+        );
+    }
     Ok(())
 }

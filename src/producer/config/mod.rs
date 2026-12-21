@@ -1,5 +1,6 @@
 //! The producer configuration and the librdkafka settings derived from it.
 
+use super::header::allowance;
 use derive_builder::Builder;
 use rdkafka::ClientConfig;
 use std::env::var;
@@ -111,6 +112,23 @@ impl ProducerConfiguration {
     #[must_use]
     pub fn builder() -> ProducerConfigurationBuilder {
         ProducerConfigurationBuilder::default()
+    }
+
+    /// Returns the header bytes to include for one output in
+    /// [`check_call`](crate::consumer::TransactionalSendLimits::check_call).
+    /// Pass the event ID, or `None` for a derived ID or an excise.
+    ///
+    /// Supply the encoded W3C `tracestate` and `baggage` values.
+    /// Use empty strings for absent headers. Use the longest possible values
+    /// for a worst case. Prosody always reserves space for `traceparent`.
+    #[must_use]
+    pub fn transactional_header_bytes(
+        &self,
+        event_id: Option<&str>,
+        tracestate: &str,
+        baggage: &str,
+    ) -> usize {
+        allowance(&self.source_system, event_id, tracestate, baggage)
     }
 }
 

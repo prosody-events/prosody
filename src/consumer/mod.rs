@@ -152,6 +152,7 @@ use crate::consumer::probes::ProbeServer;
 pub(crate) use crate::consumer::wiring::state::{
     CassandraStateProvider, KeyedStateInputs, MemoryStateProvider,
 };
+pub use crate::decision::TransactionalSource;
 use crate::heartbeat::HeartbeatRegistry;
 pub use crate::otel::SpanRelation;
 pub use crate::state::config::{KeyedStateConfiguration, KeyedStateConfigurationBuilderError};
