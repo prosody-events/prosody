@@ -34,17 +34,19 @@ static PRODUCER: LazyLock<Result<ProsodyProducer<JsonCodec>>> = LazyLock::new(||
 /// Preflight includes each header that admission counts for the same event.
 #[quickcheck]
 fn preflight_counts_the_headers(
-    event_id: Option<String>,
+    custom_id: bool,
     state: Option<u8>,
-    baggage: Vec<String>,
+    values: Vec<String>,
 ) -> Result<()> {
     let config = ProducerConfiguration::builder()
         .bootstrap_servers(vec!["localhost:9094".to_owned()])
         .source_system(SOURCE)
         .build()?;
 
+    let mut values = values.into_iter();
+    let event_id = if custom_id { values.next() } else { None };
     let context = match state {
-        Some(state) => remote_context(state, &baggage)?,
+        Some(state) => remote_context(state, values.as_slice())?,
         None => Context::new(),
     };
     let mut headers = HashMap::with_capacity(3);
