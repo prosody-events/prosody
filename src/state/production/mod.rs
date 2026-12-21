@@ -22,7 +22,7 @@ use tokio::sync::watch;
 
 mod transactional;
 
-pub(crate) use transactional::{ClientSends, PartitionSends, SendInputs};
+pub(crate) use transactional::{ClientSends, PartitionSends, SendInputs, SendsInitError};
 
 /// Creates Cassandra stores and a cache slot for each partition assignment.
 /// The slot's keyspace holds the committed cache and admission checks until

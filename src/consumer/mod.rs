@@ -137,6 +137,7 @@ pub(crate) use crate::consumer::config::{
 };
 pub use crate::consumer::error::{
     ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, ShutdownError,
+    TransactionalInitError,
 };
 pub use crate::consumer::event_context::{EventContext, TerminationSignals};
 pub use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Keyed, Uncommitted};

@@ -1,6 +1,5 @@
 //! The transactional sends that a client shares across its partitions.
 
-use crate::consumer::ConsumerError;
 use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::consumer::startup::{MaxUncommitted, TRANSACTION_TIMEOUT};
 use crate::consumer::{ConsumerConfiguration, TransactionalLimitError, TransactionalProducer};
@@ -205,14 +204,5 @@ pub(crate) enum SendsInitError {
 impl ClassifyError for SendsInitError {
     fn classify_error(&self) -> ErrorCategory {
         ErrorCategory::Terminal
-    }
-}
-
-impl From<SendsInitError> for ConsumerError {
-    fn from(error: SendsInitError) -> Self {
-        Self::Transactional {
-            message: format!("{error:#}"),
-            category: error.classify_error(),
-        }
     }
 }
