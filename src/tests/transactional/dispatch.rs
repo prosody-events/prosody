@@ -62,6 +62,8 @@ pub(super) struct Setup<'a> {
     pub(super) broker: Broker,
     /// The collections whose first promotion parks at a gate.
     pub(super) gated: &'a [&'a str],
+    /// Whether the first stage write parks at the stage gate of the fixture.
+    pub(super) holds_stage: bool,
     /// A call that commits before the event, as event 1.
     pub(super) seed: Option<Call>,
     /// The state changes of the call.
@@ -115,6 +117,7 @@ impl<'a> Setup<'a> {
             name,
             broker,
             gated: &[],
+            holds_stage: false,
             seed: None,
             ops: vec![
                 Op::Ledger(json!(1_i32)),
@@ -153,6 +156,9 @@ impl Dispatch {
         }
         for name in setup.gated {
             fixture.holds.promotion(&StateName::try_new(*name)?).arm(1);
+        }
+        if setup.holds_stage {
+            fixture.holds.stage().arm(1);
         }
         let owner = Owner::default();
         let decisions = Decisions::new(owner.clone());

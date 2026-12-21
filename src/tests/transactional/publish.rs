@@ -83,6 +83,7 @@ fn only_a_send_does_transactional_work() -> Result<()> {
             let after = expect([&setup.call()]);
             let dispatch = Dispatch::start(setup).await?;
             let (seen, decisions) = (dispatch.seen.clone(), dispatch.decisions.clone());
+            let coordinator = dispatch.coordinator.clone();
             let records: Vec<Seen> = tombstone
                 .then(|| (TOPIC.into(), KEY.into(), None))
                 .into_iter()
@@ -92,9 +93,10 @@ fn only_a_send_does_transactional_work() -> Result<()> {
             let sends = usize::from(tombstone);
             // The setup writes the idle row. A batch decides and clears it.
             let writes = 1 + 2 * sends;
+            let reserved = coordinator.inner().reservations();
             ensure!(
-                seen.prepares() == sends && broker.begins() == sends,
-                "{sends} sends made {} prepares and {} transactions",
+                seen.prepares() == sends && reserved == sends && broker.begins() == sends,
+                "{sends} sends made {} prepares, {reserved} reservations and {} transactions",
                 seen.prepares(),
                 broker.begins()
             );

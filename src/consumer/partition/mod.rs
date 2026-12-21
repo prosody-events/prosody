@@ -49,6 +49,7 @@ mod metrics;
 pub mod offsets;
 mod run;
 mod runtime;
+mod stop;
 mod strategy;
 mod util;
 
@@ -57,6 +58,7 @@ pub(crate) use run::tests::run_records;
 use runtime::handle_messages;
 
 pub(crate) use keyed::{Rest, Run, RunBuf, Runs, Singles};
+pub(crate) use stop::Stop;
 pub(crate) use strategy::Strategy;
 
 #[cfg(test)]
