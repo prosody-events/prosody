@@ -183,7 +183,7 @@ fn kept(case: Case, observed: &Observed, end: End) -> Result<()> {
     );
     let decision = decision(case, observed)?;
     ensure!(
-        observed.pending == Pending::Decided(decision),
+        observed.pending == Pending::Decided(Box::new(decision)),
         "the row does not keep the decision"
     );
     ensure!(

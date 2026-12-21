@@ -186,7 +186,7 @@ where
     let first = Arc::new(Probe::default());
     first.abort_next();
     let transactions = pool(limits, TIMEOUT, leases, &first)?;
-    let coordinator = coordinator(limits, transactions, topic, &decisions, segment).await?;
+    let coordinator = coordinator(limits, transactions, &decisions, segment).await?;
     let writer = Writer {
         destination: topic,
         case,
@@ -221,7 +221,7 @@ where
         prover,
         recovered_store.clone(),
         segment,
-        settings(limits, topic),
+        settings(limits),
         restarted.registry.clone(),
     );
     let read = spawn(async move { outputs.until(ORDINARY, case.records + 1).await });
@@ -257,7 +257,7 @@ where
     let ordinary = delay(&read, sent)?;
     read.retain(|seen| seen.key != ORDINARY);
     let replayed = second.ended();
-    let proved = replayed.first().map_or(Duration::ZERO, |transaction| {
+    let to_resend = replayed.first().map_or(Duration::ZERO, |transaction| {
         transaction.begun.saturating_duration_since(begun)
     });
     let expected = expect([&call(case)]);
@@ -272,7 +272,7 @@ where
         calls: calls.load(Ordering::SeqCst),
         decision,
         replacements: recovered_store.log().decisions().map(Bytes::len).collect(),
-        proved,
+        proved: to_resend,
         recovery,
         ordinary,
         control,

@@ -25,10 +25,10 @@ use crate::consumer::middleware::{FallibleHandler, LeafHandler};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
-use crate::coordinator::{Coordinator, Settings};
+use crate::coordinator::{Coordinator, Destinations, Settings};
+use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::decision::{Destination, SegmentKey};
 use crate::error::ErrorCategory;
 use crate::producer::transaction::{KafkaFactory, TransactionConfiguration, Transactions};
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
@@ -258,7 +258,7 @@ where
         TIMEOUT
     };
     let pool = pool(limits, expiry, NonZeroU16::MIN, &probe)?;
-    let coordinator = coordinator(limits, pool, topic, &decisions, segment).await?;
+    let coordinator = coordinator(limits, pool, &decisions, segment).await?;
 
     let calls = Arc::new(AtomicUsize::new(0));
     let writer = Writer {
@@ -389,12 +389,10 @@ pub(super) fn pool(
 }
 
 /// A coordinator under `limits` over the producers of `transactions`. It
-/// publishes to `topic` and saves its decisions in the idle row `segment` of
-/// `decisions`.
+/// saves its decisions in the idle row `segment` of `decisions`.
 pub(super) async fn coordinator<S: DecisionStore + Clone>(
     limits: Limits,
     transactions: Pool,
-    topic: Topic,
     decisions: &Counted<S>,
     segment: SegmentKey,
 ) -> Result<Coordinator<Timed<Factory>, Owner, Counted<S>>> {
@@ -407,15 +405,15 @@ pub(super) async fn coordinator<S: DecisionStore + Clone>(
         Owner::default(),
         writer,
         segment,
-        settings(limits, topic),
+        settings(limits),
     ))
 }
 
 /// The coordinator settings of every owner of a workload partition under
-/// `limits` that publishes to `topic`.
-pub(super) fn settings(limits: Limits, topic: Topic) -> Settings {
+/// `limits`.
+pub(super) fn settings(limits: Limits) -> Settings {
     Settings {
-        destinations: Arc::from([Destination { name: topic }]),
+        destinations: Destinations::new(),
         version: Arc::from("v1"),
         window: CompactDuration::new(WINDOW),
         limits,

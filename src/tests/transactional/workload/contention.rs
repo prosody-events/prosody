@@ -78,14 +78,7 @@ impl Lanes {
         let decisions = Counted::new(self.store.clone());
         let segment = SegmentKey::new("test-topic".into(), i32::try_from(lane)?, &self.group);
         decisions.write(segment, Bytes::new()).await?;
-        let coordinator = coordinator(
-            self.limits,
-            self.pool.clone(),
-            self.topic,
-            &decisions,
-            segment,
-        )
-        .await?;
+        let coordinator = coordinator(self.limits, self.pool.clone(), &decisions, segment).await?;
         let writer = Writer {
             destination: self.topic,
             case: Case {
