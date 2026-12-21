@@ -11,10 +11,8 @@ mod tests;
 
 use super::Weight;
 use crate::decision::limits::Budget;
+pub(crate) use crate::decision::limits::DESTINATIONS;
 use thiserror::Error;
-
-/// The most distinct destination topics of one transaction.
-pub(crate) const DESTINATIONS: usize = 32;
 
 impl From<Budget> for Weight {
     fn from(budget: Budget) -> Self {

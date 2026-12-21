@@ -2,11 +2,15 @@
 //! consumer checks and resolves before activation.
 
 use super::ConsumerConfiguration;
-use super::startup::MaxUncommitted;
+use super::startup::{MaxUncommitted, Producer, StartupRule};
 use crate::ByteSize;
+use crate::batch::{CallLimitError, Weight, check_call};
 use crate::decision::limits::{
     Budget, DECISION_BYTES, DESTINATIONS, Limits, LimitsError, RUNS, TRANSACTION,
 };
+use crate::high_level::mode::Mode;
+use crate::state::config::KeyedStateConfiguration;
+use crate::state::registry::CommitMode;
 use thiserror::Error;
 use validator::ValidationError;
 
@@ -76,8 +80,8 @@ impl TransactionalSendLimits {
     /// Checks whether one call with `records` records of `bytes` bytes and
     /// `destinations` distinct topics fits these limits, before any producer
     /// exists. Count bytes as [`TransactionalSendLimits`] states, with every
-    /// framework header that the producer adds. Admission applies the same
-    /// limits. A call that fits by count can still fail by bytes.
+    /// framework header that the producer adds. Admission makes the same
+    /// comparison. A call that fits by count can still fail by bytes.
     ///
     /// # Errors
     ///
@@ -90,28 +94,11 @@ impl TransactionalSendLimits {
         bytes: usize,
         destinations: usize,
     ) -> Result<(), CallLimitError> {
-        let (available, required) = (self.call_records, records);
-        if required > available {
-            return Err(CallLimitError::Records {
-                required,
-                available,
-            });
-        }
-        let (available, required) = (self.call_bytes, bytes);
-        if required > available {
-            return Err(CallLimitError::Bytes {
-                required,
-                available,
-            });
-        }
-        let (available, required) = (self.destinations, destinations);
-        if required > available {
-            return Err(CallLimitError::Destinations {
-                required,
-                available,
-            });
-        }
-        Ok(())
+        let limit = Weight {
+            records: self.call_records,
+            bytes: self.call_bytes,
+        };
+        check_call(limit, records, bytes, destinations)
     }
 }
 
@@ -196,6 +183,36 @@ pub(super) fn validate_transactional(
         })
 }
 
+/// Checks the rules that a transactional selection needs beside its topics.
+/// The consumer needs a transactional `producer` in the pipeline mode. Each
+/// state collection must be read-committed and have no TTL, because recovery
+/// reads the staged cells of a decided batch until its deadline. A consumer
+/// without a selection breaks no rule.
+///
+/// Returns the broken producer rule and the first broken collection rule.
+pub(crate) fn check_sends(
+    consumer: &ConsumerConfiguration,
+    keyed_state: &KeyedStateConfiguration,
+    producer: Producer,
+) -> [Option<StartupRule>; 2] {
+    if consumer.transactional_sends_from_topics.is_empty() {
+        return [None, None];
+    }
+    let producer = match producer {
+        Producer::Missing => Some(StartupRule::NoProducer),
+        Producer::Present(Mode::Pipeline) => None,
+        Producer::Present(mode) => Some(StartupRule::Mode(mode)),
+    };
+    let collection = keyed_state.definitions().find_map(|(name, definition)| {
+        match (definition.commit_mode, definition.ttl) {
+            (CommitMode::ReadUncommitted, _) => Some(StartupRule::Uncommitted(name)),
+            (CommitMode::ReadCommitted, Some(_)) => Some(StartupRule::Ttl(name)),
+            (CommitMode::ReadCommitted, None) => None,
+        }
+    });
+    [producer, collection]
+}
+
 /// A per-call limit of transactional sends that Prosody does not support.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum TransactionalLimitError {
@@ -223,46 +240,5 @@ pub enum TransactionalLimitError {
         setting: &'static str,
         /// The value of the setting.
         value: u64,
-    },
-}
-
-/// A call that exceeds a limit of [`TransactionalSendLimits`]. Prosody rejects
-/// such a call before its decision. A retry of the same size fails again.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum CallLimitError {
-    /// The call has more records than `max_transactional_sends_per_call`.
-    #[error(
-        "one call sends {required} records, but PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL allows \
-         {available}. Raise the setting, or send fewer records from one call."
-    )]
-    Records {
-        /// The records of the call.
-        required: usize,
-        /// The records that one call can send.
-        available: usize,
-    },
-
-    /// The call has more bytes than `max_transactional_bytes_per_call`.
-    #[error(
-        "one call sends {required} bytes, but PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL allows \
-         {available}. Raise the setting, or send fewer bytes from one call."
-    )]
-    Bytes {
-        /// The bytes of the call, with all headers.
-        required: usize,
-        /// The bytes that one call can send.
-        available: usize,
-    },
-
-    /// The call sends to more distinct topics than one transaction allows.
-    #[error(
-        "one call sends to {required} topics, but one transaction allows {available}. Send to \
-         fewer topics from one call."
-    )]
-    Destinations {
-        /// The distinct destination topics of the call.
-        required: usize,
-        /// The distinct destination topics of one transaction.
-        available: usize,
     },
 }

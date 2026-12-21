@@ -26,6 +26,7 @@ use crate::consumer::wiring::{
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::high_level::config::TriggerStoreConfiguration;
+use crate::high_level::mode::Mode;
 use crate::loader::MessageLoader;
 use crate::peer::Router;
 use crate::state::fjall::OwnedPartitions;
@@ -267,7 +268,7 @@ where
             defer,
         } = pipeline_config;
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup).await?;
+            build_typed_state(&setup, Mode::Pipeline).await?;
         let (messages, timers) = setup
             .deps
             .backend()

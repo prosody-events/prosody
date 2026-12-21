@@ -7,6 +7,7 @@
 //! Recovery checks the destinations of a decided batch again, past the cache.
 
 use crate::Topic;
+use crate::consumer::startup::CLOCK_MARGIN;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::kafka::LogContext;
 use quick_cache::sync::Cache;
@@ -61,7 +62,10 @@ impl Destinations {
 }
 
 impl TopicSettings {
-    /// Checks that the topic keeps each record for at least `window`.
+    /// Checks that the topic keeps each record for at least `window` plus
+    /// [`CLOCK_MARGIN`], because Kafka measures age from record timestamps.
+    /// A byte limit always fails: Prosody does not know the peak traffic of a
+    /// partition, so no byte limit is provably safe.
     ///
     /// # Errors
     ///
@@ -69,13 +73,14 @@ impl TopicSettings {
     /// first setting that can remove a record before the deadline of its
     /// batch.
     pub(crate) fn check(&self, topic: Topic, window: Duration) -> Result<(), DestinationError> {
-        let window_ms = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
-        let shorter = |ms: i64| ms != -1 && ms < window_ms;
+        let required = window.saturating_add(CLOCK_MARGIN);
+        let required_ms = i64::try_from(required.as_millis()).unwrap_or(i64::MAX);
+        let shorter = |ms: i64| ms != -1 && ms < required_ms;
         if self.partitions == 0 {
             return Err(DestinationError::Missing(topic));
         }
         if self.retention_ms.is_some_and(shorter) {
-            let needed = format!("-1 or at least {window_ms}");
+            let needed = format!("-1 or at least {required_ms}");
             return Err(DestinationError::Time {
                 topic,
                 setting: "retention.ms",
@@ -86,11 +91,11 @@ impl TopicSettings {
             return Err(DestinationError::Bytes(topic));
         }
         let compacts = (self.cleanup_policy.split(',')).any(|policy| policy.trim() == "compact");
-        if compacts && self.min_compaction_lag_ms.is_none_or(|ms| ms < window_ms) {
+        if compacts && self.min_compaction_lag_ms.is_none_or(|ms| ms < required_ms) {
             return Err(DestinationError::Time {
                 topic,
                 setting: "min.compaction.lag.ms",
-                needed: format!("at least {window_ms}"),
+                needed: format!("at least {required_ms}"),
             });
         }
         Ok(())

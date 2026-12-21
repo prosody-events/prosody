@@ -1,9 +1,12 @@
 //! The rules that a consumer checks before it starts, the flush budget that the
 //! check returns, the resolved `max_uncommitted`, and the start log.
 
+use super::transactional::check_sends;
 use super::{CommonConfiguration, ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
+use crate::high_level::mode::Mode;
 use humantime::format_duration;
+use std::array;
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 use thiserror::Error;
@@ -17,6 +20,22 @@ const MIN_DERIVED_UNCOMMITTED: usize = 64;
 /// is at least this long, so a batch never expires while its transaction can
 /// still commit.
 pub(crate) const TRANSACTION_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// The largest clock error between two hosts that a recovery window allows
+/// for. Kafka measures retention from record timestamps, and the stores
+/// measure expiry from their write times, but the deadline of a batch comes
+/// from the clock of its owner. Each limit that must outlive the deadline is
+/// at least this much longer than the window.
+pub(crate) const CLOCK_MARGIN: Duration = Duration::from_mins(5);
+
+/// The transactional producer of a consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Producer {
+    /// A low-level consumer has no transactional producer.
+    Missing,
+    /// A consumer with a transactional producer, in its processing mode.
+    Present(Mode),
+}
 
 /// The flush budget of a consumer: a quarter of the smaller of two values. The
 /// values are the handler timeout, and the stall threshold less the timeout.
@@ -108,16 +127,18 @@ impl MaxUncommitted {
 
 /// Checks each rule that a consumer needs before it starts, and returns the
 /// flush budget and the resolved `max_uncommitted`. Each pipeline,
-/// low-latency, and best-effort constructor calls it. A high-level
-/// `subscribe` calls it before it reads storage or registers batches. Each
-/// caller checks the range of the scheduler settings first.
+/// low-latency, and best-effort constructor calls it with its `producer`. A
+/// high-level `subscribe` calls it before it reads storage or registers
+/// batches. Each caller checks the range of the scheduler settings first.
 ///
 /// A consumer starts only with a flush budget above zero. When runs are on, it
 /// also needs a `max_uncommitted` of at least twice the run length.
 /// Otherwise one run can hold every message permit. Only a run length that
 /// the user set can break this rule. The transactional recovery window must
-/// be at least [`TRANSACTION_TIMEOUT`] and below the dedup TTL, so the dedup
-/// ids and the commit evidence of a batch outlive its deadline.
+/// be at least [`TRANSACTION_TIMEOUT`], and the window plus [`CLOCK_MARGIN`]
+/// must be below the dedup TTL. So the dedup ids and the commit evidence of a
+/// batch outlive its deadline. A transactional selection also needs the rules
+/// of [`check_sends`].
 ///
 /// # Errors
 ///
@@ -125,6 +146,7 @@ impl MaxUncommitted {
 pub(crate) fn check(
     consumer: &ConsumerConfiguration,
     common: &CommonConfiguration,
+    producer: Producer,
 ) -> Result<(FlushBudget, MaxUncommitted), StartupError> {
     let stall = consumer.stall_threshold;
     let budget = FlushBudget::new(common.timeout.effective(stall), stall);
@@ -140,14 +162,18 @@ pub(crate) fn check(
 
     let window = consumer.transactional_recovery_window;
     let ttl = common.dedup.ttl;
-    let window = (window < TRANSACTION_TIMEOUT || window >= ttl)
+    let short = window < TRANSACTION_TIMEOUT;
+    let window = (short || window.saturating_add(CLOCK_MARGIN) >= ttl)
         .then_some(StartupRule::RecoveryWindow { window, ttl });
+    let [sends, collection] = check_sends(consumer, &common.keyed_state, producer);
 
-    let mut broken = [budget.err(), runs, window].into_iter().flatten();
+    let mut broken = [budget.err(), runs, window, sends, collection]
+        .into_iter()
+        .flatten();
     match (budget, broken.next()) {
         (Ok(budget), None) => Ok((budget, max_uncommitted)),
-        (_, Some(first)) => Err(StartupError(first, [broken.next(), broken.next()])),
-        (Err(rule), None) => Err(StartupError(rule, [None, None])),
+        (_, Some(first)) => Err(StartupError(first, array::from_fn(|_| broken.next()))),
+        (Err(rule), None) => Err(StartupError::from(rule)),
     }
 }
 
@@ -186,7 +212,13 @@ pub(crate) fn log_start(
 /// environment variables and the fix. Only the startup check makes one. It
 /// holds the first broken rule, and each later one.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub struct StartupError(StartupRule, [Option<StartupRule>; 2]);
+pub struct StartupError(StartupRule, [Option<StartupRule>; 4]);
+
+impl From<StartupRule> for StartupError {
+    fn from(rule: StartupRule) -> Self {
+        Self(rule, [None; 4])
+    }
+}
 
 impl Display for StartupError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -227,13 +259,14 @@ pub(crate) enum StartupRule {
     },
 
     /// The recovery window is shorter than a transaction, or the dedup ids
-    /// can expire before its deadline.
+    /// can expire before its deadline plus [`CLOCK_MARGIN`].
     #[error(
-        "PROSODY_TRANSACTIONAL_RECOVERY_WINDOW {} must be at least {} and below \
+        "PROSODY_TRANSACTIONAL_RECOVERY_WINDOW {} must be at least {} and at least {} below \
          PROSODY_IDEMPOTENCE_TTL {}, so a decided batch keeps its dedup ids until its \
          deadline. Change one of the two settings.",
         format_duration(*window),
         format_duration(TRANSACTION_TIMEOUT),
+        format_duration(CLOCK_MARGIN),
         format_duration(*ttl)
     )]
     RecoveryWindow {
@@ -242,4 +275,36 @@ pub(crate) enum StartupRule {
         /// The dedup TTL.
         ttl: Duration,
     },
+
+    /// Transactional sends are selected, but the consumer has no
+    /// transactional producer.
+    #[error(
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics, but this consumer has no \
+         transactional producer, so Prosody cannot start. Use the high-level client, or remove \
+         the topics."
+    )]
+    NoProducer,
+
+    /// Transactional sends are selected outside the pipeline mode.
+    #[error(
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics, but the mode is {0}, so Prosody \
+         cannot start. Transactional sends need the pipeline mode. Use the pipeline mode, or \
+         remove the topics."
+    )]
+    Mode(Mode),
+
+    /// Transactional sends are selected, and a collection is read-uncommitted.
+    #[error(
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics, but the state collection {0} is \
+         read-uncommitted, so Prosody cannot start. Register it read-committed, or remove the \
+         topics."
+    )]
+    Uncommitted(&'static str),
+
+    /// Transactional sends are selected, and a collection has a data TTL.
+    #[error(
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics, but the state collection {0} has a \
+         TTL, so Prosody cannot start. Register it without a TTL, or remove the topics."
+    )]
+    Ttl(&'static str),
 }

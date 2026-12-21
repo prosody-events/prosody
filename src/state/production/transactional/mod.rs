@@ -180,8 +180,8 @@ impl SendInputs {
     }
 
     /// Gives the client the producer `producer`.
-    pub(crate) fn with_producer(&mut self, producer: TransactionalProducer<'_>) {
-        self.producer = Some((producer.config.clone(), producer.telemetry));
+    pub(crate) fn with_producer(&mut self, producer: TransactionalProducer) {
+        self.producer = Some(producer.into_parts());
     }
 }
 

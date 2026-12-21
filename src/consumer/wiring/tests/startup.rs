@@ -2,20 +2,32 @@
 
 use super::{common_config, consumer_config, pipeline_config};
 use crate::JsonCodec;
-use crate::consumer::middleware::tests::test_support::ScriptedHandler;
-use crate::consumer::startup::{MaxUncommitted, StartupRule, TRANSACTION_TIMEOUT};
+use crate::consumer::middleware::CloneProvider;
+use crate::consumer::middleware::tests::test_support::{ScriptedHandler, SilentHandler};
+use crate::consumer::startup::{MaxUncommitted, Producer, StartupRule, TRANSACTION_TIMEOUT};
 use crate::consumer::{
-    ConsumerError, ConsumerSetup, MAX_UNCOMMITTED, ProsodyConsumer, StartupError, startup,
+    ConsumerError, ConsumerSetup, KeyedStateConfiguration, MAX_UNCOMMITTED, ProsodyConsumer,
+    StartupError, startup,
 };
 use crate::high_level::config::TriggerStoreConfiguration;
+use crate::high_level::mode::Mode;
+use crate::state::descriptor::{StateDescriptor, value_state};
+use crate::state::registry::{CollectionDef, CommitMode};
 use crate::telemetry::Telemetry;
+use crate::timers::duration::CompactDuration;
 use color_eyre::Result;
-use color_eyre::eyre::ensure;
+use color_eyre::eyre::{bail, ensure};
 use humantime::format_duration;
 use itertools::Itertools;
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
 use std::time::Duration;
+
+/// The clock margin of the model: five minutes.
+const MARGIN: Duration = Duration::from_mins(5);
+
+/// The names of the collections that a configuration registers.
+const COLLECTIONS: [&str; 3] = ["c0", "c1", "c2"];
 
 /// A startup configuration near the edges of each startup rule. Durations
 /// count whole nanoseconds, so a quarter can truncate to zero.
@@ -33,6 +45,13 @@ struct Startup {
     window: Duration,
     /// The dedup TTL.
     ttl: Duration,
+    /// Whether the subscribed topic sends transactionally.
+    selected: bool,
+    /// The transactional producer of the consumer.
+    producer: Producer,
+    /// For each registered collection: whether it is read-uncommitted, and
+    /// whether it has a TTL.
+    collections: Vec<(bool, bool)>,
 }
 
 impl Arbitrary for Startup {
@@ -81,13 +100,24 @@ impl Arbitrary for Startup {
             1 => TRANSACTION_TIMEOUT,
             _ => Duration::from_secs(u64::from(u32::arbitrary(g))),
         };
-        let window = match u8::arbitrary(g) % 5 {
+        let edge = ttl.saturating_sub(MARGIN);
+        let window = match u8::arbitrary(g) % 6 {
             0 => Duration::from_hours(24),
             1 => TRANSACTION_TIMEOUT.saturating_sub(near(g)),
-            2 => ttl.saturating_sub(near(g)),
-            3 => ttl.saturating_add(near(g)),
+            2 => edge.saturating_sub(near(g)),
+            3 => edge.saturating_add(near(g)),
+            4 => ttl.saturating_sub(near(g)),
             _ => any(g),
         };
+        let producer = match u8::arbitrary(g) % 4 {
+            0 => Producer::Missing,
+            1 => Producer::Present(Mode::LowLatency),
+            2 => Producer::Present(Mode::BestEffort),
+            _ => Producer::Present(Mode::Pipeline),
+        };
+        let collections = (0..usize::from(u8::arbitrary(g)) % (COLLECTIONS.len() + 1))
+            .map(|_| (u8::arbitrary(g) % 4 == 0, u8::arbitrary(g) % 4 == 0))
+            .collect();
         Self {
             stall,
             timeout,
@@ -96,6 +126,9 @@ impl Arbitrary for Startup {
             max_uncommitted,
             window,
             ttl,
+            selected: bool::arbitrary(g),
+            producer,
+            collections,
         }
     }
 }
@@ -105,7 +138,9 @@ impl Arbitrary for Startup {
 /// four times fits in the timeout and in the stall threshold less the
 /// timeout. When the run length is above 1, the resolved `max_uncommitted`
 /// must be at least twice the run length. The recovery window must be at
-/// least the transaction timeout and below the dedup TTL.
+/// least the transaction timeout, and at least five minutes below the dedup
+/// TTL. A transactional selection needs a producer in the pipeline mode, and
+/// collections that are read-committed without a TTL.
 ///
 /// The error lists each rule that fails, one line each, in rule order. Each
 /// line names its variables, and each value follows its name. An unset
@@ -122,6 +157,17 @@ fn prop_startup_check(input: Startup) -> Result<()> {
     common.timeout.timeout = input.timeout;
     common.scheduler.max_run_length = input.run_length;
     common.scheduler.max_concurrency = input.concurrency;
+    if input.selected {
+        consumer.transactional_sends_from_topics = consumer.subscribed_topics.clone();
+    }
+    for (name, &(uncommitted, ttl)) in COLLECTIONS.iter().zip(&input.collections) {
+        let mut definition = CollectionDef::new(ttl.then_some(CompactDuration::new(3_600)));
+        if uncommitted {
+            definition.commit_mode = CommitMode::ReadUncommitted;
+        }
+        let descriptor = value_state::<JsonCodec>(name).with_collection_def(definition);
+        let _ = common.keyed_state.register(descriptor);
+    }
 
     let stall = input.stall;
     let timeout = common.timeout.effective(stall);
@@ -143,18 +189,31 @@ fn prop_startup_check(input: Startup) -> Result<()> {
             value: resolved,
             run_length,
         }),
-        (input.window < TRANSACTION_TIMEOUT || input.window >= input.ttl).then_some(
-            StartupRule::RecoveryWindow {
+        (input.window < TRANSACTION_TIMEOUT || input.window.saturating_add(MARGIN) >= input.ttl)
+            .then_some(StartupRule::RecoveryWindow {
                 window: input.window,
                 ttl: input.ttl,
-            },
-        ),
+            }),
+        match (input.selected, input.producer) {
+            (false, _) | (true, Producer::Present(Mode::Pipeline)) => None,
+            (true, Producer::Missing) => Some(StartupRule::NoProducer),
+            (true, Producer::Present(mode)) => Some(StartupRule::Mode(mode)),
+        },
+        COLLECTIONS
+            .iter()
+            .zip(&input.collections)
+            .filter(|_| input.selected)
+            .find_map(|(&name, &collection)| match collection {
+                (true, _) => Some(StartupRule::Uncommitted(name)),
+                (false, true) => Some(StartupRule::Ttl(name)),
+                (false, false) => None,
+            }),
     ]
     .into_iter()
     .flatten()
     .collect();
 
-    match startup::check(&consumer, &common) {
+    match startup::check(&consumer, &common, input.producer) {
         Ok((limit, max_uncommitted)) => {
             ensure!(
                 expected.is_empty(),
@@ -206,20 +265,21 @@ fn prop_startup_check(input: Startup) -> Result<()> {
 }
 
 /// A pipeline constructor checks the range of the run length before the
-/// startup rules, and it returns the error of the startup check. It starts
+/// startup rules, and it returns the error of the startup check. A low-level
+/// pipeline has no transactional producer, so it rejects a selection. It starts
 /// when every rule holds, also at the largest run length, 512, with
 /// monopolization detection on. One mode is enough, because each mode builds
 /// its state through the same checks.
 #[tokio::test]
 async fn pipeline_takes_the_startup_checks() -> Result<()> {
-    let (_, built) = pipeline(513, Some(64), None).await?;
+    let (_, built) = pipeline(513, Some(64), None, false).await?;
     ensure!(
         matches!(built, Err(ConsumerError::Configuration(_))),
         "a run length of 513 gave {built:?}"
     );
 
     let stall = consumer_config("startup-wiring")?.stall_threshold;
-    let (checked, built) = pipeline(2, Some(3), Some(stall)).await?;
+    let (checked, built) = pipeline(2, Some(3), Some(stall), false).await?;
     ensure!(
         matches!(
             (&checked, &built),
@@ -228,9 +288,44 @@ async fn pipeline_takes_the_startup_checks() -> Result<()> {
         "the pipeline gave {built:?}, not the error of the check {checked:?}"
     );
 
-    let (_, built) = pipeline(512, None, None).await?;
+    let (checked, built) = pipeline(512, None, None, true).await?;
+    let missing = StartupError::from(StartupRule::NoProducer);
+    ensure!(
+        checked.as_ref() == Some(&missing)
+            && matches!(&built, Err(ConsumerError::Startup(error)) if *error == missing),
+        "a selection without a producer gave {built:?}"
+    );
+
+    let (_, built) = pipeline(512, None, None, false).await?;
     ensure!(built.is_ok(), "the pipeline failed with {built:?}");
     Ok(())
+}
+
+/// The direct constructor has no transactional producer, so it rejects a
+/// transactional selection before it connects.
+///
+/// Falsify: skip `check_sends` in the direct constructor.
+#[tokio::test]
+async fn direct_rejects_a_selection() -> Result<()> {
+    let mut consumer = consumer_config("startup-direct")?;
+    consumer.transactional_sends_from_topics = consumer.subscribed_topics.clone();
+    let built = ProsodyConsumer::<JsonCodec>::new(
+        &consumer,
+        &TriggerStoreConfiguration::InMemory,
+        KeyedStateConfiguration::builder().build()?,
+        CloneProvider::new(SilentHandler),
+        Telemetry::new(),
+    )
+    .await;
+    let missing = StartupError::from(StartupRule::NoProducer);
+    match built {
+        Err(ConsumerError::Startup(error)) if error == missing => Ok(()),
+        Err(error) => bail!("the direct constructor failed with {error:?}"),
+        Ok(built) => {
+            built.shutdown().await;
+            bail!("the direct constructor accepted a selection")
+        }
+    }
 }
 
 /// What the error line of `rule` must name: its variables, and each value
@@ -249,12 +344,19 @@ fn named(rule: &StartupRule) -> [String; 3] {
             "PROSODY_TRANSACTIONAL_RECOVERY_WINDOW".to_owned(),
             "PROSODY_IDEMPOTENCE_TTL".to_owned(),
             format!(
-                "WINDOW {} must be at least {} and below PROSODY_IDEMPOTENCE_TTL {},",
+                "WINDOW {} must be at least {} and at least {} below PROSODY_IDEMPOTENCE_TTL {},",
                 format_duration(window),
                 format_duration(TRANSACTION_TIMEOUT),
+                format_duration(MARGIN),
                 format_duration(ttl)
             ),
         ],
+        StartupRule::NoProducer => selection("has no transactional producer,"),
+        StartupRule::Mode(mode) => selection(&format!("the mode is {mode}, so")),
+        StartupRule::Uncommitted(name) => {
+            selection(&format!("collection {name} is read-uncommitted,"))
+        }
+        StartupRule::Ttl(name) => selection(&format!("collection {name} has a TTL,")),
         StartupRule::MaxUncommitted { value, run_length } => [
             "PROSODY_MAX_UNCOMMITTED".to_owned(),
             "PROSODY_MAX_RUN_LENGTH".to_owned(),
@@ -266,6 +368,16 @@ fn named(rule: &StartupRule) -> [String; 3] {
     }
 }
 
+/// What the error line of a selection rule must name: the selection, its
+/// `cause`, and the way to remove the selection.
+fn selection(cause: &str) -> [String; 3] {
+    [
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics".to_owned(),
+        cause.to_owned(),
+        "or remove the topics.".to_owned(),
+    ]
+}
+
 /// Builds a pipeline consumer with monopolization detection on, and shuts it
 /// down if it starts. Returns the error of the startup check beside the
 /// result of the constructor.
@@ -273,15 +385,19 @@ async fn pipeline(
     run_length: usize,
     max_uncommitted: Option<usize>,
     timeout: Option<Duration>,
+    selected: bool,
 ) -> Result<(Option<StartupError>, Result<(), ConsumerError>)> {
     let mut consumer = consumer_config("startup-wiring")?;
     consumer.max_uncommitted = max_uncommitted;
+    if selected {
+        consumer.transactional_sends_from_topics = consumer.subscribed_topics.clone();
+    }
     let mut common = common_config(None)?;
     common.scheduler.max_run_length = Some(run_length);
     common.timeout.timeout = timeout;
     let mut config = pipeline_config()?;
     config.monopolization.enabled = true;
-    let checked = startup::check(&consumer, &common).err();
+    let checked = startup::check(&consumer, &common, Producer::Missing).err();
 
     let trigger_store = TriggerStoreConfiguration::InMemory;
     let setup = ConsumerSetup {

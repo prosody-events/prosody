@@ -102,7 +102,7 @@ impl KeyedStateInputs {
     }
 
     /// Gives the transactional sends of the client its producer.
-    pub(in crate::consumer) fn with_producer(&mut self, producer: TransactionalProducer<'_>) {
+    pub(in crate::consumer) fn with_producer(&mut self, producer: TransactionalProducer) {
         self.sends.with_producer(producer);
     }
 

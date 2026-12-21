@@ -13,6 +13,7 @@ use crate::consumer::partition::Runs;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::{build_common_middleware, build_typed_state};
 use crate::consumer::{Managers, ProsodyConsumer};
+use crate::high_level::mode::Mode;
 use crate::state_reader::ConsumerReaderBackend;
 use crate::telemetry::Telemetry;
 use crate::{Codec, EventIdentity, EventType};
@@ -35,7 +36,7 @@ where
         RP: ResponsePolicy<T>,
     {
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup).await?;
+            build_typed_state(&setup, Mode::BestEffort).await?;
         let middleware = build_common_middleware::<_, C::Payload>(
             setup.common,
             setup.consumer,

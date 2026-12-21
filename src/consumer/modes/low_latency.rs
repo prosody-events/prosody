@@ -23,6 +23,7 @@ use crate::consumer::wiring::{
 };
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::high_level::config::TriggerStoreConfiguration;
+use crate::high_level::mode::Mode;
 use crate::peer::Router;
 use crate::producer::ProsodyProducer;
 use crate::state_reader::ConsumerReaderBackend;
@@ -168,7 +169,7 @@ where
         RP: ResponsePolicy<T>,
     {
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup).await?;
+            build_typed_state(&setup, Mode::LowLatency).await?;
         let retry = RetryMiddleware::new(low_latency_config.retry)?;
         let topic = FailureTopicMiddleware::new(
             low_latency_config.failure_topic,

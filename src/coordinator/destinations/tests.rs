@@ -6,6 +6,9 @@ use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use std::time::Duration;
 
+/// The clock margin of the model: five minutes.
+const MARGIN_MS: i64 = 300_000;
+
 /// A window and topic settings near each edge of the check.
 #[derive(Clone, Debug)]
 struct Case {
@@ -16,11 +19,13 @@ struct Case {
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
         let window_ms = i64::from(u32::arbitrary(g) % 100_000) + 60_000;
-        let near = |g: &mut Gen| match u8::arbitrary(g) % 5 {
+        let required = window_ms + MARGIN_MS;
+        let near = |g: &mut Gen| match u8::arbitrary(g) % 6 {
             0 => None,
             1 => Some(-1),
-            2 => Some(window_ms - 1),
-            3 => Some(window_ms),
+            2 => Some(required - 1),
+            3 => Some(required),
+            4 => Some(window_ms),
             _ => Some(i64::arbitrary(g)),
         };
         let cleanup_policy = g
@@ -43,11 +48,12 @@ impl Arbitrary for Case {
 }
 
 /// The check accepts exactly the topics that keep each record for the
-/// window, and names the first setting that does not. An absent value takes
-/// the broker default, which the check cannot see, so only a compacted topic
-/// needs `min.compaction.lag.ms`.
+/// window plus the clock margin, and names the first setting that does not.
+/// An absent value takes the broker default, which the check cannot see, so
+/// only a compacted topic needs `min.compaction.lag.ms`.
 ///
-/// Falsify: accept a positive `retention.bytes`, or skip the compaction lag.
+/// Falsify: accept a positive `retention.bytes`, skip the compaction lag, or
+/// drop the clock margin.
 #[quickcheck]
 fn prop_check_names_the_first_unsafe_setting(case: Case) -> TestResult {
     let Case {
@@ -55,7 +61,8 @@ fn prop_check_names_the_first_unsafe_setting(case: Case) -> TestResult {
         settings,
     } = case;
     let topic = Topic::from("destination");
-    let short = |value: Option<i64>| value.is_some_and(|ms| ms != -1 && ms < window_ms);
+    let required = window_ms + MARGIN_MS;
+    let short = |value: Option<i64>| value.is_some_and(|ms| ms != -1 && ms < required);
     let compacts = settings
         .cleanup_policy
         .split(',')
@@ -69,7 +76,7 @@ fn prop_check_names_the_first_unsafe_setting(case: Case) -> TestResult {
     } else if compacts
         && settings
             .min_compaction_lag_ms
-            .is_none_or(|ms| ms < window_ms)
+            .is_none_or(|ms| ms < required)
     {
         Some("min.compaction.lag.ms")
     } else {

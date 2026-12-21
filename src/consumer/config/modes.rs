@@ -84,12 +84,42 @@ pub(crate) struct TypedConsumerSetup<'a, C: Codec, B> {
     pub(crate) deps: StateReaderDependencies<C, B>,
     /// The producer of a high-level client. A consumer without one keeps a
     /// decided transactional batch and stops its partition.
-    pub(crate) producer: Option<TransactionalProducer<'a>>,
+    pub(crate) producer: Option<TransactionalProducer>,
 }
 
 /// The settings and telemetry of the transactional producers of a client.
+///
+/// The transactional producers use the Kafka cluster of the consumer. They
+/// take `bootstrap_servers` and `mock` from the consumer configuration, and
+/// the reader of Kafka outcomes does the same. So one transaction and its
+/// recovery always use one cluster, also when two bootstrap lists name it
+/// through different aliases. Every client gets its other connection
+/// settings from [`base_config`](crate::kafka::base_config). Ordinary sends
+/// keep the bootstrap servers of the producer configuration.
 #[derive(Clone)]
-pub(crate) struct TransactionalProducer<'a> {
-    pub(crate) config: &'a ProducerConfiguration,
-    pub(crate) telemetry: TelemetrySender,
+pub(crate) struct TransactionalProducer {
+    config: ProducerConfiguration,
+    telemetry: TelemetrySender,
+}
+
+impl TransactionalProducer {
+    /// The transactional producers of a client whose consumer has the
+    /// configuration `consumer`, with the other settings of `producer`.
+    pub(crate) fn new(
+        consumer: &ConsumerConfiguration,
+        producer: &ProducerConfiguration,
+        telemetry: TelemetrySender,
+    ) -> Self {
+        let config = ProducerConfiguration {
+            bootstrap_servers: consumer.bootstrap_servers.clone(),
+            mock: consumer.mock,
+            ..producer.clone()
+        };
+        Self { config, telemetry }
+    }
+
+    /// The producer settings and the telemetry.
+    pub(crate) fn into_parts(self) -> (ProducerConfiguration, TelemetrySender) {
+        (self.config, self.telemetry)
+    }
 }
