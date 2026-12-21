@@ -44,5 +44,5 @@ async fn build(name: &str, limits: Limits) -> Result<Coordinator<Broker, Owner, 
     let segment = SegmentKey::new(TOPIC.into(), 0, name);
     decisions.write(segment, Bytes::new()).await?;
     let broker = Broker::default();
-    coordinator(&broker, owner, decisions, segment, TOPIC, WINDOW, limits).await
+    coordinator(&broker, owner, decisions, segment, WINDOW, limits).await
 }

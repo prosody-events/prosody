@@ -79,7 +79,10 @@ where
         triggers: T,
         phase: watch::Receiver<ShutdownPhase>,
     ) -> Result<Self::Manager, Self::AcquireError> {
-        let inner = self.inner.acquire(topic, partition, triggers, phase).await?;
+        let inner = self
+            .inner
+            .acquire(topic, partition, triggers, phase)
+            .await?;
         Ok(GatedManager {
             inner,
             gate: self.gate.clone(),

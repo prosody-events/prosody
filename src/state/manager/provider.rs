@@ -89,7 +89,9 @@ where
         phase: watch::Receiver<ShutdownPhase>,
     ) -> Result<Self::Manager, Self::AcquireError> {
         let segment_id = partition_segment_id(topic, partition, &self.consumer_group);
-        let backend = self.backend.for_partition(topic, partition, triggers, phase);
+        let backend = self
+            .backend
+            .for_partition(topic, partition, triggers, phase);
         let dedup = backend.dedup();
         // Invariant: no state op executes under an unvalidated identity —
         // the manager does not exist until the registered descriptors match
