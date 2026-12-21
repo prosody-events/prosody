@@ -48,6 +48,7 @@ use crate::timers::{TimerType, Trigger};
 use selected::{Log, check_commit_run};
 
 mod checkpoint;
+mod deferred;
 mod full;
 mod resume;
 mod selected;

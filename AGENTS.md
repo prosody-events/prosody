@@ -621,8 +621,9 @@ Two residual order facts govern middleware placement:
     duplicate check sees the reload identity override. `dedup` is a stateless
     duplicate **filter** over the boundary-readable message marker; the settle
     boundary records it — the `Settlement` classification decides whether a
-    dispatch settles the event at all. (`monopolization` is state-agnostic;
-    its position is immaterial.)
+    dispatch settles the event at all. A timer reload has a dedup id too,
+    and the filter checks it in `on_timer`. (`monopolization` is
+    state-agnostic; its position is immaterial.)
 
 **Timer System:** Slab-based time partitioning (TimerManager → Store + Scheduler + SlabLoader)
 
