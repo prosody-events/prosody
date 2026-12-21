@@ -1,14 +1,18 @@
 //! The source topic selects transactional sends to a shared destination.
 
 use crate::baseline::{Workload, Writer, writer};
-use crate::common::TEST_RUNTIME;
 use crate::common::client::pipeline_client;
 use crate::common::kafka::create_topic_with_partitions;
 use crate::common::receive::expect_event;
+use crate::common::{TEST_KEYSPACE, TEST_RUNTIME, test_cassandra_config};
 use crate::output::{GUARD, Output};
 use color_eyre::eyre::{Result, ensure, eyre};
 use prosody::Topic;
+use prosody::cassandra::{CassandraStore, TABLE_PENDING_SENDS, TABLE_SEGMENTS};
+use prosody::consumer::middleware::defer::segment::Segment;
 use prosody::high_level::CassandraHighLevelClient;
+use prosody::timers::duration::CompactDuration;
+use prosody::timers::store::{Segment as TimerSegment, SegmentVersion};
 use prosody::tracing::init_test_logging;
 use serde_json::json;
 use uuid::Uuid;
@@ -21,16 +25,24 @@ enum Selection {
 
 /// Only orders add a marker when the client selects orders.
 /// With the default selection, neither input adds a marker.
+/// Each client acquires a new segment and upgrades an older one to V6.
 #[test]
 fn only_selected_inputs_send_in_transactions() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
+        let store = CassandraStore::new(&test_cassandra_config()).await?;
         for selection in [Selection::Default, Selection::Orders] {
             with_input(async |orders| {
                 with_input(async |returns| {
                     let mut notifications = Output::open().await?;
-                    let result =
-                        Box::pin(check(orders, returns, selection, &mut notifications)).await;
+                    let result = Box::pin(check(
+                        &store,
+                        orders,
+                        returns,
+                        selection,
+                        &mut notifications,
+                    ))
+                    .await;
                     let closed = notifications.close().await;
                     result.and(closed)
                 })
@@ -57,6 +69,7 @@ where
 }
 
 async fn check(
+    store: &CassandraStore,
     orders: Topic,
     returns: Topic,
     selection: Selection,
@@ -66,11 +79,61 @@ async fn check(
         Selection::Default => (None, 0),
         Selection::Orders => (Some(orders), 1),
     };
-    let client = pipeline_client::<Writer>(&[orders, returns], selected).await?;
+    let group = Uuid::new_v4().to_string();
+    let timer = |topic| TimerSegment::for_partition(&group, topic, 0, CompactDuration::new(3_600));
+    let old = timer(returns);
+    store
+        .session()
+        .query_unpaged(
+            format!(
+                "INSERT INTO {TEST_KEYSPACE}.{TABLE_SEGMENTS} (id, name, slab_size, version) \
+                 VALUES (?, ?, ?, ?)"
+            ),
+            (old.id, old.name, old.slab_size, SegmentVersion::V4),
+        )
+        .await?;
+
+    let client = pipeline_client::<Writer>(&[orders, returns], selected, &group).await?;
     let result = Box::pin(dispatch(&client, orders, returns, notifications, markers)).await;
     let stopped = client.shutdown().await;
     result?;
     stopped?;
+
+    // The timer and decision tables use different IDs for the same partition.
+    for topic in [orders, returns] {
+        let (version,) = store
+            .session()
+            .query_unpaged(
+                format!(
+                    "SELECT version FROM {TEST_KEYSPACE}.{TABLE_SEGMENTS} WHERE id = ? LIMIT 1"
+                ),
+                (timer(topic).id,),
+            )
+            .await?
+            .into_rows_result()?
+            .single_row::<(SegmentVersion,)>()?;
+        ensure!(
+            version == SegmentVersion::V6,
+            "{selection:?} left {topic} at {version:?}"
+        );
+        let segment = Segment::new(topic, 0, group.as_str().into());
+        let row = store
+            .session()
+            .query_unpaged(
+                format!(
+                    "SELECT recovery_data FROM {TEST_KEYSPACE}.{TABLE_PENDING_SENDS} WHERE \
+                     segment_id = ?"
+                ),
+                (segment.id(),),
+            )
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<(Option<Vec<u8>>,)>()?;
+        ensure!(
+            matches!(row, Some((Some(data),)) if data.is_empty()),
+            "{selection:?} left {topic} without an idle row"
+        );
+    }
     Ok(())
 }
 
