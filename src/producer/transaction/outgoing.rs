@@ -3,11 +3,9 @@
 
 use super::{Member, SendError};
 use crate::batch::{EnqueueError, Record};
-#[cfg(test)]
 use crate::loader::RawRecord;
 use crate::{Offset, Partition, Topic};
 use tracing::Span;
-#[cfg(test)]
 use tracing::info_span;
 
 /// A record that a [`Lease`](super::Lease) can send.
@@ -64,7 +62,6 @@ impl Outgoing for Record {
 
 /// A raw record already holds every header, so its bytes never depend on the
 /// client.
-#[cfg(test)]
 impl Outgoing for RawRecord {
     fn topic(&self) -> Topic {
         self.topic

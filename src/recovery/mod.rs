@@ -46,7 +46,6 @@ use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-mod kafka;
 mod keyed;
 mod partition;
 

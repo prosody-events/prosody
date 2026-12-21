@@ -7,22 +7,18 @@ use crate::Codec;
 use crate::batch::{EnqueueError, Record};
 use crate::coordinator::{DestinationError, describe};
 use crate::kafka::LogContext;
-#[cfg(test)]
 use crate::loader::RawRecord;
 use crate::producer::config::transactional_config;
-use crate::producer::{ProducerConfiguration, ProducerError, ProsodyProducer};
+use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::propagator::new_propagator;
 use crate::telemetry::sender::TelemetrySender;
 use crate::{Offset, Partition, Topic};
 use deadpool::managed::{Manager, Metrics, RecycleError, RecycleResult};
 use rdkafka::ClientConfig;
 use rdkafka::admin::AdminClient;
-#[cfg(test)]
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::error::{KafkaError, KafkaResult};
-#[cfg(test)]
 use rdkafka::message::{Header, OwnedHeaders};
-#[cfg(test)]
 use rdkafka::producer::FutureRecord;
 use rdkafka::producer::{FutureProducer, Producer};
 use rdkafka::util::Timeout;
@@ -37,6 +33,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 use tracing::Span;
 use uuid::Uuid;
+use thiserror::Error;
 use validator::Validate;
 
 /// A member that returned this long ago leaves the pool at the next scan.
@@ -80,7 +77,6 @@ pub(crate) trait Member: Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns [`EnqueueError::Full`] when the producer queue has no room.
-    #[cfg(test)]
     fn resend<'a>(
         &'a self,
         record: &'a RawRecord,
@@ -262,7 +258,7 @@ impl<C: Codec> KafkaFactory<C> {
         config: &ProducerConfiguration,
         transactions: &TransactionConfiguration,
         telemetry: TelemetrySender,
-    ) -> Result<Self, ProducerError<C::Error>> {
+    ) -> Result<Self, FactoryError> {
         config.validate()?;
         Ok(Self {
             client: transactional_config(config, transactions.timeout)?,
@@ -342,7 +338,6 @@ impl<C: Codec> Member for ProsodyProducer<C> {
         })
     }
 
-    #[cfg(test)]
     fn resend<'a>(
         &'a self,
         record: &'a RawRecord,
@@ -394,4 +389,16 @@ pub(super) async fn run_blocking<T: Send + 'static>(
         .map_err(|_| KafkaError::Canceled)??
         .into_inner()
         .ok_or(KafkaError::Canceled)
+}
+
+/// A [`KafkaFactory`] that cannot start.
+#[derive(Debug, Error)]
+pub(crate) enum FactoryError {
+    /// The producer settings are not valid.
+    #[error("invalid producer configuration: {0:#}")]
+    Configuration(#[from] ValidationErrors),
+
+    /// The hostname for the transactional ID is not available.
+    #[error("failed to get hostname: {0:#}")]
+    Hostname(#[from] whoami::Error),
 }
