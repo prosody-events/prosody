@@ -8,7 +8,7 @@ use crate::batch::{Canceller, Record, Sends, Weight};
 use crate::coordinator::{Coordinator, Transactional};
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::DecisionStore;
-use crate::decision::{InvalidDecision, SegmentKey};
+use crate::decision::{InvalidDecision, OverLimit, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::test_util::TEST_RUNTIME;
 use bytes::Bytes;
@@ -58,7 +58,10 @@ fn a_call_over_the_limit_fails_its_prepare() -> Result<()> {
         let Err(error) = prepare.await else {
             bail!("the prepare of {count} records succeeded");
         };
-        let expected = InvalidDecision::Records { count, limit };
+        let expected = InvalidDecision::from(OverLimit {
+            needed: count,
+            limit,
+        });
         ensure!(
             error.to_string() == expected.to_string()
                 && error.classify_error() == ErrorCategory::Transient,

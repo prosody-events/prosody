@@ -196,7 +196,6 @@ impl HeldWork {
     /// running call so far.
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
         self.close_call();
-        self.call.clear();
         self.layer = CallLayer::default();
         take(&mut self.unflushed)
     }

@@ -43,9 +43,9 @@ pub struct Weight {
 /// derived identity.
 ///
 /// A call of a partition that sends transactionally also counts what it
-/// holds since it started or since the last whole commit. That commit
-/// publishes the earlier records in their own transaction. **Invariant:**
-/// the count always passes [`check_call`]. The first record that fails it
+/// holds, also the records that a whole commit of the call published. The
+/// limit applies to the call, not to each transaction. **Invariant:** the
+/// count always passes [`check_call`]. The first record that fails it
 /// refuses the call, and the call then holds no more records.
 #[derive(Default)]
 pub(super) struct CallSends {
@@ -53,7 +53,7 @@ pub(super) struct CallSends {
     /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
     source: Uuid,
     pub(super) counts: Counts,
-    /// The records and bytes that the call holds since the last commit.
+    /// The records and bytes that the call holds, also the published ones.
     pub(super) held: Weight,
     /// The distinct topics of the held records.
     topics: SmallVec<[Topic; 4]>,

@@ -54,8 +54,8 @@ struct Trace {
 /// and key.
 #[derive(Default)]
 struct CallModel {
-    /// The topic and the bytes of each record that the call held since its
-    /// last commit.
+    /// The topic and the bytes of each record that the call held, also the
+    /// ones that a commit took.
     held: Vec<(u8, usize)>,
     /// The unflushed records of the call since its layer started.
     layer: usize,
@@ -105,7 +105,7 @@ impl Arbitrary for Trace {
 /// Each send of a call gets the count of the earlier sends of the call to
 /// its topic and key, also after the counts move into an index. A call of a
 /// partition that sends transactionally holds at most its limit and
-/// [`DESTINATIONS`] topics since its last commit. The first record over a
+/// [`DESTINATIONS`] topics across its commits. The first record over a
 /// limit fails with that limit, and each later send of the call fails with
 /// the same error before it gets a position. The call then holds none of its
 /// records since the layer started, and the next flush fails with the error.
@@ -148,7 +148,6 @@ fn check(trace: &Trace) -> TestResult {
                 unflushed.clear();
                 refused = None;
                 call.layer = 0;
-                call.held.clear();
             }
             Op::Discard => {
                 held.discard_call();
@@ -287,6 +286,46 @@ impl CallModel {
             available: DESTINATIONS,
         })
     }
+}
+
+/// A call that commits records and then sends more is refused once all of
+/// its records exceed the limit of the call. The commit does not restart the
+/// count.
+#[test]
+fn a_commit_keeps_the_count_of_its_call() -> Result<()> {
+    const COMMITTED: usize = 3;
+    let limit = Weight {
+        records: COMMITTED + 1,
+        bytes: usize::MAX,
+    };
+    let mut held = HeldWork::default();
+    held.start_call(Uuid::from_u128(1));
+    let send = |held: &mut HeldWork, key: usize| {
+        let key = key.to_string();
+        let sender = held.next_sender(TOPIC.into(), &key)?;
+        held.push(record(TOPIC.into(), &key, sender), Some((limit, 1)))
+    };
+    for key in 0..COMMITTED {
+        send(&mut held, key)?;
+    }
+    let taken = held.take_unflushed();
+    ensure!(
+        taken.sends.len() == COMMITTED,
+        "the commit took {} records",
+        taken.sends.len()
+    );
+
+    send(&mut held, COMMITTED)?;
+    let over = send(&mut held, COMMITTED + 1);
+    let expected = CallLimitError::Records {
+        required: COMMITTED + 2,
+        available: COMMITTED + 1,
+    };
+    ensure!(
+        matches!(over, Err(BatchAccessError::CallLimit(error)) if error == expected),
+        "the send after the commit gave {over:?}, not {expected:?}"
+    );
+    Ok(())
 }
 
 /// One call to 10,000 distinct keys moves its counts into an index, and
