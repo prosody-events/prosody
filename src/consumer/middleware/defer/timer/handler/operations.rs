@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
 use tracing::{Instrument, debug, error, info};
 
+use super::super::context::TimerDeferContext;
+use super::super::replacement::Replacement;
 use super::super::store::TimerDeferStore;
 use super::{Completion, TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
@@ -145,6 +149,13 @@ where
 
         // The retry runs the stored timer, so its sends derive from that timer,
         // as on its first fire. See `MarkerIdentity::send_source`.
+        let replacement = Arc::new(Replacement::new(stored_trigger.time));
+        let context = TimerDeferContext::reloading(
+            context,
+            self.store.clone(),
+            key.clone(),
+            replacement.clone(),
+        );
         if let Ok(marker) = context.marker_identity() {
             let timer = &stored_trigger;
             let event = TimerEventRef::new(timer.timer_type, timer.time, timer.tag);
@@ -204,7 +215,7 @@ where
             "A deferred timer succeeded on retry"
         );
 
-        let completion = Completion::new(key.clone(), stored_trigger.time);
+        let completion = Completion::new(key.clone(), replacement);
         Ok(TimerDeferOutput::Reloaded(output, completion))
     }
 

@@ -295,8 +295,7 @@ async fn execute_application_timer(
     }
 
     let result = harness
-        .handler
-        .on_timer(harness.context().clone(), trigger, DemandType::Normal)
+        .dispatch(harness.context().clone(), trigger, DemandType::Normal)
         .await;
 
     // Verify result matches expectation
@@ -371,8 +370,7 @@ async fn execute_deferred_timer(
     }
 
     let result = harness
-        .handler
-        .on_timer(harness.context().clone(), trigger, demand)
+        .dispatch(harness.context().clone(), trigger, demand)
         .await;
 
     // Verify result matches expectation

@@ -3,7 +3,7 @@
 use super::handler::OutcomeHandler;
 use super::harness::TestHarness;
 use super::store::StoreOp;
-use super::types::{MessageEvent, Trace, TraceEvent};
+use super::types::{MessageEvent, MessageOutcome, TimerOutcome, Trace, TraceEvent};
 use crate::consumer::DemandType;
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedMessage};
@@ -123,9 +123,17 @@ pub(super) async fn execute_faulted(
         None => {}
     }
 
+    let discards = match event {
+        TraceEvent::Message(e) => matches!(e.outcome, MessageOutcome::Permanent),
+        TraceEvent::Timer(e) => matches!(
+            e.outcome,
+            TimerOutcome::Permanent | TimerOutcome::LoaderPermanent
+        ),
+    };
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
         phase.fire(trigger.as_ref().map(|source| source.time));
+        let before = harness.store().get_next_deferred_message(&key).await?;
         let mut tracker = None;
         let mut timer_commits = None;
         match event {
@@ -162,7 +170,9 @@ pub(super) async fn execute_faulted(
             consumed,
             committed,
             covered_at_settle,
+            before: before.map(|(offset, _)| offset),
             head: head.map(|(offset, _)| offset),
+            discards,
         });
         if committed {
             break;

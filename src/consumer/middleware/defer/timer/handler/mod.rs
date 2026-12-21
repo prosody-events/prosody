@@ -32,7 +32,8 @@
 //! coming even though this dispatch's own commit still advances — `Bypassed`,
 //! no message marker records), and `NoInner` suppresses both. `Reloaded`
 //! forwards the framework's chosen hook with `Ok`, and `after_commit` first
-//! removes the queue entry.
+//! removes the queue entry. It then schedules the timer that the reload
+//! scheduled at its own time, which the queue cannot hold beside the entry.
 
 use super::context::TimerDeferContext;
 use super::store::TimerDeferStore;
@@ -160,17 +161,18 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Wrap context so inner handlers see unified timer state
-        let wrapped_context =
-            TimerDeferContext::new(context, self.store.clone(), trigger.key.clone());
+        // Wrap context so inner handlers see unified timer state. A reload
+        // wraps its own, which records a replacement of the reloaded timer.
+        let key = trigger.key.clone();
+        let wrap = |context| TimerDeferContext::new(context, self.store.clone(), key);
 
         match trigger.timer_type {
             TimerType::DeferredTimer => {
-                self.handle_deferred_timer(wrapped_context, trigger, demand_type)
+                self.handle_deferred_timer(context, trigger, demand_type)
                     .await
             }
             TimerType::Application => {
-                self.handle_application_timer(wrapped_context, trigger, demand_type)
+                self.handle_application_timer(wrap(context), trigger, demand_type)
                     .await
             }
             // `DeferredMessage` is owned by the message-defer middleware:
@@ -181,7 +183,7 @@ where
             // pass-through.
             TimerType::DeferredMessage | TimerType::StateRecovery => self
                 .handler
-                .on_timer(wrapped_context, trigger, demand_type)
+                .on_timer(wrap(context), trigger, demand_type)
                 .await
                 .map(TimerDeferOutput::Inner)
                 .map_err(DeferError::Handler),

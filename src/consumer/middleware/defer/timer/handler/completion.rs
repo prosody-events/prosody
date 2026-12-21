@@ -1,7 +1,11 @@
 //! The removal of a finished timer from the deferred queue.
 
-use tracing::warn;
+use std::sync::Arc;
 
+use tracing::{error, warn};
+
+use super::super::context::TimerDeferContext;
+use super::super::replacement::Replacement;
 use super::super::store::{TimerDeferStore, TimerRetryCompletionResult};
 use super::TimerDeferHandler;
 use crate::Key;
@@ -22,13 +26,14 @@ use crate::timers::{TimerType, Trigger};
 #[derive(Debug)]
 pub struct Completion {
     key: Key,
-    time: CompactDateTime,
+    /// The reloaded time, and the timer that the reload scheduled there.
+    replacement: Arc<Replacement>,
 }
 
 impl Completion {
-    /// The entry at `time` in the queue of `key`.
-    pub(super) fn new(key: Key, time: CompactDateTime) -> Self {
-        Self { key, time }
+    /// The entry at the time of `replacement` in the queue of `key`.
+    pub(super) fn new(key: Key, replacement: Arc<Replacement>) -> Self {
+        Self { key, replacement }
     }
 }
 
@@ -54,13 +59,15 @@ where
     }
 
     /// Removes the timer of `completion` from the queue after its source
-    /// committed. It makes one attempt. After a failure, the retry timer
-    /// fires again, and the dedup filter skips the timer.
+    /// committed, and then schedules its replacement. Each step makes one
+    /// attempt. After a failed removal, the retry timer fires again, and the
+    /// dedup filter skips the timer. The replacement then takes its row.
     pub(super) async fn complete<C>(&self, context: &C, completion: Completion)
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let Completion { key, time } = completion;
+        let Completion { key, replacement } = completion;
+        let time = replacement.time();
         if let Err(error) = self.dequeue(context, &key, time).await {
             warn!(
                 key = %key,
@@ -70,6 +77,22 @@ where
                 "Prosody cannot remove a completed deferred timer from its queue: {error:#}. \
                  The retry timer fires again, the dedup filter skips the timer, and Prosody \
                  removes it then."
+            );
+        }
+
+        let Some(change) = replacement.change() else {
+            return;
+        };
+        let timers = TimerDeferContext::new(context.clone(), self.store.clone(), key.clone());
+        if let Err(error) = timers.apply_timers(&change).await {
+            error!(
+                key = %key,
+                time = %time,
+                topic = %self.topic,
+                partition = self.partition,
+                "Prosody cannot schedule the timer that a deferred timer scheduled at its own \
+                 time: {error:#}. Prosody discards this timer. Schedule it again for this key \
+                 and time."
             );
         }
     }

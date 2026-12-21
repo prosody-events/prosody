@@ -114,6 +114,7 @@ pub(super) async fn execute_faulted(
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
         phase.fire((kind == TimerType::DeferredTimer).then_some(time));
+        let before = harness.store.get_next_deferred_timer(context.key()).await?;
         let outcome = match event {
             TimerTraceEvent::ApplicationTimer(e) => match e.outcome {
                 ApplicationTimerOutcome::Success | ApplicationTimerOutcome::Queued => {
@@ -147,11 +148,14 @@ pub(super) async fn execute_faulted(
                 .lock()
                 .retain(|entry| *entry != (time, TimerType::DeferredTimer));
         }
+        let position = |(trigger, _): (Trigger, u32)| i64::from(i32::from(trigger.time));
         passes.push(Pass {
             consumed,
             committed,
             covered_at_settle,
-            head: head.map(|(trigger, _)| i64::from(i32::from(trigger.time))),
+            before: before.map(position),
+            head: head.map(position),
+            discards: matches!(outcome, HandlerOutcome::Permanent),
         });
         if committed {
             break;
