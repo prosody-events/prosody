@@ -132,20 +132,18 @@ impl Shape {
         first.chain(repeat_n(small + padding, count))
     }
 
-    /// Adds the call in `attempt` to `open`, the records and bytes of the
-    /// earlier calls of its run. The held work checks each record against
-    /// the limit of the call, and then with `open` against the limit of one
-    /// transaction.
+    /// Returns the records and bytes after this call. Only the first
+    /// call has no prefix. A prefix can contain zero records.
     ///
     /// # Errors
     ///
     /// The first limit that a record of the call breaks.
     fn admit(
         self,
-        open: &mut (usize, usize),
+        prefix: Option<(usize, usize)>,
         attempt: usize,
         limit: Budget,
-    ) -> Result<(), CallLimitError> {
+    ) -> Result<(usize, usize), CallLimitError> {
         let mut call = (0, 0);
         for bytes in self.records(attempt) {
             call = (call.0 + 1, call.1 + bytes);
@@ -161,14 +159,14 @@ impl Shape {
                     available: limit.bytes,
                 });
             }
-            if open.0 > 0
+            if let Some(open) = prefix
                 && (open.0 + call.0 > TRANSACTION.records || open.1 + call.1 > TRANSACTION.bytes)
             {
                 return Err(CallLimitError::Run);
             }
         }
-        *open = (open.0 + call.0, open.1 + call.1);
-        Ok(())
+        let open = prefix.unwrap_or_default();
+        Ok((open.0 + call.0, open.1 + call.1))
     }
 
     /// Sends the records of the call of the event at `index` in `attempt`.
@@ -203,6 +201,9 @@ impl Arbitrary for Case {
         if u8::arbitrary(g).is_multiple_of(5) {
             let mut shapes = vec![Shape::Small; length + 1];
             let at = 1 + usize::arbitrary(g) % (length - 1);
+            if bool::arbitrary(g) {
+                shapes[..at].fill(Shape::Zero);
+            }
             shapes[at] = Shape::Fanout(TRANSACTION.records + 1 + usize::from(u8::arbitrary(g)));
             return Self {
                 shapes,
@@ -273,9 +274,13 @@ impl Expected {
         let mut open = (0, 0);
         for (at, shape) in case.shapes.iter().enumerate().skip(start) {
             self.calls[at] += 1;
-            if let Err(error) = shape.admit(&mut open, self.calls[at], case.limit) {
-                self.refused.push((at, error.to_string()));
-                return (open.0, Some(at));
+            let prefix = (at > start).then_some(open);
+            match shape.admit(prefix, self.calls[at], case.limit) {
+                Ok(total) => open = total,
+                Err(error) => {
+                    self.refused.push((at, error.to_string()));
+                    return (open.0, Some(at));
+                }
             }
         }
         (open.0, None)
@@ -285,10 +290,9 @@ impl Expected {
     fn alone(&mut self, case: &Case, at: usize) {
         loop {
             self.calls[at] += 1;
-            let mut open = (0, 0);
-            match case.shapes[at].admit(&mut open, self.calls[at], case.limit) {
-                Ok(()) => {
-                    self.decide(open.0);
+            match case.shapes[at].admit(None, self.calls[at], case.limit) {
+                Ok((records, _)) => {
+                    self.decide(records);
                     return;
                 }
                 Err(error) => self.refused.push((at, error.to_string())),
