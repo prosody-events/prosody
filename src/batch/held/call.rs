@@ -15,8 +15,11 @@ const LISTED: usize = 64;
 
 /// A count of records and of their bytes. The bytes of a record are those of
 /// [`Outbox::bytes`](super::Outbox::bytes).
+///
+/// The type is `pub` only because the `pub` trait
+/// [`Transactional`](crate::coordinator::Transactional) names it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Weight {
+pub struct Weight {
     /// The count of records.
     pub(crate) records: usize,
     /// The count of bytes.
