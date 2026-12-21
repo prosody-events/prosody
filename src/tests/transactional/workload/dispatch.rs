@@ -28,7 +28,7 @@ use crate::consumer::{DemandType, EventHandler};
 use crate::coordinator::{Coordinator, Settings};
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::decision::{Destination, SegmentKey, TopicId};
+use crate::decision::{Destination, SegmentKey};
 use crate::error::ErrorCategory;
 use crate::producer::transaction::{KafkaFactory, TransactionConfiguration, Transactions};
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
@@ -392,10 +392,7 @@ pub(super) async fn coordinator<S: DecisionStore + Clone>(
     decisions: &Counted<S>,
     segment: SegmentKey,
 ) -> Result<Coordinator<Timed<Factory>, Owner, Counted<S>>> {
-    let destination = Destination {
-        name: topic,
-        id: TopicId::from(Uuid::new_v4()),
-    };
+    let destination = Destination { name: topic };
     let (writer, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
     if pending != Pending::Idle {
         return Err(eyre!("the segment row is not idle"));
