@@ -276,22 +276,7 @@ async fn timer_commit(
         ensure!(ended == Some(false), "the dispatch ended with {ended:?}");
     }
 
-    tally.check_commits(0, heals, &[], |attempt| Expect {
-        outcome: Ok(()),
-        retired: Vec::new(),
-        own: attempt,
-        earlier: true,
-        decision: selected.then_some((0..0, 1)),
-    })?;
-    if selected {
-        let commits = tally.broker.commits();
-        ensure!(
-            commits == heals,
-            "{commits} Kafka transactions for {heals} commits, so the final empty flush added one"
-        );
-        check_log(&tally.decisions, &tally.broker)?;
-    }
-    tally.check(1, |_| (heals, heals), |_| fired.source())?;
+    check_publication(&tally, &fired, heals, selected)?;
     if let Some(id) = fired.reload {
         ensure!(
             dedup.exists(id).await?,
@@ -310,6 +295,26 @@ async fn timer_commit(
     );
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
+}
+
+/// Each context commit publishes once. The final flush sends no records.
+fn check_publication(tally: &Tally, fired: &Fired, heals: usize, selected: bool) -> Result<()> {
+    tally.check_commits(0, heals, &[], |attempt| Expect {
+        outcome: Ok(()),
+        retired: Vec::new(),
+        own: attempt,
+        earlier: true,
+        decision: selected.then_some((0..0, 1)),
+    })?;
+    if selected {
+        let commits = tally.broker.commits();
+        ensure!(
+            commits == heals,
+            "{commits} Kafka transactions for {heals} commits, so the final empty flush added one"
+        );
+        check_log(&tally.decisions, &tally.broker)?;
+    }
+    tally.check(1, |_| (heals, heals), |_| fired.source())
 }
 
 /// Dispatches `event` to `handler` on the partition of `manager`. Returns
