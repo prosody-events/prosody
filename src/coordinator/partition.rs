@@ -35,7 +35,7 @@ use tracing::{error, warn};
 /// **Invariant:** the writer slot is empty only while a batch holds the
 /// writer, or after a decided batch did not retire. In the second case the
 /// partition stops: each later prepare fails `Terminal` before it sends.
-/// Recovery finishes the batch after the next assignment.
+/// Recovery finishes the batch and fills the slot through [`Self::refill`].
 pub(crate) struct Coordinator<F: Factory, O, S> {
     inner: Arc<Inner<F, O, S>>,
 }
@@ -95,6 +95,30 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
         Self {
             inner: self.inner.clone(),
         }
+    }
+}
+
+impl<F: Factory, O, S> Coordinator<F, O, S> {
+    /// Fills an empty writer slot with the writer that `recover` returns.
+    ///
+    /// A full slot returns at once and runs no I/O. An empty slot runs
+    /// `recover`, which must finish the batch that left the slot empty. The
+    /// call holds the slot lock throughout, so a concurrent decide waits for
+    /// recovery. A running batch holds the lock until it retires, so the call
+    /// also waits for that batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `recover`. The slot then stays empty.
+    pub(crate) async fn refill<E, Fut>(&self, recover: impl FnOnce() -> Fut) -> Result<(), E>
+    where
+        Fut: Future<Output = Result<DecisionWriter<S>, E>>,
+    {
+        let mut slot = self.inner.writer.lock().await;
+        if slot.is_none() {
+            *slot = Some(recover().await?);
+        }
+        Ok(())
     }
 }
 

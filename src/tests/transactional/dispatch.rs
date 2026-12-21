@@ -20,8 +20,8 @@ use crate::consumer::{DemandType, EventHandler};
 use crate::coordinator::Coordinator;
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
-use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::error::ErrorCategory;
+use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Update};
+use crate::error::{ErrorCategory, RetryAlert};
 use crate::state::StateName;
 use crate::state::tests::support::Hold;
 use bytes::Bytes;
@@ -103,7 +103,7 @@ pub(super) struct Dispatch {
     /// The outbox of ordinary sends. A transactional call sends nothing
     /// here.
     pub(super) outbox: Model,
-    coordinator: Tx,
+    pub(super) coordinator: Tx,
     pub(super) handle: JoinHandle<()>,
 }
 
@@ -247,6 +247,20 @@ impl Dispatch {
         let (_, pending) =
             DecisionWriter::open(self.decisions.clone(), self.segment, self.limits).await?;
         Ok(pending)
+    }
+
+    /// Recovers the segment row in place of the recovery of a partition: it
+    /// checks that the row holds a decision, and clears it.
+    pub(super) async fn recover(&self) -> Result<DecisionWriter<Decisions>> {
+        let (writer, pending) =
+            DecisionWriter::open(self.decisions.clone(), self.segment, self.limits).await?;
+        ensure!(
+            matches!(pending, Pending::Decided(_)),
+            "recovery found no decision"
+        );
+        Ok(writer
+            .write(Update::CLEAR, &RetryAlert::default(), || false)
+            .await?)
     }
 
     /// Checks that no part of the event is visible at `moment`: the broker
