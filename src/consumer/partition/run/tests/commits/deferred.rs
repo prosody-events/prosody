@@ -130,6 +130,7 @@ async fn reload(timer: bool, writes: bool, traffic: Traffic) -> Result<()> {
             overflows: false,
         },
         writes,
+        reschedule: true,
         ids: Arc::from([]),
         shapes: if matches!(traffic, Traffic::Empty) {
             Arc::from([Shape::Zero])

@@ -56,6 +56,7 @@ async fn a_split_waits_for_the_abort_of_a_timed_out_delivery() -> Result<()> {
             overflows: false,
         },
         writes: true,
+        reschedule: false,
         ids: ids.clone(),
         shapes: Arc::from([]),
         dedup: dedup.clone(),
