@@ -25,7 +25,9 @@ pub(crate) enum PartitionError {
     #[error("a prepare broke a limit that each send checks: {0}")]
     Unchecked(InvalidDecision),
 
-    /// The records do not fit in the client capacity.
+    /// The records do not wait for the client capacity, or exceed it. The
+    /// queue of a client holds at least one call, so a checked call that
+    /// exceeds it is a defect.
     #[error(transparent)]
     Capacity(#[from] CapacityError),
 
@@ -70,13 +72,12 @@ impl ClassifyError for PartitionError {
         match self {
             Self::Destination(error) => error.classify_error(),
             Self::Unchecked(_)
+            | Self::Capacity(CapacityError::Exceeded)
             | Self::Stopped
             | Self::Unplaced
             | Self::Lease(LeaseError::Revoked)
             | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
-            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
-                ErrorCategory::Permanent
-            }
+            Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
             // A call or a decision over its limits shows a limit that does not
             // match the handler. No data is corrupt, so the key retries.
             Self::Invalid(_)

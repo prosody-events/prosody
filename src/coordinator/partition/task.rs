@@ -118,6 +118,8 @@ where
         progress.send_replace(Progress::Decided);
 
         if !self.publish(batch, &members, lease).await {
+            // The partition stops before a member learns of the failure.
+            drop(slot);
             progress.send_replace(Progress::Stopped);
             return;
         }

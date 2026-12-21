@@ -6,7 +6,7 @@
 //! transaction in place of the abort never sends that signal, so each test
 //! waits for the signal or for the step that must not come first.
 
-use super::broker::Broker;
+use super::broker::{Broker, Owner};
 use super::dispatch::{Dispatch, EVENT, KEY, Setup, sent};
 use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::{State, expect};
@@ -16,8 +16,9 @@ use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::select;
+use tokio::sync::Notify;
 use tokio::time::timeout;
+use tokio::{join, select};
 
 /// A failed attempt with an open transaction aborts it before retry runs
 /// the handler again. The broker holds the abort. The handler runs again
@@ -208,6 +209,66 @@ fn a_refill_restarts_a_stopped_partition() -> Result<()> {
         let Pending::Decided(_) = dispatch.pending().await? else {
             bail!("the refilled partition wrote no decision");
         };
+        Ok(())
+    })
+}
+
+/// A refill does not wait for a batch that waits for the refill. The client
+/// has one producer. Batch B of another key holds it, and the decide of B
+/// waits for the writer slot after batch A lost the writer. The resend of
+/// the refill needs the producer, so the refill must not hold the slot lock
+/// while it waits. B then finds the slot empty, aborts, and frees the
+/// producer, and the refill fills the slot.
+#[test]
+fn a_refill_never_waits_for_a_batch_that_waits_for_the_slot() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let mut setup = Setup::new("tx_failure_refill_order", broker.clone());
+        setup.gated = &[LEDGER];
+        let mut dispatch = Dispatch::start(setup).await?;
+        let gate = dispatch.gate(LEDGER)?;
+        timeout(GUARD, gate.entered())
+            .await
+            .map_err(|_| eyre!("batch A never reached its promotion"))?;
+
+        // B joins the next batch, and the stage of its member waits. B begins
+        // on the only producer after the commit of A fails.
+        let holds = dispatch.fixture.holds.clone();
+        holds.stage().arm(1);
+        let (later, _) = dispatch.other("later", EVENT + 1, None).await?;
+        dispatch.placed(2).await?;
+        let enqueued = broker.enqueued();
+        broker.fail_commits();
+        gate.release();
+        dispatch.abandoned().await?;
+        timeout(GUARD, enqueued)
+            .await
+            .map_err(|_| eyre!("batch B never sent"))?;
+
+        // The resend of the refill waits for the producer that B holds. Then
+        // the member of B decides.
+        let recovering = Notify::new();
+        let transactions = dispatch.coordinator.inner().transactions();
+        let recover = || async {
+            recovering.notify_one();
+            let reservation = transactions.reserve(&[]).await?;
+            let requester = transactions.requester(Owner::default());
+            requester.begin(reservation).await?.abort().await?;
+            dispatch.recover().await
+        };
+        let refill = dispatch.coordinator.inner().refill(recover);
+        let decide = async {
+            recovering.notified().await;
+            holds.stage().release();
+        };
+        let (refilled, ()) = timeout(GUARD, async { join!(refill, decide) })
+            .await
+            .map_err(|_| eyre!("the refill and the decide of batch B wait for each other"))?;
+        refilled?;
+        timeout(GUARD, later)
+            .await
+            .map_err(|_| eyre!("the member of batch B never finished"))??;
         Ok(())
     })
 }

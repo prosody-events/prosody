@@ -55,6 +55,12 @@ use error::PartitionError;
 /// lock without putting the writer back. In the second case the partition
 /// stops: each later prepare fails `Terminal` before it sends. Recovery
 /// finishes the batch and fills the slot through [`Self::refill`].
+///
+/// **Lock order:** a batch task takes the request lock of its lease, then
+/// the slot lock. A refill takes the refill lock, then a producer for its
+/// resend, then the slot lock. It never holds the slot lock while it waits
+/// for a producer. So a batch that holds the only producer and waits for
+/// the slot finds it empty, aborts, and frees the producer.
 pub(crate) struct Coordinator<F: Factory, O, S> {
     inner: Arc<Inner<F, O, S>>,
 }
@@ -94,6 +100,8 @@ struct Inner<F: Factory, O, S> {
     /// it, so a clear flag shows a slot that is full or that a running batch
     /// holds.
     lost: Arc<AtomicBool>,
+    /// Lets one refill run at a time. See [`Coordinator`] for the lock order.
+    refills: Mutex<()>,
     segment: SegmentKey,
     settings: Settings,
 }
@@ -152,10 +160,10 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
 }
 
 impl<F: Factory, O, S> Coordinator<F, O, S> {
-    /// The count of the reservations of the client that started, for tests.
+    /// The transactional producers of the client, for tests.
     #[cfg(test)]
-    pub(crate) fn reservations(&self) -> usize {
-        self.inner.transactions.reservations()
+    pub(crate) fn transactions(&self) -> &Transactions<F> {
+        &self.inner.transactions
     }
 
     /// Waits until `members` prepares joined a batch, for tests. Returns
@@ -171,10 +179,10 @@ impl<F: Factory, O, S> Coordinator<F, O, S> {
     ///
     /// Unless a batch lost the writer, the call costs one atomic load, with
     /// no lock and no I/O. A running batch that holds the writer does not
-    /// make it wait. After a loss, the call takes the slot lock and runs
-    /// `recover`, which must finish the batch that lost the writer. The call
-    /// holds the slot lock throughout, so a concurrent decide or refill waits
-    /// for recovery.
+    /// make it wait. After a loss, refills run one at a time, and `recover`
+    /// must finish the batch that lost the writer. The call takes the slot
+    /// lock only to put the writer back, as [`Coordinator`] orders the locks.
+    /// A decide that waits for the slot meanwhile finds it empty and aborts.
     ///
     /// # Errors
     ///
@@ -183,18 +191,22 @@ impl<F: Factory, O, S> Coordinator<F, O, S> {
     where
         Fut: Future<Output = Result<DecisionWriter<S>, E>>,
     {
-        if !self.inner.lost.load(Ordering::Acquire) {
+        let lost = || self.inner.lost.load(Ordering::Acquire);
+        if !lost() {
             return Ok(());
         }
-        let mut slot = self.inner.writer.lock().await;
-        if slot.is_none() {
-            let writer = recover().await?;
-            *slot = Some(Idle {
-                writer,
-                row: Row::Clear,
-            });
-            self.inner.lost.store(false, Ordering::Release);
+        let _refill = self.inner.refills.lock().await;
+        // An earlier refill can have filled the slot while this one waited.
+        if !lost() {
+            return Ok(());
         }
+        let writer = recover().await?;
+        let mut slot = self.inner.writer.lock().await;
+        *slot = Some(Idle {
+            writer,
+            row: Row::Clear,
+        });
+        self.inner.lost.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -225,6 +237,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 #[cfg(test)]
                 placed: watch::channel(0).0,
                 lost: Arc::new(AtomicBool::new(false)),
+                refills: Mutex::new(()),
                 segment,
                 settings,
             }),

@@ -74,7 +74,7 @@ fn consecutive_batches_clear_the_row_once() -> Result<()> {
 
         let handled = finish(&mut dispatch, others).await?;
         ensure!(handled == [1; BATCHES], "the handler calls are {handled:?}");
-        let reserved = dispatch.coordinator.inner().reservations();
+        let reserved = dispatch.coordinator.inner().transactions().reservations();
         ensure!(
             broker.begins() == BATCHES && broker.commits() == BATCHES && reserved == BATCHES,
             "{BATCHES} batches made {} transactions, {} commits and {reserved} reservations",

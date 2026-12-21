@@ -11,10 +11,11 @@ use super::error::PartitionError;
 use crate::batch::{Admission, Sends, Size, admit};
 use crate::decision::Decision;
 use crate::decision::store::DecisionStore;
-use crate::producer::transaction::{Factory, Ownership, Reservation};
+use crate::producer::transaction::{CapacityError, Factory, Ownership, Reservation};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::spawn;
+use tracing::error;
 
 /// The batch that later members of the partition can join, with the size
 /// that admission checks a joining run against.
@@ -52,7 +53,18 @@ where
         }
         let records = sends.records();
         let destinations = self.destinations(records, planned).await?;
-        let reservation = self.transactions.reserve(records).await?;
+        let reservation = self.transactions.reserve(records).await;
+        let reservation = reservation.inspect_err(|error| {
+            if matches!(error, CapacityError::Exceeded) {
+                error!(
+                    segment = ?self.segment,
+                    %error,
+                    "A transactional send reached its prepare with more records than the client \
+                     capacity holds. Each send checks the call limit, which the capacity holds, \
+                     so this is a defect. Prosody abandons the event. Report this defect."
+                );
+            }
+        })?;
 
         let version = &self.settings.version;
         let decision = Decision::planned_len(version, &destinations, planned, records.len());
