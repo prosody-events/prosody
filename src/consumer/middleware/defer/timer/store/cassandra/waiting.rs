@@ -25,7 +25,7 @@ impl WaitingHint {
     ) -> Result<Self, TimerConflict> {
         let count = NonZeroU32::new(count.cast_unsigned()).ok_or(TimerConflict::Invalid)?;
         // Include the rounding second so the hint cannot expire before a row.
-        let ttl = remaining.map_or(0, |seconds| {
+        let ttl = remaining.map_or(0_i32, |seconds| {
             bind_ttl(Some(seconds.saturating_add(1).into()))
         });
         Ok(Self { count, times, ttl })

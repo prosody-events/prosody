@@ -193,10 +193,10 @@ impl<'a> Queue<'a> {
             .successor
             .as_ref()
             .is_some_and(|saved| saved.delivery.is_some() && saved.cancelling.is_none());
-        let held = matches!(original, Successor::Waiting(..));
+        let was_waiting = matches!(original, Successor::Waiting(..));
         let waiting = if requested {
-            Some(request(previous, row.time, ttl, held)?)
-        } else if held {
+            Some(request(previous, row.time, ttl, was_waiting)?)
+        } else if was_waiting {
             self.waiting_without(row.time)?
         } else {
             previous
