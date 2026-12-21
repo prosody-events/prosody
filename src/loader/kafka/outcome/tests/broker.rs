@@ -6,6 +6,7 @@ use super::fixture::{LONG_TIMEOUT, SHORT_TIMEOUT, TestTransaction, Written, raw}
 use super::*;
 use crate::kafka::base_config;
 use crate::otel::SpanRelation;
+use crate::recovery::Prove;
 use crate::test_util::kafka::{BOOTSTRAP, admin, create_topic, delete_topic, with_topic};
 use crate::test_util::{ModelProperty, TEST_RUNTIME, integration_test_count};
 use color_eyre::Result;
@@ -161,8 +162,9 @@ async fn an_open_transaction_is_unresolved() -> Result<()> {
             );
         }
         open.commit().await?;
+        // Recovery proves through its trait.
         assert_eq!(
-            proof(reader.prove(&targets, WAIT).await?),
+            proof(Prove::prove(&reader, &targets, WAIT).await?),
             Proof::Committed,
             "the commit proves committed"
         );
