@@ -12,7 +12,8 @@
 //! `build_common_middleware`), just outside `cancellation`. It is a
 //! **stateless duplicate filter**: a dedup hit short-circuits before the
 //! inner runs. The filter reads the message marker: the dedup id of the
-//! session `EventRef`, or the deferred-reload override (`message_marker()`).
+//! session `EventRef`, or the override of a deferred message or timer reload
+//! (`message_marker()`).
 //! The `settle` boundary writes the marker.
 //!
 //! Deduplication is mandatory. It has no disabled variant.
@@ -183,20 +184,7 @@ where
         H: HandlerMethod<T>,
         C: EventContext<Payload = T::Payload>,
     {
-        // The filter reads the identity that the settle boundary records.
-        // It reads the session dedup ID or the deferred-load override. Thus,
-        // the filter and record cannot disagree. A missing source skips filtering.
-        let marker = context
-            .marker_identity()
-            .ok()
-            .and_then(|marker| marker.message_marker());
-        if let Some(marker) = marker
-            && self
-                .store
-                .exists(marker.into_uuid())
-                .await
-                .map_err(|error| DeduplicationError::Store(Box::new(error)))?
-        {
+        if self.recorded(&context).await? {
             info_span!(parent: message.span(), "message.filtered", reason = "deduplicated")
                 .in_scope(|| debug!("message deduplicated"));
             return Ok(None);
@@ -205,6 +193,28 @@ where
             .await
             .map(Some)
             .map_err(DeduplicationError::Inner)
+    }
+
+    /// Returns `true` when the store holds the dedup id of `context`.
+    ///
+    /// The filter reads the identity that the settle boundary records: the
+    /// session dedup id or the reload override. Thus, the filter and the
+    /// record cannot disagree. An event without a dedup id passes.
+    async fn recorded<C>(&self, context: &C) -> Result<bool, DeduplicationError<T::Error>>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        let marker = context
+            .marker_identity()
+            .ok()
+            .and_then(|marker| marker.message_marker());
+        let Some(marker) = marker else {
+            return Ok(false);
+        };
+        self.store
+            .exists(marker.into_uuid())
+            .await
+            .map_err(|error| DeduplicationError::Store(Box::new(error)))
     }
 }
 
@@ -359,6 +369,8 @@ where
             .await
     }
 
+    /// Filters a deferred timer reload whose dedup id the store holds. A
+    /// timer without a reload has no dedup id and passes.
     async fn on_timer<C>(
         &self,
         context: C,
@@ -368,6 +380,11 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
+        if self.recorded(&context).await? {
+            info_span!(parent: trigger.span(), "timer.filtered", reason = "deduplicated")
+                .in_scope(|| debug!("timer deduplicated"));
+            return Ok(None);
+        }
         self.inner
             .on_timer(context, trigger, demand_type)
             .await

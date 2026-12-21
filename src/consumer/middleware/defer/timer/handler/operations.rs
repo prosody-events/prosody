@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
 use tracing::{Instrument, debug, error, info};
 
+use super::super::context::TimerDeferContext;
+use super::super::replacement::Replacement;
 use super::super::store::{TimerDeferStore, TimerRetryCompletionResult};
-use super::{TimerDeferHandler, TimerDeferOutput};
+use super::{Completion, TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -145,6 +149,13 @@ where
 
         // The retry runs the stored timer, so its sends derive from that timer,
         // as on its first fire. See `MarkerIdentity::send_source`.
+        let replacement = Arc::new(Replacement::new(stored_trigger.time));
+        let context = TimerDeferContext::reloading(
+            context,
+            self.store.clone(),
+            key.clone(),
+            replacement.clone(),
+        );
         if let Ok(marker) = context.marker_identity() {
             let timer = &stored_trigger;
             let event = TimerEventRef::new(timer.timer_type, timer.time, timer.tag);
@@ -193,7 +204,7 @@ where
             self.source.clone(),
         );
 
-        self.complete_and_advance(&context, &stored_trigger).await?;
+        self.schedule_retry_timer(&context, 0).await?;
 
         info!(
             key = %key,
@@ -204,7 +215,8 @@ where
             "A deferred timer succeeded on retry"
         );
 
-        Ok(TimerDeferOutput::Inner(output))
+        let completion = Completion::new(key.clone(), replacement);
+        Ok(TimerDeferOutput::Reloaded(output, completion))
     }
 
     /// Defers a timer for the first time after the inner handler returned a
@@ -410,12 +422,9 @@ where
         }
     }
 
-    /// Removes the timer from the queue after a success, a permanent failure,
-    /// or a corrupted entry. The timer write covers the next entry before the
-    /// queue advances. An empty queue clears the timer, so a drained queue
-    /// pays one timer insert and one clear. A stray retry timer on an empty
-    /// queue reloads nothing. The fire consumes it, and the handler deletes
-    /// the key.
+    /// Removes the timer from the queue after a permanent failure or a
+    /// corrupted entry. The timer write covers the next entry before the
+    /// queue advances.
     pub(super) async fn complete_and_advance<C>(
         &self,
         context: &C,
@@ -425,10 +434,26 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         self.schedule_retry_timer(context, 0).await?;
+        self.dequeue(context, &trigger.key, trigger.time).await
+    }
 
+    /// Removes the timer at `time` from the queue of `key`. A covering retry
+    /// timer exists already. An empty queue clears the timer, so a drained
+    /// queue pays one timer insert and one clear. A stray retry timer on an
+    /// empty queue reloads nothing. The fire consumes it, and the handler
+    /// deletes the key.
+    pub(super) async fn dequeue<C>(
+        &self,
+        context: &C,
+        key: &Key,
+        time: CompactDateTime,
+    ) -> Result<(), DeferError<S::Error, T::Error>>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
         let result = self
             .store
-            .complete_retry_success(&trigger.key, trigger.time)
+            .complete_retry_success(key, time)
             .await
             .map_err(DeferError::Store)?;
 

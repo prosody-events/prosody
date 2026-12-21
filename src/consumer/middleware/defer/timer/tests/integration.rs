@@ -35,8 +35,7 @@ fn simple_defer_and_retry_succeeds() -> color_eyre::Result<()> {
         // Create and process application timer
         let trigger = TestHarness::create_trigger("test-key", 1000);
         let result = harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger.clone(),
                 DemandType::Normal,
@@ -64,8 +63,7 @@ fn simple_defer_and_retry_succeeds() -> color_eyre::Result<()> {
 
         let retry_trigger = TestHarness::create_deferred_timer_trigger("test-key", 1001);
         let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await;
 
         // Should succeed
@@ -98,8 +96,7 @@ fn queues_timers_while_key_deferred() -> color_eyre::Result<()> {
 
         let trigger1 = TestHarness::create_trigger("test-key", 1000);
         harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger1.clone(),
                 DemandType::Normal,
@@ -109,8 +106,7 @@ fn queues_timers_while_key_deferred() -> color_eyre::Result<()> {
         // Second timer arrives while key is deferred - should queue
         let trigger2 = TestHarness::create_trigger("test-key", 2000);
         let result = harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger2.clone(),
                 DemandType::Normal,
@@ -138,8 +134,7 @@ fn queues_timers_while_key_deferred() -> color_eyre::Result<()> {
         harness.inner_handler.set_outcome(HandlerOutcome::Success);
         let retry_trigger = TestHarness::create_deferred_timer_trigger("test-key", 1001);
         harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await?;
 
         // Key should still be deferred (has second timer)
@@ -166,8 +161,7 @@ fn increments_retry_count_on_transient_failure() -> color_eyre::Result<()> {
 
         let trigger = TestHarness::create_trigger("test-key", 1000);
         harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger.clone(),
                 DemandType::Normal,
@@ -181,8 +175,7 @@ fn increments_retry_count_on_transient_failure() -> color_eyre::Result<()> {
         harness.inner_handler.set_outcome(HandlerOutcome::Transient);
         let retry_trigger = TestHarness::create_deferred_timer_trigger("test-key", 1001);
         let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await;
 
         // Should succeed (re-deferred)
@@ -210,8 +203,7 @@ fn partial_failure_orphaned_timer_cleanup() -> color_eyre::Result<()> {
         // This can happen if timer scheduled but store write failed
         let retry_trigger = TestHarness::create_deferred_timer_trigger("orphan-key", 1000);
         let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await;
 
         // Should succeed (orphan cleaned up)
@@ -238,8 +230,7 @@ fn decider_gates_initial_deferral_only() -> color_eyre::Result<()> {
 
         let trigger = TestHarness::create_trigger("test-key", 1000);
         let result = harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger.clone(),
                 DemandType::Normal,
@@ -273,8 +264,7 @@ fn re_deferral_ignores_decider() -> color_eyre::Result<()> {
 
         let trigger = TestHarness::create_trigger("test-key", 1000);
         harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger.clone(),
                 DemandType::Normal,
@@ -287,8 +277,7 @@ fn re_deferral_ignores_decider() -> color_eyre::Result<()> {
 
         let retry_trigger = TestHarness::create_deferred_timer_trigger("test-key", 1001);
         let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await;
 
         // Should succeed (re-deferred despite decider)
@@ -389,8 +378,7 @@ fn permanent_error_schedules_timer_for_next() -> color_eyre::Result<()> {
 
         let trigger1 = TestHarness::create_trigger("perm-error-key", 1000);
         harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger1.clone(),
                 DemandType::Normal,
@@ -400,8 +388,7 @@ fn permanent_error_schedules_timer_for_next() -> color_eyre::Result<()> {
         // Second timer queues behind first
         let trigger2 = TestHarness::create_trigger("perm-error-key", 2000);
         harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger2.clone(),
                 DemandType::Normal,
@@ -415,8 +402,7 @@ fn permanent_error_schedules_timer_for_next() -> color_eyre::Result<()> {
         harness.inner_handler.set_outcome(HandlerOutcome::Permanent);
         let retry_trigger = TestHarness::create_deferred_timer_trigger("perm-error-key", 1001);
         let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await;
 
         // Should fail (permanent errors propagate)
@@ -443,8 +429,7 @@ fn permanent_error_schedules_timer_for_next() -> color_eyre::Result<()> {
         harness.inner_handler.set_outcome(HandlerOutcome::Success);
         let retry_trigger2 = TestHarness::create_deferred_timer_trigger("perm-error-key", 2001);
         let result = harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 retry_trigger2,
                 DemandType::Normal,
@@ -470,8 +455,8 @@ fn permanent_error_schedules_timer_for_next() -> color_eyre::Result<()> {
 
 #[test]
 fn permanent_error_propagates_wrapped() -> color_eyre::Result<()> {
-    // Permanent errors are properly wrapped in DeferError::Handler and propagated
-    // up the middleware stack for observability.
+    // Permanent errors are properly wrapped in DeferError::Handler and
+    // propagated up the middleware stack for observability.
     //
     // The CommittingHandler at the top of the stack calls on_timer_error() for
     // observability (logging, metrics) and commits the timer (marking it as
@@ -487,8 +472,7 @@ fn permanent_error_propagates_wrapped() -> color_eyre::Result<()> {
 
         let trigger = TestHarness::create_trigger("propagate-key", 1000);
         harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger.clone(),
                 DemandType::Normal,
@@ -499,8 +483,7 @@ fn permanent_error_propagates_wrapped() -> color_eyre::Result<()> {
         harness.inner_handler.set_outcome(HandlerOutcome::Permanent);
         let retry_trigger = TestHarness::create_deferred_timer_trigger("propagate-key", 1001);
         let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await;
 
         // Should be DeferError::Handler wrapping the permanent error
@@ -540,10 +523,10 @@ fn span_restored_on_retry() -> color_eyre::Result<()> {
     // 2. Timer defers, span context stored via propagator.inject_context()
     // 3. DeferredTimer fires, span context restored via propagator.extract()
     // 4. A reload span is built from the restored context per the configured
-    //    relation and installed as the trigger's live dispatch span (reload time is
-    //    dispatch time on the defer path)
-    // 5. Inner handler receives the retry trigger carrying that span, whose context
-    //    chains back to the original trace
+    //    relation and installed as the trigger's live dispatch span (reload
+    //    time is dispatch time on the defer path)
+    // 5. Inner handler receives the retry trigger carrying that span, whose
+    //    context chains back to the original trace
     init_test_logging();
 
     TEST_RUNTIME.block_on(async {
@@ -557,13 +540,13 @@ fn span_restored_on_retry() -> color_eyre::Result<()> {
         harness.inner_handler.set_outcome(HandlerOutcome::Transient);
         harness.decider.set_next(true);
 
-        // Create trigger with the current span (which has parent_span as context)
+        // Create trigger with the current span (which has parent_span as
+        // context)
         let trigger = TestHarness::create_trigger("span-test-key", 1000);
 
         // Process the application timer - should be deferred
         let result = harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger.clone(),
                 DemandType::Normal,
@@ -585,13 +568,13 @@ fn span_restored_on_retry() -> color_eyre::Result<()> {
 
         let retry_trigger = TestHarness::create_deferred_timer_trigger("span-test-key", 1001);
         let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await;
 
         assert!(result.is_ok(), "Retry should succeed");
 
-        // Verify the inner handler was called (it received the trigger with span)
+        // Verify the inner handler was called (it received the trigger with
+        // span)
         let calls = harness.inner_handler.timer_calls();
         assert!(
             calls.len() >= 2,
@@ -622,13 +605,14 @@ fn span_extraction_failure_fallback() -> color_eyre::Result<()> {
     // gracefully falls back to using Span::current() rather than failing.
     //
     // If span extraction from the database fails (invalid/corrupt data), log at
-    // debug level (matching existing timer store pattern) and use Span::current()
-    // as fallback. This ensures timer processing continues even with degraded
-    // tracing.
+    // debug level (matching existing timer store pattern) and use
+    // Span::current() as fallback. This ensures timer processing continues even
+    // with degraded tracing.
     //
     // The MemoryTimerDeferStore stores the Context directly, so we can't easily
     // simulate corrupt data. However, we can verify that when a timer is stored
-    // and retrieved, processing continues even without an active tracing context.
+    // and retrieved, processing continues even without an active tracing
+    // context.
     init_test_logging();
 
     TEST_RUNTIME.block_on(async {
@@ -647,8 +631,7 @@ fn span_extraction_failure_fallback() -> color_eyre::Result<()> {
 
         // Process - should defer
         let result = harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger.clone(),
                 DemandType::Normal,
@@ -667,8 +650,7 @@ fn span_extraction_failure_fallback() -> color_eyre::Result<()> {
 
         let retry_trigger = TestHarness::create_deferred_timer_trigger("fallback-test-key", 1001);
         let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
+            .dispatch(harness.context().clone(), retry_trigger, DemandType::Normal)
             .await;
 
         assert!(
@@ -689,11 +671,11 @@ fn span_extraction_failure_fallback() -> color_eyre::Result<()> {
 
 #[test]
 fn disabled_config_propagates_errors_no_deferral() -> color_eyre::Result<()> {
-    // When `enabled: false`, transient errors propagate to the caller instead of
-    // being absorbed by deferral. No deferral occurs.
+    // When `enabled: false`, transient errors propagate to the caller instead
+    // of being absorbed by deferral. No deferral occurs.
     //
-    // New failures propagate to retry middleware (no deferral for either messages
-    // or timers).
+    // New failures propagate to retry middleware (no deferral for either
+    // messages or timers).
     init_test_logging();
 
     TEST_RUNTIME.block_on(async {
@@ -707,8 +689,7 @@ fn disabled_config_propagates_errors_no_deferral() -> color_eyre::Result<()> {
 
         let trigger = TestHarness::create_trigger("disabled-test-key", 1000);
         let result = harness
-            .handler
-            .on_timer(
+            .dispatch(
                 harness.context().clone(),
                 trigger.clone(),
                 DemandType::Normal,
@@ -769,16 +750,14 @@ fn retry_handler_runs_inside_the_reload_span() -> color_eyre::Result<()> {
             harness.decider.set_next(true);
             let trigger = TestHarness::create_trigger("ambient-key", 1000);
             let result = harness
-                .handler
-                .on_timer(harness.context().clone(), trigger, DemandType::Normal)
+                .dispatch(harness.context().clone(), trigger, DemandType::Normal)
                 .await;
             assert!(result.is_ok(), "Defer should absorb transient error");
 
             harness.inner_handler.set_outcome(HandlerOutcome::Success);
             let retry = TestHarness::create_deferred_timer_trigger("ambient-key", 1001);
             let result = harness
-                .handler
-                .on_timer(harness.context().clone(), retry, DemandType::Normal)
+                .dispatch(harness.context().clone(), retry, DemandType::Normal)
                 .await;
             assert!(result.is_ok(), "Retry should succeed");
 
