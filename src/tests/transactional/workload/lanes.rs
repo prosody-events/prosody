@@ -24,7 +24,7 @@ const RECORDS: usize = 256;
 /// Eight source partitions share one, two, and then four producers. Every
 /// call publishes once in its own transaction, and every source commits.
 ///
-/// Falsify: lend no producer after the first transaction ends.
+/// Falsify: abort every transaction in place of its commit.
 #[test]
 fn eight_partitions_share_one_two_and_four_leases() -> Result<()> {
     init_test_logging();
