@@ -260,7 +260,7 @@ fn prop_transactional_limits_match_their_model(
     byte_anchor: u8,
     byte_delta: i8,
     uncommitted: Option<u16>,
-) -> Result<bool> {
+) -> Result<()> {
     let largest = 1_024 + (usize::MAX - 65_536) / 32;
     let records = [1_024, 8_192, 10_000, 16_384, largest][usize::from(record_anchor % 5)]
         .saturating_add_signed(isize::from(record_delta % 3));
@@ -275,8 +275,18 @@ fn prop_transactional_limits_match_their_model(
         .max_uncommitted(uncommitted)
         .build()?;
     let model = model_limits(records, bytes.get(), uncommitted.unwrap_or(64));
-    Ok(config.validate().is_ok() == model.is_some()
-        && config.transactional_send_limits().ok() == model)
+    let valid = config.validate().is_ok();
+    ensure!(
+        valid == model.is_some(),
+        "the builder gives valid {valid} for {records} records and {bytes} bytes, not {}",
+        model.is_some()
+    );
+    let limits = config.transactional_send_limits().ok();
+    ensure!(
+        limits == model,
+        "the client limits are {limits:?}, not the model limits {model:?}"
+    );
+    Ok(())
 }
 
 /// `check_call` accepts a call exactly when its records, bytes and

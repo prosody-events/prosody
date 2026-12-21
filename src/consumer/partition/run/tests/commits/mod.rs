@@ -154,13 +154,16 @@ struct Tally {
     refused: Arc<Mutex<Vec<String>>>,
 }
 
-/// The leaf of the fixtures. Each call writes the count collection and sends
-/// one record whose tag is the event index. The call of the event at
-/// `plan.at` then commits. A timer call first schedules a replacement at its
-/// own time.
+/// The leaf of the fixtures. Each call writes the count collection, if
+/// `writes`, and sends one record whose tag is the event index. The call of
+/// the event at `plan.at` then commits. A timer call first schedules a
+/// replacement at its own time.
 #[derive(Clone)]
 struct Publisher {
     plan: Plan,
+    /// Whether each call writes the count collection. A call without a write
+    /// stages no cells, so only its decision names its dedup id.
+    writes: bool,
     /// The dedup id of each event, by index.
     ids: Arc<[Uuid]>,
     dedup: MemoryDeduplicationStore,
@@ -317,7 +320,9 @@ impl Publisher {
         let count = context
             .state(Registered::new(value_state::<JsonCodec>(COUNT)))
             .map_err(terminal)?;
-        count.set(json!(index)).await.map_err(terminal)?;
+        if self.writes {
+            count.set(json!(index)).await.map_err(terminal)?;
+        }
         let tag = json!({ "tag": index });
         context
             .send(Topic::from(SENDS), KEY, tag)

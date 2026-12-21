@@ -55,6 +55,7 @@ async fn split_run() -> Result<()> {
             crash: false,
             overflows: false,
         },
+        writes: true,
         ids: ids.clone(),
         dedup: dedup.clone(),
         tally: tally.clone(),

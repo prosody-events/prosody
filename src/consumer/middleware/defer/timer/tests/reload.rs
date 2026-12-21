@@ -23,7 +23,7 @@ use crate::timers::store::TriggerStore;
 use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerChange, TimerManager, TimerType, Trigger};
-use color_eyre::eyre::{OptionExt, Result, ensure};
+use color_eyre::eyre::{Result, ensure};
 use opentelemetry::Context;
 use quickcheck::QuickCheck;
 use serde_json::Value;
@@ -94,7 +94,8 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
             }
         }
     }
-    let tag = row(&store, &keys[0]).await?.tag;
+    let stored = row(&store, &keys[0]).await?;
+    ensure!(stored.is_some(), "the setup queued no row");
     store.complete_retry_success(&keys[1], first).await?;
 
     let replacement = Arc::new(Replacement::new(first));
@@ -122,10 +123,8 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
 
         let kept = row(&store, &keys[0]).await?;
         ensure!(
-            (kept.time, kept.tag) == (first, tag),
-            "flush {flush}: the reloaded row became ({}, {}), not ({first}, {tag})",
-            kept.time,
-            kept.tag
+            kept == stored,
+            "flush {flush}: the reloaded row became {kept:?}, not {stored:?}"
         );
     }
 
@@ -144,13 +143,10 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
     Ok(())
 }
 
-/// The queue head of `key`.
-async fn row(store: &MemoryTimerDeferStore, key: &Key) -> Result<Trigger> {
-    let (trigger, _) = store
-        .get_next_deferred_timer(key)
-        .await?
-        .ok_or_eyre("the queue lost its reloaded row")?;
-    Ok(trigger)
+/// The time and the tag of the queue head of `key`, if any.
+async fn row(store: &MemoryTimerDeferStore, key: &Key) -> Result<Option<(CompactDateTime, i32)>> {
+    let head = store.get_next_deferred_timer(key).await?;
+    Ok(head.map(|(trigger, _)| (trigger.time, trigger.tag)))
 }
 
 /// The sorted application timers of `key` in the timer manager and in the

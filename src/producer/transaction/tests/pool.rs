@@ -362,9 +362,9 @@ fn reservations_fit_at_the_byte_limit(
         let refused = Transactions::new(Scripts(script.clone()), config(1, over))?
             .reserve(&records)
             .await;
-        assert!(
+        ensure!(
             matches!(refused, Err(CapacityError::Exceeded)),
-            "{:?}",
+            "a reservation one byte over the limit gave {:?}, not Exceeded",
             refused.as_ref().err()
         );
 

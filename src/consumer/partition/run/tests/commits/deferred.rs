@@ -6,12 +6,16 @@
 //! reload again. A crash after the decision lets recovery record the dedup id
 //! of the reload, so the next retry skips the handler. In each case the event
 //! publishes one copy of its record, and the commit hook empties the queue.
+//!
+//! A handler that writes keyed state leaves a stage whose evidence also
+//! names the dedup id, and admission records it. A handler that writes no
+//! keyed state leaves only the decision, so only recovery records the id.
 
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
-use color_eyre::eyre::{OptionExt, Result, ensure};
+use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::select;
@@ -65,16 +69,20 @@ use crate::{Key, Topic};
 /// - A crash after the decision lets recovery publish the record and record the
 ///   dedup id. The retry skips the handler, and its hook empties the queue.
 ///
-/// Each case publishes one copy of the record with the identity of the
-/// reload, and records its dedup id. A timer handler schedules a replacement
-/// at its own time. After a commit that runs the hook of that handler, one
-/// timer stays at that time. A crash after the decision loses the
-/// replacement, because the hook of that handler never runs.
+/// Each case runs with a handler that writes keyed state, and with one that
+/// writes none. Each publishes one copy of the record with the identity of
+/// the reload, and records its dedup id. A timer handler schedules a
+/// replacement at its own time. After a commit that runs the hook of that
+/// handler, one timer stays at that time. A crash after the decision loses
+/// the replacement, because the hook of that handler never runs.
 #[test]
 fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
     for timer in [false, true] {
-        for stall in [None, Some(Stall::Deciding), Some(Stall::Decided)] {
-            paused(reload(timer, stall))?;
+        for writes in [true, false] {
+            for stall in [None, Some(Stall::Deciding), Some(Stall::Decided)] {
+                paused(reload(timer, writes, stall))
+                    .wrap_err_with(|| format!("timer {timer}, writes {writes}, crash {stall:?}"))?;
+            }
         }
     }
     Ok(())
@@ -92,7 +100,7 @@ struct Fixture<S: TriggerStore> {
     tally: Tally,
 }
 
-async fn reload(timer: bool, stall: Option<Stall>) -> Result<()> {
+async fn reload(timer: bool, writes: bool, stall: Option<Stall>) -> Result<()> {
     let store = memory_store(test_segment("deferred", 300_u32));
     let past = own_past_slabs(&store).await?;
     let (stream, timers, shutdown) =
@@ -116,6 +124,7 @@ async fn reload(timer: bool, stall: Option<Stall>) -> Result<()> {
             crash: false,
             overflows: false,
         },
+        writes,
         ids: Arc::from([]),
         dedup: fixture.dedup.clone(),
         tally: fixture.tally.clone(),

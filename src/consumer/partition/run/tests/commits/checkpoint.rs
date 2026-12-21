@@ -275,6 +275,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
     };
     let publisher = Publisher {
         plan,
+        writes: true,
         ids: ids.clone(),
         dedup: dedup.clone(),
         tally: tally.clone(),

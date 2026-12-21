@@ -25,7 +25,7 @@ async fn test_legacy_get_next_repairs() -> color_eyre::Result<()> {
     assert_eq!(rc, 2);
     // A row without a stored tag reads as tag 0 from the row, from the
     // repaired static column, and from the cache.
-    assert_eq!(trigger.tag, 0_i32);
+    assert_eq!(trigger.tag, 0_i32, "the row without a tag read another tag");
 
     assert_next_timer(&store, &k, Some(t)).await?;
     for invalidate in [false, true] {
@@ -34,7 +34,10 @@ async fn test_legacy_get_next_repairs() -> color_eyre::Result<()> {
         }
         let got = store.get_next_deferred_timer(&k).await?;
         let (trigger, _) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
-        assert_eq!(trigger.tag, 0_i32);
+        assert_eq!(
+            trigger.tag, 0_i32,
+            "the row without a tag read another tag, invalidate {invalidate}"
+        );
     }
     Ok(())
 }
