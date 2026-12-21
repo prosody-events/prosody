@@ -6,7 +6,6 @@ use super::{CommonConfiguration, ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::high_level::mode::Mode;
 use humantime::format_duration;
-use std::array;
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 use thiserror::Error;
@@ -172,7 +171,7 @@ pub(crate) fn check(
         .flatten();
     match (budget, broken.next()) {
         (Ok(budget), None) => Ok((budget, max_uncommitted)),
-        (_, Some(first)) => Err(StartupError(first, array::from_fn(|_| broken.next()))),
+        (_, Some(first)) => Err(StartupError(first, broken.collect())),
         (Err(rule), None) => Err(StartupError::from(rule)),
     }
 }
@@ -209,21 +208,21 @@ pub(crate) fn log_start(
 
 /// A configuration that breaks one or more rules that the consumer checks
 /// before it starts. Each broken rule gives one line, which names the
-/// environment variables and the fix. Only the startup check makes one. It
+/// environment variables and the fix. Only the startup checks make one. It
 /// holds the first broken rule, and each later one.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub struct StartupError(StartupRule, [Option<StartupRule>; 4]);
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub struct StartupError(StartupRule, Box<[StartupRule]>);
 
 impl From<StartupRule> for StartupError {
     fn from(rule: StartupRule) -> Self {
-        Self(rule, [None; 4])
+        Self(rule, Box::default())
     }
 }
 
 impl Display for StartupError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)?;
-        (self.1.iter().flatten()).try_for_each(|rule| write!(f, "\n{rule}"))
+        (self.1.iter()).try_for_each(|rule| write!(f, "\n{rule}"))
     }
 }
 
