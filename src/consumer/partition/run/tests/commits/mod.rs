@@ -16,6 +16,7 @@ use std::future::{pending, ready};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
 use parking_lot::Mutex;
@@ -52,6 +53,9 @@ mod split;
 mod timer;
 
 /// The topic of the records that the calls send.
+/// The hang guard of each fixture wait. It is never the assertion.
+const GUARD: Duration = Duration::from_secs(600);
+
 const SENDS: &str = "notices";
 
 /// The key of every event of the fixtures.

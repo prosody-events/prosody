@@ -176,7 +176,7 @@ impl Broker {
 
     /// The broker as the next owner sees it. Every producer of an earlier
     /// owner is dead from now on.
-    pub(super) fn restarted(&self) -> Self {
+    pub(crate) fn restarted(&self) -> Self {
         let epoch = self.log.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
             log: self.log.clone(),
@@ -187,7 +187,7 @@ impl Broker {
 
     /// Aborts each open transaction of a dead producer, as Kafka does after
     /// its transaction timeout.
-    pub(super) fn expire(&self) {
+    pub(crate) fn expire(&self) {
         let current = self.log.epoch.load(Ordering::SeqCst);
         for entry in self.log.entries.lock().iter_mut() {
             if entry.state == State::Open && entry.epoch < current {

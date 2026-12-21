@@ -12,15 +12,17 @@
 use std::pin::pin;
 use std::sync::Arc;
 
-use color_eyre::eyre::{OptionExt, Result, ensure};
+use color_eyre::eyre::{OptionExt, Result, bail, ensure};
 use futures::StreamExt;
 use quickcheck::QuickCheck;
 use serde_json::Value;
+use tokio::select;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::super::{IDENTITY, registry};
-use super::selected::{self, Decisions, check_log};
-use super::{Commit, Expect, KEY, Plan, Publisher, Tally, filter};
+use super::selected::{self, Decisions, Stall, check_commit_run, check_log};
+use super::{Commit, Expect, GUARD, KEY, Plan, Publisher, Tally, filter};
 use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -33,17 +35,19 @@ use crate::consumer::middleware::{
 };
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::decision::Decision;
 use crate::loader::MemoryLoader;
 use crate::otel::SpanRelation;
 use crate::record::timer_source;
 use crate::state::TimerEventRef;
-use crate::state::manager::test_manager;
+use crate::state::manager::{PartitionStateManager, test_manager};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::{MarkerAccessExt, MessageMarker, Reload};
 use crate::telemetry::Telemetry;
+use crate::timers::store::TriggerStore;
 use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
-use crate::timers::{TimerType, Trigger};
+use crate::timers::{TimerManager, TimerType, Trigger};
 
 /// A layer outside the dedup filter. With `reload`, a timer call points its
 /// dedup id at that message before the inner layers run, as the reload of a
@@ -142,17 +146,35 @@ impl<T: SettlementHandler> SettlementHandler for Reloading<T> {
 /// - After the settle, the message has its dedup record. The replacement timer
 ///   stays with its own tag.
 ///
+/// With `stall`, the first commit of a selected partition stops at a point of
+/// its decision, as at a crash. The next owner then recovers the saved
+/// decision before any dispatch. It resends the record of an open
+/// transaction, which Kafka aborts. It then clears the row and retires no
+/// source: the timer and the message stay eligible.
+///
 /// A replacement at the same time can fire during the run. The fixture never
 /// dispatches it.
 #[test]
 fn prop_a_timer_commit_keeps_its_identity() {
-    fn property(heals: u8, deferred: bool, selected: bool) -> Result<()> {
-        paused(timer_commit(usize::from(heals % 3 + 1), deferred, selected))
+    fn property(heals: u8, deferred: bool, selected: bool, stall: u8) -> Result<()> {
+        let stall = [None, Some(Stall::Decided), Some(Stall::Cleared)][usize::from(stall % 3)];
+        let stall = stall.filter(|_| selected);
+        paused(timer_commit(
+            usize::from(heals % 3 + 1),
+            deferred,
+            selected,
+            stall,
+        ))
     }
-    QuickCheck::new().quickcheck(property as fn(u8, bool, bool) -> Result<()>);
+    QuickCheck::new().quickcheck(property as fn(u8, bool, bool, u8) -> Result<()>);
 }
 
-async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()> {
+async fn timer_commit(
+    heals: usize,
+    deferred: bool,
+    selected: bool,
+    stall: Option<Stall>,
+) -> Result<()> {
     let key = Key::from(KEY);
     let store = memory_store(test_segment("commits", 300_u32));
     let past = own_past_slabs(&store).await?;
@@ -195,15 +217,41 @@ async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()
     if selected {
         let cells = selected::cells(&raw, false)?;
         let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
-        let manager = selected::owner(&cells, dedup.clone(), segment, &tally.broker, decisions);
-        let manager = manager.await?;
+        let first = match stall {
+            Some(stall) => decisions.stalling(stall, tally.crashed.clone()),
+            None => decisions.clone(),
+        };
+        let manager = selected::owner(&cells, dedup.clone(), segment, &tally.broker, first)?;
         let services = Services {
             shutdown_rx: &shutdown_rx,
             timer_manager: &timers,
             state_manager: &manager,
             stop: &Stop::new("test-topic".into(), 0),
         };
-        process_event(event, &handler, services, IDENTITY, relation).await;
+        let process = process_event(event, &handler, services, IDENTITY, relation);
+        let crashed = timeout(GUARD, async {
+            select! {
+                () = process => false,
+                () = tally.crashed.notified() => true,
+            }
+        });
+        ensure!(
+            crashed.await == Ok(stall.is_some()),
+            "the first owner did not stop at {stall:?}"
+        );
+        if stall.is_some() {
+            let broker = tally.broker.restarted();
+            broker.expire();
+            let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
+            let source = reload.unwrap_or_else(|| timer_source(segment, &key, original));
+            restart(&tally, &next, &decisions, &timers, source, reload, &dedup).await?;
+            let stays = timers
+                .current_timer_tag(&key, original.time, original.timer_type)
+                .await?;
+            ensure!(stays.is_some(), "recovery retired the timer");
+            shutdown.send_replace(ShutdownPhase::Cancelling);
+            return Ok(());
+        }
     } else {
         let loader = MemoryLoader::<Value>::new();
         let manager = test_manager(raw, dedup.clone(), registry()?, segment, (), loader);
@@ -249,5 +297,48 @@ async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()
         original.tag
     );
     shutdown.send_replace(ShutdownPhase::Cancelling);
+    Ok(())
+}
+
+/// Recovers the decision that the stalled first commit saved, as `next`, the
+/// next owner, and checks the result. The decision names no message, so
+/// recovery retires neither the timer nor the message of `reload`. One copy
+/// of the record of the first call stays visible, with the identity that
+/// `source` derives.
+async fn restart<M: PartitionStateManager>(
+    tally: &Tally,
+    next: &M,
+    decisions: &Decisions,
+    timers: &TimerManager<impl TriggerStore>,
+    source: Uuid,
+    reload: Option<Uuid>,
+    dedup: &MemoryDeduplicationStore,
+) -> Result<()> {
+    let recovered = timeout(GUARD, next.recover(timers)).await;
+    ensure!(
+        matches!(recovered, Ok(Ok(()))),
+        "the next owner did not recover the saved decision"
+    );
+    let saved = decisions.saved().await?;
+    ensure!(saved.is_none(), "recovery left the decision {saved:?}");
+    check_log(&tally.decisions, &tally.broker)?;
+    let decided = tally
+        .decisions
+        .lock()
+        .first()
+        .map(|logged| logged.decision.clone());
+    let Some([run]) = decided.as_ref().map(Decision::runs) else {
+        bail!("the first commit saved {decided:?}");
+    };
+    check_commit_run(run, &[], 0..0, 1)?;
+
+    ensure!(tally.seen.lock().is_empty(), "the stalled commit returned");
+    tally.check(1, |_| (1, 1), |_| source)?;
+    if let Some(id) = reload {
+        ensure!(
+            !dedup.exists(id).await?,
+            "recovery recorded the message, which the decision does not name"
+        );
+    }
     Ok(())
 }
