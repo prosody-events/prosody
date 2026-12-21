@@ -279,7 +279,9 @@ impl Flood {
         (self.started.lock()).push((self.transactions.reservations(), decided));
         let shape = self.shapes[index];
         for at in 0..shape.records {
-            let key = format!("{index}-{at:0>width$}", width = shape.key);
+            // A format width stops at `u16::MAX`, so the padding repeats a
+            // digit.
+            let key = format!("{index}-{at}-{}", "0".repeat(shape.key));
             let sent = context.send(Topic::from(SENDS), &key, json!({ "tag": index }));
             if let Err(error) = sent {
                 self.refused.lock().push((index, error.to_string()));
