@@ -10,6 +10,10 @@ see a transactional send only after Prosody finishes every state
 promotion in its batch. State can become visible before Kafka publishes.
 Readers can see later changes. Kafka and Cassandra share no snapshot.
 
+**Topic deletion and recreation are out of scope.** Operators must keep
+each topic and its partitions intact until all pending work drains.
+Prosody cannot detect a replacement topic with the same name.
+
 **One decision controls recovery.** Before the decision write starts,
 a failed attempt can abort and retry. Once the store saves the decision, the owner
 must finish the entire batch. It cannot restore a member or rerun its
@@ -431,7 +435,7 @@ when you create or decode a decision.
 | Scope | Store in the versioned blob |
 | --- | --- |
 | Batch | Batch ID, dedup version and original recovery deadline |
-| Each distinct destination | Topic name and Kafka topic ID |
+| Each distinct destination | Topic name |
 | Each run | Source key, source identities to retire, stage ID and actual staged collections, or an explicit clean result |
 | Each output of that run | Topic index, partition, offset and fingerprint of the existing record ID, in call order |
 
@@ -482,7 +486,7 @@ could fence that client during a transaction for another partition.
    Apply fixed format ceilings before allocation. A smaller grouping
    target must never invalidate a stored decision. Keep the original
    membership. Never apply the grouping rule during recovery.
-   For a decision, validate the deadline, version and topic IDs.
+   Validate the decision version, deadline, destination names and partitions.
    Preserve the decision until all sources retire.
 2. [Prove the outcome](#prove-the-kafka-outcome) without a lease.
    After a crash, recovery may have to wait for Kafka to abort the
@@ -547,7 +551,7 @@ Bypass shared caches. Create recovery readers only for a nonempty batch.
   the target before treating it as skipped. Never infer progress from EOF.
 - If the reader advances past the target, check the exact offset with
   `read_uncommitted`. A matching raw record proves a skip due to abort
-  only while retention and topic identity remain valid.
+  only within the [recovery window](#set-a-recovery-window).
 - Require one consistent result across the whole batch. An exact match
   everywhere means committed. Verified skips everywhere mean aborted.
   A timeout, bare EOF or cached watermark proves neither.
@@ -571,7 +575,7 @@ Verify the effective settings on every destination.
 
 | Policy | Required protection |
 | --- | --- |
-| Kafka deletion | Check both `retention.ms` and `retention.bytes`. Allow for peak traffic on each partition. |
+| Kafka record retention | Check both `retention.ms` and `retention.bytes`. Allow for peak traffic on each partition. |
 | Kafka compaction | Set `min.compaction.lag.ms` above the recovery window. Compaction can remove aborted records even with unlimited time retention. |
 | Store expiry | Keep [dedup and commit evidence](../src/consumer/middleware/deduplication/config.rs) beyond the deadline. |
 
@@ -579,10 +583,9 @@ Check both [Kafka policies][topic-configs] when both apply. Kafka uses
 [segment timestamps][manager]. Bound clock error and record age.
 Neither the maximum lag nor the cleaner schedule guarantees a minimum.
 
-Cache verified metadata for a bounded destination set. Validate names
-and [Kafka topic IDs][producer] at startup, on changes and during
-recovery. A name hash survives topic recreation. Block shorter retention,
-partition changes and destructive operations while work remains pending.
+Cache verified metadata for a bounded destination set. Check destination
+names and partitions before use, on changes and during recovery.
+Do not shorten retention while work remains pending.
 Stop after known log truncation. Keep one ordered writer per compacted
 destination key. A late tombstone could erase a newer writer's value.
 
