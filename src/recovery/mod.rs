@@ -46,7 +46,6 @@ use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-mod kafka;
 mod keyed;
 mod partition;
 
@@ -57,6 +56,13 @@ pub(crate) use partition::{Recovering, Sending};
 /// The longest read of one proof. A proof without complete evidence then
 /// returns, and recovery proves again.
 const WAIT: Duration = Duration::from_secs(5);
+
+const VERIFY: Step<'static> = Step {
+    action: "check a destination topic of a decided batch",
+    key: None,
+    collection: None,
+    on_rejection: "Prosody keeps the decision, sends nothing, and checks again.",
+};
 
 const RAISE: Step<'static> = Step {
     action: "raise the timer segment version of a partition to version 6",
@@ -220,6 +226,16 @@ where
                 Outcome::Aborted(replay) => replay,
             };
             self.keyed.finish(decision.runs(), &alert, lost).await?;
+
+            // Each destination must keep the records of the resend for the
+            // recovery window. The check bypasses the cache of the client.
+            let window = self.settings.window.into();
+            for destination in decision.destinations() {
+                let check = || transactions.verify(destination.name, window);
+                if !retry_until_done(&alert, lost, VERIFY, check).await {
+                    return Err(RecoveryError::Revoked);
+                }
+            }
 
             // The replay keeps its proof permit until the resend commits or
             // fails, so the copies of its records stay within the bound.

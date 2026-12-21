@@ -76,6 +76,8 @@ enum Interrupt {
     BeforeUpdate,
     /// After the update of the offsets, while the commit waits.
     AfterUpdate,
+    /// Before the resend, while each check of a destination fails.
+    Check,
 }
 
 /// A crash after the decision, at each point of the publish, leaves a batch
@@ -86,7 +88,8 @@ enum Interrupt {
 /// A recovery that crashes before the update of the offsets leaves the
 /// original offsets, and one that crashes after it leaves the new offsets.
 /// Either way the row keeps the batch and its deadline, and the next owner
-/// sends the records once more and commits them once.
+/// sends the records once more and commits them once. A recovery whose
+/// destination check fails begins no transaction and keeps the row.
 #[test]
 fn a_restart_finishes_a_decided_batch() -> Result<()> {
     init_test_logging();
@@ -96,6 +99,7 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
             None,
             Some(Interrupt::BeforeUpdate),
             Some(Interrupt::AfterUpdate),
+            Some(Interrupt::Check),
         ];
         let cases = (open.into_iter())
             .flat_map(|crash| interrupts.map(move |interrupt| (crash, interrupt)))
@@ -287,17 +291,28 @@ async fn interrupted(
     interrupt: Interrupt,
 ) -> Result<Broker> {
     let saved = decided(store, dispatch.segment).await?;
+    let begins = owner.begins();
+    let mut checks = owner.checks();
+    let first = *checks.borrow();
+    owner.fail_checks(matches!(interrupt, Interrupt::Check));
     let stop = async {
         let held = match interrupt {
             Interrupt::BeforeUpdate => {
                 let held = store.hold.clone().write_owned().await;
                 store.writing.notified().await;
-                held
+                Some(held)
             }
             Interrupt::AfterUpdate => {
                 let held = owner.hold_commits().await;
                 owner.committing().await;
-                held
+                Some(held)
+            }
+            Interrupt::Check => {
+                // A second check shows that recovery retries the first.
+                checks.wait_for(|checks| *checks >= first + 2).await?;
+                let began = owner.begins() - begins;
+                ensure!(began == 0, "a failed check began {began} transactions");
+                None
             }
         };
         // The resend still holds the proof permit of its replay.
@@ -314,6 +329,7 @@ async fn interrupted(
     };
     // The producers of the interrupted owner die before its waits end.
     let next = owner.restarted();
+    owner.fail_checks(false);
     drop(held);
     let row = decided(store, dispatch.segment).await?;
     ensure!(

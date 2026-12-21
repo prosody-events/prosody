@@ -16,9 +16,9 @@ use tokio::sync::watch;
 #[derive(Default)]
 pub(super) struct Verify {
     /// While set, each check fails.
-    failing: AtomicBool,
+    pub(super) failing: AtomicBool,
     /// Counts each check, so a test can wait for one.
-    checks: watch::Sender<usize>,
+    pub(super) checks: watch::Sender<usize>,
 }
 
 impl Verify {
@@ -29,18 +29,6 @@ impl Verify {
             return Err(DestinationError::Bytes(topic));
         }
         Ok(())
-    }
-}
-
-impl Broker {
-    /// Makes each later destination check fail while `failing` is set.
-    pub(in crate::tests::transactional) fn fail_checks(&self, failing: bool) {
-        self.log.verify.failing.store(failing, Ordering::SeqCst);
-    }
-
-    /// The destination checks so far.
-    pub(in crate::tests::transactional) fn checks(&self) -> watch::Receiver<usize> {
-        self.log.verify.checks.subscribe()
     }
 }
 
