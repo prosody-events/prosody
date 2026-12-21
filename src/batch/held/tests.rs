@@ -147,16 +147,16 @@ fn check_discard_and_trace(bytes: u8, trace: Trace) -> TestResult {
                 ops.push(send);
             }
             ops.extend([Op::Discard, Op::Commit, Op::Replay, send, send, Op::Commit]);
-            let result = check(&Trace { ops, limit });
+            let result = check(Trace { ops, limit });
             if result.is_failure() {
                 return result;
             }
         }
     }
-    check(&trace)
+    check(trace)
 }
 
-fn check(trace: &Trace) -> TestResult {
+fn check(trace: Trace) -> TestResult {
     let mut held = HeldWork::default();
     let mut call = CallModel::default();
     let mut source = 0_u128;
@@ -166,8 +166,8 @@ fn check(trace: &Trace) -> TestResult {
     let mut unflushed: Vec<(u8, usize)> = Vec::new();
     let mut refused = None;
 
-    for (at, op) in trace.ops.iter().enumerate() {
-        match *op {
+    for (at, op) in trace.ops.into_iter().enumerate() {
+        match op {
             Op::Send { topic, key, bytes } => {
                 let model = (&mut call, &mut unflushed);
                 let sent = send_one(&mut held, model, source, trace.limit, (topic, key, bytes));
