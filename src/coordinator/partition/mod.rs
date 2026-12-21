@@ -373,8 +373,8 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
                     %over,
                     "The batch decision of a transactional send is larger than the call limit \
                      of the client allows. Prosody refuses the send before any record goes to \
-                     Kafka, and retries the event. Raise the call limit, or send fewer records \
-                     or change fewer collections in one call or run."
+                     Kafka, and retries the event. Send fewer records or change fewer \
+                     collections in one call or run."
                 );
             })
             .map_err(InvalidDecision::from)?;

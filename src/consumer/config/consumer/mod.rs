@@ -8,7 +8,7 @@ use super::bounds::{
 };
 use super::startup::MaxUncommitted;
 use super::transactional::{
-    MIN_BYTES_PER_CALL, MIN_SENDS_PER_CALL, TransactionalLimitError, TransactionalSendLimits,
+    BYTES_PER_CALL, MIN_SENDS_PER_CALL, TransactionalLimitError, TransactionalSendLimits,
     decision_limits, validate_transactional,
 };
 use super::{Assignor, PROSODY_GROUP_ID};
@@ -264,7 +264,7 @@ pub struct ConsumerConfiguration {
     /// Count every record of the call, also two records with the same key. A
     /// call above the batch target runs alone in its batch. This setting never
     /// enables transactional sends, and never enlarges a batch of small calls.
-    /// The value is at least 1,024. See
+    /// Set a value from 1,024 through 10,000. See
     /// [`transactional_send_limits`](ConsumerConfiguration::transactional_send_limits).
     ///
     /// Upgrade every owner to a release that reads larger decisions before
@@ -283,11 +283,11 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL`
     /// Default: 8 MiB
     ///
-    /// Accepts a byte size such as `16 MiB`. The value is at least 8 MiB. See
+    /// This release accepts only 8 MiB. See
     /// [`max_transactional_sends_per_call`](ConsumerConfiguration::max_transactional_sends_per_call).
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL\", \
-                   MIN_BYTES_PER_CALL)?",
+                   BYTES_PER_CALL)?",
         setter(into)
     )]
     pub max_transactional_bytes_per_call: ByteSize,

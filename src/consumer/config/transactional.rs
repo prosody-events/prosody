@@ -23,8 +23,11 @@ const BYTES_VAR: &str = "PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL";
 /// The default and the smallest `max_transactional_sends_per_call`.
 pub(super) const MIN_SENDS_PER_CALL: usize = TRANSACTION.records;
 
-/// The default and the smallest `max_transactional_bytes_per_call`.
-pub(super) const MIN_BYTES_PER_CALL: ByteSize = ByteSize::bytes(TRANSACTION.bytes as u64);
+/// The largest supported count of transactional sends in one call.
+const MAX_SENDS_PER_CALL: usize = 10_000;
+
+/// The only supported byte limit is the batch target.
+pub(super) const BYTES_PER_CALL: ByteSize = ByteSize::bytes(TRANSACTION.bytes as u64);
 
 /// The effective limits of the transactional sends of one consumer.
 ///
@@ -112,24 +115,12 @@ impl TransactionalSendLimits {
 pub(crate) fn decision_limits(
     consumer: &ConsumerConfiguration,
 ) -> Result<Limits, TransactionalLimitError> {
-    limits(
-        consumer.max_transactional_sends_per_call,
-        consumer.max_transactional_bytes_per_call,
-    )
-}
-
-/// The limits of a consumer that allows `records` and `bytes` for one call.
-/// Each sum and product is checked, and no value rounds down.
-///
-/// # Errors
-///
-/// [`TransactionalLimitError`] for a call limit below its target, or for a
-/// limit that this platform cannot count.
-fn limits(records: usize, bytes: ByteSize) -> Result<Limits, TransactionalLimitError> {
+    let records = consumer.max_transactional_sends_per_call;
+    let bytes = consumer.max_transactional_bytes_per_call;
     let overflow = |setting, value| TransactionalLimitError::Overflow { setting, value };
     let call_bytes = usize::try_from(bytes.get()).map_err(|_| overflow(BYTES_VAR, bytes.get()))?;
 
-    Limits::new(Budget {
+    let limits = Limits::new(Budget {
         records,
         bytes: call_bytes,
     })
@@ -144,10 +135,26 @@ fn limits(records: usize, bytes: ByteSize) -> Result<Limits, TransactionalLimitE
         LimitsError::Below(_) => TransactionalLimitError::BelowTarget {
             setting: BYTES_VAR,
             value: bytes.get(),
-            minimum: MIN_BYTES_PER_CALL.get(),
+            minimum: BYTES_PER_CALL.get(),
         },
         LimitsError::Overflow(_) => overflow(SENDS_VAR, records as u64),
-    })
+    })?;
+
+    if records > MAX_SENDS_PER_CALL {
+        return Err(TransactionalLimitError::AboveMaximum {
+            setting: SENDS_VAR,
+            value: records as u64,
+            maximum: MAX_SENDS_PER_CALL as u64,
+        });
+    }
+    if bytes.get() > BYTES_PER_CALL.get() {
+        return Err(TransactionalLimitError::AboveMaximum {
+            setting: BYTES_VAR,
+            value: bytes.get(),
+            maximum: BYTES_PER_CALL.get(),
+        });
+    }
+    Ok(limits)
 }
 
 /// Rejects a transactional selection that names a pattern, a topic twice, or
@@ -220,7 +227,7 @@ pub enum TransactionalLimitError {
     /// The limit is below the target of one batch.
     #[error(
         "{setting} is {value}, so Prosody cannot start. One call must allow at least the target \
-         of one batch. Set {minimum} or more."
+         of one batch. Set {minimum} to use that target."
     )]
     BelowTarget {
         /// The environment variable of the setting.
@@ -229,6 +236,17 @@ pub enum TransactionalLimitError {
         value: u64,
         /// The smallest value that Prosody accepts.
         minimum: u64,
+    },
+
+    /// The limit exceeds the maximum that this release supports.
+    #[error("{setting} is {value}, so Prosody cannot start. The maximum is {maximum}.")]
+    AboveMaximum {
+        /// The environment variable of the setting.
+        setting: &'static str,
+        /// The value of the setting.
+        value: u64,
+        /// The largest value that Prosody accepts.
+        maximum: u64,
     },
 
     /// A limit derived from the setting does not fit in a machine word.

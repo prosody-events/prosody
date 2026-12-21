@@ -67,7 +67,7 @@ pub enum CallLimitError {
     /// The call has more records than `max_transactional_sends_per_call`.
     #[error(
         "one call sends {required} records, but PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL allows \
-         {available}. Raise the setting, or send fewer records from one call."
+         {available}. Send fewer records from one call."
     )]
     Records {
         /// The records of the call.
@@ -79,7 +79,7 @@ pub enum CallLimitError {
     /// The call has more bytes than `max_transactional_bytes_per_call`.
     #[error(
         "one call sends {required} bytes, but PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL allows \
-         {available}. Raise the setting, or send fewer bytes from one call."
+         {available}. Send fewer bytes from one call."
     )]
     Bytes {
         /// The bytes of the call, with all headers.
