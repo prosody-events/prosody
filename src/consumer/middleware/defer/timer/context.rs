@@ -387,7 +387,8 @@ where
     /// fires, it finds an empty queue and deletes the key. A new deferral
     /// replaces it. On a key that stays deferred, the queue takes each
     /// schedule, and each unschedule applies to the queue and the inner
-    /// context. A reload records its [`Replacement`] in place of the queue.
+    /// context. A reload records a schedule at its own time in place of the
+    /// queue.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
         let deferred = is_deferred(&self.store, &self.key).await?;
         let Some(entries) = change.entries().filter(|_| deferred) else {
