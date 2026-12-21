@@ -9,6 +9,7 @@ use super::{
 };
 use crate::batch::{EnqueueError, Record};
 use crate::decision::limits::{Budget, CLIENT};
+use crate::loader::RawRecord;
 use crate::record::RecordId;
 use crate::test_util::captured_spans;
 use crate::{Offset, Partition, Topic};
@@ -18,6 +19,7 @@ use opentelemetry::{Context, KeyValue};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use std::collections::VecDeque;
+use std::future::Ready;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -251,6 +253,18 @@ impl Member for ScriptedMember {
             sleep_until(delivered).await;
             Ok((partition as Partition, offset))
         })
+    }
+
+    /// The pool tests never send a raw record.
+    fn resend<'a>(
+        &'a self,
+        _record: &'a RawRecord,
+        _span: &Span,
+    ) -> Result<
+        impl Future<Output = Result<(Partition, Offset), SendError>> + Send + 'a,
+        EnqueueError<SendError>,
+    > {
+        Err::<Ready<_>, _>(EnqueueError::Failed(KafkaError::Canceled.into()))
     }
 }
 

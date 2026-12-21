@@ -20,6 +20,10 @@ pub(crate) enum Poison {
     /// Fires the inner poison for this many matching operations, then
     /// disarms the slot.
     Limited(Box<Poison>, u32),
+    /// Crashes the next promote of each named collection at its [`Cut`].
+    /// The promote runs its prefix on the inner store, takes the cut, and
+    /// fails as `Transient`.
+    Cuts(BTreeMap<StateName, Cut>),
 }
 
 /// One operation that a [`Poison`] can reject.
@@ -95,6 +99,21 @@ impl<S> FailingCellStore<S> {
     /// subsequent ops on every clone sharing the handle.
     pub(crate) fn set_poison(&self, poison: Option<Poison>) {
         *self.poison.lock() = poison;
+    }
+
+    /// The armed cut of `collection`, if any.
+    fn cut(&self, collection: &StateName) -> Option<Cut> {
+        match self.poison.lock().as_ref() {
+            Some(Poison::Cuts(cuts)) => cuts.get(collection).copied(),
+            _ => None,
+        }
+    }
+
+    /// Takes the cut of `collection` after its prefix finished.
+    fn take_cut(&self, collection: &StateName) {
+        if let Some(Poison::Cuts(cuts)) = self.poison.lock().as_mut() {
+            cuts.remove(collection);
+        }
     }
 
     /// Injects the armed poison into `op`. A limited poison counts each
@@ -255,7 +274,13 @@ where
         // inner store's `mark_resolved` on the *inner* store, bypassing the
         // poison on this wrapper's `mark_resolved`. Re-check the poison here so
         // a promote poison still fires on the batch settle.
-        self.fire(Op::Promote(collection.id().name()))?;
+        let name = collection.id().name();
+        self.fire(Op::Promote(name))?;
+        if let Some(cut) = self.cut(name) {
+            cut.apply(&self.inner, collection, marker, writes).await?;
+            self.take_cut(name);
+            return Err(FailCellError::Poison(ErrorCategory::Transient));
+        }
         self.inner
             .commit_provisional(collection, marker, writes)
             .await

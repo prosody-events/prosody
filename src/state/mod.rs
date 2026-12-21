@@ -105,6 +105,10 @@ pub(crate) mod publisher;
 pub(crate) mod query;
 pub mod registry;
 pub mod resolve;
+// Recovery of transactional sends will call this module. Until then, only its
+// tests compile it.
+#[cfg(test)]
+pub(crate) mod resume;
 pub(crate) mod retry;
 pub mod session;
 pub(crate) mod store;

@@ -1,6 +1,6 @@
 //! The process-wide provider that acquires a partition's state manager.
 
-use super::{IdentityErr, PartitionStateProvider, StateManager, StateManagerInner};
+use super::{IdentityErr, PartitionStateProvider, Recover, StateManager, StateManagerInner};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::segment::partition_segment_id;
 use crate::state::descriptor_identity::{DescriptorIdentityError, acquire_descriptor_identities};
@@ -72,6 +72,8 @@ impl<F, L> StateManagerProvider<F, L> {
 impl<F, L, T> PartitionStateProvider<T> for StateManagerProvider<F, L>
 where
     F: StateBackendFactory<T>,
+    <F::Backend as StateBackend>::Transactional:
+        Recover<<F::Backend as StateBackend>::Cell, <F::Backend as StateBackend>::Dedup>,
     L: Clone + Send + Sync + 'static,
     T: Send,
 {
