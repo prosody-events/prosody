@@ -365,7 +365,7 @@ async fn listed(raw: &MemoryCellStore, state: &StateKey) -> Result<Vec<usize>> {
 /// of `services`, as after a crash before any offset commit. It processes
 /// them alone, or in runs up to `runs`, so a run can be the key's first
 /// dispatch. Checks that every offset commits.
-pub(super) async fn redeliver<T, M>(
+async fn redeliver<T, M>(
     script: &Arc<Script>,
     runs: Option<Runs>,
     handler: &T,

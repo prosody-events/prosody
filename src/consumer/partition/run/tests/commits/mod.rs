@@ -49,6 +49,7 @@ use selected::{Log, check_commit_run};
 
 mod checkpoint;
 mod full;
+mod resume;
 mod selected;
 mod split;
 mod timer;
