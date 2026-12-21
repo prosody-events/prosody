@@ -351,8 +351,8 @@ async fn split_run(case: Case) -> Result<()> {
         dedup: dedup.clone(),
         tally: tally.clone(),
     };
-    let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
     let limits = Limits::new(case.limit)?;
+    let decisions = Decisions::with_limits(&cells, tally.decisions.clone(), limits).await?;
     let transactions = client(&tally.broker, limits)?;
     let coordinator = coordinator(
         transactions.clone(),

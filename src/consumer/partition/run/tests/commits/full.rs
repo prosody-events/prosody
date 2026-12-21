@@ -386,7 +386,7 @@ async fn dispatch(key: &str, shapes: &[Shape], commit: Option<usize>) -> Result<
         transactions: client(&tally.broker, limits)?,
         started: Arc::default(),
     };
-    let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
+    let decisions = Decisions::with_limits(&cells, tally.decisions.clone(), limits).await?;
     let coordinator = coordinator(
         flood.transactions.clone(),
         Owner::default(),
