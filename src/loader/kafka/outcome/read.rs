@@ -173,7 +173,8 @@ fn committed_end_passes(
 /// `reader`. Returns `None` when the window ends first.
 ///
 /// One request goes to each leader, for all of its partitions at once. A
-/// request that times out proves nothing, so the read asks again.
+/// request that fails for a [`retried`] error proves nothing. Such an error
+/// can return at once, so the read waits one poll interval and asks again.
 fn offsets(
     reader: &Reader,
     targets: &Targets,
@@ -192,6 +193,7 @@ fn offsets(
         match reader.offsets_for_times(query.clone(), left.min(REQUEST)) {
             Err(error) if retried(&error) => {
                 warn!(%error, "An outcome read asks Kafka for its offsets again.");
+                sleep(left.min(POLL));
             }
             answer => return Ok(Some(answered(targets, &answer?)?)),
         }
@@ -299,6 +301,8 @@ fn poll(
         }
 
         // A position counts only after a poll, and only as a valid offset.
+        // Read it after each poll, not only after an empty poll: the records
+        // of a busy partition can prevent every empty poll.
         let positions = reader.position()?;
         for (index, partition) in indexes.clone().zip(partitions) {
             let position = positions

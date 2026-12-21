@@ -11,8 +11,8 @@ use crate::coordinator::{Completes, Plan, SessionStage, Transactional, Undecided
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use crate::state::manager::Recover;
+use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::state::tests::support::Hold;
 use crate::timers::TimerManager;

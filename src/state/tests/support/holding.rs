@@ -158,15 +158,13 @@ where
         provisional_point_loop(self, collection, section, batch)
     }
 
-    fn write_provisional<'a>(
+    async fn write_provisional<'a>(
         &'a self,
         collection: &'a CollectionRef,
         stage: ProvisionalStage<'a>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a, S> {
-        async move {
-            self.holds.stage.park().await;
-            self.inner.write_provisional(collection, stage).await
-        }
+    ) -> Result<(), Self::Error> {
+        self.holds.stage.park().await;
+        self.inner.write_provisional(collection, stage).await
     }
 
     async fn write_resolved<'a>(
