@@ -1,11 +1,16 @@
 //! Runs whose calls fit alone, but not in one transaction together, on a
 //! partition that sends transactionally.
+//!
+//! The checks count the bytes of each record from what the broker holds: its
+//! key, its payload, and each header. The reservation of the record must
+//! count the same bytes, with the allowance for the trace headers.
 
 use std::collections::{HashSet, VecDeque};
 use std::future::ready;
+use std::str::from_utf8;
 use std::sync::Arc;
 
-use color_eyre::eyre::{Result, bail, ensure};
+use color_eyre::eyre::{OptionExt, Result, bail, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -13,8 +18,7 @@ use uuid::Uuid;
 use super::super::{Event, drain, registry, tracker};
 use super::selected::{self, Decisions, WINDOW, row};
 use super::{KEY, SENDS, Tally, terminal};
-use crate::Topic;
-use crate::batch::CallLimitError;
+use crate::batch::{CallLimitError, Record};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, UncommittedEvent};
@@ -33,13 +37,15 @@ use crate::consumer::startup::FlushBudget;
 use crate::decision::limits::{DECISION_BYTES, Limits, TRANSACTION};
 use crate::decision::{Decision, Destination, Run, Source, Stage};
 use crate::error::ErrorCategory;
-use crate::loader::MemoryLoader;
+use crate::loader::{MemoryLoader, RawRecord};
+use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::tests::transactional::broker::{Owner, client, coordinator};
 use crate::tests::transactional::probes::Watched;
 use crate::timers::Trigger;
 use crate::timers::test_support::setup_timer_manager;
+use crate::{SOURCE_SYSTEM_HEADER, Topic};
 
 /// The dedup version of the test coordinator. The decision of each run
 /// holds it.
@@ -48,6 +54,15 @@ const VERSION: &str = "v1";
 /// The records of each call of a full run: more than half of the call limit,
 /// so two calls do not fit in one transaction.
 const HALF: usize = TRANSACTION.records / 2 + 1;
+
+/// The least key of a small call whose excess is in bytes. The large call
+/// leaves less room than this in one transaction.
+const PADDED: usize = 4_096;
+
+/// The bytes that a reservation counts for the trace headers of a record
+/// with no trace parent: a W3C `traceparent` and an empty `tracestate`. The
+/// model broker writes no trace header.
+const TRACE: usize = "traceparent".len() + 55 + "tracestate".len();
 
 /// A run of three messages whose calls each send [`HALF`] records. Each call
 /// fits alone, but call 2 does not fit in the transaction of call 1. Its
@@ -59,15 +74,59 @@ const HALF: usize = TRANSACTION.records / 2 + 1;
 fn a_full_transaction_settles_the_earlier_calls_first() -> Result<()> {
     paused(async {
         const LENGTH: usize = 3;
-        let outcome = dispatch(KEY, LENGTH, HALF).await?;
+        let outcome = dispatch(KEY, &[Shape::records(HALF); LENGTH]).await?;
         let refused = outcome.refused.lock().clone();
         let run = CallLimitError::Run.to_string();
         ensure!(
             refused == [(1, run)],
             "the calls were refused {refused:?}, expected one refusal of call 2 for the run"
         );
-        (outcome.check(LENGTH, HALF, |index| if index == 1 { 2 } else { 1 })).await
+        (outcome.check(|index| if index == 1 { 2 } else { 1 })).await
     })
+}
+
+/// A run of three messages whose call 2 is larger than call 1 and call 3. Call
+/// 2 fits alone, but not in the transaction of call 1: once by its records
+/// alone, and once by its bytes alone. Its handler ignores the refusal, and the
+/// call still fails. Call 1 settles first. Message 2 then publishes alone, in
+/// one transaction with one decision, and message 3 follows. No call overtakes
+/// an earlier one.
+#[test]
+fn a_large_call_between_small_calls_waits_for_the_earlier_call() -> Result<()> {
+    let small = Shape {
+        records: 1,
+        key: PADDED,
+    };
+    // Two records, each with a key of half the byte limit less half of
+    // `PADDED`, leave less room than one small call.
+    let large = Shape {
+        records: 2,
+        key: (TRANSACTION.bytes - PADDED) / 2,
+    };
+    let records = Shape::records(TRANSACTION.records);
+    for shapes in [
+        [Shape::records(1), records, Shape::records(1)],
+        [small, large, small],
+    ] {
+        paused(async {
+            let outcome = dispatch(KEY, &shapes).await?;
+            let refused = outcome.refused.lock().clone();
+            let run = CallLimitError::Run.to_string();
+            ensure!(
+                refused == [(1, run)],
+                "the calls {shapes:?} were refused {refused:?}, expected one refusal of call 2"
+            );
+            let decided: Vec<usize> = (outcome.tally.decisions.lock().iter())
+                .map(|logged| outputs(&logged.decision))
+                .collect();
+            ensure!(
+                decided == shapes.map(|shape| shape.records),
+                "the calls {shapes:?} published in decisions of {decided:?} records"
+            );
+            (outcome.check(|index| if index == 1 { 2 } else { 1 })).await
+        })?;
+    }
+    Ok(())
 }
 
 /// A run whose decision exceeds its limit only by its metadata: a long key,
@@ -87,19 +146,28 @@ fn a_run_over_its_metadata_splits_into_single_messages() -> Result<()> {
         );
         let key = "k".repeat(run + (alone - run).div_ceil(2));
 
-        let outcome = dispatch(&key, LENGTH, 1).await?;
+        let outcome = dispatch(&key, &[Shape::records(1); LENGTH]).await?;
         let refused = outcome.refused.lock().clone();
         ensure!(refused.is_empty(), "the held work refused {refused:?}");
-        outcome.check(LENGTH, 1, |_| 2).await
+        outcome.check(|_| 2).await
     })
 }
 
-/// The leaf of the fixtures. Each call sends `sends` records whose tag is
-/// the event index. A refused send ends the call's sends, and the call
-/// returns `Ok`, as a handler that ignores the error does.
+/// The sends of one call: `records` records, each with a key of at least
+/// `key` bytes.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    records: usize,
+    key: usize,
+}
+
+/// The leaf of the fixtures. The call of the event at each index sends the
+/// records of its [`Shape`], whose tag is the index. A refused send ends the
+/// call's sends, and the call returns `Ok`, as a handler that ignores the
+/// error does.
 #[derive(Clone)]
 struct Flood {
-    sends: usize,
+    shapes: Arc<[Shape]>,
     tally: Tally,
     /// The event index and the error of each refused call.
     refused: Arc<Mutex<Vec<(usize, String)>>>,
@@ -107,6 +175,7 @@ struct Flood {
 
 /// What one dispatch of [`Flood`] left.
 struct Outcome {
+    shapes: Arc<[Shape]>,
     tally: Tally,
     refused: Arc<Mutex<Vec<(usize, String)>>>,
     aborts: usize,
@@ -115,18 +184,29 @@ struct Outcome {
 
 impl Outcome {
     /// Checks that the event at `index` had `calls(index)` calls, that each
-    /// of the `length` events published its `sends` records once, and that
-    /// every offset committed. No transaction aborted, and each decision
-    /// holds at most the records of one call.
-    async fn check(
-        self,
-        length: usize,
-        sends: usize,
-        calls: impl Fn(usize) -> usize,
-    ) -> Result<()> {
+    /// event published the records of its shape once, in event order, and
+    /// that every offset committed. No transaction aborted, and each decision
+    /// holds at most the records of one call. The reservation of each record
+    /// counted the bytes that the broker holds.
+    async fn check(self, calls: impl Fn(usize) -> usize) -> Result<()> {
         let published = self.tally.published();
+        let mut tags: Vec<u8> = published.iter().map(|(tag, _)| *tag).collect();
+        tags.dedup();
+        ensure!(
+            tags.is_sorted(),
+            "a later call overtook an earlier one: the broker published the tags {tags:?}"
+        );
+        for raw in self.tally.broker.committed() {
+            let (stored, reserved) = (stored(&raw), reserved(&raw)?);
+            ensure!(
+                reserved == stored + TRACE,
+                "the broker holds a record of {stored} bytes, but its reservation counted \
+                 {reserved}, not {stored} and {TRACE} for the trace headers"
+            );
+        }
         let made = self.tally.calls.lock().clone();
-        for index in 0..length {
+        for (index, shape) in self.shapes.iter().enumerate() {
+            let sends = shape.records;
             let tag = u8::try_from(index)?;
             let ran = made.iter().filter(|&&by| by == index).count();
             ensure!(
@@ -149,20 +229,22 @@ impl Outcome {
         ensure!(self.aborts == 0, "{} transactions aborted", self.aborts);
         let limit = TRANSACTION.records;
         for logged in self.tally.decisions.lock().iter() {
-            let outputs: usize = (logged.decision.runs().iter())
-                .map(|run| run.outputs.len())
-                .sum();
-            ensure!(
-                outputs <= limit,
-                "a decision holds {outputs} of {limit} records"
-            );
+            let held = outputs(&logged.decision);
+            ensure!(held <= limit, "a decision holds {held} of {limit} records");
         }
-        let last = i64::try_from(length)? - 1;
+        let last = i64::try_from(self.shapes.len())? - 1;
         ensure!(
             self.tracker.shutdown().await == Some(last),
             "an offset never committed"
         );
         Ok(())
+    }
+}
+
+impl Shape {
+    /// `records` records with short keys.
+    const fn records(records: usize) -> Self {
+        Self { records, key: 0 }
     }
 }
 
@@ -174,8 +256,9 @@ impl Flood {
     {
         let index = usize::try_from(message.offset()).map_err(terminal)?;
         self.tally.calls.lock().push(index);
-        for at in 0..self.sends {
-            let key = format!("{index}-{at}");
+        let shape = self.shapes[index];
+        for at in 0..shape.records {
+            let key = format!("{index}-{at:0>width$}", width = shape.key);
             let sent = context.send(Topic::from(SENDS), &key, json!({ "tag": index }));
             if let Err(error) = sent {
                 self.refused.lock().push((index, error.to_string()));
@@ -232,10 +315,11 @@ impl FallibleHandler for Flood {
     async fn shutdown(self) {}
 }
 
-/// Drains `length` messages of `key` in runs of up to `length` through
-/// [`Flood`] with `sends` records for each call, on a partition that sends
-/// transactionally with the default limits.
-async fn dispatch(key: &str, length: usize, sends: usize) -> Result<Outcome> {
+/// Drains one message of `key` for each of `shapes`, in runs of up to all of
+/// them, through [`Flood`], on a partition that sends transactionally with the
+/// default limits.
+async fn dispatch(key: &str, shapes: &[Shape]) -> Result<Outcome> {
+    let length = shapes.len();
     let cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?;
     let dedup = MemoryDeduplicationStore::new();
     let segment = Uuid::new_v4();
@@ -244,7 +328,7 @@ async fn dispatch(key: &str, length: usize, sends: usize) -> Result<Outcome> {
 
     let tally = Tally::default();
     let flood = Flood {
-        sends,
+        shapes: Arc::from(shapes),
         tally: tally.clone(),
         refused: Arc::default(),
     };
@@ -285,6 +369,7 @@ async fn dispatch(key: &str, length: usize, sends: usize) -> Result<Outcome> {
     drain(queue, Runs::new(length), &handler, services).await;
 
     Ok(Outcome {
+        shapes: flood.shapes,
         tally,
         refused: flood.refused,
         aborts: seen.aborts(),
@@ -307,6 +392,37 @@ async fn events(key: &str, length: usize, tracker: &OffsetTracker) -> Result<Vec
         queue.push_back(UncommittedEvent::Message(message));
     }
     Ok(queue)
+}
+
+/// The records that `decision` publishes.
+fn outputs(decision: &Decision) -> usize {
+    decision.runs().iter().map(|run| run.outputs.len()).sum()
+}
+
+/// The bytes of `raw` as the broker holds it: its key, its payload, and the
+/// name and value of each header.
+fn stored(raw: &RawRecord) -> usize {
+    let len = |bytes: Option<&[u8]>| bytes.map_or(0, <[u8]>::len);
+    let headers = (raw.headers.iter()).map(|(name, value)| name.len() + len(value.as_deref()));
+    len(raw.key.as_deref()) + len(raw.payload.as_deref()) + headers.sum::<usize>()
+}
+
+/// The bytes that the reservation of `raw` counted: the measure of the held
+/// record, with the record id and the source system of its headers.
+fn reserved(raw: &RawRecord) -> Result<usize> {
+    let key = from_utf8(raw.key.as_deref().unwrap_or_default())?;
+    let id = RecordId::from(header(raw, RECORD_ID_HEADER)?);
+    let record = Record::new(raw.topic, key, raw.payload.clone(), id);
+    Ok(record.bytes(header(raw, SOURCE_SYSTEM_HEADER)?))
+}
+
+/// The value of the header `name` of `raw`.
+fn header<'a>(raw: &'a RawRecord, name: &str) -> Result<&'a str> {
+    let value = (raw.headers.iter())
+        .find(|(by, _)| &**by == name)
+        .and_then(|(_, value)| value.as_deref())
+        .ok_or_eyre("a broker record lacks a header")?;
+    Ok(from_utf8(value)?)
 }
 
 /// The longest key whose run of `messages` messages, with one record each

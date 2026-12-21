@@ -329,7 +329,7 @@ fn over(limit: Weight, weight: Weight, topics: usize) -> Option<CallLimitError> 
 
 /// A call that commits records and then sends more is refused once all of
 /// its records exceed the limit of the call. The commit does not restart the
-/// count.
+/// count. The refused call then holds none of its records since the commit.
 #[test]
 fn a_commit_keeps_the_count_of_its_call() -> Result<()> {
     const COMMITTED: usize = 3;
@@ -363,6 +363,11 @@ fn a_commit_keeps_the_count_of_its_call() -> Result<()> {
     ensure!(
         matches!(over, Err(BatchAccessError::CallLimit(error)) if error == expected),
         "the send after the commit gave {over:?}, not {expected:?}"
+    );
+    let held = held.unflushed.sends.len();
+    ensure!(
+        held == 0,
+        "the refused call still holds {held} records since the commit"
     );
     Ok(())
 }

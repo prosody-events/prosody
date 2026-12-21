@@ -289,7 +289,7 @@ impl Broker {
     }
 
     /// The raw records that a `read_committed` reader sees, in commit order.
-    pub(super) fn committed(&self) -> Vec<RawRecord> {
+    pub(crate) fn committed(&self) -> Vec<RawRecord> {
         let entries = self.log.entries.lock();
         let visible = self.log.visible.lock();
         visible

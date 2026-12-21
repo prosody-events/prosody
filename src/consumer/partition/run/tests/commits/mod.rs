@@ -40,6 +40,7 @@ use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::consumer::startup::FlushBudget;
 use crate::decision::Decision;
+use crate::decision::limits::TRANSACTION;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::record::{RecordId, Sender};
 use crate::state::descriptor::{Registered, value_state};
@@ -107,6 +108,9 @@ struct Plan {
     /// Whether the first attempt of the committing call never returns after
     /// its commit, as at a crash.
     crash: bool,
+    /// Whether each attempt of the committing call before `heals` sends over
+    /// the call limit after its commit.
+    overflows: bool,
 }
 
 /// What a commit of the committing call saw when it returned.
@@ -143,6 +147,8 @@ struct Tally {
     crashed: Arc<Notify>,
     /// Set when the committing call runs more often than any plan allows.
     runaway: Arc<AtomicBool>,
+    /// The error of each send that the call limit refused after a commit.
+    refused: Arc<Mutex<Vec<String>>>,
 }
 
 /// The leaf of the fixtures. Each call writes the count collection and sends
@@ -348,9 +354,26 @@ impl Publisher {
             pending::<()>().await;
         }
         if attempt < self.plan.heals {
+            if self.plan.overflows {
+                self.overflow(&context, index);
+            }
             return Err(TestError(ErrorCategory::Transient));
         }
         Ok(index)
+    }
+
+    /// Sends [`TRANSACTION`] more records of the event at `index`, and
+    /// records the error of each send that fails. The record that the commit
+    /// published counts, so only the last send exceeds the call limit.
+    fn overflow<C>(&self, context: &C, index: usize)
+    where
+        C: EventContext<Payload = Value>,
+    {
+        for _ in 0..TRANSACTION.records {
+            if let Err(error) = context.send(Topic::from(SENDS), KEY, json!({ "tag": index })) {
+                self.tally.refused.lock().push(error.to_string());
+            }
+        }
     }
 }
 

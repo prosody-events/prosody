@@ -32,12 +32,14 @@ use super::super::{Adapter, drain, events, tracker};
 use super::resume::resume;
 use super::selected::{self, Decisions, Stall, check_log};
 use super::{Commit, Expect, GUARD, Leave, Plan, Publisher, Tally, filter};
+use crate::batch::CallLimitError;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::decision::limits::TRANSACTION;
 use crate::error::ErrorCategory;
 use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
@@ -133,6 +135,7 @@ impl Arbitrary for Case {
                 usize::from(u8::arbitrary(g) % 3 + 1)
             },
             crash,
+            overflows: false,
         };
         let selected = bool::arbitrary(g);
         let stalls = if crash && plan.commit == Commit::Whole {
@@ -152,6 +155,13 @@ impl Arbitrary for Case {
             Commit::Collection => false,
         };
         let rejects = selected && aborts && bool::arbitrary(g);
+        // Only a partition that sends transactionally has a call limit. The
+        // overflow follows a commit that succeeded.
+        let overflows = selected && commit == Commit::Whole && !crash && !rejects;
+        let plan = Plan {
+            overflows: overflows && plan.heals > 1 && bool::arbitrary(g),
+            ..plan
+        };
         Self {
             length,
             plan,
@@ -193,6 +203,10 @@ impl Arbitrary for Case {
 ///   Kafka aborts it. Recovery then sends its records again. After recovery,
 ///   each event of a whole commit has exactly one visible copy. The last owner
 ///   leaves the row idle.
+/// - On a selected partition, an attempt that fails after a whole commit can
+///   first send [`TRANSACTION`] more records. The record that the commit
+///   published counts, so the call limit refuses exactly the last send. The
+///   earlier copies stay visible.
 /// - Each event has its expected calls and its expected copies. A retry of the
 ///   current call adds a call. Only a call adds a visible copy, so a flush
 ///   never publishes twice and recovery resends only what Kafka aborted.
@@ -379,6 +393,18 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
             }
         }
     })?;
+    // The record that each commit published counts toward the call limit.
+    let over = CallLimitError::Records {
+        required: TRANSACTION.records + 1,
+        available: TRANSACTION.records,
+    };
+    let overflows = if plan.overflows { plan.heals - 1 } else { 0 };
+    let expected = vec![over.to_string(); overflows];
+    let refused = tally.refused.lock().clone();
+    ensure!(
+        refused == expected,
+        "after its commits, the call limit refused {refused:?}, expected {expected:?}"
+    );
     // Recovery of a stalled commit clears its decision before the next owner
     // admits a key, and each later decision clears after its commit.
     let saved = decisions.saved().await?;
