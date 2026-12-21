@@ -21,7 +21,6 @@ impl Arbitrary for Decision {
         let destinations: Vec<Destination> = (0..=below(g, 3))
             .map(|index| Destination {
                 name: Topic::from(&*format!("{index}{}", String::arbitrary(g))),
-                id: TopicId::from(uuid(g)),
             })
             .collect();
         Self {
@@ -48,8 +47,8 @@ impl Arbitrary for Decision {
     }
 }
 
-/// A valid decision passes [`Decision::new`]. Its encoding has the size that
-/// the byte limit checks, and it decodes to the same decision. Each strict
+/// A valid decision passes [`Decision::new`]. Its encoding has the planned
+/// size of its header, destinations and runs, and it decodes to the same decision. Each strict
 /// prefix and each longer encoding is corrupt. A later format is unsupported,
 /// and an earlier format is corrupt. Construction and decoding reject a
 /// decision that breaks an invariant with the same error, and decoding rejects
@@ -61,8 +60,18 @@ fn prop_codec(decision: Decision, malformed: Malformed) -> Result<()> {
         "rejected"
     );
     let bytes = decision.encode();
-    let size = decision.size(&decision.destinations());
-    ensure!(bytes.len() == size, "size mismatch");
+    let destinations: usize = decision
+        .destinations()
+        .iter()
+        .map(Destination::encoded_len)
+        .sum();
+    let runs: usize = decision.runs().iter().map(Run::encoded_len).sum();
+    let planned = Decision::header_len(decision.version()) + destinations + runs;
+    ensure!(
+        bytes.len() == planned,
+        "the planned size {planned} is not {}",
+        bytes.len()
+    );
 
     for end in 0..bytes.len() {
         let prefix = Decision::decode(bytes.slice(..end), Limits::DEFAULT);
@@ -113,7 +122,9 @@ fn new_batches_have_distinct_ids() {
 }
 
 /// Builds `decision` again with [`Decision::new`] under `limits`, and
-/// decodes its encoding under `limits`. Both paths must give the same result.
+/// decodes its encoding under `limits`. Both paths must give the same result,
+/// except that a decision over the call limit is incompatible for the
+/// decoder.
 fn rebuild(decision: &Decision, limits: Limits) -> Result<Result<Decision, InvalidDecision>> {
     let built = Decision::new(
         decision.batch(),
@@ -124,7 +135,11 @@ fn rebuild(decision: &Decision, limits: Limits) -> Result<Result<Decision, Inval
     );
     let decoded = Decision::decode(decision.encode(), limits);
     ensure!(
-        decoded == built.clone().map_err(DecodeError::Invalid),
+        decoded
+            == built.clone().map_err(|error| match error {
+                InvalidDecision::Over(over) => DecodeError::Incompatible(over),
+                error => DecodeError::Invalid(error),
+            }),
         "construction returned {built:?}, decoding returned {decoded:?}"
     );
     Ok(built)
