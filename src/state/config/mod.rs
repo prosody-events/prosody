@@ -237,6 +237,11 @@ impl KeyedStateConfiguration {
         !self.registrations.is_empty()
     }
 
+    /// The name and the settings of each registered collection.
+    pub(crate) fn definitions(&self) -> impl Iterator<Item = (&'static str, CollectionDef)> {
+        (self.registrations.iter()).map(|(_, name, _, definition)| (*name, *definition))
+    }
+
     /// Builds the registry and checks descriptor identities, TTLs, and
     /// publication settings. Rejects empty names, zero or excessive TTLs,
     /// identity conflicts, and published collections without a subsystem.

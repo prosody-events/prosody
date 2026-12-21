@@ -30,6 +30,7 @@ use crate::consumer::middleware::topic::FailureTopicConfigurationBuilder;
 use crate::consumer::middleware::topic::{
     FailureTopicConfiguration, FailureTopicConfigurationBuilderError,
 };
+use crate::consumer::startup::Producer;
 use crate::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
     ConsumerConfigurationBuilderError, KeyedStateConfiguration, startup,
@@ -283,7 +284,9 @@ impl ModeConfiguration {
         | Self::LowLatency { common, .. }
         | Self::BestEffort { common, .. }) = self;
         common.scheduler.validate()?;
-        let (flush_budget, max_uncommitted) = startup::check(consumer, common)?;
+        // A high-level client always has a transactional producer.
+        let producer = Producer::Present(self.mode());
+        let (flush_budget, max_uncommitted) = startup::check(consumer, common, producer)?;
         let max_uncommitted = max_uncommitted.get();
         Ok(BatchSettings {
             rows: max_uncommitted.saturating_mul(1 + TimerType::COUNT),

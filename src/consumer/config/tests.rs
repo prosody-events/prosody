@@ -6,10 +6,20 @@ use super::{
 use crate::ByteSize;
 use crate::test_util::kafka::{consumer, near_bound};
 use color_eyre::Result;
+use color_eyre::eyre::ensure;
 use quickcheck_macros::quickcheck;
-use std::num::NonZeroU64;
+use std::env;
+use std::num::{NonZeroU16, NonZeroU64};
+use std::process::Command;
 use std::time::Duration;
 use validator::Validate;
+
+/// The environment variable of `max_concurrent_transactions`.
+const CONCURRENCY_VAR: &str = "PROSODY_MAX_CONCURRENT_TRANSACTIONS";
+
+/// The full name of [`the_concurrency_default_follows_its_variable`].
+const CONCURRENCY_TEST: &str =
+    "consumer::config::tests::the_concurrency_default_follows_its_variable";
 
 /// A builder setter of a millisecond setting.
 type Setter = fn(&mut ConsumerConfigurationBuilder, Duration) -> &mut ConsumerConfigurationBuilder;
@@ -137,6 +147,51 @@ fn the_defaults_validate() -> Result<()> {
     Ok(())
 }
 
+/// The builder takes `max_concurrent_transactions` from
+/// `PROSODY_MAX_CONCURRENT_TRANSACTIONS` when the caller does not set it. It
+/// rejects a value that is not a positive `u16`, such as zero. Without the
+/// variable, the default is 2.
+///
+/// Falsify: read another variable, or change the default.
+#[test]
+fn the_concurrency_default_follows_its_variable() -> Result<()> {
+    let variable = env::var(CONCURRENCY_VAR).ok();
+    let expected = match &variable {
+        None => NonZeroU16::new(2),
+        Some(value) => value.parse::<NonZeroU16>().ok(),
+    };
+    let built = consumer().build().ok();
+    let actual = built.map(|config| config.max_concurrent_transactions);
+    ensure!(
+        actual == expected,
+        "{CONCURRENCY_VAR}={variable:?} built {actual:?}, expected {expected:?}"
+    );
+    Ok(())
+}
+
+/// Runs [`the_concurrency_default_follows_its_variable`] in a child process
+/// for each value of the variable. A test must not change the environment of
+/// its own process. The child must report one passed test, so a wrong test
+/// name cannot pass.
+///
+/// Falsify: accept zero for `max_concurrent_transactions`.
+#[test]
+fn the_concurrency_variable_sets_the_default_and_rejects_zero() -> Result<()> {
+    for value in ["1", "7", "65535", "0", "65536", "-1"] {
+        let output = Command::new(env::current_exe()?)
+            .args([CONCURRENCY_TEST, "--exact", "--test-threads=1"])
+            .env(CONCURRENCY_VAR, value)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        ensure!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{CONCURRENCY_VAR}={value}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
 /// The builder accepts a transactional selection exactly when each selected
 /// topic is subscribed, appears once, and is not a pattern. Short lists over
 /// four names make each rule decide often.
@@ -225,7 +280,8 @@ fn prop_transactional_limits_match_their_model(
 /// with the required and available amounts. Each amount sits at a limit, one
 /// unit over, or below it, so a call can fit by count and fail by bytes.
 ///
-/// Falsify: drop or loosen any one comparison in `check_call`.
+/// Falsify: drop or loosen any one comparison in the admission `check_call`,
+/// or pass a target in place of a call limit.
 #[quickcheck]
 fn prop_call_check_reports_the_first_exceeded_limit(
     extra_records: u16,

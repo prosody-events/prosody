@@ -32,6 +32,10 @@ pub struct ProducerConfiguration {
     ///
     /// Environment variable: `PROSODY_BOOTSTRAP_SERVERS`
     /// Default: None (must be specified)
+    ///
+    /// Ordinary sends use these servers. Transactional sends use the bootstrap
+    /// servers of the consumer, so one transaction and its recovery use one
+    /// cluster.
     #[builder(default = "from_vec_env(\"PROSODY_BOOTSTRAP_SERVERS\")?", setter(into))]
     #[validate(length(min = 1_u64))]
     pub bootstrap_servers: Vec<String>,
@@ -83,6 +87,8 @@ pub struct ProducerConfiguration {
     ///
     /// Environment variable: `PROSODY_MOCK`
     /// Default: false
+    ///
+    /// Transactional sends use the setting of the consumer.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MOCK\", false)?",
         setter(into)

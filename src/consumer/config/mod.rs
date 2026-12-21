@@ -8,6 +8,7 @@ mod modes;
 pub(crate) mod startup;
 mod transactional;
 
+pub use crate::batch::CallLimitError;
 pub use assignor::{Assignor, ParseAssignorError};
 pub(crate) use bounds::MAX_UNCOMMITTED;
 pub use consumer::{
@@ -20,8 +21,8 @@ pub use modes::{
 };
 pub(crate) use modes::{TransactionalProducer, TypedConsumerSetup};
 pub use startup::StartupError;
-pub(crate) use transactional::decision_limits;
-pub use transactional::{CallLimitError, TransactionalLimitError, TransactionalSendLimits};
+pub use transactional::{TransactionalLimitError, TransactionalSendLimits};
+pub(crate) use transactional::{check_sends, decision_limits};
 
 /// Environment variable name for the Kafka consumer group ID.
 const PROSODY_GROUP_ID: &str = "PROSODY_GROUP_ID";

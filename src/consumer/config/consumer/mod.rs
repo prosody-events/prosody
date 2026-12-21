@@ -233,7 +233,10 @@ pub struct ConsumerConfiguration {
     /// Only this list enables transactional sends. The source partition of
     /// an event selects the mode, never a destination. The list never adds a
     /// subscription. Each topic must be subscribed, once, and not a pattern.
-    /// Drain pending work before you delete or recreate a destination topic.
+    /// A selection needs the pipeline mode of the high-level client, and state
+    /// collections that are read-committed without a TTL. Otherwise the
+    /// consumer does not start. Drain pending work before you delete or
+    /// recreate a destination topic.
     #[builder(
         default = "from_optional_vec_env(\"PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS\")?.\
                    unwrap_or_default()",
@@ -295,8 +298,9 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_TRANSACTIONAL_RECOVERY_WINDOW`
     /// Default: 24 hours
     ///
-    /// It must be at least the transaction timeout and less than the dedup
-    /// TTL, so the dedup ids and the commit evidence outlive the deadline.
+    /// It must be at least the transaction timeout. The dedup TTL must be more
+    /// than the window plus five minutes for clock error. Each destination
+    /// keeps records that long, and has no `retention.bytes` limit.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_TRANSACTIONAL_RECOVERY_WINDOW\", \
                    Duration::from_hours(24))?",

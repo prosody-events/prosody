@@ -73,7 +73,7 @@ pub(super) fn consumer_setup<'a, C, B>(
     consumer: &'a ConsumerConfiguration,
     common: &'a CommonConfiguration,
     deps: &StateReaderDependencies<C, B::Reader>,
-    producer: &'a ProducerConfiguration,
+    producer: &ProducerConfiguration,
     telemetry: TelemetrySender,
 ) -> TypedConsumerSetup<'a, C, B::Reader>
 where
@@ -84,9 +84,6 @@ where
         consumer,
         common,
         deps: deps.clone(),
-        producer: Some(TransactionalProducer {
-            config: producer,
-            telemetry,
-        }),
+        producer: Some(TransactionalProducer::new(consumer, producer, telemetry)),
     }
 }

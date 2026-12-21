@@ -4,8 +4,8 @@
 
 use crate::cassandra::{CassandraStore, Ttl};
 use crate::consumer::ProsodyConsumer;
-use crate::consumer::config::ConsumerConfiguration;
-use crate::consumer::config::startup::MaxUncommitted;
+use crate::consumer::config::startup::{MaxUncommitted, Producer, StartupError};
+use crate::consumer::config::{ConsumerConfiguration, check_sends};
 use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::PartitionProviders;
@@ -76,6 +76,10 @@ where
         // rather than silently accept a non-functional registration.
         if keyed_state_config.has_registrations() {
             return Err(KeyedStateInitError::StateUnsupported.into());
+        }
+        let sends = check_sends(consumer_config, &keyed_state_config, Producer::Missing);
+        if let Some(rule) = sends.into_iter().flatten().next() {
+            return Err(StartupError::from(rule).into());
         }
 
         let heartbeats = HeartbeatRegistry::new(

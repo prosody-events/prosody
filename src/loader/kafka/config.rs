@@ -8,6 +8,7 @@ use super::loader_capacity;
 use crate::cassandra::validate_ttl;
 use crate::consumer::ConsumerConfiguration;
 use crate::consumer::startup::MaxUncommitted;
+use crate::mock_cluster_bootstrap;
 use crate::otel::SpanRelation;
 use crate::subsystem::SubsystemName;
 use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, validate_non_zero};
@@ -76,6 +77,8 @@ impl LoaderConfiguration {
     /// The connection and concurrency fields come from
     /// [`ConsumerConfiguration`]; the loader-specific tuning comes from its
     /// [`KafkaLoaderConfiguration`]. Its permits follow `max_uncommitted`.
+    /// The loader of a mock consumer reads the mock cluster, as the consumer
+    /// does.
     #[must_use]
     pub(crate) fn for_consumer(
         consumer_config: &ConsumerConfiguration,
@@ -83,7 +86,11 @@ impl LoaderConfiguration {
         responder: Option<&SubsystemName>,
     ) -> Self {
         Self {
-            bootstrap_servers: consumer_config.bootstrap_servers.clone(),
+            bootstrap_servers: if consumer_config.mock {
+                vec![mock_cluster_bootstrap()]
+            } else {
+                consumer_config.bootstrap_servers.clone()
+            },
             group_id: consumer_config.group_id.clone(),
             rack: consumer_config.rack.clone(),
             connections_max_idle: consumer_config.connections_max_idle,
