@@ -50,9 +50,8 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_GROUP_ID`
     /// Default: None (must be specified)
     ///
-    /// The group ID must be a non-empty string and should be unique for each
-    /// logically separate consumer application. Consumers with the same group
-    /// ID will form a consumer group and share the load of consuming topics.
+    /// Consumers with the same group ID share the partitions of their topics.
+    /// Give each separate application its own group ID.
     #[builder(default = "from_env(PROSODY_GROUP_ID)?", setter(into))]
     #[validate(length(min = 1_u64))]
     pub group_id: String,
@@ -64,12 +63,10 @@ pub struct ConsumerConfiguration {
     /// to name a file that holds the value
     /// Default: None
     ///
-    /// When the value matches a broker's `broker.rack`, the consumer fetches
-    /// from a replica in its own rack (KIP-392). The brokers must set
-    /// `replica.selector.class` to
-    /// `org.apache.kafka.common.replica.RackAwareReplicaSelector`. Otherwise,
-    /// or when no replica is in the rack, the consumer fetches from the
-    /// leader. The message loader uses the same rack.
+    /// The consumer and the message loader fetch from a replica whose
+    /// `broker.rack` matches (KIP-392), if the brokers set
+    /// `replica.selector.class` to `RackAwareReplicaSelector`. Otherwise they
+    /// fetch from the leader.
     #[builder(
         default = "from_option_env_or_file(\"PROSODY_KAFKA_RACK\")?",
         setter(into)
@@ -199,9 +196,8 @@ pub struct ConsumerConfiguration {
     /// Each partition gets at most
     /// [`partition_prefetch`](Self::partition_prefetch) of a response.
     ///
-    /// Accepts a human-readable byte size such as `16 MiB`. A bare number is
-    /// interpreted as bytes. The accepted range is 1 MB to 2 GiB less 512
-    /// bytes.
+    /// Accepts a byte size such as `16 MiB`, or a number of bytes. The
+    /// accepted range is 1 MB to 2 GiB less 512 bytes.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_FETCH_MAX_BYTES\", DEFAULT_FETCH_MAX_BYTES)?",
         setter(into)
@@ -215,13 +211,10 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_FETCH_WAIT`
     /// Default: 500 milliseconds
     ///
-    /// librdkafka sends one fetch request at a time to each broker. It leaves a
-    /// partition out of the next request when the partition's queue holds its
-    /// [`partition_prefetch`](Self::partition_prefetch). If no other partition
-    /// in that request gets new records, the broker holds the request for this
-    /// wait. Only then can the full partition fetch again. So a partition that
-    /// is behind fetches at least once per wait. A shorter wait shortens this
-    /// delay, but an idle consumer then sends more requests to each broker.
+    /// A partition whose queue holds its
+    /// [`partition_prefetch`](Self::partition_prefetch) leaves the next fetch
+    /// request, so it fetches again at most one wait later. A shorter wait
+    /// shortens this delay, but an idle consumer sends more requests.
     ///
     /// The accepted range is 1 millisecond to 59 seconds.
     #[builder(
@@ -296,6 +289,21 @@ pub struct ConsumerConfiguration {
     )]
     pub max_transactional_bytes_per_call: ByteSize,
 
+    /// The time from the first send of a transactional batch that a later
+    /// owner has to finish the batch.
+    ///
+    /// Environment variable: `PROSODY_TRANSACTIONAL_RECOVERY_WINDOW`
+    /// Default: 24 hours
+    ///
+    /// It must be at least the transaction timeout and less than the dedup
+    /// TTL, so the dedup ids and the commit evidence outlive the deadline.
+    #[builder(
+        default = "from_duration_env_with_fallback(\"PROSODY_TRANSACTIONAL_RECOVERY_WINDOW\", \
+                   Duration::from_hours(24))?",
+        setter(into)
+    )]
+    pub transactional_recovery_window: Duration,
+
     /// Duration of inactivity allowed before considering a partition stalled.
     ///
     /// Environment variable: `PROSODY_STALL_THRESHOLD`
@@ -318,10 +326,8 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_SHUTDOWN_TIMEOUT`
     /// Default: 30 seconds
     ///
-    /// Determines how long to wait for in-flight tasks to complete during
-    /// partition shutdown. After this threshold is reached, any remaining
-    /// tasks will be aborted. Each partition has its own budget. The value
-    /// must be above zero.
+    /// A stopping partition waits this long for its running tasks, and then
+    /// aborts them. Each partition has its own budget. It must be above zero.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_SHUTDOWN_TIMEOUT\", \
                    Duration::from_secs(30))?",
@@ -374,13 +380,9 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_STATISTICS_INTERVAL`
     /// Default: 5 seconds
     ///
-    /// Each report arrives as JSON that rdkafka parses on the poll thread, and
-    /// it grows with the client's brokers, topics, and partitions. A shorter
-    /// interval spends more poll-thread time on that parse.
-    ///
-    /// Reporting cannot be turned off. Reports drive the fetch-queue and
-    /// metadata-age gauges. Raise the interval to make them cheaper. The
-    /// accepted range is 1 millisecond to 24 hours.
+    /// The poll thread parses each JSON report, which grows with the brokers,
+    /// topics, and partitions. Reports drive the fetch-queue and metadata-age
+    /// gauges, so they cannot stop. The range is 1 millisecond to 24 hours.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_STATISTICS_INTERVAL\", \
                    Duration::from_secs(5))?",
@@ -453,12 +455,8 @@ pub struct ConsumerConfiguration {
     )]
     pub timer_spans: SpanRelation,
 
-    /// Tuning for the Kafka message loader (deferred-retry reload and
-    /// keyed-state message resolution).
-    ///
-    /// The loader is consumer-wide and shares this struct's connection and
-    /// concurrency settings; only its own knobs live here. Env-loaded like the
-    /// rest of the configuration (`PROSODY_LOADER_*`).
+    /// The settings of the Kafka message loader (`PROSODY_LOADER_*`). It
+    /// shares the connection and concurrency settings of this struct.
     #[builder(default = "KafkaLoaderConfiguration::builder().build().map_err(|e| e.to_string())?")]
     #[validate(nested)]
     pub loader: KafkaLoaderConfiguration,
