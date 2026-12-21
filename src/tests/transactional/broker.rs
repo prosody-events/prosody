@@ -11,7 +11,7 @@ use crate::batch::{EnqueueError, Record};
 use crate::coordinator::{Coordinator, Settings};
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::decision::{Destination, SegmentKey, TopicId};
+use crate::decision::{Destination, SegmentKey};
 use crate::producer::transaction::{
     Factory, Failure, Member, Ownership, SendError, TransactionConfiguration, Transactions,
 };
@@ -32,7 +32,6 @@ use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, watch};
 use tokio::time::sleep;
 use tracing::Span;
-use uuid::Uuid;
 
 /// A record as a reader sees it: its topic, its key, and its payload.
 pub(crate) type Seen = (Topic, Key, Option<Box<[u8]>>);
@@ -295,10 +294,7 @@ pub(crate) async fn coordinator<S: DecisionStore>(
         capacity: limits.queue(),
     };
     let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
-    let destination = Destination {
-        name: topic.into(),
-        id: TopicId::from(Uuid::new_v4()),
-    };
+    let destination = Destination { name: topic.into() };
     let (writer, pending) = DecisionWriter::open(decisions, segment, limits).await?;
     ensure!(pending == Pending::Idle, "the segment row is not idle");
     let settings = Settings {

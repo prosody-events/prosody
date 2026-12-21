@@ -7,9 +7,9 @@ use crate::cassandra::{CassandraStore, TABLE_PENDING_SENDS};
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::{
-    CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, OpenError,
+    CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, OpenError, Stored,
 };
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::test_util::{
     TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, test_cassandra_config,
     test_cassandra_store,
@@ -35,10 +35,7 @@ struct Twin {
 #[derive(Debug, Error)]
 enum TwinError {
     #[error("the memory row {memory:?} differs from the Cassandra row {cassandra:?}")]
-    Diverged {
-        memory: Option<Bytes>,
-        cassandra: Option<Bytes>,
-    },
+    Diverged { memory: Stored, cassandra: Stored },
     #[error(transparent)]
     Cassandra(#[from] CassandraStoreError),
 }
@@ -46,7 +43,7 @@ enum TwinError {
 impl DecisionStore for Twin {
     type Error = TwinError;
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {
+    async fn read(&self, key: SegmentKey) -> Result<Stored, Self::Error> {
         let (Ok(memory), cassandra) = join!(self.memory.read(key), self.cassandra.read(key));
         let cassandra = cassandra?;
         if memory != cassandra {
@@ -117,8 +114,10 @@ async fn differential(trace: Trace) -> Result<()> {
             .await?
             .into_rows_result()?
             .maybe_first_row::<(Option<Vec<u8>>, Option<i32>)>()?;
-        let Ok(expected) = memory.read(key).await;
-        let expected = expected.map(|bytes| (Some(bytes.to_vec()), None));
+        let expected = match memory.read(key).await {
+            Ok(Stored::Value(bytes)) => Some((Some(bytes.to_vec()), None)),
+            Ok(Stored::Missing | Stored::Null) => None,
+        };
         ensure!(
             row == expected,
             "segment {key:?} reads {row:?}, not {expected:?} with no TTL"
@@ -127,8 +126,8 @@ async fn differential(trace: Trace) -> Result<()> {
     Ok(())
 }
 
-/// A row whose recovery data is null does not open, and the open leaves the
-/// row unchanged. Only Cassandra can hold a null value.
+/// A row whose recovery data is null does not open or initialize, and both
+/// leave the row unchanged. Only Cassandra can hold a null value.
 #[test]
 fn null_row_does_not_open() -> Result<()> {
     init_test_logging();
@@ -147,8 +146,15 @@ fn null_row_does_not_open() -> Result<()> {
 
         let opened = DecisionWriter::open(store.clone(), key, Limits::DEFAULT).await;
         ensure!(
-            matches!(opened, Err(OpenError::Missing)),
+            matches!(opened, Err(OpenError::Null)),
             "a null row opened as {opened:?}"
+        );
+        let alert = RetryAlert::default();
+        let initialized =
+            DecisionWriter::initialize(store.clone(), key, Limits::DEFAULT, &alert, || false).await;
+        ensure!(
+            matches!(initialized, Err(OpenError::Null)),
+            "a null row initialized as {initialized:?}"
         );
         let row = shared
             .session()

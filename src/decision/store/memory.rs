@@ -1,6 +1,6 @@
 //! The in-memory decision store, the oracle of the Cassandra store.
 
-use super::DecisionStore;
+use super::{DecisionStore, Stored};
 use crate::decision::SegmentKey;
 use ahash::RandomState;
 use bytes::Bytes;
@@ -18,11 +18,12 @@ pub(crate) struct MemoryDecisionStore {
 impl DecisionStore for MemoryDecisionStore {
     type Error = Infallible;
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {
-        Ok(self
+    async fn read(&self, key: SegmentKey) -> Result<Stored, Self::Error> {
+        let row = self
             .rows
             .read_async(&key, |_, pending| pending.clone())
-            .await)
+            .await;
+        Ok(row.map_or(Stored::Missing, Stored::Value))
     }
 
     async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Self::Error> {

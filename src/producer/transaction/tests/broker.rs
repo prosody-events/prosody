@@ -29,7 +29,7 @@ use uuid::Uuid;
 const PARTITIONS: u16 = 3;
 
 /// A `read_committed` reader sees the records of a committed transaction at
-/// the coordinates that the send returned, and never sees the records of an
+/// the coordinates that the send placed, and never sees the records of an
 /// aborted one. While the only producer is leased, a second request waits,
 /// an ordinary send still completes, and a revoke stops the waiter.
 ///
