@@ -7,13 +7,16 @@
 
 use super::broker::{Broker, Owner, Seen, client, coordinator};
 use super::fixture::{Fixture, GUARD};
-use super::handler::{Keys, Writer};
+use super::handler::{Input, Keys, Writer};
 use super::oracle::{Call, Op, State};
 use super::probes::{Decisions, Seen as Observed, Watched};
 use crate::batch::tests::held::model::Model;
+use crate::consumer::message::ConsumerMessageValue;
 use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
-use crate::consumer::middleware::tests::test_support::{MockEventContext, create_test_message};
+use crate::consumer::middleware::tests::test_support::{
+    MockEventContext, create_test_message, create_test_message_from,
+};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
@@ -74,6 +77,8 @@ pub(super) struct Setup<'a> {
     pub(super) sends: usize,
     /// Whether the call also sends a tombstone.
     pub(super) tombstone: bool,
+    /// The kind of the event.
+    pub(super) input: Input,
     /// The category of a timer failure of the first attempt. The call then
     /// schedules a timer after its sends.
     pub(super) timer: Option<ErrorCategory>,
@@ -130,6 +135,7 @@ impl<'a> Setup<'a> {
             ],
             sends: 1,
             tombstone: false,
+            input: Input::Message,
             timer: None,
             gives_up: false,
             rejects: None,
@@ -197,6 +203,7 @@ impl Dispatch {
             ops: setup.ops.into(),
             sends: setup.sends,
             tombstone: setup.tombstone,
+            input: setup.input,
             schedules: setup.timer.is_some(),
             gives_up: setup.gives_up,
             hooks: Arc::default(),
@@ -433,7 +440,8 @@ pub(super) fn sent() -> Seen {
 }
 
 /// Dispatches event `event` of `writer` over a new session of `coordinator`
-/// at the next offset of `tracker`. `failures` fails the first timer calls.
+/// at the next offset of `tracker`, as the input of `writer`. `failures`
+/// fails the first timer calls.
 async fn dispatch(
     fixture: &Fixture,
     coordinator: &Tx,
@@ -444,6 +452,7 @@ async fn dispatch(
     failures: Option<(usize, ErrorCategory)>,
 ) -> Result<JoinHandle<()>> {
     let session = fixture.session(&writer.key, event, coordinator.clone());
+    let input = writer.input;
     let (count, category) = failures.unwrap_or((0, ErrorCategory::Transient));
     let context = MockEventContext::new()
         .with_timer_failures(count, category)
@@ -451,7 +460,18 @@ async fn dispatch(
     let leaf = LeafHandler::with_tables(writer, (), outbox.clone(), FlushBudget::DEFAULT);
     let handler = retry(leaf)?;
     let offset = i64::try_from(event.saturating_sub(EVENT))?;
-    let message = create_test_message()?.into_uncommitted(tracker.take(offset).await?);
+    let uncommitted = tracker.take(offset).await?;
+    if input == Input::Excise {
+        let value = ConsumerMessageValue {
+            payload: (),
+            ..ConsumerMessageValue::default()
+        };
+        let message = create_test_message_from(value)?.into_uncommitted(uncommitted);
+        return Ok(spawn(async move {
+            EventHandler::on_excise(&handler, context, message, DemandType::Normal).await;
+        }));
+    }
+    let message = create_test_message()?.into_uncommitted(uncommitted);
     Ok(spawn(async move {
         EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
     }))

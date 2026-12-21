@@ -9,6 +9,7 @@
 use super::dispatch::{Fault, Observed, output_key, run};
 use super::member::End;
 use super::reader::Seen;
+use super::resend::{exactly_once, prover, resend};
 use super::{Case, emit};
 use crate::decision::store::{MemoryDecisionStore, Pending};
 use crate::decision::{Decision, RecordFingerprint};
@@ -62,10 +63,11 @@ fn a_broker_abort_after_the_decision_keeps_the_decision() -> Result<()> {
 /// aborted by the broker after the decision. The broker abort lets the
 /// ordinary record through before the commit, so its delay is the wait for
 /// the abort. The failed commit then keeps the decision, as the injected
-/// abort does.
+/// abort does. A new owner then proves the abort and resends the batch
+/// once.
 ///
 /// Falsify: let the gate open before the broker aborts, so the transaction
-/// commits.
+/// commits. Or let recovery treat the proven abort as a commit.
 #[test]
 fn a_transaction_timeout_after_the_decision_keeps_the_decision() -> Result<()> {
     init_test_logging();
@@ -73,7 +75,12 @@ fn a_transaction_timeout_after_the_decision_keeps_the_decision() -> Result<()> {
         let case = Case::TARGET;
         let observed = run(case, MemoryDecisionStore::default(), Fault::Timeout).await?;
         report("expired", case, &observed)?;
-        kept(case, &observed, End::Failed)
+        kept(case, &observed, End::Failed)?;
+
+        let store = MemoryDecisionStore::default();
+        let prover = prover(case.limits()?)?;
+        let resent = Box::pin(resend(case, store, prover, Fault::Timeout)).await?;
+        exactly_once(case, &resent, End::Failed)
     })
 }
 

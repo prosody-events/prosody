@@ -23,6 +23,10 @@ pub(super) const ORDINARY: &str = "ordinary";
 /// The key of the record that starts a reader before the measured call.
 pub(super) const WARM: &str = "warm";
 
+/// The key of the ordinary record that shows the abort of a transaction by
+/// its timeout.
+pub(super) const EXPIRED: &str = "expired";
+
 /// A `read_committed` reader of partition 0 of one topic, from its start.
 pub(super) struct Reader(StreamConsumer);
 

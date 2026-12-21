@@ -71,10 +71,10 @@ const ENTRY: &str = "call";
 const WINDOW: u32 = 600;
 
 /// The transaction timeout of the producers.
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The transaction timeout of a run whose broker aborts by timeout.
-const EXPIRY: Duration = Duration::from_secs(3);
+pub(super) const EXPIRY: Duration = Duration::from_secs(3);
 
 /// How the broker ends the transaction of a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

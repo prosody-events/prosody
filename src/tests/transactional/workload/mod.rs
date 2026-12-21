@@ -27,6 +27,7 @@ mod cancel;
 mod contention;
 mod counted;
 mod dispatch;
+mod first;
 mod lanes;
 mod member;
 mod reader;
