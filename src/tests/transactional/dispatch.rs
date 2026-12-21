@@ -321,12 +321,12 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Waits until `prepares` prepares of the coordinator succeeded.
-    pub(super) async fn prepared(&self, prepares: usize) -> Result<()> {
-        let prepared = timeout(GUARD, self.seen.prepared(prepares)).await;
+    /// Waits until `count` prepares of the coordinator succeeded.
+    pub(super) async fn prepared(&self, count: usize) -> Result<()> {
+        let prepared = timeout(GUARD, self.seen.prepared(count)).await;
         ensure!(
             prepared.is_ok_and(|prepared| prepared),
-            "{prepares} prepares never succeeded"
+            "{count} prepares never succeeded"
         );
         Ok(())
     }
