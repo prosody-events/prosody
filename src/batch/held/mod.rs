@@ -24,6 +24,7 @@ use super::{BatchAccessError, CancelSignal};
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
 use crate::coordinator::{Plan, Transactional};
+use crate::decision::limits::TRANSACTION;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::record::Sender;
 use crate::state::descriptor::Registered;
@@ -78,7 +79,8 @@ pub(crate) struct HeldWork {
 struct CallLayer {
     sends: usize,
     answers: usize,
-    open: Mark,
+    /// A prior call counts even if it sent no records.
+    open: Option<Mark>,
     timers: Option<TimerChange>,
 }
 
@@ -124,10 +126,9 @@ impl HeldWork {
         }
     }
 
-    /// Holds `record` after the others. A call of a partition that sends
-    /// transactionally passes `limit`: the limit of the call, and the bytes
-    /// of the record. The record must then fit in the limit of the call, and
-    /// with the earlier sends of the open transaction in the same limit.
+    /// Holds `record` after the others. Check the call limit first.
+    /// Only one call can exceed the grouping target. A later call that
+    /// crosses it must run again alone.
     ///
     /// # Errors
     ///
@@ -141,11 +142,21 @@ impl HeldWork {
     ) -> Result<(), BatchAccessError> {
         if let Some((limit, bytes)) = limit {
             let admitted = self.call.admit(&record, bytes, limit).and_then(|()| {
-                (self.open.add(record.topic, bytes, limit)).map_err(|_| CallLimitError::Run)
+                let combined = if self.layer.open.is_some() {
+                    Weight {
+                        records: limit.records.min(TRANSACTION.records),
+                        bytes: limit.bytes.min(TRANSACTION.bytes),
+                    }
+                } else {
+                    limit
+                };
+                self.open
+                    .add(record.topic, bytes, combined)
+                    .map_err(|_| CallLimitError::Run)
             });
             if let Err(error) = admitted {
                 self.unflushed.sends.truncate(self.layer.sends);
-                self.open.restore(self.layer.open);
+                self.open.restore(self.layer.open.unwrap_or_default());
                 self.call.clear();
                 self.call.refused = Some(error);
                 return Err(BatchAccessError::CallLimit(error));
@@ -153,6 +164,12 @@ impl HeldWork {
         }
         self.unflushed.sends.push(record);
         Ok(())
+    }
+
+    /// A call above the target closes the run before another call can join.
+    pub(in crate::batch) fn above_target(&self) -> bool {
+        let Weight { records, bytes } = self.open.weight;
+        records > TRANSACTION.records || bytes > TRANSACTION.bytes
     }
 
     /// The failure of the running call when it was refused. A call of a run
@@ -232,7 +249,7 @@ impl HeldWork {
         } = &mut self.layer;
         self.unflushed.sends.truncate(*sends);
         self.unflushed.answers.truncate(*answers);
-        self.open.restore(*open);
+        self.open.restore(open.unwrap_or_default());
         *timers = None;
         self.call.clear();
         self.call.refused = None;
@@ -249,7 +266,7 @@ impl HeldWork {
         }
         self.layer.sends = self.unflushed.sends.len();
         self.layer.answers = self.unflushed.answers.len();
-        self.layer.open = self.open.mark();
+        self.layer.open = Some(self.open.mark());
         self.unflushed.refused = self.unflushed.refused.or(self.call.refused);
     }
 }

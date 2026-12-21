@@ -27,7 +27,7 @@
 use super::check::{InvalidDecision, OverLimit, check, check_limits};
 use super::decode::{DecodeError, decode};
 use super::limits::Limits;
-use super::{BatchId, Decision, Destination, Run, Source, Stage};
+use super::{BatchId, Decision, Destination, Run, Source, Stage, TransactionalSource};
 use crate::Key;
 use crate::state::session::sealed::Reload;
 use crate::state::{StateName, TimerEventRef};
@@ -261,12 +261,26 @@ impl Source {
     /// The size in an encoding of a timer source whose deferred retry loaded
     /// `reload`.
     pub(crate) fn timer_len(reload: Option<Reload>) -> usize {
-        let reload = match reload {
-            None => 0,
-            Some(Reload::Message(_)) => ID,
-            Some(Reload::Timer(_)) => TIMER,
-        };
-        1 + TIMER + 1 + reload
+        match reload {
+            None => TransactionalSource::Timer,
+            Some(Reload::Message(_)) => TransactionalSource::DeferredMessage,
+            Some(Reload::Timer(_)) => TransactionalSource::DeferredTimer,
+        }
+        .encoded_len()
+    }
+}
+
+impl TransactionalSource {
+    /// The source bytes of one call in its own decision.
+    pub(crate) fn encoded_len(self) -> usize {
+        const FIRED: usize = 1 + TIMER + 1;
+        match self {
+            Self::Message => Source::messages_len(1),
+            Self::Commit => Source::messages_len(0),
+            Self::Timer => FIRED,
+            Self::DeferredMessage => FIRED + ID,
+            Self::DeferredTimer => FIRED + TIMER,
+        }
     }
 }
 

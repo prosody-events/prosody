@@ -40,6 +40,8 @@ enum Op {
     Discard,
     /// The end of the running call, and the start of the next one.
     Next,
+    /// Starts the same call again after the prefix finishes.
+    Replay,
 }
 
 /// A trace, and the limit of each call. `limit` is `None` for a partition
@@ -117,17 +119,44 @@ impl Arbitrary for Trace {
 /// limit fails with that limit, and each later send of the call fails with
 /// the same error before it gets a position. The call then holds none of its
 /// records since the layer started, and the next flush fails with the error.
-/// A discard drops the count of the call, and clears the refusal.
+/// A discard restores the counts of the earlier calls and clears the refusal.
 ///
 /// The sends since the last commit form one transaction, also across calls.
 /// They stay within the same limit. A record that fits its call but not the
 /// transaction refuses the call with [`CallLimitError::Run`].
 #[test]
 fn prop_calls_count_their_sends_within_the_limit() {
-    QuickCheck::new().quickcheck((|trace| check(&trace)) as fn(Trace) -> TestResult);
+    QuickCheck::new().quickcheck(check_discard_and_trace as fn(u8, Trace) -> TestResult);
 }
 
-fn check(trace: &Trace) -> TestResult {
+fn check_discard_and_trace(bytes: u8, trace: Trace) -> TestResult {
+    let bytes = usize::from(bytes) + 1;
+    let send = Op::Send {
+        topic: 0,
+        key: 0,
+        bytes,
+    };
+    for (records, max_bytes) in [(2, usize::MAX), (usize::MAX, 2 * bytes)] {
+        let limit = Some(Weight {
+            records,
+            bytes: max_bytes,
+        });
+        for over in [false, true] {
+            let mut ops = vec![send, Op::Next, send];
+            if over {
+                ops.push(send);
+            }
+            ops.extend([Op::Discard, Op::Commit, Op::Replay, send, send, Op::Commit]);
+            let result = check(Trace { ops, limit });
+            if result.is_failure() {
+                return result;
+            }
+        }
+    }
+    check(trace)
+}
+
+fn check(trace: Trace) -> TestResult {
     let mut held = HeldWork::default();
     let mut call = CallModel::default();
     let mut source = 0_u128;
@@ -137,8 +166,8 @@ fn check(trace: &Trace) -> TestResult {
     let mut unflushed: Vec<(u8, usize)> = Vec::new();
     let mut refused = None;
 
-    for (at, op) in trace.ops.iter().enumerate() {
-        match *op {
+    for (at, op) in trace.ops.into_iter().enumerate() {
+        match op {
             Op::Send { topic, key, bytes } => {
                 let model = (&mut call, &mut unflushed);
                 let sent = send_one(&mut held, model, source, trace.limit, (topic, key, bytes));
@@ -169,13 +198,22 @@ fn check(trace: &Trace) -> TestResult {
                 call.held.clear();
                 call.refused = None;
             }
-            Op::Next => {
+            Op::Next | Op::Replay => {
                 held.close_call();
                 refused = refused.or(call.refused);
-                source += 1;
+                if matches!(op, Op::Next) {
+                    source += 1;
+                }
                 held.start_call(Uuid::from_u128(source));
                 call = CallModel::default();
             }
+        }
+
+        if held.refusal::<()>().is_some() != call.refused.is_some() {
+            return TestResult::error(format!(
+                "op {at}: the refusal differed from {:?}",
+                call.refused
+            ));
         }
 
         // Only a call with a limit counts what it holds.

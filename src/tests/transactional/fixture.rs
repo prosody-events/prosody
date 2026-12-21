@@ -110,8 +110,13 @@ impl Fixture {
     }
 
     /// Runs the state changes of `call` as event `event`, and stages them.
-    pub(super) async fn stage(&self, call: &Call, event: u128) -> Result<Staged<Store, ()>> {
-        let session = self.session(&call.key, event, ());
+    pub(super) async fn stage(
+        &self,
+        call: &Call,
+        event: u128,
+        transactional: impl Transactional,
+    ) -> Result<Staged<Store, ()>> {
+        let session = self.session(&call.key, event, transactional);
         let ledger = ledger()
             .bind(&session)
             .map_err(|error| eyre!("bind the ledger: {error}"))?;
@@ -144,7 +149,7 @@ impl Fixture {
 
     /// Stages and promotes `call` as event `event`, with no gate armed.
     pub(super) async fn commit(&self, call: &Call, event: u128) -> Result<()> {
-        promote_fully(self.stage(call, event).await?).await
+        promote_fully(self.stage(call, event, ()).await?).await
     }
 
     /// The count of the provisional cells of the collection `name` of

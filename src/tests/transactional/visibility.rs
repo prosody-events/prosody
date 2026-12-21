@@ -75,7 +75,7 @@ async fn gated(fixture: &Fixture, shape: Shape, first: &str) -> Result<()> {
         .collect();
 
     fixture.commit(&seed, 1).await?;
-    let staged = fixture.stage(&event, 2).await?;
+    let staged = fixture.stage(&event, 2, ()).await?;
 
     let second = if first == LEDGER { INDEX } else { LEDGER };
     let first_gate = fixture.holds.promotion(&StateName::try_new(first)?);

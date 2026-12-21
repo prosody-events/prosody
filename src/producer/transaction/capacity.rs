@@ -140,6 +140,20 @@ impl Capacity {
 }
 
 impl Reservation {
+    /// Start checkout for a batch with a reservation. Each member keeps
+    /// its own permits until checkout ends, so each can cancel independently.
+    /// This reservation permits no sends until the batch joins its members.
+    pub(crate) fn for_checkout(&self) -> Self {
+        Self {
+            _permits: SmallVec::new(),
+            unused: Budget {
+                records: 0,
+                bytes: 0,
+            },
+            source_system: self.source_system.clone(),
+        }
+    }
+
     /// Takes the capacity of `records` from the unused part.
     ///
     /// # Errors

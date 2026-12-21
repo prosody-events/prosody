@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::decision::{Run, Source, Stage};
+use crate::state::fanout::CollectionBudget;
 use crate::state::marker::ProvisionalStage;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::MessageMarker;
@@ -10,7 +11,7 @@ use smallvec::{SmallVec, smallvec};
 /// The committed cells of one collection, by `(section, coordinate)`.
 type Model = BTreeMap<(u8, u8), Bytes>;
 
-/// One decided stage of a message run over two collections of one key.
+/// A message run or a checkpoint with one decided stage for two collections.
 ///
 /// The first collection stages cells and can clear sections. The second
 /// clears one or more sections and stages no cell. Seeding leaves both
@@ -44,7 +45,7 @@ impl DecidedFixture {
             .map(|name| (StateType::Application, name))
             .collect();
         let dedup_id = Uuid::new_v4();
-        let event = EventRef::Message { dedup_id };
+        let input = EventRef::Message { dedup_id };
 
         let mut base = [Model::new(), Model::new()];
         for ((cells, model), collection) in case.base.iter().zip(&mut base).zip(&refs) {
@@ -56,13 +57,19 @@ impl DecidedFixture {
                 })
                 .collect();
             if case.old_commit {
-                commit_earlier(store, collection, event, &resolved, &touched).await?;
+                commit_earlier(store, collection, input, &resolved, &touched).await?;
             } else {
                 store.write_resolved(collection, &resolved, &[]).await?;
             }
         }
 
-        let evidence = evidence(touched.clone(), Some(dedup_id));
+        let evidence = evidence(touched.clone(), (!case.checkpoint).then_some(dedup_id));
+        let (event, messages) = if case.checkpoint {
+            (evidence.stage.event(), SmallVec::new())
+        } else {
+            (input, smallvec![MessageMarker::new(dedup_id)])
+        };
+
         let staged = [case.writes.as_slice(), &[]];
         let mut model = base.clone();
         let mut markers = Vec::with_capacity(2);
@@ -102,7 +109,7 @@ impl DecidedFixture {
 
         let run = Run {
             key: state_key.key.clone(),
-            source: Source::Messages(smallvec![MessageMarker::new(dedup_id)]),
+            source: Source::Messages(messages),
             stage: Stage::Staged {
                 id: evidence.stage,
                 collections: touched.iter().cloned().collect(),
@@ -130,7 +137,14 @@ impl DecidedFixture {
         store: &S,
     ) -> Result<DecidedStage, ResumeError<S::Error>> {
         let segment_id = self.refs[0].id().state_key().segment_id;
-        DecidedStage::inspect(store, &self.registry, segment_id, &self.run).await
+        DecidedStage::inspect(
+            store,
+            &self.registry,
+            segment_id,
+            &self.run,
+            CollectionBudget::shared(),
+        )
+        .await
     }
 
     /// Inspects the same run without a stage.
@@ -143,7 +157,14 @@ impl DecidedFixture {
             ..self.run.clone()
         };
         let segment_id = self.refs[0].id().state_key().segment_id;
-        DecidedStage::inspect(store, &self.registry, segment_id, &clean).await
+        DecidedStage::inspect(
+            store,
+            &self.registry,
+            segment_id,
+            &clean,
+            CollectionBudget::shared(),
+        )
+        .await
     }
 
     /// Promotes each collection through `store` and crashes it at its cut.
@@ -165,8 +186,8 @@ impl DecidedFixture {
         Ok(())
     }
 
-    /// Seeds `fault` into a collection whose promote has not started.
-    /// Returns the collection name and the stop that recovery must report.
+    /// Seeds `fault` in its target collection. Returns the collection name
+    /// and the expected stop if promotion has not started.
     pub(crate) async fn seed_fault<S: CellStore>(
         &self,
         store: &S,

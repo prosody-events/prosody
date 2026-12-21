@@ -12,6 +12,7 @@ use crate::decision::SegmentKey;
 use crate::decision::store::DecisionStore;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::producer::transaction::{Factory, Ownership, Transactions};
+use crate::state::fanout::CollectionBudget;
 use crate::state::manager::Recover;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
@@ -189,6 +190,10 @@ where
     type Decided = <Coordinator<F, O, S> as Transactional>::Decided;
     type Error = Unrecovered<<Coordinator<F, O, S> as Transactional>::Error>;
     type Prepared = <Coordinator<F, O, S> as Transactional>::Prepared;
+
+    fn budget(&self) -> CollectionBudget {
+        self.coordinator().map_or_default(Transactional::budget)
+    }
 
     fn call_limit(&self) -> Option<Weight> {
         self.coordinator()?.call_limit()

@@ -5,9 +5,9 @@
 //! goes. It joins the open batch, starts the next batch, or runs alone. The
 //! open batch never waits to fill: it closes when its lease arrives.
 
-use super::Inner;
 use super::batch::{Batch, Entry, Link};
 use super::error::PartitionError;
+use super::{Inner, Plan};
 use crate::batch::{Admission, Sends, Size, admit};
 use crate::decision::Decision;
 use crate::decision::store::DecisionStore;
@@ -17,11 +17,34 @@ use std::sync::atomic::Ordering;
 use tokio::spawn;
 use tracing::error;
 
+/// The size of a run before its outputs. Only a single call may exceed
+/// the grouping targets. A commit excludes the current call from its IDs.
+#[derive(Clone, Copy)]
+pub(super) enum Planned {
+    Single(usize),
+    Combined(usize),
+}
+
 /// The batch that later members of the partition can join, with the size
 /// that admission checks a joining run against.
 pub(super) struct Open {
     pub(super) batch: Arc<Batch>,
     size: Size,
+}
+
+impl Planned {
+    pub(super) fn new(plan: Plan, bytes: usize) -> Self {
+        match plan {
+            Plan::Attempt { later: 0 } | Plan::Commit { calls: 0 } => Self::Single(bytes),
+            _ => Self::Combined(bytes),
+        }
+    }
+
+    pub(super) fn bytes(self) -> usize {
+        match self {
+            Self::Single(bytes) | Self::Combined(bytes) => bytes,
+        }
+    }
 }
 
 impl<F, O, S> Inner<F, O, S>
@@ -30,10 +53,9 @@ where
     O: Ownership + 'static,
     S: DecisionStore,
 {
-    /// Joins a batch with `sends`, whose run takes `planned` bytes before its
-    /// outputs, and waits until the batch delivered them. Returns `None`
-    /// when another member's failure released this member: it then joins a
-    /// later batch with the same sends.
+    /// Joins a batch and waits until the batch delivers `sends`.
+    /// Returns `None` if another member fails and releases this member.
+    /// The member then joins a later batch with the same sends.
     ///
     /// A stopped partition, a decision over a limit, and an unsafe
     /// destination fail before any capacity is reserved. Capacity is
@@ -46,7 +68,7 @@ where
     pub(super) async fn join(
         self: &Arc<Self>,
         sends: &Arc<Sends>,
-        planned: usize,
+        planned: Planned,
     ) -> Result<Option<Link>, PartitionError> {
         if self.stopped() {
             return Err(PartitionError::Stopped);
@@ -67,12 +89,13 @@ where
         })?;
 
         let version = &self.settings.version;
-        let decision = Decision::planned_len(version, &destinations, planned, records.len());
+        let decision =
+            Decision::planned_len(version, &destinations, planned.bytes(), records.len());
         let topics = destinations.iter().map(|destination| destination.name);
         let size = Size::run(reservation.budget(), decision, topics.collect());
         let link = self.place(sends, reservation, size)?;
         #[cfg(test)]
-        self.probe.joined().await;
+        self.probe.joined(sends).await;
         let sent = link.sent().await?;
         Ok(sent.then_some(link))
     }
@@ -92,7 +115,7 @@ where
             Admission::Join(run) => match open.as_mut() {
                 Some(open) => {
                     open.size.add(&run);
-                    let entry = Entry::new(sends.clone(), Some(reservation));
+                    let entry = Entry::new(sends, reservation);
                     let index = open.batch.add(entry);
                     Ok(Link::new(open.batch.clone(), index))
                 }
@@ -117,13 +140,14 @@ where
         reservation: Reservation,
         size: Option<Size>,
     ) -> Link {
-        let (batch, progress) = Batch::new(Entry::new(sends.clone(), None));
+        let checkout = reservation.for_checkout();
+        let (batch, progress) = Batch::new(Entry::new(sends, reservation));
         *open = size.map(|size| Open {
             batch: batch.clone(),
             size,
         });
         self.batches.fetch_add(1, Ordering::AcqRel);
-        spawn(self.clone().run(batch.clone(), progress, reservation));
+        spawn(self.clone().run(batch.clone(), progress, checkout));
         Link::new(batch, 0)
     }
 }

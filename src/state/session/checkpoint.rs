@@ -30,11 +30,10 @@ const STAGE: Step<'static> = Step {
 /// The open Kafka transaction of the held sends of an attempt, from the serve
 /// that prepares it to its end. One mutex of the session holds it.
 ///
-/// **Invariant:** a call that returns while the slot is not `Idle` fails its
-/// attempt. Its transaction then never publishes, so no call settles without
-/// its sends. A serve therefore prepares only into an `Idle` slot: a whole
-/// commit takes the slot under the session gate before the next serve, and
-/// the reset of a failed attempt empties it.
+/// A call that returns with a `Prepared` or `Taken` transaction fails its
+/// attempt. No call can settle without its sends. A serve prepares only
+/// into an idle slot. A whole commit takes the slot before the next serve.
+/// A reset empties it. The end of the event closes it permanently.
 pub(super) enum Publish<P> {
     /// No transaction is open.
     Idle,
@@ -43,6 +42,9 @@ pub(super) enum Publish<P> {
     /// A whole commit took the transaction. Its publish has not yet saved its
     /// decision, failed the attempt, or given the event to recovery.
     Taken,
+    /// The event ended. A detached commit must not treat a cancelled
+    /// transaction as a flush without sends.
+    Terminated,
 }
 
 /// The collections that a checkpoint commits.
@@ -56,15 +58,17 @@ pub(super) enum Extent {
 }
 
 impl<P> Publish<P> {
-    /// Takes the prepared transaction for the publish of a whole commit. The
-    /// slot is then `Taken` until [`Self::end`].
-    pub(super) fn take(&mut self) -> Option<P> {
-        match replace(self, Self::Taken) {
-            Self::Prepared(prepared) => Some(prepared),
-            other => {
-                *self = other;
-                None
+    /// Takes the prepared transaction for a whole commit. Only an idle slot
+    /// permits a commit without sends. A terminated slot refuses the commit.
+    pub(super) fn take(&mut self) -> Result<Option<P>, StateAccessError> {
+        match self {
+            Self::Idle => Ok(None),
+            Self::Prepared(_) => {
+                let prepared = self.end();
+                *self = Self::Taken;
+                Ok(prepared)
             }
+            Self::Taken | Self::Terminated => Err(StateAccessError::Terminated),
         }
     }
 
@@ -73,12 +77,16 @@ impl<P> Publish<P> {
         match replace(self, Self::Idle) {
             Self::Prepared(prepared) => Some(prepared),
             Self::Taken | Self::Idle => None,
+            Self::Terminated => {
+                *self = Self::Terminated;
+                None
+            }
         }
     }
 
     /// Whether a call that returns now fails its attempt.
     pub(super) fn open(&self) -> bool {
-        !matches!(self, Self::Idle)
+        matches!(self, Self::Prepared(_) | Self::Taken)
     }
 }
 

@@ -69,6 +69,9 @@ pub(crate) struct ResumeCase {
     clears: [Vec<u8>; 2],
     /// An earlier attempt of the same input committed the base.
     old_commit: bool,
+    /// A checkpoint uses its stage ID as its event. This case has no earlier
+    /// calls, so the source names no messages.
+    checkpoint: bool,
     /// Where the first promote stops in each collection.
     first: [Cut; 2],
     /// Where the first recovery stops in each collection.
@@ -196,6 +199,7 @@ impl Arbitrary for ResumeCase {
             writes,
             clears: [sections(g), second],
             old_commit: bool::arbitrary(g),
+            checkpoint: bool::arbitrary(g),
             first: [Cut::arbitrary(g), Cut::arbitrary(g)],
             again: [Cut::arbitrary(g), Cut::arbitrary(g)],
         }

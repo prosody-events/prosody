@@ -103,8 +103,9 @@ builders.consumer
     .max_transactional_sends_per_call(10_000);
 ```
 
-The default byte limit stays at 8 MiB. Set `max_transactional_bytes_per_call`
-only if the records need more space. Use the existing `ByteSize` type.
+Set `max_transactional_sends_per_call` to a value from 1,024 to 10,000.
+The default is 1,024. The only supported value for
+`max_transactional_bytes_per_call` is the default of 8 MiB (`ByteSize`).
 Neither setting selects inputs or changes the targets for small calls.
 For one transaction, hold all sends until settlement. An explicit
 [context commit](#context-commits) publishes its own flush.
@@ -233,9 +234,9 @@ unsupported settings before activation. Never round a request down.
 | Distinct destination topics per transaction | 32 |
 | One decision | 64 KiB plus 32 bytes per record allowed above 1,024 |
 
-Use the defaults as the minimum settings. Test a candidate maximum of
-16,384 records and 16 MiB together. Set the supported maximum from
-[integrated measurements](#verify-large-calls).
+Keep the 16,384-record and 16 MiB case in the
+[integrated measurements](#verify-large-calls) only.
+Reject it in the consumer configuration.
 
 Count the key, nullable value and all header names and values before
 compression. Include tombstones and framework headers. Measure each
@@ -259,7 +260,7 @@ A context commit can have no completed message IDs.
 
 | Result | Action before the first send |
 | --- | --- |
-| The call cannot fit alone | Reject it. Do not retry the same size. |
+| The call cannot fit alone | Reject the attempt before the decision. Retry the whole call with backoff. |
 | The call fits alone but exceeds a target | Finish the earlier prefix first. Run this call alone. Close the batch to further joins. |
 | Only the combination exceeds a target | Finish the current batch. Leave the next run queued. |
 | The combination fits | Add the complete run. |

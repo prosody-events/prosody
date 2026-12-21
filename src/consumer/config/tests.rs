@@ -1,11 +1,12 @@
 //! Unit tests for consumer-build configuration cross-checks.
 
+use super::startup::MaxUncommitted;
 use super::{
-    CallLimitError, ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalSendLimits,
-    decision_limits,
+    CallLimitError, ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalLimitError,
+    TransactionalSendLimits, decision_limits,
 };
 use crate::batch::{Admission, Size, admit};
-use crate::decision::limits::Budget;
+use crate::decision::limits::{Budget, Limits};
 use crate::test_util::kafka::{consumer, near_bound};
 use crate::{ByteSize, Topic};
 use color_eyre::Result;
@@ -222,70 +223,55 @@ fn prop_transactional_selection_accepts_only_subscribed_topics(
     Ok(config.validate().is_ok() == accepted)
 }
 
-/// The effective limits that a model computes in 128-bit integers from the
-/// design rules, or `None` for settings that Prosody must reject.
-fn model_limits(records: usize, bytes: u64, ready: usize) -> Option<TransactionalSendLimits> {
-    let (mib, extra) = (
-        1_u128 << 20_u32,
-        u128::try_from(records).ok()?.checked_sub(1_024)?,
-    );
-    let decision = usize::try_from(65_536 + 32 * extra).ok()?;
-    let call_bytes = usize::try_from(bytes).ok()?;
-    (u128::from(bytes) >= 8 * mib).then(|| TransactionalSendLimits {
-        target_records: 1_024,
-        target_bytes: 8 << 20_u32,
-        target_decision_bytes: 65_536,
-        call_records: records,
-        call_bytes,
-        call_decision_bytes: decision,
-        queue_records: records.max(8_192),
-        queue_bytes: call_bytes.max(64 << 20_u32),
-        destinations: 32,
-        ready_runs: ready.min(64),
-    })
-}
-
-/// The builder accepts per-call limits exactly when the model accepts them,
-/// and `transactional_send_limits` returns the model's limits. The values
-/// cover each bound at equality and one unit on either side: the targets,
-/// the largest count whose decision size fits in a `usize`, and the client
-/// queue floors.
+/// Validation and preflight accept the same range. The model checks the
+/// batch target, the queue floor and the decision size at each boundary.
 ///
-/// Falsify: change the pointer width, drop a target check, take the call
-/// count as the queue count, or let the decision size wrap.
+/// To falsify this property, change the pointer width or either call limit.
 #[quickcheck]
 fn prop_transactional_limits_match_their_model(
     record_anchor: u8,
     record_delta: i8,
-    byte_anchor: u8,
     byte_delta: i8,
     uncommitted: Option<u16>,
 ) -> Result<()> {
     let largest = 1_024 + (usize::MAX - 65_536) / 32;
     let records = [1_024, 8_192, 10_000, 16_384, largest][usize::from(record_anchor % 5)]
         .saturating_add_signed(isize::from(record_delta % 3));
-    let bytes = [8_u64 << 20_u32, 16 << 20_u32, 64 << 20_u32][usize::from(byte_anchor % 3)]
-        .saturating_add_signed(i64::from(byte_delta % 3));
-    let bytes = NonZeroU64::new(bytes).unwrap_or(NonZeroU64::MIN);
+    let bytes = (8_u64 << 20_u32).saturating_add_signed(i64::from(byte_delta % 3));
     let uncommitted = uncommitted.map(|value| usize::from(value) % MAX_UNCOMMITTED + 1);
-
     let config = consumer()
         .max_transactional_sends_per_call(records)
-        .max_transactional_bytes_per_call(ByteSize::new(bytes))
+        .max_transactional_bytes_per_call(ByteSize::bytes(bytes))
         .max_uncommitted(uncommitted)
         .build()?;
-    let model = model_limits(records, bytes.get(), uncommitted.unwrap_or(64));
-    let valid = config.validate().is_ok();
+
+    let supported = (1_024..=10_000).contains(&records) && bytes == 8 << 20_u32;
     ensure!(
-        valid == model.is_some(),
-        "the builder gives valid {valid} for {records} records and {bytes} bytes, not {}",
-        model.is_some()
+        config.validate().is_ok() == supported,
+        "expected valid {supported} for {records} records and {bytes} bytes"
     );
-    let limits = config.transactional_send_limits().ok();
-    ensure!(
-        limits == model,
-        "the client limits are {limits:?}, not the model limits {model:?}"
-    );
+    let limits = config.transactional_send_limits();
+    if !supported {
+        ensure!(
+            limits.is_err(),
+            "preflight accepted {records} records and {bytes} bytes"
+        );
+        return Ok(());
+    }
+
+    let model = TransactionalSendLimits {
+        target_records: 1_024,
+        target_bytes: 8 << 20_u32,
+        target_decision_bytes: 65_536,
+        call_records: records,
+        call_bytes: 8 << 20_u32,
+        call_decision_bytes: 65_536 + 32 * (records - 1_024),
+        queue_records: records.max(8_192),
+        queue_bytes: 64 << 20_u32,
+        destinations: 32,
+        ready_runs: uncommitted.unwrap_or(64).min(64),
+    };
+    assert_eq!(limits?, model, "expected the model limits");
     Ok(())
 }
 
@@ -300,8 +286,8 @@ fn prop_transactional_limits_match_their_model(
 fn prop_call_check_reports_the_first_exceeded_limit(
     extra_records: u16,
     deltas: (i8, i8, i8),
-) -> Result<bool> {
-    let records = 1_024 + usize::from(extra_records);
+) -> Result<()> {
+    let records = 1_024 + usize::from(extra_records) % (10_000 - 1_024 + 1);
     let limits = consumer()
         .max_transactional_sends_per_call(records)
         .build()?
@@ -331,20 +317,24 @@ fn prop_call_check_reports_the_first_exceeded_limit(
     } else {
         Ok(())
     };
-    Ok(limits.check_call(call.0, call.1, call.2) == model)
+    let checked = limits.check_call(call.0, call.1, call.2);
+    ensure!(
+        checked == model,
+        "call {call:?} gave {checked:?}, expected {model:?}"
+    );
+    Ok(())
 }
 
-/// The design figures: 10,000 sends allow a decision of 352,768 bytes, and the
-/// candidate maximum of 16,384 sends and 16 MiB resolves. A test only uses
-/// the candidate. Prosody sets no supported maximum yet.
+/// One call with 10,000 sends needs a decision budget of 352,768 bytes.
+/// A larger setting must identify the limit that it exceeds.
 ///
-/// Falsify: change the pointer width or the target decision size.
+/// To falsify this test, raise the record limit or the byte limit.
 #[test]
 fn large_calls_resolve_the_design_figures() -> Result<()> {
-    let required = consumer()
+    let mut config = consumer()
         .max_transactional_sends_per_call(10_000_usize)
         .build()?;
-    let limits = required.transactional_send_limits()?;
+    let limits = config.transactional_send_limits()?;
     assert_eq!(limits.call_decision_bytes, 352_768, "10,000 sends");
     assert_eq!(
         (limits.queue_records, limits.queue_bytes),
@@ -352,38 +342,72 @@ fn large_calls_resolve_the_design_figures() -> Result<()> {
         "queue"
     );
 
-    let candidate = consumer()
-        .max_transactional_sends_per_call(16_384_usize)
-        .max_transactional_bytes_per_call("16 MiB".parse::<ByteSize>()?)
-        .build()?;
-    candidate.validate()?;
-    let limits = candidate.transactional_send_limits()?;
+    let sends = "PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL";
+    let bytes = 8_u64 << 20_u32;
+    config.max_transactional_sends_per_call = usize::MAX;
     assert_eq!(
-        limits.call_decision_bytes,
-        65_536 + 32 * 15_360,
-        "16,384 sends"
+        config.transactional_send_limits(),
+        Err(TransactionalLimitError::Overflow {
+            setting: sends,
+            value: usize::MAX as u64,
+        }),
+        "decision size overflow"
     );
-    assert_eq!(limits.call_bytes, 16 << 20_u32, "16 MiB");
+
+    for (records, size, setting, maximum) in [
+        (10_001, bytes, sends, 10_000),
+        (
+            10_000,
+            bytes + 1,
+            "PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL",
+            bytes,
+        ),
+    ] {
+        config.max_transactional_sends_per_call = records;
+        config.max_transactional_bytes_per_call = ByteSize::bytes(size);
+        let error = TransactionalLimitError::AboveMaximum {
+            setting,
+            value: maximum + 1,
+            maximum,
+        };
+        assert_eq!(config.transactional_send_limits(), Err(error), "{error}");
+        assert!(config.validate().is_err(), "{error}");
+    }
     Ok(())
 }
 
-/// At the candidate ceilings of 16,384 records and 16 MiB, the preflight
-/// `check_call` and admission give the same answer. A call at both ceilings
-/// fits. One record more, or one byte more, fails before any decision, with
-/// the required and the available amount.
+/// Preflight and admission agree at the supported limits and at the larger
+/// limits of the measurement tests. One extra record or byte fails.
 ///
-/// Falsify: let the preflight allow one record more than admission.
+/// To falsify this test, allow one extra record at preflight.
 #[test]
-fn the_candidate_ceilings_agree_with_admission() -> Result<()> {
-    let (records, bytes) = (16_384_usize, 16_usize << 20_u32);
+fn the_call_ceilings_agree_with_admission() -> Result<()> {
     let config = consumer()
-        .max_transactional_sends_per_call(records)
-        .max_transactional_bytes_per_call("16 MiB".parse::<ByteSize>()?)
+        .max_transactional_sends_per_call(10_000_usize)
+        .max_transactional_bytes_per_call("8 MiB".parse::<ByteSize>()?)
         .build()?;
     config.validate()?;
-    let preflight = config.transactional_send_limits()?;
-    let limits = decision_limits(&config)?;
+    check_admission(
+        config.transactional_send_limits()?,
+        decision_limits(&config)?,
+    )?;
 
+    let candidate = Limits::new(Budget {
+        records: 16_384,
+        bytes: 16 << 20_u32,
+    })?;
+    let preflight =
+        TransactionalSendLimits::new(candidate, MaxUncommitted::without_scheduler(&config));
+    assert_eq!(
+        preflight.call_decision_bytes,
+        65_536 + 32 * 15_360,
+        "16,384 sends"
+    );
+    check_admission(preflight, candidate)
+}
+
+fn check_admission(preflight: TransactionalSendLimits, limits: Limits) -> Result<()> {
+    let Budget { records, bytes } = limits.call();
     let over_records = CallLimitError::Records {
         required: records + 1,
         available: records,

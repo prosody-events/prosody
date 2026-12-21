@@ -78,6 +78,7 @@ pub(super) type Log = Arc<Mutex<Vec<Logged>>>;
 #[derive(Clone)]
 pub(super) struct Decisions {
     inner: MemoryDecisionStore,
+    limits: Limits,
     log: Log,
     cells: Cells,
     /// Where the store stops, and what it notifies there.
@@ -88,10 +89,16 @@ impl Decisions {
     /// An idle segment row of the partition whose cells are `cells`. It logs
     /// into `log`.
     pub(super) async fn new(cells: &Cells, log: Log) -> Result<Self> {
+        Self::with_limits(cells, log, Limits::DEFAULT).await
+    }
+
+    /// Decode each recorded decision under the same limits as its writer.
+    pub(super) async fn with_limits(cells: &Cells, log: Log, limits: Limits) -> Result<Self> {
         let inner = MemoryDecisionStore::default();
         inner.write(row(), Bytes::new()).await?;
         Ok(Self {
             inner,
+            limits,
             log,
             cells: cells.clone(),
             stalls: None,
@@ -113,7 +120,7 @@ impl Decisions {
             return Ok(None);
         };
         Ok((!bytes.is_empty())
-            .then(|| Decision::decode(bytes, Limits::DEFAULT))
+            .then(|| Decision::decode(bytes, self.limits))
             .transpose()?)
     }
 }
@@ -137,7 +144,7 @@ impl DecisionStore for Decisions {
             if let Some(last) = self.log.lock().last_mut() {
                 last.cleared.get_or_insert(promotions);
             }
-        } else if let Ok(decision) = Decision::decode(bytes.clone(), Limits::DEFAULT) {
+        } else if let Ok(decision) = Decision::decode(bytes.clone(), self.limits) {
             self.log.lock().push(Logged {
                 decision,
                 written: promotions,
@@ -196,7 +203,7 @@ pub(super) fn partition<D: DeduplicationStore>(
     inputs: Option<Topic>,
 ) -> Result<impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>>
 {
-    let limits = Limits::DEFAULT;
+    let limits = decisions.limits;
     let config = TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::MIN,
         timeout: Duration::from_secs(10),

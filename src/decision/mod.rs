@@ -68,6 +68,23 @@ pub(crate) struct Output {
     pub(crate) record: RecordFingerprint,
 }
 
+/// The source of one call that sends transactionally.
+///
+/// Use this with [`check_decision`](crate::consumer::TransactionalSendLimits::check_decision).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransactionalSource {
+    /// A message from the input topic.
+    Message,
+    /// An application timer.
+    Timer,
+    /// A retry timer that loads a message.
+    DeferredMessage,
+    /// A retry timer that loads an application timer.
+    DeferredTimer,
+    /// An explicit context commit with no earlier calls.
+    Commit,
+}
+
 /// The events that recovery may retire for a run.
 ///
 /// A source never names the current message or the current timer of an

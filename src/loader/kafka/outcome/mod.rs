@@ -184,8 +184,7 @@ impl Prove for OutcomeReader {
                 if matches!(error, OutcomeError::Oversized { .. }) {
                     error!(
                         %error,
-                        "Raise max_transactional_bytes_per_call, or move the partition to a \
-                         client with a higher limit."
+                        "Use a client release that supports a larger byte limit."
                     );
                 }
             })?;

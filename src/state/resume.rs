@@ -11,6 +11,7 @@
 use super::STATE_FANOUT_CONCURRENCY;
 use super::cell::ProvisionalWrite;
 use super::cell_key::CellKey;
+use super::fanout::CollectionBudget;
 use super::identity::{CollectionId, CollectionRef, StateKey, StateName};
 use super::marker::{EventMarker, MarkerState, StageId};
 use super::registry::CollectionDefRegistry;
@@ -23,7 +24,6 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use std::error::Error;
 use std::future::{Future, ready};
 use thiserror::Error;
-use tokio::task::coop::cooperative;
 
 /// The promotes that remain for the decided stage of one run.
 ///
@@ -32,6 +32,7 @@ use tokio::task::coop::cooperative;
 /// so a crash at any point leaves state that a later inspection resumes.
 pub(crate) struct DecidedStage {
     pending: Vec<Pending>,
+    budget: CollectionBudget,
 }
 
 /// One collection whose promote did not finish.
@@ -80,10 +81,12 @@ impl DecidedStage {
         registry: &CollectionDefRegistry,
         segment_id: SegmentId,
         run: &Run,
+        budget: CollectionBudget,
     ) -> Result<Self, ResumeError<S::Error>> {
         let Stage::Staged { id, collections } = &run.stage else {
             return Ok(Self {
                 pending: Vec::new(),
+                budget,
             });
         };
         let key = StateKey::new(segment_id, run.key.clone());
@@ -96,13 +99,13 @@ impl DecidedStage {
                     CollectionId::new(key.clone(), *kind, name.clone()),
                     registry.ttl_for(*kind, name),
                 );
-                cooperative(inspect_collection(store, collection, *id))
+                budget.run(inspect_collection(store, collection, *id))
             })
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
             .try_filter_map(|pending| ready(Ok(pending)))
             .try_collect()
             .await?;
-        Ok(Self { pending })
+        Ok(Self { pending, budget })
     }
 
     /// Promotes each collection that the inspection found unfinished. The
@@ -121,7 +124,7 @@ impl DecidedStage {
         // so a caller can prove its own future `Send`.
         stream::iter(&self.pending)
             .map(move |pending: &'a Pending| {
-                cooperative(store.commit_provisional(
+                self.budget.run(store.commit_provisional(
                     &pending.collection,
                     &pending.marker,
                     &pending.writes,
