@@ -58,6 +58,7 @@ async fn lost_writer() -> Result<()> {
             commit: Commit::Whole,
             heals: 1,
             crash: false,
+            overflows: false,
         },
         ids: ids.clone(),
         dedup: dedup.clone(),
