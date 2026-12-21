@@ -1,0 +1,344 @@
+//! The key owner writes the clustering row, the minimum hint and the retry
+//! count in one mutation. A failed write leaves the cache empty.
+
+use super::{CassandraTimerDeferStore, DeferredNextTimer, StoredSuccessor, probed};
+use crate::Key;
+use crate::cassandra::bind_ttl;
+use crate::cassandra::errors::CassandraStoreError;
+use crate::consumer::middleware::defer::cache::Cached;
+use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
+use crate::consumer::middleware::defer::timer::store::{
+    CachedTimerEntry, Retry, Successor, TimerConflict, TimerRetryCompletionResult,
+};
+use crate::timers::Trigger;
+use crate::timers::datetime::CompactDateTime;
+use scylla::value::MaybeUnset;
+use std::time::Instant;
+use uuid::Uuid;
+
+pub(super) struct Queue<'a> {
+    store: &'a CassandraTimerDeferStore,
+    segment: Uuid,
+    key: &'a Key,
+    cached: Cached<Option<CachedTimerEntry>>,
+}
+
+impl CassandraTimerDeferStore {
+    pub(super) async fn queue<'a>(
+        &'a self,
+        key: &'a Key,
+    ) -> Result<Queue<'a>, CassandraDeferStoreError> {
+        let (segment, cached) = self.resolve_cache_or_read(key).await?;
+        Ok(Queue {
+            store: self,
+            segment,
+            key,
+            cached,
+        })
+    }
+}
+
+impl Retry {
+    fn bind(self) -> MaybeUnset<i32> {
+        match self {
+            Self::Keep => MaybeUnset::Unset,
+            Self::Reset => MaybeUnset::Set(0),
+        }
+    }
+}
+
+impl Queue<'_> {
+    pub(super) fn head(&self) -> Option<&CachedTimerEntry> {
+        self.cached.value.as_ref()
+    }
+
+    pub(super) fn pending(&self) -> Option<CompactDateTime> {
+        self.head()?.pending
+    }
+
+    /// A change can move behind an earlier timer. In that case only a
+    /// point read can establish which tag still owns its row.
+    pub(super) async fn row(
+        &self,
+        time: CompactDateTime,
+    ) -> Result<Option<CachedTimerEntry>, CassandraDeferStoreError> {
+        let Some(head) = self.head() else {
+            return Ok(None);
+        };
+        if time <= head.time {
+            return Ok((time == head.time).then(|| head.clone()));
+        }
+        let result = self
+            .store
+            .session()
+            .execute_unpaged(
+                &self.store.queries.probe_time,
+                (self.segment, self.key.as_ref(), time),
+            )
+            .await
+            .map_err(CassandraStoreError::from)?;
+        let Some((row, _)) = probed(result)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.store.entry(
+            &row,
+            head.retry_count,
+            head.pending,
+            head.waiting_ttl,
+        )?))
+    }
+
+    fn retry_count(&self, retry: Retry) -> u32 {
+        match retry {
+            Retry::Keep => self.head().map_or(0, |head| head.retry_count),
+            Retry::Reset => 0,
+        }
+    }
+
+    pub(super) fn guard(&self, time: CompactDateTime) -> Result<(), TimerConflict> {
+        if self.pending() == Some(time) {
+            return Err(TimerConflict::Pending);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn insert(
+        &self,
+        trigger: &Trigger,
+        retry: Retry,
+    ) -> Result<(), CassandraDeferStoreError> {
+        self.guard(trigger.time)?;
+        if self.head().is_some_and(|head| head.waiting_ttl.is_some())
+            && self
+                .row(trigger.time)
+                .await?
+                .is_some_and(|row| matches!(row.successor, Successor::Waiting(..)))
+        {
+            return Ok(());
+        }
+        let row = DeferredNextTimer {
+            time: trigger.time,
+            tag: Some(trigger.tag),
+            span: self.store.span_map_from_context(&trigger.context()),
+            successor: None,
+        };
+        let retry = if self.head().is_none() {
+            Retry::Reset
+        } else {
+            retry
+        };
+        self.put(&row, retry, self.pending()).await
+    }
+
+    pub(super) async fn change(
+        &self,
+        row: &CachedTimerEntry,
+        next: &Successor,
+    ) -> Result<(), CassandraDeferStoreError> {
+        let pending = next.pending_after(row.time, row.tag, self.pending())?;
+        let row = DeferredNextTimer {
+            time: row.time,
+            tag: Some(row.tag),
+            span: self.store.span_map_from_context(&row.context),
+            successor: Some(self.store.encode(next)),
+        };
+        self.put(&row, Retry::Keep, pending).await
+    }
+
+    pub(super) async fn complete(
+        &self,
+        row: &CachedTimerEntry,
+    ) -> Result<TimerRetryCompletionResult, CassandraDeferStoreError> {
+        let pending = self.pending().filter(|&time| time != row.time);
+        let Some(next) = row.successor.replacement() else {
+            return self.remove(row.time, Retry::Reset).await;
+        };
+        let replacement = DeferredNextTimer {
+            time: row.time,
+            tag: Some(next.tag),
+            span: self.store.span_map_from_context(&next.context),
+            successor: None,
+        };
+        self.put(&replacement, Retry::Reset, pending).await?;
+        Ok(TimerRetryCompletionResult::MoreTimers)
+    }
+
+    async fn put(
+        &self,
+        row: &DeferredNextTimer,
+        retry: Retry,
+        pending: Option<CompactDateTime>,
+    ) -> Result<(), CassandraDeferStoreError> {
+        let store = self.store;
+        let ttl = store.store.calculate_ttl(row.time);
+
+        let previous = self.head().and_then(|head| head.waiting_ttl);
+        let waiting = row
+            .successor
+            .as_ref()
+            .filter(|saved| saved.delivery.is_some() && saved.cancelling.is_none())
+            .map(|_| waiting_ttl(previous, ttl));
+        let waiting_ttl = waiting.or(previous);
+        let count = self.retry_count(retry);
+        let (head, hint) = match self.head() {
+            Some(head) if head.time < row.time => (
+                CachedTimerEntry {
+                    retry_count: count,
+                    pending,
+                    waiting_ttl,
+                    ..head.clone()
+                },
+                None,
+            ),
+            _ => (store.entry(row, count, pending, waiting_ttl)?, Some(row)),
+        };
+        let cached = self.cached.then(Some(head), ttl);
+        let key = self.key.as_ref();
+        let segment = self.segment;
+        let retry = retry.bind();
+        let hint = MaybeUnset::from_option(hint);
+        // A full overwrite must erase an older successor without a tombstone.
+        let empty = StoredSuccessor::default();
+        let successor = row.successor.as_ref().unwrap_or(&empty);
+        let locator = if self.pending() == Some(row.time) || pending == Some(row.time) {
+            MaybeUnset::Set(pending)
+        } else {
+            MaybeUnset::Unset
+        };
+        let write = async {
+            if let Some(limit) = waiting {
+                store
+                    .store
+                    .execute_unpaged_discard(
+                        &store.queries.put_waiting,
+                        (
+                            segment, key, row.time, &row.span, row.tag, successor, hint, locator,
+                            ttl, limit, limit, segment, key,
+                        ),
+                    )
+                    .await
+            } else {
+                store
+                    .store
+                    .execute_unpaged_discard(
+                        &store.queries.put,
+                        (
+                            segment, key, row.time, &row.span, row.tag, successor, retry, hint,
+                            locator, ttl,
+                        ),
+                    )
+                    .await
+            }
+        };
+        store.cache.write(self.key, cached, write).await?;
+        Ok(())
+    }
+
+    pub(super) async fn remove(
+        &self,
+        time: CompactDateTime,
+        retry: Retry,
+    ) -> Result<TimerRetryCompletionResult, CassandraDeferStoreError> {
+        let Some(head) = self.head() else {
+            return Ok(TimerRetryCompletionResult::Completed);
+        };
+        let store = self.store;
+        let key = self.key.as_ref();
+        let segment = self.segment;
+        let pending = self.pending().filter(|&current| current != time);
+        let count = self.retry_count(retry);
+        let (entry, hint, ttl) = if time == head.time {
+            let probe = Instant::now();
+            let result = store
+                .session()
+                .execute_unpaged(&store.queries.probe_next, (segment, key, time))
+                .await
+                .map_err(CassandraStoreError::from)?;
+            let Some((next, remaining)) = probed(result)? else {
+                self.clear().await?;
+                return Ok(TimerRetryCompletionResult::Completed);
+            };
+            let ttl = store.hint_ttl(&next, remaining, probe);
+            (
+                store.entry(&next, count, pending, head.waiting_ttl)?,
+                MaybeUnset::Set((ttl != 1).then_some(next)),
+                ttl,
+            )
+        } else {
+            if retry == Retry::Keep {
+                store
+                    .store
+                    .execute_unpaged_discard(
+                        &store.queries.remove_deferred_timer,
+                        (segment, key, time),
+                    )
+                    .await?;
+                return Ok(TimerRetryCompletionResult::MoreTimers);
+            }
+            (
+                CachedTimerEntry {
+                    retry_count: count,
+                    pending,
+                    ..head.clone()
+                },
+                MaybeUnset::Unset,
+                store.store.calculate_ttl(head.time),
+            )
+        };
+        let locator = if self.pending() == Some(time) {
+            MaybeUnset::Set(None::<CompactDateTime>)
+        } else {
+            MaybeUnset::Unset
+        };
+        let cached = self.cached.then(Some(entry), ttl);
+        let write = store.store.execute_unpaged_discard(
+            &store.queries.remove,
+            (
+                segment,
+                key,
+                time,
+                ttl,
+                hint,
+                retry.bind(),
+                locator,
+                segment,
+                key,
+            ),
+        );
+        store.cache.write(self.key, cached, write).await?;
+        Ok(TimerRetryCompletionResult::MoreTimers)
+    }
+
+    pub(super) async fn delete(&self) -> Result<(), CassandraDeferStoreError> {
+        if self.head().is_none() {
+            return Ok(());
+        }
+        if self.pending().is_some() {
+            return Err(TimerConflict::Pending.into());
+        }
+        self.clear().await
+    }
+
+    async fn clear(&self) -> Result<(), CassandraDeferStoreError> {
+        let write = self.store.store.execute_unpaged_discard(
+            &self.store.queries.delete_key,
+            (self.segment, self.key.as_ref()),
+        );
+        self.store
+            .cache
+            .write(self.key, Cached::lasting(None), write)
+            .await?;
+        Ok(())
+    }
+}
+
+/// The duplicate check must outlive every waiting row. Start the longest
+/// retention again with each new request. A TTL of zero never expires.
+fn waiting_ttl(previous: Option<i32>, ttl: i32) -> i32 {
+    match previous {
+        None => ttl,
+        Some(0) => 0,
+        Some(_) if ttl == 0 => 0,
+        Some(old) => bind_ttl(Some(old.max(ttl).into())),
+    }
+}

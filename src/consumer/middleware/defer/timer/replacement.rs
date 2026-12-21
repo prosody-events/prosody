@@ -1,73 +1,265 @@
-//! The timer that a reloaded timer schedules at its own time.
+//! The successor of a deferred timer at its own application time.
 
-use opentelemetry::Context;
-use parking_lot::Mutex;
-
-use super::context::{TimerDeferContext, TimerDeferContextError};
-use super::store::TimerDeferStore;
+use super::store::{Next, Successor, TimerDeferStore, TimerRetryCompletionResult, Window};
 use crate::Key;
 use crate::consumer::event_context::EventContext;
-use crate::timers::TimerChange;
+use crate::error::{ClassifyError, ErrorCategory};
+use crate::state::TimerEventRef;
+use crate::state::descriptor::Registered;
+use crate::state::session::LifecycleAccess;
+use crate::state::session::MarkerAccessExt;
+use crate::state::session::sealed::StateLifecycle;
+use crate::timers::change::Flush;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::duration::CompactDuration;
+use opentelemetry::Context;
+use parking_lot::Mutex;
+use std::sync::atomic::AtomicBool;
+use thiserror::Error;
 
-/// A timer that the handler of a reloaded timer schedules at the same time.
-///
-/// **Invariant:** the queue row of a reloaded timer keeps its tag until the
-/// reload commits. The queue holds one row for each time, so the context of
-/// the reload does not write a schedule at that time. It records the
-/// schedule here. The completion removes the row and then applies the
-/// schedule. An attempt that ends without a commit drops it.
+/// The row keeps the original tag until completion. A commit can change
+/// its successor without a change to that tag. A failed attempt restores
+/// only the change of its final flush.
 #[derive(Debug)]
-pub(crate) struct Replacement {
-    time: CompactDateTime,
-    schedule: Mutex<Option<Context>>,
+pub(super) struct Replacement {
+    pub(super) time: CompactDateTime,
+    tag: i32,
+    ttl: CompactDuration,
+    pub(super) cleared: AtomicBool,
+    state: Mutex<State>,
+}
+
+/// Only a confirmed miss can undo a tentative write from an earlier owner.
+/// A failed or cancelled write leaves the row to recovery.
+#[derive(Debug)]
+enum State {
+    Loaded(Successor),
+    Applied(Successor),
+    Writing,
 }
 
 impl Replacement {
-    /// No schedule yet at `time`, the time of the reloaded timer.
-    pub(super) fn new(time: CompactDateTime) -> Self {
+    pub(super) fn new(
+        time: CompactDateTime,
+        tag: i32,
+        ttl: CompactDuration,
+        next: Successor,
+    ) -> Self {
         Self {
             time,
-            schedule: Mutex::new(None),
+            tag,
+            ttl,
+            cleared: AtomicBool::default(),
+            state: Mutex::new(State::Loaded(next)),
         }
     }
 
-    /// The time of the reloaded timer.
-    pub(super) fn time(&self) -> CompactDateTime {
-        self.time
+    pub(super) fn scheduled(&self) -> bool {
+        matches!(
+            &*self.state.lock(),
+            State::Applied(Successor::Waiting(..) | Successor::Adding(..))
+                | State::Loaded(Successor::Waiting(..))
+        )
     }
 
-    /// Records a schedule at the reloaded time with the trace context of its
-    /// call. A later schedule replaces it.
-    pub(super) fn record(&self, context: Context) {
-        *self.schedule.lock() = Some(context);
+    /// Write only effective changes. A repeated schedule keeps the tag
+    /// and trace context of the first schedule.
+    pub(super) async fn change<S: TimerDeferStore>(
+        &self,
+        store: &S,
+        key: &Key,
+        request: Option<Context>,
+        flush: Flush,
+    ) -> Result<(), ReplacementError<S::Error>> {
+        let change = {
+            let state = self.state.lock();
+            let (State::Loaded(current) | State::Applied(current)) = &*state else {
+                return Err(ReplacementError::Uncertain);
+            };
+            match (current, request) {
+                (Successor::Empty, Some(context)) => {
+                    // The first delivery has a random tag. Use each tag once
+                    // per cycle.
+                    let next = Next {
+                        tag: self.tag.wrapping_add(1),
+                        context,
+                    };
+                    let window = Window {
+                        written: CompactDateTime::now().map_err(|_| ReplacementError::Uncertain)?,
+                        ttl: self.ttl,
+                    };
+                    match flush {
+                        Flush::Commit => Successor::Waiting(next, window),
+                        Flush::Final => Successor::Adding(next, window),
+                    }
+                }
+                (Successor::Waiting(next, window), None) => match flush {
+                    Flush::Commit => Successor::Empty,
+                    Flush::Final => Successor::Cancelling(next.clone(), *window),
+                },
+                (Successor::Empty | Successor::Waiting(..), _) => return Ok(()),
+                _ => return Err(ReplacementError::Uncertain),
+            }
+        };
+        self.write(store, key, change).await
     }
 
-    /// Drops the recorded schedule, as an unschedule or a clear does.
-    pub(super) fn clear(&self) {
-        self.schedule.lock().take();
+    /// The dedup filter confirmed a miss. A miss after expiry or a clock
+    /// regression cannot distinguish an abort from a lost record.
+    pub(super) async fn retry<S: TimerDeferStore>(
+        &self,
+        store: &S,
+        key: &Key,
+    ) -> Result<(), ReplacementError<S::Error>> {
+        let restore = {
+            let mut state = self.state.lock();
+            let State::Loaded(next) = &*state else {
+                return Err(ReplacementError::Uncertain);
+            };
+            let window = match next {
+                Successor::Empty => return Ok(()),
+                Successor::Adding(_, window)
+                | Successor::Waiting(_, window)
+                | Successor::Cancelling(_, window) => window,
+            };
+            let age = CompactDateTime::now()
+                .and_then(|now| now.compact_duration_since(window.written))
+                .map_err(|_| ReplacementError::Uncertain)?;
+            if age >= self.ttl.min(window.ttl) {
+                return Err(ReplacementError::Uncertain);
+            }
+            match next {
+                Successor::Adding(..) => Successor::Empty,
+                Successor::Waiting(_, window) if self.ttl >= window.ttl => {
+                    *state = State::Applied(next.clone());
+                    return Ok(());
+                }
+                Successor::Cancelling(next, window) | Successor::Waiting(next, window) => {
+                    // Keep the shortest retention across all assignments.
+                    let window = Window {
+                        written: window.written,
+                        ttl: window.ttl.min(self.ttl),
+                    };
+                    Successor::Waiting(next.clone(), window)
+                }
+                Successor::Empty => return Ok(()),
+            }
+        };
+        self.write(store, key, restore).await
     }
 
-    /// Schedules the recorded timer of `key` through a defer context without
-    /// a reload. The completion calls it after it removed the reloaded row.
-    /// A replacement without a schedule writes nothing.
-    pub(super) async fn apply<C, S>(
+    /// A failed repair cannot permit a retry or a failure marker in this
+    /// assignment.
+    pub(super) async fn restore<C: EventContext, S: TimerDeferStore>(
         &self,
         context: &C,
         store: &S,
         key: &Key,
-    ) -> Result<(), TimerDeferContextError<C::Error, S::Error>>
-    where
-        C: EventContext,
-        S: TimerDeferStore,
-    {
-        let Some(schedule) = self.schedule.lock().take() else {
-            return Ok(());
+    ) -> Result<(), ReplacementError<S::Error>> {
+        self.abort(store, key).await.inspect_err(|_| {
+            stop(context);
+        })
+    }
+
+    /// Undo only a final change of this attempt, before any failure marker.
+    async fn abort<S: TimerDeferStore>(
+        &self,
+        store: &S,
+        key: &Key,
+    ) -> Result<(), ReplacementError<S::Error>> {
+        let restore = match &*self.state.lock() {
+            State::Writing => return Err(ReplacementError::Uncertain),
+            State::Loaded(next) if !matches!(next, Successor::Empty) => {
+                return Err(ReplacementError::Uncertain);
+            }
+            State::Applied(Successor::Adding(..)) => Successor::Empty,
+            State::Applied(Successor::Cancelling(next, window)) => {
+                Successor::Waiting(next.clone(), *window)
+            }
+            _ => return Ok(()),
         };
-        let mut change = TimerChange::default();
-        change.schedule(self.time, schedule);
-        TimerDeferContext::new(context.clone(), store.clone(), key.clone())
-            .apply_timers(&change)
+        self.write(store, key, restore).await
+    }
+
+    async fn write<S: TimerDeferStore>(
+        &self,
+        store: &S,
+        key: &Key,
+        next: Successor,
+    ) -> Result<(), ReplacementError<S::Error>> {
+        *self.state.lock() = State::Writing;
+        store
+            .set_successor(key, self.time, self.tag, &next)
             .await
+            .map_err(ReplacementError::Store)?;
+        *self.state.lock() = State::Applied(next);
+        Ok(())
+    }
+}
+
+/// A different event can reach the key before a deferred timer retries.
+/// Resolve its tentative change before any operation can overwrite the row.
+/// A hit resets the retry count. A miss leaves the original timer in place.
+pub(super) async fn resolve_other<C: EventContext, S: TimerDeferStore>(
+    context: &C,
+    store: &S,
+    key: &Key,
+    count: u32,
+    pending: bool,
+) -> Result<Option<u32>, ReplacementError<S::Error>> {
+    if !pending {
+        return Ok(Some(count));
+    }
+    let resolve = async {
+        let Some((timer, next)) = store.pending(key).await.map_err(ReplacementError::Store)? else {
+            return Ok(Some(count));
+        };
+        let marker = context
+            .marker_identity()
+            .map_err(|_| ReplacementError::Uncertain)?;
+        let event = TimerEventRef::new(timer.timer_type, timer.time, timer.tag);
+        if marker
+            .recorded_timer(event)
+            .await
+            .map_err(ReplacementError::Evidence)?
+        {
+            let result = store
+                .complete_retry_success(key, timer.time, timer.tag)
+                .await
+                .map_err(ReplacementError::Store)?;
+            return Ok((result == TimerRetryCompletionResult::MoreTimers).then_some(0));
+        }
+        let row = Replacement::new(timer.time, timer.tag, marker.dedup_ttl(), next);
+        row.retry(store, key).await?;
+        Ok(Some(count))
+    };
+    resolve.await.inspect_err(|_| stop(context))
+}
+
+/// A retry cannot decide the outcome when the store cannot supply its evidence.
+pub(super) fn stop(context: &impl EventContext) {
+    if let Ok(session) = context.state(Registered::new(LifecycleAccess)) {
+        session.give_to_recovery();
+    }
+}
+
+/// A deferred delivery that needs recovery.
+#[derive(Debug, Error)]
+pub enum ReplacementError<E> {
+    /// The dedup store could not confirm the outcome.
+    #[error("cannot read the record of the deferred timer: {0}")]
+    Evidence(#[source] crate::state::access::StateAccessError),
+
+    /// The successor write has no confirmed outcome.
+    #[error("the deferred timer successor write failed: {0}")]
+    Store(#[source] E),
+    /// The previous delivery has no reliable outcome.
+    #[error("Prosody cannot verify the outcome of a deferred timer")]
+    Uncertain,
+}
+
+impl<E> ClassifyError for ReplacementError<E> {
+    fn classify_error(&self) -> ErrorCategory {
+        ErrorCategory::Terminal
     }
 }

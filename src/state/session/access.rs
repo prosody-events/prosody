@@ -2,13 +2,14 @@
 
 use super::sealed::{MarkerIdentity, MessageMarker, Reload};
 use crate::consumer::event_context::EventContext;
-use crate::state::CollectionKindId;
 use crate::state::access::StateAccessError;
 use crate::state::collection::StateSession;
 use crate::state::descriptor::{
     DescriptorIdentity, Registered, SealedDescriptor, StateDescriptor, StructuralIdentity,
 };
 use crate::state::registry::CollectionDef;
+use crate::state::{CollectionKindId, TimerEventRef};
+use crate::timers::duration::CompactDuration;
 use uuid::Uuid;
 
 /// Crate-private descriptor reaching a session through the one public
@@ -71,11 +72,26 @@ impl StateDescriptor for LifecycleAccess {
 
 /// The marker-identity handle of the defer reload, the dedup filter, and the
 /// failure topic. It wraps a session clone but exposes only the
-/// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot call the
-/// settlement methods.
+/// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot
+/// call the settlement methods.
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {
+    pub(crate) async fn recorded_timer(
+        &self,
+        timer: TimerEventRef,
+    ) -> Result<bool, StateAccessError> {
+        self.0.recorded_timer(timer).await
+    }
+
+    pub(crate) fn dedup_ttl(&self) -> CompactDuration {
+        self.0.dedup_ttl()
+    }
+
+    pub(crate) fn rejected(&self) -> bool {
+        self.0.rejected()
+    }
+
     /// Sets the deferred-reload identity override — see
     /// [`MarkerIdentity::set_reload`].
     pub(crate) fn set_reload(&self, reload: Reload) {

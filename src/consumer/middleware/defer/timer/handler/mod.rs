@@ -32,11 +32,12 @@
 //! coming even though this dispatch's own commit still advances — `Bypassed`,
 //! no message marker records), and `NoInner` suppresses both. `Reloaded`
 //! forwards the framework's chosen hook with `Ok`, and `after_commit` first
-//! removes the queue entry. It then schedules the timer that the reload
-//! scheduled at its own time, which the queue cannot hold beside the entry.
+//! completes the current tag. A successor takes the row in that same write.
 
 use super::context::TimerDeferContext;
-use super::store::TimerDeferStore;
+use super::replacement::stop;
+use super::store::{TimerConflict, TimerDeferStore};
+use crate::Key;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
@@ -102,6 +103,27 @@ where
     pub(crate) source: Arc<str>,
 }
 
+impl<T: FallibleHandler, S: TimerDeferStore, D: DeferralDecider> TimerDeferHandler<T, S, D> {
+    /// A later dispatch can overwrite the last marker of a committed timer.
+    /// Check the queue before any call if admission skipped evidence.
+    async fn check_admission<C: EventContext>(
+        &self,
+        context: &C,
+        key: &Key,
+    ) -> Result<(), DeferError<S::Error, T::Error>> {
+        if !context.incomplete_admission() {
+            return Ok(());
+        }
+        let error = match self.store.has_pending(key).await {
+            Ok(false) => return Ok(()),
+            Ok(true) => DeferError::Timer(Box::new(TimerConflict::Pending)),
+            Err(error) => DeferError::Store(error),
+        };
+        stop(context);
+        Err(error)
+    }
+}
+
 impl<T, S, D> FallibleHandler for TimerDeferHandler<T, S, D>
 where
     T: FallibleHandler,
@@ -123,7 +145,7 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Wrap context so inner handlers see unified timer state
+        self.check_admission(&context, message.key()).await?;
         let wrapped_context =
             TimerDeferContext::new(context, self.store.clone(), message.key().clone());
 
@@ -143,6 +165,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
+        self.check_admission(&context, message.key()).await?;
         let key = message.key().clone();
         let context = TimerDeferContext::new(context, self.store.clone(), key);
         self.handler
@@ -161,8 +184,7 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Wrap context so inner handlers see unified timer state. A reload
-        // wraps its own, which records a replacement of the reloaded timer.
+        self.check_admission(&context, &trigger.key).await?;
         let key = trigger.key.clone();
         let wrap = |context| TimerDeferContext::new(context, self.store.clone(), key);
 
@@ -196,21 +218,21 @@ where
     {
         // Apply-hook routing (see module docs):
         // - Inner(o):     inner ran and succeeded         -> after_commit(Ok)
-        // - Reloaded(o):  a reload succeeded              -> dequeue, after_commit(Ok)
+        // - Reloaded(o):  a reload succeeded              -> dequeue,
+        //   after_commit(Ok)
         // - NoInner:      no inner dispatch happened      -> suppress
         // - Deferred(e):  inner ran, transient err swallowed by defer ->
         //   after_abort(Err(e)) (a retry is coming)
         // - Handler(e):   inner ran and surfaced an error -> after_commit(Err)
-        // - Store/Timer/...: defer-layer error before/after inner work; no inner apply
-        //   work to forward -> suppress.
+        // - Store/Timer/...: defer-layer error before/after inner work; no
+        //   inner apply work to forward -> suppress.
         match result {
             Ok(TimerDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(TimerDeferOutput::Reloaded(output, completion)) => {
-                // A reload is rare, so the removal runs before the inner hook,
-                // not beside it.
-                completion.finish(self, &context).await;
+                let key = completion.finish(self, &context).await;
+                let context = TimerDeferContext::new(context, self.store.clone(), key);
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(TimerDeferOutput::Deferred(inner_err)) => {

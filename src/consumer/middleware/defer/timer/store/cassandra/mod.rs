@@ -19,7 +19,7 @@ use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::segment::{CassandraSegmentStore, LazySegment};
 use crate::consumer::middleware::defer::timer::store::CachedTimerEntry;
 use crate::consumer::middleware::defer::timer::store::cassandra::queries::{
-    DeferredNextTimer, Queries,
+    DeferredNextTimer, Queries, StoredSuccessor,
 };
 use crate::consumer::middleware::defer::timer::store::provider::TimerDeferStoreProvider;
 use crate::otel::SpanRelation;
@@ -30,6 +30,7 @@ use crate::{Key, Partition, Topic};
 use opentelemetry::Context;
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use scylla::client::session::Session;
+use scylla::response::query_result::QueryResult;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -38,37 +39,37 @@ use std::time::Instant;
 pub(crate) mod queries;
 
 mod ops;
+mod queue;
+mod row;
 
-/// The `original_time`, `span`, and `tag` of a probed clustering row.
+/// A clustering row. A static row can have a null original time.
 type ProbedRow = (
     Option<CompactDateTime>,
     Option<HashMap<String, String>>,
     Option<i32>,
+    Option<StoredSuccessor>,
+    Option<i32>,
 );
 
-/// The `get_next_static` row: `next_timer`, `retry_count`, and their TTLs.
+/// The head, retry count, tentative change, their TTLs and the live tail.
 type StaticRow = (
     Option<DeferredNextTimer>,
     Option<i32>,
     Option<i32>,
     Option<i32>,
+    Option<CompactDateTime>,
+    Option<i32>,
+    Option<CompactDateTime>,
+    Option<i32>,
 );
 
-/// Cassandra-backed timer defer store with internal write-through cache.
+/// A queue per segment and key. Each row holds the current tag, its
+/// trace context and at most one successor at the original time.
 ///
-/// # Storage Model
-///
-/// - **Partition key**: `(segment_id, key)` where segment = `UUIDv5` of
-///   `{topic}/{partition}:{consumer_group}`
-/// - **Clustering**: `original_time ASC` for FIFO ordering
-/// - **Static columns**: `next_timer frozen<deferred_next_timer>`, `retry_count
-///   int`
-/// - **Span context**: `frozen<map<text, text>>` on each clustering row (W3C)
-/// - **Tag**: `int` on each clustering row, the tag of the deferred timer
-/// - **TTL**: Time-based via [`CassandraStore::calculate_ttl()`]
-///
-/// `next_timer` strictly encodes the minimum live timer (I1). The UDT bundles
-/// `time`, `span`, and `tag` atomically so they can never drift (I4).
+/// The static `next_timer` mirrors the earliest live row. Each mutation
+/// changes the row and its hint together. The shared retry count and the
+/// time of the tentative change are static. An earlier timer can take
+/// the head without a change to either value.
 #[derive(Clone)]
 pub struct CassandraTimerDeferStore {
     store: CassandraStore,
@@ -115,11 +116,6 @@ impl CassandraTimerDeferStore {
         Ok(segment.id())
     }
 
-    /// Serializes a trigger's span context to W3C trace format for storage.
-    fn inject_span_context(&self, trigger: &Trigger) -> HashMap<String, String> {
-        self.span_map_from_context(&trigger.context())
-    }
-
     /// Deserializes span context from a span map and creates a linked span.
     fn extract_context(&self, span_map: &HashMap<String, String>) -> Context {
         self.propagator().extract(span_map)
@@ -160,14 +156,8 @@ impl CassandraTimerDeferStore {
         trigger
     }
 
-    /// Reads `(next_timer, retry_count)` static columns from the DB.
-    ///
-    /// Handles legacy partitions (written before the `next_timer` static
-    /// column existed): when `next_timer = NULL` but `retry_count != NULL`,
-    /// the partition is ambiguous — it could be post-migration orphan
-    /// `retry_count` (empty partition) or pre-migration clustering rows with
-    /// no cached hint. A `probe_min` disambiguates, and on a hit we fire a
-    /// `repair_next_timer` UPDATE so subsequent reads take the fast path.
+    /// Read the tail with the static hint. A live tail without a hint
+    /// requires repair, even when the retry count also expired.
     async fn read_next_static(
         &self,
         segment_id: &uuid::Uuid,
@@ -186,108 +176,54 @@ impl CassandraTimerDeferStore {
             .maybe_first_row::<StaticRow>()
             .map_err(CassandraStoreError::from)?;
 
-        match row_opt {
-            None | Some((None, None, ..)) => Ok(Cached::lasting(None)),
-            Some((Some(udt), retry_opt, next_ttl, retry_ttl)) => {
-                let entry = CachedTimerEntry {
-                    retry_count: retry_opt.and_then(|c| c.try_into().ok()).unwrap_or(0),
-                    ..self.udt_to_cache_entry(&udt)
-                };
-                Ok(Cached::read(Some(entry), start, [next_ttl, retry_ttl]))
-            }
-            Some((None, Some(rc_raw), _, retry_ttl)) => {
-                // The repair writes `next_timer` with at least the base TTL
-                // after `start`; `retry_count` keeps its TTL.
-                let repaired = self
-                    .repair_legacy_partition(segment_id, key, rc_raw)
+        let Some((hint, count, next_ttl, retry_ttl, pending, pending_ttl, Some(_), waiting_ttl)) =
+            row_opt
+        else {
+            return Ok(Cached::lasting(None));
+        };
+        let count = u32::try_from(count.unwrap_or_default()).unwrap_or_default();
+        let (row, ttl) = if let Some(row) = hint {
+            (row, next_ttl)
+        } else {
+            // Old rows have no hint. A later row can outlive the hint.
+            let probe = Instant::now();
+            let result = self
+                .session()
+                .execute_unpaged(&self.queries.probe_min, (segment_id, key.as_ref()))
+                .await
+                .map_err(CassandraStoreError::from)?;
+            let Some((row, remaining)) = probed(result)? else {
+                return Ok(Cached::lasting(None));
+            };
+            let ttl = self.hint_ttl(&row, remaining, probe);
+            if ttl != 1 {
+                self.store
+                    .execute_unpaged_discard(
+                        &self.queries.repair_next_timer,
+                        (ttl, &row, segment_id, key.as_ref()),
+                    )
                     .await?;
-                let base_ttl = Some(i32::from(self.store.base_ttl()));
-                Ok(Cached::read(repaired, start, [retry_ttl, base_ttl]))
             }
-        }
+            (row, Some(ttl))
+        };
+        let entry = self.entry(&row, count, pending, waiting_ttl)?;
+        Ok(Cached::read(
+            Some(entry),
+            start,
+            [ttl, retry_ttl, pending_ttl],
+        ))
     }
 
-    /// Lazy on-read repair of a legacy partition whose `next_timer` was never
-    /// populated. Probes for the minimum live clustering row; on a hit, writes
-    /// a reconstructed `DeferredNextTimer` UDT back via an LWW UPDATE and
-    /// returns the synthesized entry. On a miss the partition is truly empty
-    /// (orphan `retry_count`), and no repair is issued.
-    async fn repair_legacy_partition(
-        &self,
-        segment_id: &uuid::Uuid,
-        key: &Key,
-        raw_retry_count: i32,
-    ) -> Result<Option<CachedTimerEntry>, CassandraDeferStoreError> {
-        let probe = self
-            .session()
-            .execute_unpaged(&self.queries.probe_min, (segment_id, key.as_ref()))
-            .await
-            .map_err(CassandraStoreError::from)?;
-
-        let row_opt = probe
-            .into_rows_result()
-            .map_err(CassandraStoreError::from)?
-            .maybe_first_row::<ProbedRow>()
-            .map_err(CassandraStoreError::from)?;
-
-        let Some((Some(min_time), span_opt, tag)) = row_opt else {
-            // No clustering row exists — orphan `retry_count`. `next_timer =
-            // NULL` is already the correct state; do not issue a repair.
-            return Ok(None);
-        };
-
-        let next_udt = DeferredNextTimer {
-            time: min_time,
-            span: span_opt.unwrap_or_default(),
-            tag,
-        };
-
-        // Match next_timer's TTL to its referenced clustering row so the static
-        // hint cannot expire before the row it points to.
-        let ttl = self.store.calculate_ttl(min_time);
-        self.session()
-            .execute_unpaged(
-                &self.queries.repair_next_timer,
-                (ttl, &next_udt, segment_id, key.as_ref()),
-            )
-            .await
-            .map_err(CassandraStoreError::from)?;
-
-        Ok(Some(CachedTimerEntry {
-            retry_count: raw_retry_count.try_into().unwrap_or(0),
-            ..self.udt_to_cache_entry(&next_udt)
-        }))
-    }
-
-    /// Probes for the first clustering row strictly after `after_time`.
-    async fn probe_next(
-        &self,
-        segment_id: &uuid::Uuid,
-        key: &Key,
-        after_time: CompactDateTime,
-    ) -> Result<Option<DeferredNextTimer>, CassandraDeferStoreError> {
-        let result = self
-            .session()
-            .execute_unpaged(
-                &self.queries.probe_next,
-                (segment_id, key.as_ref(), after_time),
-            )
-            .await
-            .map_err(CassandraStoreError::from)?;
-
-        let row_opt = result
-            .into_rows_result()
-            .map_err(CassandraStoreError::from)?
-            .maybe_first_row::<ProbedRow>()
-            .map_err(CassandraStoreError::from)?;
-
-        Ok(row_opt.and_then(|(time_opt, span_opt, tag)| {
-            time_opt.map(|time| DeferredNextTimer {
-                time,
-                span: span_opt.unwrap_or_default(),
-                tag,
-            })
-        }))
+    /// Never give a new hint a full retention period for an old row.
+    /// Deduct the probe time and one second for rounding. At one second
+    /// the caller omits the hint. A later read probes the minimum again.
+    fn hint_ttl(&self, row: &DeferredNextTimer, remaining: Option<i32>, probe: Instant) -> i32 {
+        let ttl = self.store.calculate_ttl(row.time);
+        remaining.map_or(ttl, |seconds| {
+            let elapsed = i32::try_from(probe.elapsed().as_secs()).unwrap_or(i32::MAX);
+            let limit = seconds.saturating_sub(elapsed).saturating_sub(1).max(1);
+            if ttl == 0 { limit } else { ttl.min(limit) }
+        })
     }
 
     /// Resolves cache entry; falls back to a static-column DB read on miss.
@@ -300,71 +236,25 @@ impl CassandraTimerDeferStore {
         let cached = self.cache.read(key, read).await?;
         Ok((segment_id, cached))
     }
+}
 
-    /// Converts a `DeferredNextTimer` UDT into a `CachedTimerEntry`.
-    fn udt_to_cache_entry(&self, udt: &DeferredNextTimer) -> CachedTimerEntry {
-        let context = self.extract_context(&udt.span);
-        CachedTimerEntry {
-            time: udt.time,
-            tag: udt.tag.unwrap_or(0_i32),
-            context,
-            retry_count: 0,
-        }
-    }
-
-    /// First-deferral INSERT given pre-resolved partition state. Writes the
-    /// clustering row (with span), `next_timer` (preserving any lower live
-    /// time), and `retry_count = 0` in a single statement, atomically wiping
-    /// any orphan static left by a prior `set_retry_count`. Shared by
-    /// `defer_first_timer` and the empty-partition recovery branch of
-    /// `append_deferred_timer`.
-    async fn defer_first_timer_resolved(
-        &self,
-        segment_id: &uuid::Uuid,
-        trigger: &Trigger,
-        cached: &Cached<Option<CachedTimerEntry>>,
-    ) -> Result<(), CassandraDeferStoreError> {
-        let ttl = self.store.calculate_ttl(trigger.time);
-        let span_map = self.inject_span_context(trigger);
-
-        let next_timer = match &cached.value {
-            Some(entry) if entry.time < trigger.time => {
-                // A lower live time already exists: keep it as next_timer.
-                // Reconstruct its span map from the cached context.
-                DeferredNextTimer {
-                    time: entry.time,
-                    span: self.span_map_from_context(&entry.context),
-                    tag: Some(entry.tag),
-                }
-            }
-            _ => DeferredNextTimer {
-                time: trigger.time,
-                span: span_map.clone(),
-                tag: Some(trigger.tag),
-            },
-        };
-
-        let next = cached.then(Some(self.udt_to_cache_entry(&next_timer)), ttl);
-        let write = self.session().execute_unpaged(
-            &self.queries.insert_deferred_timer_with_retry_count,
+fn probed(
+    result: QueryResult,
+) -> Result<Option<(DeferredNextTimer, Option<i32>)>, CassandraStoreError> {
+    let row = result.into_rows_result()?.maybe_first_row::<ProbedRow>()?;
+    Ok(row.and_then(|(time, span, tag, successor, ttl)| {
+        time.map(|time| {
             (
-                segment_id,
-                trigger.key.as_ref(),
-                trigger.time,
-                &span_map,
-                trigger.tag,
-                0_i32,
-                &next_timer,
+                DeferredNextTimer {
+                    time,
+                    span: span.unwrap_or_default(),
+                    tag,
+                    successor,
+                },
                 ttl,
-            ),
-        );
-        self.cache
-            .write(&trigger.key, next, write)
-            .await
-            .map_err(CassandraStoreError::from)?;
-
-        Ok(())
-    }
+            )
+        })
+    }))
 }
 
 impl fmt::Debug for CassandraTimerDeferStore {

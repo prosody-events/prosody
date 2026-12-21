@@ -1,10 +1,10 @@
 //! The generated input of the timer defer store property: the keys of a
 //! trial and the sequence of operations on them.
 
+use super::successor::Case;
 use crate::Key;
 use crate::timers::datetime::CompactDateTime;
 use ahash::HashSet;
-use chrono::Utc;
 use quickcheck::{Arbitrary, Gen};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -117,6 +117,7 @@ pub struct TimerDeferTestInput {
     pub key_components: Vec<TestKeyComponents>,
     /// Sequence of operations to apply.
     pub operations: Vec<TimerDeferOperation>,
+    pub(super) successor: Case,
 }
 
 impl Arbitrary for TimerDeferTestInput {
@@ -140,14 +141,7 @@ impl Arbitrary for TimerDeferTestInput {
         for _ in 0..op_count {
             let key_index = usize::arbitrary(g) % key_components.len();
 
-            // Bounded time generation: current time ± 30 days.
-            // Mirrors timers/store/tests/mod.rs to avoid the Cassandra 2038
-            // expiration limit (CASSANDRA-14092) when running against real
-            // Cassandra.
-            let offset_seconds = i64::arbitrary(g) % (30 * 24 * 60 * 60);
-            let now = Utc::now().timestamp() as u32;
-            let unsigned_offset = (offset_seconds.unsigned_abs() % u64::from(u32::MAX)) as u32;
-            let time = CompactDateTime::from(now.saturating_add(unsigned_offset));
+            let time = timer_time(g);
             let tag = i32::arbitrary(g);
 
             let op = match u8::arbitrary(g) % 100 {
@@ -168,14 +162,9 @@ impl Arbitrary for TimerDeferTestInput {
                             let count = (usize::arbitrary(g) % 3) + 1;
                             let mut seeded = BTreeSet::new();
                             for _ in 0..count {
-                                let off = i64::arbitrary(g) % (30 * 24 * 60 * 60);
-                                let unsigned = (off.unsigned_abs() % u64::from(u32::MAX)) as u32;
-                                seeded.insert(CompactDateTime::from(now.saturating_add(unsigned)));
+                                seeded.insert(timer_time(g));
                             }
-                            // Always Some: realistic pre-migration partitions
-                            // had retry_count set by defer_first_timer. The
-                            // plan treats (NULL, NULL) as truly empty.
-                            let retry_count = Some(u32::arbitrary(g) % 20);
+                            let retry_count = bool::arbitrary(g).then(|| u32::arbitrary(g) % 20);
                             TimerDeferOperation::SeedLegacy {
                                 key_index,
                                 clustering_times: seeded.into_iter().collect(),
@@ -255,6 +244,27 @@ impl Arbitrary for TimerDeferTestInput {
         Self {
             key_components,
             operations,
+            successor: Case::arbitrary(g),
         }
     }
+}
+impl TimerDeferOperation {
+    pub(crate) fn key_index(&self) -> usize {
+        match self {
+            Self::GetNext(i) | Self::IsDeferred(i) | Self::DeleteKey(i) => *i,
+            Self::DeferFirst { key_index, .. }
+            | Self::DeferAdditional { key_index, .. }
+            | Self::CompleteRetrySuccess { key_index, .. }
+            | Self::IncrementRetryCount { key_index, .. }
+            | Self::Append { key_index, .. }
+            | Self::Remove { key_index, .. }
+            | Self::SetRetryCount { key_index, .. }
+            | Self::SeedLegacy { key_index, .. } => *key_index,
+        }
+    }
+}
+
+/// Reuse a few times so the trace hits live rows and repeats operations.
+fn timer_time(g: &mut Gen) -> CompactDateTime {
+    CompactDateTime::from(u32::arbitrary(g) % 8)
 }

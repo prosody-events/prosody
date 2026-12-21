@@ -11,6 +11,7 @@ use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, LaterIds};
 use crate::state::store::CellStore;
+use crate::timers::duration::CompactDuration;
 use std::future::Future;
 use uuid::Uuid;
 
@@ -188,9 +189,9 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// attempt.
     fn publishing(&self) -> bool;
 
-    /// Gives the event to recovery: a batch of the event failed after its
-    /// decision write. Retry, the run dispatch and settle then abandon the
-    /// event, so no handler call runs for it again.
+    /// Stop this assignment when a transaction or a deferred timer has
+    /// an uncertain outcome. Retry and settle abandon the event. Only a
+    /// new owner can resume after recovery.
     fn give_to_recovery(&self);
 
     /// Whether recovery owns the event. See [`Self::give_to_recovery`].
@@ -336,6 +337,24 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 /// [`MarkerHandle`](super::MarkerHandle). The settle boundary reads it on its
 /// lifecycle session.
 pub trait MarkerIdentity {
+    /// Read the record of another timer without changing this event's identity.
+    fn recorded_timer(
+        &self,
+        _timer: TimerEventRef,
+    ) -> impl Future<Output = Result<bool, StateAccessError>> + Send {
+        std::future::ready(Err(StateAccessError::Terminated))
+    }
+
+    /// The retention of the dedup record that certifies a timer reload.
+    fn dedup_ttl(&self) -> CompactDuration {
+        CompactDuration::MIN
+    }
+
+    /// Whether the store rejected the stage of this attempt.
+    fn rejected(&self) -> bool {
+        false
+    }
+
     /// Sets the reload override: the event that the current dispatch loaded
     /// from a defer queue. Only the defer reloads call it, after the load and
     /// before the inner dispatch.

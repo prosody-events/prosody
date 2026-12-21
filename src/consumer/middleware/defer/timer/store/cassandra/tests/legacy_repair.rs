@@ -1,4 +1,18 @@
 use super::*;
+use crate::cassandra::TABLE_DEFERRED_TIMERS;
+use crate::consumer::middleware::defer::timer::store::{Next, Successor, Window};
+use crate::test_util::sampled_remote_context;
+use crate::timers::duration::CompactDuration;
+use opentelemetry::trace::TraceContextExt;
+use scylla::{DeserializeValue, SerializeValue};
+
+/// The minimum hint before the successor migration.
+#[derive(Debug, DeserializeValue, PartialEq, Eq, SerializeValue)]
+struct LegacyHint {
+    time: CompactDateTime,
+    span: HashMap<String, String>,
+    tag: Option<i32>,
+}
 
 /// Asserts the persisted static `next_timer` anchor for `k` has the
 /// expected time (or is absent). `None` handles the unrepaired/empty case.
@@ -20,9 +34,10 @@ async fn test_legacy_get_next_repairs() -> color_eyre::Result<()> {
     store.seed_legacy_for_test(&k, &[t], Some(2)).await?;
 
     let got = store.get_next_deferred_timer(&k).await?;
-    let (trigger, rc) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
+    let (trigger, rc, successor) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
     assert_eq!(trigger.time, t);
     assert_eq!(rc, 2);
+    assert!(matches!(successor, Successor::Empty));
     // A row without a stored tag reads as tag 0 from the row, from the
     // repaired static column, and from the cache.
     assert_eq!(trigger.tag, 0_i32, "the row without a tag read another tag");
@@ -33,7 +48,7 @@ async fn test_legacy_get_next_repairs() -> color_eyre::Result<()> {
             store.cache.remove(&k);
         }
         let got = store.get_next_deferred_timer(&k).await?;
-        let (trigger, _) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
+        let (trigger, ..) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
         assert_eq!(
             trigger.tag, 0_i32,
             "the row without a tag read another tag, invalidate {invalidate}"
@@ -106,7 +121,7 @@ async fn test_legacy_complete_retry_at_min() -> color_eyre::Result<()> {
         .seed_legacy_for_test(&k, &[low, high], Some(2))
         .await?;
 
-    let result = store.complete_retry_success(&k, low).await?;
+    let result = store.complete_retry_success(&k, low, 0).await?;
     assert_eq!(result, TimerRetryCompletionResult::MoreTimers);
 
     assert_next_timer(&store, &k, Some(high)).await?;
@@ -123,7 +138,7 @@ async fn test_legacy_complete_retry_above_min() -> color_eyre::Result<()> {
         .seed_legacy_for_test(&k, &[low, high], Some(2))
         .await?;
 
-    let result = store.complete_retry_success(&k, high).await?;
+    let result = store.complete_retry_success(&k, high, 0).await?;
     assert_eq!(result, TimerRetryCompletionResult::MoreTimers);
 
     assert_next_timer(&store, &k, Some(low)).await?;
@@ -149,10 +164,7 @@ async fn test_legacy_timer_span_preserved_on_repair() -> color_eyre::Result<()> 
     let k = key("legacy-timer");
     let t = future_time(45);
 
-    // Seed a clustering row with a distinct span map via the normal
-    // timer defer API (which writes both the span and a next_timer).
-    // Then strip `next_timer` back to NULL to simulate a legacy
-    // partition while preserving the clustering row's span.
+    // Seed a clustering row without either static hint.
     let span_map = {
         let mut m: HashMap<String, String> = HashMap::new();
         m.insert(
@@ -170,23 +182,28 @@ async fn test_legacy_timer_span_preserved_on_repair() -> color_eyre::Result<()> 
     store
         .session()
         .execute_unpaged(
-            &store.queries.insert_deferred_timer_without_retry_count,
-            (&segment_id, k.as_ref(), t, &span_map, None::<i32>, ttl),
-        )
-        .await?;
-    // Orphan retry_count to produce the ambiguous state.
-    store
-        .session()
-        .execute_unpaged(
-            &store.queries.update_retry_count,
-            (store.store.base_ttl(), 0_i32, &segment_id, k.as_ref()),
+            &store.queries.put,
+            (
+                &segment_id,
+                k.as_ref(),
+                t,
+                &span_map,
+                None::<i32>,
+                Unset,
+                Unset,
+                Unset,
+                Unset,
+                ttl,
+            ),
         )
         .await?;
     store.cache.remove(&k);
 
     let got = store.get_next_deferred_timer(&k).await?;
-    let (trigger, _) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
-    assert_eq!(trigger.time, t);
+    let (trigger, count, successor) =
+        got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
+    assert_eq!((trigger.time, trigger.tag, count), (t, 0, 0));
+    assert!(matches!(successor, Successor::Empty));
 
     // The repaired next_timer UDT carries the seeded span map verbatim.
     let db_next = store.read_next_timer_for_invariant_check(&k).await?;
@@ -211,7 +228,7 @@ async fn test_legacy_repair_idempotent() -> color_eyre::Result<()> {
     assert!(matches!(cached, Some(Some(entry)) if entry.time == t && entry.retry_count == 5));
 
     let second = store.get_next_deferred_timer(&k).await?;
-    let (trigger, rc) = second.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
+    let (trigger, rc, _) = second.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
     assert_eq!(trigger.time, t);
     assert_eq!(rc, 5);
     Ok(())
@@ -258,8 +275,6 @@ async fn test_legacy_delete_key_wipes_partition() -> color_eyre::Result<()> {
     let t = future_time(45);
     store.seed_legacy_for_test(&k, &[t], Some(3)).await?;
 
-    // delete_key bypasses resolve_cache_or_read; repair never fires,
-    // but the partition must still be wiped cleanly.
     store.delete_key(&k).await?;
 
     assert_next_timer(&store, &k, None).await?;
@@ -284,7 +299,7 @@ async fn test_legacy_set_retry_count_triggers_repair() -> color_eyre::Result<()>
 
     // Subsequent read serves from cache with the repaired state.
     let got = store.get_next_deferred_timer(&k).await?;
-    let (trigger, rc) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
+    let (trigger, rc, _) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
     assert_eq!(trigger.time, t);
     assert_eq!(rc, 9);
 
@@ -293,22 +308,136 @@ async fn test_legacy_set_retry_count_triggers_repair() -> color_eyre::Result<()>
 }
 
 #[tokio::test]
-async fn test_legacy_none_none_returns_none_without_repair() -> color_eyre::Result<()> {
+async fn test_live_tail_repairs_expired_hint_and_retry_count() -> color_eyre::Result<()> {
     let store = build_test_store().await?;
     let k = key("legacy-timer");
     let t = future_time(60);
-    // Seed clustering row but no static retry_count — produces the
-    // (next_timer=NULL, retry_count=NULL) state the plan deliberately
-    // treats as "truly empty" to avoid probing every empty partition.
     store.seed_legacy_for_test(&k, &[t], None).await?;
+    let (trigger, count, successor) = store
+        .get_next_deferred_timer(&k)
+        .await?
+        .ok_or_else(|| color_eyre::eyre::eyre!("the queue lost its live tail"))?;
+    assert_eq!((trigger.time, trigger.tag, count), (t, 0, 0));
+    assert!(matches!(successor, Successor::Empty));
+    assert_next_timer(&store, &k, Some(t)).await
+}
 
-    let got = store.get_next_deferred_timer(&k).await?;
-    assert!(got.is_none());
+/// The previous writer's hint is readable after upgrade. The previous
+/// reader sees the replacement tag after the successor has drained.
+#[tokio::test]
+async fn a_legacy_reader_sees_the_tag_after_the_successor_drains() -> color_eyre::Result<()> {
+    let store = build_test_store().await?;
+    let key = key("legacy-hint");
+    let segment = store.segment_id().await?;
+    let time = future_time(60);
+    let hint = LegacyHint {
+        time,
+        span: HashMap::new(),
+        tag: Some(17),
+    };
+    let cql = format!(
+        "INSERT INTO {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} (segment_id, key, original_time, \
+         span, tag, retry_count, next_timer) VALUES (?, ?, ?, ?, ?, ?, ?) USING TTL ?"
+    );
+    store
+        .session()
+        .query_unpaged(
+            cql,
+            (
+                segment,
+                key.as_ref(),
+                time,
+                &hint.span,
+                hint.tag,
+                3_i32,
+                &hint,
+                store.store.calculate_ttl(time),
+            ),
+        )
+        .await?;
 
-    // No repair UPDATE was issued; next_timer stays NULL. Cache is
-    // populated with Some(None) so subsequent reads stay on the fast path.
-    assert_next_timer(&store, &k, None).await?;
-    let cached = store.cache.get(&k).map(|cached| cached.value);
-    assert!(matches!(cached, Some(None)));
+    let (head, count, successor) = store
+        .get_next_deferred_timer(&key)
+        .await?
+        .ok_or_else(|| color_eyre::eyre::eyre!("the legacy hint lost its delivery"))?;
+    assert_eq!((head.time, head.tag, count), (time, 17, 3));
+    assert!(matches!(successor, Successor::Empty));
+
+    let context = sampled_remote_context();
+    let window = Window {
+        written: future_time(0),
+        ttl: CompactDuration::new(600),
+    };
+    let next = Next {
+        tag: 93,
+        context: context.clone(),
+    };
+    store
+        .set_successor(&key, time, head.tag, &Successor::Waiting(next, window))
+        .await?;
+
+    let (written, _) = probed(
+        store
+            .session()
+            .execute_unpaged(&store.queries.probe_time, (segment, key.as_ref(), time))
+            .await?,
+    )?
+    .ok_or_else(|| color_eyre::eyre::eyre!("the successor write lost its row"))?;
+    let stored = written
+        .successor
+        .ok_or_else(|| color_eyre::eyre::eyre!("the row has no successor"))?;
+    let (tag, span, written, ttl) = stored
+        .delivery
+        .ok_or_else(|| color_eyre::eyre::eyre!("the successor has no delivery"))?;
+    assert_eq!(
+        (tag, written, ttl, stored.cancelling),
+        (93, window.written, window.ttl, None)
+    );
+    assert_eq!(
+        store.extract_context(&span).span().span_context(),
+        context.span().span_context()
+    );
+
+    store.evict(&key);
+    store.complete_retry_success(&key, time, head.tag).await?;
+    assert!(!store.has_pending(&key).await?);
+
+    let select = format!(
+        "SELECT next_timer, retry_count FROM {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} WHERE \
+         segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1"
+    );
+    let raw = store
+        .session()
+        .query_unpaged(select, (segment, key.as_ref()))
+        .await?;
+    let (legacy, count) = raw.into_rows_result()?.first_row::<(LegacyHint, i32)>()?;
+    assert_eq!(
+        legacy,
+        LegacyHint {
+            time,
+            span,
+            tag: Some(93)
+        }
+    );
+    assert_eq!(count, 0);
+
+    // The Cassandra flag can outlive the successor. A new schedule must
+    // still reach the queue after the waiting request drains.
+    let later = future_time(120);
+    let scheduled = Trigger::with_tag(
+        key.clone(),
+        later,
+        TimerType::Application,
+        94,
+        tracing::Span::current(),
+    );
+    store.evict(&key);
+    store.append_deferred_timer(&scheduled).await?;
+    assert_eq!(
+        store.deferred_times(&key).await?,
+        vec![time, later],
+        "the old waiting flag suppressed a new schedule"
+    );
+    store.delete_key(&key).await?;
     Ok(())
 }

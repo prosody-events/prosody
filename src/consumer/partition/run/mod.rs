@@ -199,17 +199,24 @@ where
         return Some(Next::Replay(calls.into_sources()));
     }
     // A stopped partition and an abandoned admission release each record.
-    let admitted = services.recover().await
-        && services
+    let admission = if services.recover().await {
+        services
             .state_manager
             .admit(key.clone(), services.timer_manager, services.shutdown_rx)
             .await
-            == Admission::Fresh;
-    if !admitted {
-        for source in calls.into_sources() {
-            source.abort().await;
+    } else {
+        Admission::Abandoned
+    };
+    match admission {
+        Admission::Fresh => {}
+        // Timer defer checks each event for an unresolved row.
+        Admission::Incomplete => return Some(Next::Replay(calls.into_sources())),
+        Admission::Abandoned => {
+            for source in calls.into_sources() {
+                source.abort().await;
+            }
+            return None;
         }
-        return None;
     }
 
     // The stack takes the sources, so this function keeps each record. An

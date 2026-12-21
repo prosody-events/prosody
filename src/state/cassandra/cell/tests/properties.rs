@@ -1,6 +1,7 @@
 use super::*;
 use crate::state::cassandra::cell::TABLE_KEYED_STATE_CELL;
-use crate::state::tests::support::run_admit_soundness;
+use crate::state::manager::Admission;
+use crate::state::tests::support::{admit_registered, run_admit_soundness};
 use color_eyre::eyre::ensure;
 
 /// Proves recovery parity for the production Cassandra cache.
@@ -196,8 +197,9 @@ fn prop_cassandra_admit_soundness() {
                 .await?;
             ensure!(store.marker_state(id).await.is_err());
             ensure!(
-                admit_collection(&store, &dedup, &c).await?,
-                "corrupt marker blocked admission"
+                admit_registered(&store, &dedup, slice::from_ref(&c)).await?
+                    == Admission::Incomplete,
+                "admission lost the evidence gap after a corrupt marker"
             );
             run_admit_soundness(store, dedup, value, committed).await
         })

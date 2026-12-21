@@ -2,6 +2,7 @@
 
 use super::TimerOperation;
 use super::capture::KeyedMockContext;
+use super::reload::dispatch;
 use super::store::StoreOp;
 use super::types::{ApplicationTimerOutcome, DeferredTimerOutcome, TimerTrace, TimerTraceEvent};
 use super::{HandlerOutcome, OutcomeHandler, TestHarness};
@@ -11,9 +12,11 @@ pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::TimerError;
 use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
 use crate::consumer::middleware::tests::test_support::faults::{retry, verify_passes};
-use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
+use crate::consumer::middleware::tests::test_support::{MockEventContext, RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
+use crate::state::session::sealed::StateLifecycle;
+use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use color_eyre::eyre::WrapErr;
 use color_eyre::eyre::{bail, ensure};
@@ -21,6 +24,7 @@ use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use std::future::{Ready, ready};
 use std::sync::atomic::Ordering;
+use uuid::Uuid;
 
 /// A fault over this twin's store operations.
 pub type Fault = StoreFault<StoreOp>;
@@ -140,6 +144,17 @@ pub(super) async fn execute_faulted(
         let covered_at_settle = harness.store.is_deferred(context.key()).await?.is_none()
             || !context.active_deferred_timers().is_empty();
         let committed = committed.load(Ordering::SeqCst) != 0;
+        // A permanent queue read error stops the owner before it can settle a
+        // reload.
+        let consumed = if kind == TimerType::DeferredTimer
+            && matches!(fault, Some(Fault::Store(StoreOp::GetNext, _)))
+            && consumed == Some(FaultKind::Permanent)
+        {
+            ensure!(!committed, "a failed queue read committed the reload");
+            Some(FaultKind::Terminal)
+        } else {
+            consumed
+        };
         // A committed trigger that the dispatch did not re-arm never fires
         // again.
         if committed && let Some(time) = phase.fired() {
@@ -148,7 +163,7 @@ pub(super) async fn execute_faulted(
                 .lock()
                 .retain(|entry| *entry != (time, TimerType::DeferredTimer));
         }
-        let position = |(trigger, _): (Trigger, u32)| i64::from(i32::from(trigger.time));
+        let position = |(trigger, ..): (Trigger, u32, _)| i64::from(i32::from(trigger.time));
         passes.push(Pass {
             consumed,
             committed,
@@ -174,7 +189,8 @@ pub(super) async fn execute_faulted(
 /// Every settlement preserves coverage. A committed source leaves the key's
 /// queue empty or its timer live, unless the consumed fault was permanent.
 /// Every queue write leaves a retry timer that fires again. A consumed
-/// permanent fault commits. Runs through the real retry handler and the real
+/// permanent fault commits unless the reload cannot read the queue.
+/// The trace uses the real retry handler and the real
 /// settle boundary, under store faults, timer faults, lost timers, and
 /// revocation after the n-th call.
 #[quickcheck]
@@ -238,4 +254,35 @@ pub(super) fn record_operation(
 ) -> Ready<Result<(), TimerError>> {
     context.inner.operations.lock().push(operation);
     ready(Ok(()))
+}
+
+/// A failed queue read cannot prove that the previous delivery can retire.
+#[tokio::test]
+async fn an_unreadable_queue_stops_the_owner() -> color_eyre::Result<()> {
+    for kind in [FaultKind::Permanent, FaultKind::Terminal] {
+        let harness = TestHarness::new()?;
+        let key = harness.contexts[0].key();
+        let time = CompactDateTime::from(1000_u32);
+        let active = Trigger::for_testing(key.clone(), time, TimerType::Application);
+        harness.store.defer_first_timer(&active).await?;
+        let fault = &harness.failable_store.next_fault;
+        fault.set(Some((StoreOp::GetNext, kind)));
+
+        let (scope, trigger) = dispatch(key, Uuid::new_v4(), time);
+        let context = MockEventContext::new().with_session(scope.handle());
+        let (timer, committed, aborted) = RecordingTimer::new(trigger);
+        let handler = retry(harness.handler.clone())?;
+        EventHandler::on_timer(&handler, context, timer, DemandType::Normal).await;
+        assert_eq!(fault.phase().take_consumed(), Some(kind));
+        assert!(
+            scope.handle().recovery_owns(),
+            "the owner ignored a failed queue read"
+        );
+        assert_eq!(committed.load(Ordering::SeqCst), 0);
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        assert!(harness.inner_handler.timer_calls().is_empty());
+        assert_eq!(harness.store.deferred_times(key).await?, [time]);
+        scope.end().await;
+    }
+    Ok(())
 }

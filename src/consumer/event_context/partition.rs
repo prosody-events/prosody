@@ -8,6 +8,7 @@ use super::{
 };
 use crate::batch::BatchAccessError;
 use crate::otel::mark_failed;
+use crate::state::manager::Admission;
 use crate::timers::TimerChange;
 use crate::timers::change::apply;
 
@@ -32,6 +33,7 @@ use crate::timers::change::apply;
 pub struct PartitionEventContext<T: TriggerStore, S> {
     /// Context state
     inner: Arc<ArcSwapOption<Inner<T, S>>>,
+    admission: Admission,
 }
 
 #[derive(Educe)]
@@ -88,7 +90,15 @@ where
         ))
         .into();
 
-        Self { inner }
+        Self {
+            inner,
+            admission: Admission::Fresh,
+        }
+    }
+
+    /// Retain the admission outcome through each retry.
+    pub(crate) fn with_admission(self, admission: Admission) -> Self {
+        Self { admission, ..self }
     }
 
     /// Run a cancellable operation, short-circuiting if already shutdown or
@@ -215,6 +225,10 @@ where
         registered.descriptor().bind(&inner.session)
     }
 
+    fn incomplete_admission(&self) -> bool {
+        self.admission == Admission::Incomplete
+    }
+
     fn redispatch(&self, proof: DispatchProof) -> Self {
         let guard = self.inner.load();
         let Some(inner) = guard.as_ref() else {
@@ -235,6 +249,7 @@ where
         };
         Self {
             inner: Arc::new(ArcSwapOption::new(Some(Arc::new(rebuilt)))),
+            admission: self.admission,
         }
     }
 

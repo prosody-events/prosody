@@ -19,6 +19,7 @@ use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::manager::{Admission, PartitionStateManager};
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
@@ -87,9 +88,14 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
                     self.shutdown_rx.clone(),
                     (cancel_tx, cancel_rx),
                     self.timer_manager.clone(),
-                    session,
+                    session.clone(),
                 );
-                dispatch(context.clone()).map(|output| (context, output))
+                dispatch(context.clone()).map(move |output| {
+                    if session.recovery_owns() {
+                        self.stop.set(&"an event needs recovery");
+                    }
+                    (context, output)
+                })
             })
             .await;
         context.invalidate();
@@ -179,7 +185,7 @@ async fn process_record<S, M, Q, F, Fut>(
     let receive_span = message.span();
     services
         .dispatch(message.key().clone(), event, |context| {
-            dispatch(context, message).instrument(receive_span)
+            dispatch(context.with_admission(admission), message).instrument(receive_span)
         })
         .await;
 }
@@ -221,7 +227,11 @@ async fn process_timer<T, S, M, P>(
     services
         .dispatch(firing.key().clone(), event, |context| {
             handler
-                .on_timer(context, firing, DemandType::Normal)
+                .on_timer(
+                    context.with_admission(admission),
+                    firing,
+                    DemandType::Normal,
+                )
                 .instrument(dispatch_span)
         })
         .await;

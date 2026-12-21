@@ -20,6 +20,7 @@ fn to_trigger_links_reconstructed_span_to_stored_context() -> Result<()> {
             key: Key::from("defer-load"),
             time: CompactDateTime::from(1_500_000_u32),
             tag: 0,
+            successor: Successor::Empty,
             context: stored_context.clone(),
         };
 

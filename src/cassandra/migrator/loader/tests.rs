@@ -75,6 +75,10 @@ fn checksums_match_baseline() -> Result<()> {
             "20261220_create_pending_sends.cql",
             "43790b1f546d8cab1709b8760f50dae14062df20e316ec3b48a1da83b1702ac8",
         ),
+        (
+            "20261221_add_deferred_successors.cql",
+            "23e89576aa565d811c84e42648f4a0874fa5a861babd103ec381cb24d72a0678",
+        ),
     ]
     .into();
 

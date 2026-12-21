@@ -232,8 +232,8 @@ where
 }
 
 /// Stores admission proofs for one partition assignment.
-/// A checked key has completed admission, including local repairs for Permanent
-/// errors. Each later settle resolves its collections or removes the proof.
+/// A checked key completed admission without a gap in the evidence.
+/// Each later settle resolves its collections or removes the proof.
 /// The attempt stage removes it after a failed stage. A staged result removes
 /// it when it restores, when shutdown stops its promote, or when the event
 /// abandons. A failed unmark must disable the proof before it returns an error.

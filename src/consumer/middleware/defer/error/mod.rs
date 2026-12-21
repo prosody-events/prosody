@@ -2,6 +2,8 @@
 
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::event_context::BoxEventContextError;
+use crate::consumer::middleware::defer::timer::replacement::ReplacementError;
+use crate::consumer::middleware::defer::timer::store::TimerConflict;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::KafkaLoaderError;
 use crate::timers::datetime::CompactDateTimeError;
@@ -90,6 +92,10 @@ pub enum CassandraDeferStoreError {
     /// Error from Cassandra operations.
     #[error("cassandra error: {0:#}")]
     Cassandra(#[from] CassandraStoreError),
+
+    /// The timer owner must resolve an earlier change.
+    #[error(transparent)]
+    Timer(#[from] TimerConflict),
 }
 
 impl ClassifyError for CassandraDeferStoreError {
@@ -97,6 +103,7 @@ impl ClassifyError for CassandraDeferStoreError {
         match self {
             // Delegate Cassandra errors to their classification
             Self::Cassandra(error) => error.classify_error(),
+            Self::Timer(error) => error.classify_error(),
         }
     }
 }
@@ -132,3 +139,33 @@ where
 
 #[cfg(test)]
 mod tests;
+
+/// Errors from timer defer context operations.
+#[derive(Debug, Error)]
+pub enum TimerDeferContextError<CE, SE> {
+    /// The reload cannot determine the next eligible tag.
+    #[error(transparent)]
+    Replacement(ReplacementError<SE>),
+
+    /// Error from inner context operations.
+    #[error("context error: {0}")]
+    Context(#[source] CE),
+
+    /// Error from timer defer store operations.
+    #[error("store error: {0}")]
+    Store(#[source] SE),
+}
+
+impl<CE, SE> ClassifyError for TimerDeferContextError<CE, SE>
+where
+    CE: ClassifyError,
+    SE: ClassifyError,
+{
+    fn classify_error(&self) -> ErrorCategory {
+        match self {
+            Self::Replacement(_) => ErrorCategory::Terminal,
+            Self::Context(e) => e.classify_error(),
+            Self::Store(e) => e.classify_error(),
+        }
+    }
+}

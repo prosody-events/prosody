@@ -2,6 +2,7 @@ use super::*;
 use crate::consumer::EventHandler;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
+use crate::consumer::middleware::defer::timer::store::TimerConflict;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     BypassedHandler, MockEventContext, RecordingTimer, ScriptedHandler, StagingHook,
@@ -12,7 +13,6 @@ use crate::error::ErrorCategory;
 use crate::loader::KafkaLoaderError;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::{EventRef, StateKey, TimerEventRef};
-use std::future::ready;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
@@ -134,63 +134,8 @@ async fn defer_swallow_stages_nothing() -> color_eyre::Result<()> {
     Ok(())
 }
 
-/// Store double whose `Error` is constructible (the memory store's is
-/// `Infallible`), so the `DeferError::Store` row exists. `settlement()`
-/// never runs a store method.
-#[derive(Clone)]
-struct TableStore;
-
-impl TimerDeferStore for TableStore {
-    type Error = TestError;
-
-    fn defer_first_timer(&self, _trigger: &Trigger) -> impl Future<Output = Result<(), TestError>> {
-        ready(Ok(()))
-    }
-
-    fn get_next_deferred_timer(
-        &self,
-        _key: &Key,
-    ) -> impl Future<Output = Result<Option<(Trigger, u32)>, TestError>> {
-        ready(Ok(None))
-    }
-
-    fn append_deferred_timer(
-        &self,
-        _trigger: &Trigger,
-    ) -> impl Future<Output = Result<(), TestError>> {
-        ready(Ok(()))
-    }
-
-    fn deferred_times(
-        &self,
-        _key: &Key,
-    ) -> impl Future<Output = Result<Vec<CompactDateTime>, TestError>> + Send + 'static {
-        ready(Ok(Vec::new()))
-    }
-
-    fn remove_deferred_timer(
-        &self,
-        _key: &Key,
-        _time: CompactDateTime,
-    ) -> impl Future<Output = Result<(), TestError>> {
-        ready(Ok(()))
-    }
-
-    fn set_retry_count(
-        &self,
-        _key: &Key,
-        _retry_count: u32,
-    ) -> impl Future<Output = Result<(), TestError>> {
-        ready(Ok(()))
-    }
-
-    fn delete_key(&self, _key: &Key) -> impl Future<Output = Result<(), TestError>> {
-        ready(Ok(()))
-    }
-}
-
 type TableOut = TimerDeferOutput<(), TestError>;
-type TableErr = DeferError<TestError, TestError>;
+type TableErr = DeferError<TimerConflict, TestError>;
 
 /// The settlement classification table for the timer-defer wrapper:
 /// every Output and error variant, over a `Final` leaf so delegation is
@@ -200,7 +145,7 @@ type TableErr = DeferError<TestError, TestError>;
 fn settlement_classification_table() {
     use crate::timers::datetime::CompactDateTimeError;
 
-    type Subject = TimerDeferHandler<ScriptedHandler, TableStore, AlwaysDefer>;
+    type Subject = TimerDeferHandler<ScriptedHandler, MemoryTimerDeferStore, AlwaysDefer>;
     type Out = TableOut;
 
     let rows: Vec<(&str, Result<Out, TableErr>, Settlement)> = vec![
@@ -228,7 +173,7 @@ fn settlement_classification_table() {
         ),
         (
             "Store rescue failure is Bypassed",
-            Err(DeferError::Store(TestError(ErrorCategory::Transient))),
+            Err(DeferError::Store(TimerConflict::Pending)),
             Settlement::Bypassed,
         ),
         (
@@ -260,7 +205,7 @@ fn settlement_classification_table() {
 /// fails this test.
 #[test]
 fn settlement_table_delegates() {
-    type Probe = TimerDeferHandler<BypassedHandler, TableStore, AlwaysDefer>;
+    type Probe = TimerDeferHandler<BypassedHandler, MemoryTimerDeferStore, AlwaysDefer>;
 
     let inner: Result<TableOut, TableErr> = Ok(TimerDeferOutput::Inner(()));
     let handler: Result<TableOut, TableErr> =

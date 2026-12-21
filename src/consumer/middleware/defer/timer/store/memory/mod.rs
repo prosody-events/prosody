@@ -2,8 +2,8 @@
 //!
 //! Uses [`scc::HashMap`] for lock-free concurrent access. All data is volatile.
 
-use super::TimerDeferStore;
 use super::provider::TimerDeferStoreProvider;
+use super::{Retry, Successor, TimerConflict, TimerDeferStore, TimerRetryCompletionResult};
 use crate::otel::SpanRelation;
 use crate::related_span;
 use crate::timers::datetime::CompactDateTime;
@@ -13,7 +13,6 @@ use ahash::RandomState;
 use opentelemetry::Context;
 use scc::HashMap;
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -26,6 +25,7 @@ struct StoredTimer {
     /// [`CachedTimerEntry`](super::CachedTimerEntry).
     tag: i32,
     context: Context,
+    successor: Successor,
 }
 
 impl StoredTimer {
@@ -35,6 +35,7 @@ impl StoredTimer {
             time: trigger.time,
             tag: trigger.tag,
             context: trigger.context(),
+            successor: Successor::Empty,
         }
     }
 
@@ -59,26 +60,54 @@ impl StoredTimer {
     }
 }
 
-/// In-memory timer defer store.
-///
-/// Lock-free via [`scc::HashMap`]. Each key maps to a
-/// `BTreeMap<CompactDateTime, StoredTimer>` (sorted queue) plus a shared retry
-/// counter. Thread-safe and cheap to clone.
-///
-/// Each store instance is scoped to a segment; partition isolation comes from
-/// creating separate instances per partition.
+/// A queue keeps the time of its only tentative change until the owner
+/// completes or restores that row.
+#[derive(Debug, Default)]
+struct Queue {
+    timers: BTreeMap<CompactDateTime, StoredTimer>,
+    retry_count: u32,
+    pending: Option<CompactDateTime>,
+}
+
+/// One store per segment. The last removal drops the queue for that key.
 #[derive(Clone, Debug)]
 pub struct MemoryTimerDeferStore {
-    inner: Arc<Inner>,
+    queues: Arc<HashMap<Key, Queue, RandomState>>,
     timer_spans: SpanRelation,
 }
 
 impl MemoryTimerDeferStore {
+    async fn insert(&self, trigger: &Trigger, retry: Retry) -> Result<(), TimerConflict> {
+        let mut entry = self
+            .queues
+            .entry_async(trigger.key.clone())
+            .await
+            .or_default();
+        let queue = entry.get_mut();
+        if queue.pending == Some(trigger.time) {
+            return Err(TimerConflict::Pending);
+        }
+        if queue
+            .timers
+            .get(&trigger.time)
+            .is_some_and(|row| matches!(row.successor, Successor::Waiting(..)))
+        {
+            return Ok(());
+        }
+        queue
+            .timers
+            .insert(trigger.time, StoredTimer::from_trigger(trigger));
+        if retry == Retry::Reset {
+            queue.retry_count = 0;
+        }
+        Ok(())
+    }
+
     /// Creates an empty store with the given span relation.
     #[must_use]
     pub fn new(timer_spans: SpanRelation) -> Self {
         Self {
-            inner: Arc::new(Inner::default()),
+            queues: Arc::new(HashMap::with_hasher(RandomState::new())),
             timer_spans,
         }
     }
@@ -90,103 +119,132 @@ impl Default for MemoryTimerDeferStore {
     }
 }
 
-/// Storage: `key` → (`sorted timers`, `retry_count`).
-#[derive(Debug)]
-struct Inner {
-    deferred: HashMap<Key, (BTreeMap<CompactDateTime, StoredTimer>, u32), RandomState>,
-}
-
-impl Default for Inner {
-    fn default() -> Self {
-        Self {
-            deferred: HashMap::with_hasher(RandomState::new()),
-        }
-    }
-}
-
 impl TimerDeferStore for MemoryTimerDeferStore {
-    type Error = Infallible;
+    type Error = TimerConflict;
 
     async fn defer_first_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
-        let stored = StoredTimer::from_trigger(trigger);
-        let time = trigger.time;
+        self.insert(trigger, Retry::Reset).await
+    }
 
-        self.inner
-            .deferred
-            .entry_async(trigger.key.clone())
+    async fn set_successor(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+        tag: i32,
+        next: &Successor,
+    ) -> Result<(), Self::Error> {
+        let mut entry = self
+            .queues
+            .get_async(key.as_ref())
             .await
-            .and_modify(|(timers, retry_count)| {
-                timers.insert(time, stored.clone());
-                *retry_count = 0;
-            })
-            .or_insert_with(|| {
-                let mut timers = BTreeMap::new();
-                timers.insert(time, stored);
-                (timers, 0)
-            });
-
+            .ok_or(TimerConflict::Stale)?;
+        let queue = entry.get_mut();
+        let row = queue
+            .timers
+            .get_mut(&time)
+            .filter(|row| row.tag == tag)
+            .ok_or(TimerConflict::Stale)?;
+        queue.pending = next.pending_after(time, tag, queue.pending)?;
+        row.successor.clone_from(next);
         Ok(())
     }
 
-    async fn get_next_deferred_timer(
+    async fn complete_retry_success(
         &self,
         key: &Key,
-    ) -> Result<Option<(Trigger, u32)>, Self::Error> {
+        time: CompactDateTime,
+        tag: i32,
+    ) -> Result<TimerRetryCompletionResult, Self::Error> {
+        let Some(mut entry) = self.queues.get_async(key.as_ref()).await else {
+            return Ok(TimerRetryCompletionResult::Completed);
+        };
+        let queue = entry.get_mut();
+        if let Some(row) = queue.timers.get_mut(&time).filter(|row| row.tag == tag) {
+            queue.retry_count = 0;
+            queue.pending = queue.pending.filter(|&current| current != time);
+            if let Some(next) = row.successor.replacement() {
+                row.tag = next.tag;
+                row.context.clone_from(&next.context);
+                row.successor = Successor::Empty;
+            } else {
+                queue.timers.remove(&time);
+            }
+        }
+        if queue.timers.is_empty() {
+            let _ = entry.remove();
+            return Ok(TimerRetryCompletionResult::Completed);
+        }
+        Ok(TimerRetryCompletionResult::MoreTimers)
+    }
+
+    async fn read_head(
+        &self,
+        key: &Key,
+    ) -> Result<Option<(Trigger, u32, Successor, bool)>, Self::Error> {
         let linking = self.timer_spans;
-        let result = self
-            .inner
-            .deferred
-            .get_async(key.as_ref())
-            .await
-            .and_then(|entry| {
-                let (timers, retry_count) = entry.get();
-                timers
-                    .first_key_value()
-                    .map(|(_, stored)| (stored.to_trigger(linking), *retry_count))
-            });
+        let result = self.queues.get_async(key.as_ref()).await.and_then(|entry| {
+            let queue = entry.get();
+            queue.timers.first_key_value().map(|(_, stored)| {
+                (
+                    stored.to_trigger(linking),
+                    queue.retry_count,
+                    stored.successor.clone(),
+                    queue.pending.is_some(),
+                )
+            })
+        });
 
         Ok(result)
     }
 
-    fn deferred_times(
+    async fn pending(&self, key: &Key) -> Result<Option<(Trigger, Successor)>, Self::Error> {
+        Ok(self.queues.get_async(key.as_ref()).await.and_then(|entry| {
+            let queue = entry.get();
+            queue
+                .timers
+                .get(&queue.pending?)
+                .map(|row| (row.to_trigger(self.timer_spans), row.successor.clone()))
+        }))
+    }
+
+    async fn has_pending(&self, key: &Key) -> Result<bool, Self::Error> {
+        Ok(self
+            .queues
+            .get_async(key.as_ref())
+            .await
+            .is_some_and(|entry| {
+                entry
+                    .get()
+                    .timers
+                    .values()
+                    .any(|row| !matches!(row.successor, Successor::Empty))
+            }))
+    }
+
+    fn scan(
         &self,
         key: &Key,
-    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static {
-        let inner = Arc::clone(&self.inner);
+    ) -> impl Future<Output = Result<(Vec<CompactDateTime>, bool), Self::Error>> + Send + 'static
+    {
+        let queues = Arc::clone(&self.queues);
         let key = key.clone();
 
         async move {
-            Ok(inner
-                .deferred
+            Ok(queues
                 .get_async(key.as_ref())
                 .await
                 .map_or_default(|entry| {
-                    let (timers, _) = entry.get();
-                    timers.keys().copied().collect::<Vec<_>>()
+                    let queue = entry.get();
+                    (
+                        queue.timers.keys().copied().collect(),
+                        queue.pending.is_some(),
+                    )
                 }))
         }
     }
 
     async fn append_deferred_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
-        let stored = StoredTimer::from_trigger(trigger);
-        let time = trigger.time;
-
-        self.inner
-            .deferred
-            .entry_async(trigger.key.clone())
-            .await
-            .and_modify(|(timers, _)| {
-                timers.insert(time, stored.clone());
-            })
-            .or_insert_with(|| {
-                // Shouldn't happen (should use defer_first_timer first)
-                // but handle gracefully with retry_count=0
-                let mut timers = BTreeMap::new();
-                timers.insert(time, stored);
-                (timers, 0)
-            });
-
-        Ok(())
+        self.insert(trigger, Retry::Keep).await
     }
 
     async fn remove_deferred_timer(
@@ -194,41 +252,33 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         key: &Key,
         time: CompactDateTime,
     ) -> Result<(), Self::Error> {
-        // Remove the timer; if it was the last one, drop the entry. Once all
-        // deferred timers for a key are processed, the entry is dead state
-        // (retry_count = 0 ≡ retry_count absent), matching Cassandra's
-        // delete_key on min-only-row removal. Atomic via remove_if_async.
-        let _ = self
-            .inner
-            .deferred
-            .remove_if_async(key.as_ref(), |(timers, _)| {
-                timers.remove(&time);
-                timers.is_empty()
-            })
-            .await;
-
+        if let Some(mut entry) = self.queues.get_async(key.as_ref()).await {
+            let queue = entry.get_mut();
+            if queue.pending == Some(time) {
+                return Err(TimerConflict::Pending);
+            }
+            queue.timers.remove(&time);
+            if queue.timers.is_empty() {
+                let _ = entry.remove();
+            }
+        }
         Ok(())
     }
 
     async fn set_retry_count(&self, key: &Key, retry_count: u32) -> Result<(), Self::Error> {
-        // No-op on a key with no timers. Production only calls this with an
-        // active timer present; creating an entry here would leave an orphan
-        // (entry with empty BTreeMap), violating "no entry after all timers
-        // are processed."
-        let _ = self
-            .inner
-            .deferred
-            .entry_async(key.clone())
-            .await
-            .and_modify(|(_, current)| {
-                *current = retry_count;
-            });
-
+        if let Some(mut entry) = self.queues.get_async(key.as_ref()).await {
+            entry.get_mut().retry_count = retry_count;
+        }
         Ok(())
     }
 
     async fn delete_key(&self, key: &Key) -> Result<(), Self::Error> {
-        self.inner.deferred.remove_async(key.as_ref()).await;
+        if let Some(entry) = self.queues.get_async(key.as_ref()).await {
+            if entry.get().pending.is_some() {
+                return Err(TimerConflict::Pending);
+            }
+            let _ = entry.remove();
+        }
         Ok(())
     }
 }
@@ -262,10 +312,7 @@ impl TimerDeferStoreProvider for MemoryTimerDeferStoreProvider {
         _partition: Partition,
         _consumer_group: &str,
     ) -> Self::Store {
-        MemoryTimerDeferStore {
-            inner: Arc::new(Inner::default()),
-            timer_spans: self.timer_spans,
-        }
+        MemoryTimerDeferStore::new(self.timer_spans)
     }
 }
 

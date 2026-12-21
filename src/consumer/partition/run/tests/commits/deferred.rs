@@ -38,6 +38,7 @@ use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::error::ErrorCategory;
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::record::timer_source;
@@ -45,6 +46,7 @@ use crate::state::TimerEventRef;
 use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::EventSession;
+use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::telemetry::Telemetry;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::TriggerStore;
@@ -321,7 +323,8 @@ impl<S: TriggerStore> Fixture<S> {
             inputs,
         )?;
         let event = fired(stream.as_mut(), retry).await?;
-        let crashed = self.dispatch(event, handler, &owner).await?;
+        let stop = Stop::new(IDENTITY.topic.into(), IDENTITY.partition);
+        let crashed = self.dispatch(event, handler, &owner, &stop).await?;
         ensure!(
             crashed == stall.is_some(),
             "the first owner ended with {crashed:?}, expected a stop at {stall:?}"
@@ -334,6 +337,31 @@ impl<S: TriggerStore> Fixture<S> {
         if stall.is_some() {
             let broker = tally.broker.restarted();
             broker.expire();
+            if retry == TimerType::DeferredTimer && stall == Some(Stall::Deciding) {
+                let poison = Poison::MarkerRead(ErrorCategory::Permanent);
+                let failing = FailingCellStore::with_handle(
+                    raw.clone(),
+                    Arc::new(parking_lot::Mutex::new(Some(poison))),
+                );
+                let incomplete = selected::Cells::new(failing);
+                let blocked = selected::owner(
+                    &incomplete,
+                    dedup.clone(),
+                    self.segment,
+                    &broker,
+                    decisions.clone(),
+                )?;
+                let event = fired(stream.as_mut(), retry).await?;
+                self.dispatch(event, handler, &blocked, &stop).await?;
+                ensure!(
+                    stop.is_set() && incomplete.marker_reads() > 0,
+                    "incomplete admission did not stop the owner"
+                );
+                ensure!(
+                    queued().await?,
+                    "incomplete admission changed the waiting delivery"
+                );
+            }
             if matches!(stall, Some(Stall::Decided | Stall::Cleared)) {
                 let partial = selected::owner(
                     &cells,
@@ -361,7 +389,8 @@ impl<S: TriggerStore> Fixture<S> {
             broker.expire();
             let next = selected::owner(&cells, dedup.clone(), self.segment, &broker, decisions)?;
             let event = fired(stream, retry).await?;
-            let ended = self.dispatch(event, handler, &next).await?;
+            let stop = Stop::new(IDENTITY.topic.into(), IDENTITY.partition);
+            let ended = self.dispatch(event, handler, &next, &stop).await?;
             ensure!(!ended, "the retry stopped before completion");
         }
 
@@ -395,7 +424,13 @@ impl<S: TriggerStore> Fixture<S> {
 
     /// Dispatches `event` to `handler` on the partition of `manager`. Returns
     /// whether the dispatch stopped at a crash point.
-    async fn dispatch<H, M>(&self, event: PendingTimer<S>, handler: &H, manager: &M) -> Result<bool>
+    async fn dispatch<H, M>(
+        &self,
+        event: PendingTimer<S>,
+        handler: &H,
+        manager: &M,
+        stop: &Stop,
+    ) -> Result<bool>
     where
         H: EventHandler<Payload = Value>,
         M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
@@ -404,7 +439,7 @@ impl<S: TriggerStore> Fixture<S> {
             shutdown_rx: &self.shutdown_rx,
             timer_manager: &self.timers,
             state_manager: manager,
-            stop: &Stop::new("test-topic".into(), 0),
+            stop,
         };
         let event = UncommittedEvent::Timer(event);
         let relation = SpanRelation::default();

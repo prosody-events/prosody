@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::consumer::middleware::defer::timer::store::tests::prop_timer_defer_store::{
-    TestKeyComponents, TimerDeferModel, TimerDeferOperation, TimerDeferTestInput,
+    TimerDeferModel, TimerDeferOperation, TimerDeferTestInput, apply_operation,
 };
 use crate::tracing::init_test_logging;
 use quickcheck::{QuickCheck, TestResult};
@@ -25,7 +25,9 @@ use tracing::Instrument;
 fn test_timer_defer_store_i1_i4_invariant() {
     init_test_logging();
     let _span = tracing::info_span!("test_i1_i4").entered();
-    QuickCheck::new().quickcheck(prop_i1_i4 as fn(TimerDeferTestInput) -> TestResult);
+    QuickCheck::new()
+        .tests(integration_test_count(25))
+        .quickcheck(prop_i1_i4 as fn(TimerDeferTestInput) -> TestResult);
 }
 
 fn prop_i1_i4(input: TimerDeferTestInput) -> TestResult {
@@ -41,37 +43,32 @@ fn prop_i1_i4(input: TimerDeferTestInput) -> TestResult {
     let input_dbg = format!("{input:#?}");
     match runtime.block_on(
         async move {
-            let mut model = TimerDeferModel::new();
-            let mut pending_legacy: ahash::HashSet<Key> = ahash::HashSet::default();
+            let mut model = TimerDeferModel::default();
             for (op_idx, op) in input.operations.iter().enumerate() {
-                let key_index = key_index_of(op);
+                let key_index = op.key_index();
                 let key = input.key_components[key_index].key.clone();
 
-                model.apply(op, &input.key_components);
-                apply_op(&store, op, &input.key_components).await?;
-
-                // Legacy partitions seeded with clustering rows but no
-                // `next_timer` only get repaired lazily, the first time an op
-                // touches them. Until then I1 cannot hold (`next_timer` is
-                // still NULL), so we hold the key pending and skip its checks.
-                if matches!(op, TimerDeferOperation::SeedLegacy { .. }) {
-                    pending_legacy.insert(key);
+                if let TimerDeferOperation::SeedLegacy {
+                    clustering_times,
+                    retry_count,
+                    ..
+                } = op
+                {
+                    model.apply(op, &input.key_components);
+                    store
+                        .seed_legacy_for_test(&key, clustering_times, *retry_count)
+                        .await?;
+                    // The next operation repairs this key's missing hint.
                     continue;
                 }
-
-                // Any op after `SeedLegacy` reaches the store's read path and
-                // triggers the lazy repair that synthesizes `next_timer` —
-                // the two retry-only ops included, since setting `retry_count`
-                // first resolves the static columns. So the key's legacy NULL
-                // state is cleared and its invariants can be checked from here.
-                pending_legacy.remove(&key);
+                apply_operation(&store, &mut model, op, op_idx, &input.key_components).await?;
 
                 // I1: the static `next_timer.time` equals the model minimum.
                 let db_next = store
                     .read_next_timer_for_invariant_check(&key)
                     .await
                     .map_err(|e| color_eyre::eyre::eyre!("op #{op_idx}: {e}"))?;
-                let model_min = model.get_next(&key).map(|(t, _)| t);
+                let model_min = model.get_next(&key).map(|(time, ..)| time);
 
                 let db_time = db_next.as_ref().map(|(t, _)| *t);
                 if db_time != model_min {
@@ -105,106 +102,4 @@ fn prop_i1_i4(input: TimerDeferTestInput) -> TestResult {
         Ok(()) => TestResult::passed(),
         Err(e) => TestResult::error(format!("{e}\nFailing input:\n{input_dbg}")),
     }
-}
-
-fn key_index_of(op: &TimerDeferOperation) -> usize {
-    match op {
-        TimerDeferOperation::GetNext(i)
-        | TimerDeferOperation::IsDeferred(i)
-        | TimerDeferOperation::DeleteKey(i) => *i,
-        TimerDeferOperation::DeferFirst { key_index, .. }
-        | TimerDeferOperation::DeferAdditional { key_index, .. }
-        | TimerDeferOperation::CompleteRetrySuccess { key_index, .. }
-        | TimerDeferOperation::IncrementRetryCount { key_index, .. }
-        | TimerDeferOperation::Append { key_index, .. }
-        | TimerDeferOperation::Remove { key_index, .. }
-        | TimerDeferOperation::SetRetryCount { key_index, .. }
-        | TimerDeferOperation::SeedLegacy { key_index, .. } => *key_index,
-    }
-}
-
-async fn apply_op(
-    store: &CassandraTimerDeferStore,
-    op: &TimerDeferOperation,
-    kcs: &[TestKeyComponents],
-) -> color_eyre::Result<()> {
-    match op {
-        TimerDeferOperation::GetNext(i) => {
-            store.get_next_deferred_timer(&kcs[*i].key).await?;
-        }
-        TimerDeferOperation::IsDeferred(i) => {
-            store.is_deferred(&kcs[*i].key).await?;
-        }
-        TimerDeferOperation::DeferFirst {
-            key_index, time, ..
-        } => {
-            store
-                .defer_first_timer(&trigger_for(kcs, *key_index, *time))
-                .await?;
-        }
-        TimerDeferOperation::DeferAdditional {
-            key_index, time, ..
-        } => {
-            store
-                .defer_additional_timer(&trigger_for(kcs, *key_index, *time))
-                .await?;
-        }
-        TimerDeferOperation::CompleteRetrySuccess { key_index, time } => {
-            store
-                .complete_retry_success(&kcs[*key_index].key, *time)
-                .await?;
-        }
-        TimerDeferOperation::IncrementRetryCount {
-            key_index,
-            current_retry_count,
-        } => {
-            store
-                .increment_retry_count(&kcs[*key_index].key, *current_retry_count)
-                .await?;
-        }
-        TimerDeferOperation::Append {
-            key_index, time, ..
-        } => {
-            store
-                .append_deferred_timer(&trigger_for(kcs, *key_index, *time))
-                .await?;
-        }
-        TimerDeferOperation::Remove { key_index, time } => {
-            store
-                .remove_deferred_timer(&kcs[*key_index].key, *time)
-                .await?;
-        }
-        TimerDeferOperation::SetRetryCount {
-            key_index,
-            retry_count,
-        } => {
-            store
-                .set_retry_count(&kcs[*key_index].key, *retry_count)
-                .await?;
-        }
-        TimerDeferOperation::DeleteKey(i) => {
-            store.delete_key(&kcs[*i].key).await?;
-        }
-        TimerDeferOperation::SeedLegacy {
-            key_index,
-            clustering_times,
-            retry_count,
-        } => {
-            store
-                .seed_legacy_for_test(&kcs[*key_index].key, clustering_times, *retry_count)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
-/// Builds an application `Trigger` for the key at `key_index`, firing at
-/// `time`, parented to the current span.
-fn trigger_for(kcs: &[TestKeyComponents], key_index: usize, time: CompactDateTime) -> Trigger {
-    Trigger::new(
-        kcs[key_index].key.clone(),
-        time,
-        TimerType::Application,
-        tracing::Span::current(),
-    )
 }

@@ -176,9 +176,10 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     /// - Admission deletes an uncertified version 1 row in an unregistered
     ///   collection.
     ///
-    /// Admission then retires each committed source: the message dedup id or
-    /// the timer trigger. A permanent store rejection skips its step and does
-    /// not block dispatch. Shutdown returns [`Admission::Abandoned`].
+    /// Admission retires committed sources. A missing marker read leaves
+    /// uncertified sibling stages for the next admission. A permanent
+    /// rejection returns [`Admission::Incomplete`] without a proof.
+    /// Shutdown returns [`Admission::Abandoned`].
     fn admit<'a, T>(
         &'a self,
         key: Key,
@@ -207,12 +208,14 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
         T: TriggerStore;
 }
 
-/// Admission decides whether an event can dispatch.
-/// Permanent store rejections receive local repair and do not prevent dispatch.
+/// Admission determines whether a dispatch can trust the dedup records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
     /// The key can dispatch an event.
     Fresh,
+    /// Dispatch a single event. Stop if the key has a deferred successor.
+    /// The next dispatch must repeat admission.
+    Incomplete,
     /// Shutdown stopped admission.
     Abandoned,
 }
@@ -345,6 +348,9 @@ where
         }
         if let Err(admission) = self.admit_unchecked(&key, timers, &scope).await {
             return admission;
+        }
+        if scope.incomplete() {
+            return Admission::Incomplete;
         }
         match admission_step(&scope, &key, "record the admission check", None, || {
             self.inner.checks.mark(&key)

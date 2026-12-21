@@ -24,6 +24,7 @@ use smallvec::SmallVec;
 use std::error::Error;
 use std::future::Future;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
 use uuid::Uuid;
@@ -52,7 +53,11 @@ static ADMISSION_TORN: LazyLock<Counter<u64>> = LazyLock::new(|| {
 pub(super) struct AdmissionScope<'a> {
     shutdown: &'a watch::Receiver<ShutdownPhase>,
     alert: RetryAlert,
+    incomplete: AtomicBool,
 }
+
+/// A missing read can hide the only commit evidence for a sibling.
+type Markers = SmallVec<[(CollectionRef, Option<MarkerState>); 8]>;
 
 /// The sources that one marker names: its event, its dedup id, and its later
 /// ids.
@@ -63,7 +68,13 @@ impl<'a> AdmissionScope<'a> {
         Self {
             shutdown,
             alert: RetryAlert::default(),
+            incomplete: AtomicBool::default(),
         }
+    }
+
+    /// A skipped step can hide a committed event from the dedup filter.
+    pub(super) fn incomplete(&self) -> bool {
+        self.incomplete.load(Ordering::Relaxed)
     }
 
     fn cancelled(&self) -> bool {
@@ -79,15 +90,14 @@ where
         &self,
         key: &Key,
         scope: &AdmissionScope<'_>,
-    ) -> Result<SmallVec<[(CollectionRef, MarkerState); 8]>, Admission> {
+    ) -> Result<Markers, Admission> {
         let registry = &self.inner.registry;
         let state_key = StateKey::new(self.inner.segment_id, key.clone());
         let mut pending: SmallVec<[(StateType, StateName); 8]> = registry
             .collections()
             .map(|(kind, name)| (kind, name.clone()))
             .collect();
-        let mut states: SmallVec<[(CollectionRef, MarkerState); 8]> =
-            SmallVec::with_capacity(pending.len());
+        let mut states = Markers::with_capacity(pending.len());
 
         while !pending.is_empty() {
             let loaded = stream::iter(pending.drain(..))
@@ -103,12 +113,9 @@ where
                             || self.inner.cell.marker_state(&id),
                         )
                         .await?;
-                        // A corrupt marker cannot name cells for repair. Keep
-                        // those cells unchanged.
-                        let state = state.unwrap_or_else(|| {
+                        if state.is_none() {
                             CORRUPT_MARKER.add(1, &[]);
-                            MarkerState::default()
-                        });
+                        }
                         let collection = CollectionRef::new(id, ttl);
                         Ok::<_, Admission>((collection, state))
                     })
@@ -118,7 +125,7 @@ where
                 .await?;
             states.extend(loaded);
 
-            for (_, state) in &states {
+            for state in states.iter().filter_map(|(_, state)| state.as_ref()) {
                 let touched = state.staged.iter().flat_map(EventMarker::touched).chain(
                     state
                         .committed
@@ -149,8 +156,13 @@ where
         scope: &AdmissionScope<'_>,
     ) -> Result<(), Admission> {
         let states = self.load_markers(key, scope).await?;
+        let known = || {
+            states
+                .iter()
+                .filter_map(|(id, state)| state.as_ref().map(|state| (id, state)))
+        };
         let mut legacy_events: SmallVec<[EventRef; 8]> = SmallVec::with_capacity(states.len());
-        for marker in states.iter().filter_map(|(_, state)| state.staged.as_ref()) {
+        for marker in known().filter_map(|(_, state)| state.staged.as_ref()) {
             if marker.version() == MarkerVersion::V1 && !legacy_events.contains(&marker.event()) {
                 legacy_events.push(marker.event());
             }
@@ -176,7 +188,7 @@ where
         // The markers of one run repeat the same sources, so admission sizes
         // and retains each distinct set of sources once.
         let mut distinct: SmallVec<[Origin<'_>; 16]> = SmallVec::with_capacity(states.len() * 2);
-        for (_, state) in &states {
+        for (_, state) in known() {
             let committed = state.committed.as_ref();
             let committed = committed.map(|marker| (marker.event, marker.dedup, &marker.run));
             let staged = state.staged.as_ref();
@@ -191,7 +203,7 @@ where
         let mut sources: SmallVec<[EventRef; 32]> = SmallVec::with_capacity(capacity);
         let mut retained = SmallVec::<[Origin<'_>; 16]>::with_capacity(distinct.len());
         let mut resolutions: SmallVec<[_; 8]> = SmallVec::with_capacity(states.len());
-        for (collection, state) in &states {
+        for (collection, state) in known() {
             if let Some(marker) = &state.committed {
                 let origin = (marker.event, marker.dedup, &marker.run);
                 retain_sources(&mut sources, &mut retained, origin);
@@ -204,8 +216,7 @@ where
                     .iter()
                     .any(|(event, decision)| *event == marker.event() && *decision == Some(true))
             } else {
-                states
-                    .iter()
+                known()
                     .filter_map(|(_, state)| state.committed.as_ref())
                     .any(|entry| entry.certifies(marker))
             };
@@ -213,13 +224,17 @@ where
                 let origin = (marker.event(), marker.dedup(), marker.run());
                 retain_sources(&mut sources, &mut retained, origin);
                 CommitDecision::Committed
+            } else if scope.incomplete() && missing_sibling(&states, marker) {
+                // Retry admission before a rollback can erase a committed
+                // stage.
+                continue;
             } else {
                 CommitDecision::NotCommitted
             };
             resolutions.push((collection.clone(), marker.clone(), decision));
         }
 
-        // Owned shared handles avoid higher-ranked closures and large future buffers.
+        // Owned handles keep the futures small.
         stream::iter(resolutions)
             .map(|(collection, marker, decision)| {
                 cooperative(async move {
@@ -345,7 +360,7 @@ where
                 }
             }
             EventRef::Timer(_) => {
-                // Attempts at one coordinate share durable rows. Retire them in order.
+                // Retire attempts at one coordinate in order.
                 for &other in sources {
                     if let EventRef::Timer(timer) = other
                         && same_timer_coordinate(source, other)
@@ -399,6 +414,16 @@ where
             }
         }
     }
+}
+
+/// An unread sibling might hold the only commit record for this stage.
+fn missing_sibling(states: &Markers, marker: &EventMarker) -> bool {
+    states.iter().any(|(sibling, state)| {
+        state.is_none()
+            && marker.touched().iter().any(|(kind, name)| {
+                sibling.id().state_type() == *kind && sibling.id().name() == name
+            })
+    })
 }
 
 /// Compares durable timer coordinates within one admitted key.
@@ -461,7 +486,10 @@ where
     let outcome = retry_step(&scope.alert, || scope.cancelled(), step, operation).await;
     match outcome {
         StepOutcome::Done(value) => Ok(Some(value)),
-        StepOutcome::Skip(_) => Ok(None),
+        StepOutcome::Skip(_) => {
+            scope.incomplete.store(true, Ordering::Relaxed);
+            Ok(None)
+        }
         StepOutcome::Abandon => Err(Admission::Abandoned),
     }
 }

@@ -4,28 +4,30 @@ use super::*;
 use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
 
-/// Admission repairs corrupt markers and dispatches the next event.
+/// A failed marker read preserves uncertified sibling stages. An ordinary
+/// dispatch can continue, but the next event must repeat admission.
 async fn repaired_dispatch(poisoned: bool) -> Result<()> {
+    use crate::codec::JsonCodec;
     use crate::consumer::Keyed;
     use crate::consumer::message::UncommittedEvent;
     use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
     use crate::consumer::partition::dispatch::process_event;
-    use crate::state::tests::cell_suite::{FailingCellStore, Poison};
+    use crate::state::descriptor::value_state;
+    use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
 
     let cell =
         FailingCellStore::with_handle(MemoryCellStore::new(MemoryCells::new()), Arc::default());
-    if poisoned {
-        cell.set_poison(Some(Poison::MarkerRead(ErrorCategory::Permanent)));
-    }
     let dedup = MemoryDeduplicationStore::new();
     let mut registry = CollectionDefRegistry::default();
     registry.register(&cart(), CollectionDef::new(None))?;
+    registry.register(&value_state::<JsonCodec>("other"), CollectionDef::new(None))?;
     let checks = cold_marker_checks()?;
+    let segment = Uuid::new_v4();
     let manager = test_manager(
-        cell,
+        cell.clone(),
         dedup.clone(),
         Arc::new(registry),
-        Uuid::new_v4(),
+        segment,
         checks.clone(),
         MemoryLoader::<Value>::new(),
     );
@@ -33,6 +35,34 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
     let tracker = make_offset_tracker();
     let message = create_test_message()?;
     let key = message.key().clone();
+    let state_key = StateKey::new(segment, key.clone());
+    let names = [StateName::try_new("cart")?, StateName::try_new("other")?];
+    let (_cancel, cancel) = channel(false);
+    let scope = manager.session(
+        key.clone(),
+        EventRef::Message {
+            dedup_id: Uuid::new_v4(),
+        },
+        TerminationWatch::new(shutdown.subscribe(), cancel),
+    );
+    let session = scope.handle();
+    for name in &names {
+        session
+            .seed(StateType::Application, name, &value_cell(), Some(&[1]))
+            .await;
+    }
+    ensure!(matches!(
+        stage_one_attempt(&session).await?,
+        StageResult::Staged(_)
+    ));
+    scope.end().await;
+    if poisoned {
+        cell.set_poison(Some(Poison::Limited(
+            Box::new(Poison::MarkerRead(ErrorCategory::Permanent)),
+            1,
+        )));
+    }
+
     let identity = DedupIdentity {
         version: "1",
         group_id: "test",
@@ -59,7 +89,25 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
     .await;
     ensure!(log.lock().len() == 2, "admission blocked the next event");
     ensure!(dedup.exists(id).await?);
-    ensure!(checks.contains(&key).await?);
+    ensure!(
+        checks.contains(&key).await? != poisoned,
+        "the admission proof disagrees with the marker reads"
+    );
+    for name in names {
+        let id = CollectionId::new(state_key.clone(), StateType::Application, name);
+        ensure!(
+            cell.marker_state(&id).await?.staged.is_some() == poisoned,
+            "a rollback requires a complete set of sibling markers"
+        );
+    }
+    ensure!(
+        manager
+            .admit(key.clone(), &timers, &shutdown.subscribe())
+            .await
+            == Admission::Fresh
+            && checks.contains(&key).await?,
+        "a complete admission must restore the proof"
+    );
     ensure!(
         tracker.shutdown().await.is_some(),
         "admission did not commit the source"
@@ -86,7 +134,7 @@ fn prop_admit_dispatch_soundness() {
             Box::pin(repaired_dispatch(poisoned)).await?;
             ensure!(
                 count()? - before == i64::from(poisoned),
-                "corrupt marker repair did not increment its counter"
+                "admission counted the wrong number of corrupt marker reads"
             );
             Ok(())
         })

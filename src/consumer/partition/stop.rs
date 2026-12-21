@@ -1,4 +1,4 @@
-//! The stop of a partition whose transactional batch cannot finish.
+//! The stop of a partition that needs recovery.
 
 use std::fmt::Display;
 use std::pin::pin;
@@ -9,12 +9,9 @@ use tracing::error;
 
 use crate::{Partition, Topic};
 
-/// The stop of one partition assignment. A recovery that fails sets it. It
-/// fails when it cannot finish the pending transactional batch of an earlier
-/// owner, and when the coordinator stopped the partition after a batch of
-/// this assignment gave up. The partition then processes no events until its
-/// next assignment, and the batch stays for the next owner. Its heartbeat
-/// never beats again, so the stall detection reports it.
+/// Stop a partition assignment when a transaction or a deferred timer needs
+/// recovery. The partition processes no more events until reassignment.
+/// Its heartbeat stops, so the stall detector reports it.
 ///
 /// **Invariant:** a set stop stays set. Each dispatch reads it before its
 /// admission, so no event admits after the stop. The partition loop takes no
@@ -42,16 +39,15 @@ impl Stop {
         self.set.load(Ordering::Acquire)
     }
 
-    /// Stops the partition after the recovery failure `error`. Only the first
-    /// stop logs.
+    /// Stop the partition once. Log only the first error.
     pub(super) fn set(&self, error: &impl Display) {
         if !self.set.swap(true, Ordering::AcqRel) {
             error!(
                 topic = %self.topic,
                 partition = self.partition,
-                "Prosody stops the partition: {error:#}. The partition processes no more events \
-                 in this assignment. The stall detection reports it, and the next owner finishes \
-                 a pending transactional batch. If the next owner stops too, inspect the batch."
+                error = %error,
+                "Prosody stops the partition until reassignment. If the next owner also stops, \
+                 inspect the recovery error."
             );
         }
         self.notify.notify_waiters();

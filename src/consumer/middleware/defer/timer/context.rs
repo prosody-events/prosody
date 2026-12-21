@@ -1,68 +1,36 @@
-//! Timer defer context wrapper for unified timer operations.
-//!
-//! Provides [`TimerDeferContext`] which wraps an inner [`EventContext`] and
-//! unifies active timers (not yet fired) with deferred timers (fired but
-//! failed).
-//!
-//! # Design
-//!
-//! The context wrapper intercepts `Application` timer operations to provide
-//! consistent behavior regardless of deferral state:
-//!
-//! - **Not deferred**: Operations delegate directly to inner context
-//! - **Deferred**: Operations interact with both defer store and inner context
-//!
-//! Non-`Application` timer types (`DeferredMessage`, `DeferredTimer`) pass
-//! through unchanged - these are middleware-internal.
+//! Application timer operations across the timer manager and the defer queue.
 
+pub use super::super::error::TimerDeferContextError;
 use crate::Key;
 use crate::batch::BatchAccessError;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
-use crate::consumer::middleware::defer::timer::replacement::Replacement;
+use crate::consumer::middleware::deduplication::TimerMiss;
+use crate::consumer::middleware::defer::timer::replacement::{
+    Replacement, ReplacementError, resolve_other,
+};
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
-use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::{context_with_parent, mark_failed};
 use crate::state::descriptor::{Registered, StateDescriptor};
-use crate::timers::change::Entry;
+use crate::timers::change::{Entry, Flush};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType, Trigger};
 use futures::TryFutureExt;
 use opentelemetry::Context;
 use std::future::Future;
 use std::sync::Arc;
-use thiserror::Error;
+use std::sync::atomic::Ordering;
 use tracing::{Instrument, Span, info_span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-/// Context wrapper that unifies active and deferred timer operations.
-///
-/// Implements [`EventContext`] by intercepting `Application` timer methods
-/// to provide a unified view regardless of whether the key is deferred.
-///
-/// # Timer Operations
-///
-/// For `Application` timers:
-/// - `schedule()`: Delegates if not deferred; appends to store if deferred
-/// - `unschedule()`: Removes from both defer store and inner context
-/// - `clear_scheduled()`: Clears both stores, cancels `DeferredTimer`, deletes
-///   key
-/// - `scheduled()`: Fetches from both stores concurrently, merges, sorts, and
-///   deduplicates
-/// - `clear_and_schedule()`: Delegates to inner, then deletes key and clears
-///   `DeferredTimer`
-/// - `apply_timers()`: Applies the held change as the calls above would, with
-///   no check of the message cancel
-///
-/// For non-`Application` timers: Pass through to inner context unchanged.
+/// A key with deferred timers can also have timers in the timer manager.
+/// A reload keeps its row and its retry timer until the delivery ends.
 #[derive(Clone)]
 pub struct TimerDeferContext<C, S> {
     inner: C,
     store: S,
     key: Key,
-    /// The schedule at the time of the reloaded timer, when this context
-    /// runs a reload.
     replacement: Option<Arc<Replacement>>,
 }
 
@@ -82,8 +50,6 @@ where
         }
     }
 
-    /// A context for the reload of a deferred timer. It records a schedule
-    /// at the reloaded time in `replacement`.
     pub(super) fn reloading(inner: C, store: S, key: Key, replacement: Arc<Replacement>) -> Self {
         Self {
             replacement: Some(replacement),
@@ -91,51 +57,97 @@ where
         }
     }
 
-    /// The replacement of the reloaded timer, if this context runs a reload
-    /// of a timer at `time`.
     fn replacement_at(&self, time: CompactDateTime) -> Option<&Replacement> {
         self.replacement
             .as_deref()
-            .filter(|replacement| replacement.time() == time)
+            .filter(|replacement| replacement.time == time)
     }
 
-    /// Deletes the defer queue of the key. A reload removes each row with
-    /// [`Self::remove`], so it keeps the row of the reloaded timer and drops
-    /// the recorded replacement.
-    async fn delete_queue(&self) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
-        let Some(replacement) = &self.replacement else {
-            return self
-                .store
-                .delete_key(&self.key)
-                .await
-                .map_err(TimerDeferContextError::Store);
-        };
-        replacement.clear();
-
-        // A clear inside a reload is rare, so it removes each row, and the
-        // store needs no range delete. A removal can repair the queue head,
-        // so the removals run in order.
-        let times = self
-            .store
-            .deferred_times(&self.key)
+    /// A clear moves the other timers to the manager. Keep only the
+    /// original time in the queue, so a retry cannot fire a future timer early.
+    async fn clear_reload(
+        &self,
+        change: &TimerChange,
+        replacement: &Replacement,
+    ) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
+        let (request, rest) = change.without(replacement.time);
+        if let Some(Entry::Schedule(context)) = &request {
+            self.append(replacement.time, context.clone(), change.1)
+                .await?;
+        }
+        self.inner
+            .apply_timers(&rest)
             .await
-            .map_err(TimerDeferContextError::Store)?;
-        for time in times {
-            self.remove(time).await?;
+            .map_err(TimerDeferContextError::Context)?;
+        if matches!(request, Some(Entry::Unschedule)) {
+            self.remove(replacement.time, change.1).await?;
+        }
+        if !replacement.cleared.load(Ordering::Acquire) {
+            let times = self
+                .store
+                .deferred_times(&self.key)
+                .await
+                .map_err(TimerDeferContextError::Store)?;
+            for time in times {
+                if time != replacement.time {
+                    self.remove(time, change.1).await?;
+                }
+            }
+            replacement.cleared.store(true, Ordering::Release);
         }
         Ok(())
     }
 
-    /// Removes the queued timer at `time`. The completion owns the row of
-    /// the reloaded timer, so a removal at that time drops only the
-    /// recorded replacement.
+    async fn deferred(&self) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
+        if self.replacement.is_some() {
+            return Ok(true);
+        }
+        let Some((_, count, _, pending)) = self
+            .store
+            .read_head(&self.key)
+            .await
+            .map_err(TimerDeferContextError::Store)?
+        else {
+            return Ok(false);
+        };
+        Ok(
+            resolve_other(&self.inner, &self.store, &self.key, count, pending)
+                .await
+                .map_err(TimerDeferContextError::Replacement)?
+                .is_some(),
+        )
+    }
+
+    /// The queue can retry immediately. Only the manager waits for a future
+    /// time.
+    fn queue_at(
+        &self,
+        time: CompactDateTime,
+    ) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
+        if let Some(row) = &self.replacement {
+            if row.time == time {
+                return Ok(true);
+            }
+            if row.cleared.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+        }
+        Ok(time
+            <= CompactDateTime::now()
+                .map_err(|_| TimerDeferContextError::Replacement(ReplacementError::Uncertain))?)
+    }
+
+    /// Remove a queued timer. The completion owns the active row.
     async fn remove(
         &self,
         time: CompactDateTime,
+        flush: Flush,
     ) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
         if let Some(replacement) = self.replacement_at(time) {
-            replacement.clear();
-            return Ok(());
+            return replacement
+                .change(&self.store, &self.key, None, flush)
+                .await
+                .map_err(TimerDeferContextError::Replacement);
         }
         self.store
             .remove_deferred_timer(&self.key, time)
@@ -143,18 +155,18 @@ where
             .map_err(TimerDeferContextError::Store)
     }
 
-    /// Appends an application timer at `time` to the defer queue. Its
-    /// schedule span is a child of the trace `context`. The inner context
-    /// makes the span of a timer that it schedules, so only this append
-    /// makes one here.
+    /// Create a schedule span only when the queue receives the timer.
     async fn append(
         &self,
         time: CompactDateTime,
         context: Context,
+        flush: Flush,
     ) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
         if let Some(replacement) = self.replacement_at(time) {
-            replacement.record(context);
-            return Ok(());
+            return replacement
+                .change(&self.store, &self.key, Some(context), flush)
+                .await
+                .map_err(TimerDeferContextError::Replacement);
         }
         let span = info_span!(
             "schedule",
@@ -175,21 +187,6 @@ where
     }
 }
 
-/// Checks if a key is deferred (has pending timers in the defer store).
-async fn is_deferred<C, S>(
-    store: &S,
-    key: &Key,
-) -> Result<bool, TimerDeferContextError<C, S::Error>>
-where
-    S: TimerDeferStore,
-{
-    store
-        .is_deferred(key)
-        .await
-        .map(|opt| opt.is_some())
-        .map_err(TimerDeferContextError::Store)
-}
-
 impl<C, S> Keyed for TimerDeferContext<C, S>
 where
     C: EventContext,
@@ -204,8 +201,8 @@ where
 
 impl<C, S> TerminationSignals for TimerDeferContext<C, S>
 where
-    C: EventContext + Clone + Send + Sync,
-    S: TimerDeferStore + Clone + Send + Sync,
+    C: EventContext,
+    S: TimerDeferStore,
 {
     fn is_shutdown(&self) -> bool {
         self.inner.is_shutdown()
@@ -226,15 +223,12 @@ where
 
 impl<C, S> EventContext for TimerDeferContext<C, S>
 where
-    C: EventContext + Clone + Send + Sync,
-    S: TimerDeferStore + Clone + Send + Sync,
+    C: EventContext,
+    S: TimerDeferStore,
 {
     type Error = TimerDeferContextError<C::Error, S::Error>;
     type Payload = C::Payload;
     type SendError = BatchAccessError;
-    // The keyed-state session rides the inner context; this wrapper only
-    // intercepts timer operations. The compiler enforces the forward — a
-    // wrapper without `state` does not build.
     type State = C::State;
 
     fn state<DESC>(
@@ -248,8 +242,6 @@ where
     }
 
     fn redispatch(&self, proof: DispatchProof) -> Self {
-        // Forward the redispatch to the inner context (compiler-enforced, like
-        // `state`); the store/key are cheap clones this wrapper owns.
         Self {
             inner: self.inner.redispatch(proof),
             store: self.store.clone(),
@@ -279,8 +271,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        // Non-Application timers pass through
-        if timer_type != TimerType::Application {
+        if timer_type != TimerType::Application || self.inner.should_cancel() {
             return self
                 .inner
                 .schedule(time, timer_type)
@@ -288,10 +279,10 @@ where
                 .map_err(TimerDeferContextError::Context);
         }
 
-        if is_deferred(&self.store, &self.key).await? {
-            self.append(time, Span::current().context()).await
+        if self.deferred().await? && self.queue_at(time)? {
+            self.append(time, Span::current().context(), Flush::Commit)
+                .await
         } else {
-            // Delegate to inner context
             self.inner
                 .schedule(time, timer_type)
                 .await
@@ -304,8 +295,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        // Non-Application timers pass through
-        if timer_type != TimerType::Application {
+        if timer_type != TimerType::Application || self.inner.should_cancel() {
             return self
                 .inner
                 .clear_and_schedule(time, timer_type)
@@ -313,20 +303,26 @@ where
                 .map_err(TimerDeferContextError::Context);
         }
 
-        let deferred = is_deferred(&self.store, &self.key).await?;
+        if let Some(replacement) = &self.replacement {
+            let mut change = TimerChange::default();
+            change.clear_and_schedule(time, Span::current().context());
+            return self.clear_reload(&change, replacement).await;
+        }
+        let deferred = self.deferred().await?;
         // Write the new timer first, so a crash never loses it.
         self.inner
             .clear_and_schedule(time, TimerType::Application)
             .await
             .map_err(TimerDeferContextError::Context)?;
         if deferred {
-            // Then clear the defer store and its `DeferredTimer` concurrently.
-            tokio::try_join!(
-                self.delete_queue(),
-                self.inner
-                    .clear_scheduled(TimerType::DeferredTimer)
-                    .map_err(TimerDeferContextError::Context),
-            )?;
+            self.store
+                .delete_key(&self.key)
+                .await
+                .map_err(TimerDeferContextError::Store)?;
+            self.inner
+                .clear_scheduled(TimerType::DeferredTimer)
+                .await
+                .map_err(TimerDeferContextError::Context)?;
         }
         Ok(())
     }
@@ -336,8 +332,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        // Non-Application timers pass through
-        if timer_type != TimerType::Application {
+        if timer_type != TimerType::Application || self.inner.should_cancel() {
             return self
                 .inner
                 .unschedule(time, timer_type)
@@ -345,17 +340,15 @@ where
                 .map_err(TimerDeferContextError::Context);
         }
 
-        if is_deferred(&self.store, &self.key).await? {
-            // Timer could be in either store - remove from both concurrently
+        if self.deferred().await? {
             tokio::try_join!(
-                self.remove(time),
+                self.remove(time, Flush::Commit),
                 self.inner
                     .unschedule(time, TimerType::Application)
                     .map_err(TimerDeferContextError::Context),
             )?;
             Ok(())
         } else {
-            // Not deferred - timer can only be in inner context
             self.inner
                 .unschedule(time, TimerType::Application)
                 .await
@@ -364,8 +357,7 @@ where
     }
 
     async fn clear_scheduled(&self, timer_type: TimerType) -> Result<(), Self::Error> {
-        // Non-Application timers pass through
-        if timer_type != TimerType::Application {
+        if timer_type != TimerType::Application || self.inner.should_cancel() {
             return self
                 .inner
                 .clear_scheduled(timer_type)
@@ -373,59 +365,86 @@ where
                 .map_err(TimerDeferContextError::Context);
         }
 
-        if is_deferred(&self.store, &self.key).await? {
-            // Clear all three sources concurrently
+        if let Some(replacement) = &self.replacement {
+            let mut change = TimerChange::default();
+            change.clear();
+            return self.clear_reload(&change, replacement).await;
+        }
+        if self.deferred().await? {
             tokio::try_join!(
-                self.delete_queue(),
-                self.inner
-                    .clear_scheduled(TimerType::DeferredTimer)
-                    .map_err(TimerDeferContextError::Context),
+                self.store
+                    .delete_key(&self.key)
+                    .map_err(TimerDeferContextError::Store),
                 self.inner
                     .clear_scheduled(TimerType::Application)
                     .map_err(TimerDeferContextError::Context),
             )?;
-            Ok(())
-        } else {
-            // Not deferred - only clear Application timers from inner context
             self.inner
-                .clear_scheduled(TimerType::Application)
+                .clear_scheduled(TimerType::DeferredTimer)
+                .await
+                .map_err(TimerDeferContextError::Context)
+        } else {
+            self.inner
+                .clear_scheduled(timer_type)
                 .await
                 .map_err(TimerDeferContextError::Context)
         }
     }
 
-    /// Applies the change as the calls above would, with no check of the
-    /// message cancel. The timeout cancels an attempt whose handler call
-    /// overran, and the held timers of that call must still apply.
-    ///
-    /// A change with a clear applies through the inner context. Then the
-    /// context clears the defer queue, except the row of a reloaded timer.
-    /// The `DeferredTimer` stays. When it fires, it finds an empty queue and
-    /// deletes the key. A new deferral replaces it. On a key that stays
-    /// deferred, the queue takes each schedule, and each unschedule applies
-    /// to the queue and the inner context. A reload records a schedule at its
-    /// own time in place of the queue.
+    async fn retry_timer(&self, _miss: TimerMiss) -> Result<(), Self::Error> {
+        if let Some(replacement) = &self.replacement {
+            replacement
+                .retry(&self.store, &self.key)
+                .await
+                .map_err(TimerDeferContextError::Replacement)?;
+        }
+        Ok(())
+    }
+
+    /// Apply held calls after the message cancel. A clear outside a reload
+    /// leaves the retry timer to consume itself if the queue stays empty.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
-        let deferred = is_deferred(&self.store, &self.key).await?;
+        if let Some(replacement) = &self.replacement
+            && (change.entries().is_none() || replacement.cleared.load(Ordering::Acquire))
+        {
+            return self.clear_reload(change, replacement).await;
+        }
+        let deferred = self.deferred().await?;
         let Some(entries) = change.entries().filter(|_| deferred) else {
             self.inner
                 .apply_timers(change)
                 .await
                 .map_err(TimerDeferContextError::Context)?;
             if deferred {
-                self.delete_queue().await?;
+                self.store
+                    .delete_key(&self.key)
+                    .await
+                    .map_err(TimerDeferContextError::Store)?;
             }
             return Ok(());
         };
 
+        let mut managed = TimerChange::default();
+        for (time, entry) in entries {
+            if let Entry::Schedule(context) = entry {
+                if self.queue_at(*time)? {
+                    self.append(*time, context.clone(), change.1).await?;
+                } else {
+                    managed.schedule(*time, context.clone());
+                }
+            }
+        }
+        if managed.entries().is_some_and(|entries| !entries.is_empty()) {
+            self.inner
+                .apply_timers(&managed)
+                .await
+                .map_err(TimerDeferContextError::Context)?;
+        }
         let mut unscheduled = TimerChange::default();
         for (time, entry) in entries {
-            match entry {
-                Entry::Schedule(context) => self.append(*time, context.clone()).await?,
-                Entry::Unschedule => {
-                    self.remove(*time).await?;
-                    unscheduled.unschedule(*time);
-                }
+            if let Entry::Unschedule = entry {
+                self.remove(*time, change.1).await?;
+                unscheduled.unschedule(*time);
             }
         }
         self.inner
@@ -441,9 +460,9 @@ where
         let inner = self.inner.clone();
         let store = self.store.clone();
         let key = self.key().clone();
+        let replacement = self.replacement.clone();
 
         async move {
-            // Non-Application timers pass through to inner context unchanged
             if timer_type != TimerType::Application {
                 return inner
                     .scheduled(timer_type)
@@ -451,45 +470,31 @@ where
                     .map_err(TimerDeferContextError::Context);
             }
 
-            // Application timers: merge active and deferred, then sort+dedup
-            let (mut active, deferred) = tokio::try_join!(
+            let (mut active, (mut deferred, pending)) = tokio::try_join!(
                 inner
                     .scheduled(timer_type)
                     .map_err(TimerDeferContextError::Context),
-                store
-                    .deferred_times(&key)
-                    .map_err(TimerDeferContextError::Store),
+                store.scan(&key).map_err(TimerDeferContextError::Store),
             )?;
 
+            if replacement.is_none() && pending {
+                resolve_other(&inner, &store, &key, 0, true)
+                    .await
+                    .map_err(TimerDeferContextError::Replacement)?;
+                deferred = store
+                    .deferred_times(&key)
+                    .await
+                    .map_err(TimerDeferContextError::Store)?;
+            }
             active.extend(deferred);
+            if let Some(row) = replacement
+                && !row.scheduled()
+            {
+                active.retain(|time| *time != row.time);
+            }
             active.sort_unstable();
             active.dedup();
             Ok(active)
-        }
-    }
-}
-
-/// Errors from timer defer context operations.
-#[derive(Debug, Error)]
-pub enum TimerDeferContextError<CE, SE> {
-    /// Error from inner context operations.
-    #[error("context error: {0}")]
-    Context(#[source] CE),
-
-    /// Error from timer defer store operations.
-    #[error("store error: {0}")]
-    Store(#[source] SE),
-}
-
-impl<CE, SE> ClassifyError for TimerDeferContextError<CE, SE>
-where
-    CE: ClassifyError,
-    SE: ClassifyError,
-{
-    fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Context(e) => e.classify_error(),
-            Self::Store(e) => e.classify_error(),
         }
     }
 }

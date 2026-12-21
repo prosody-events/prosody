@@ -30,6 +30,7 @@ use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
 use crate::timers::TimerChange;
+use crate::timers::change::Flush;
 use crate::timers::datetime::CompactDateTime;
 use answer::{Answers, deliver_all};
 use call::{CallSends, Held, Mark};
@@ -346,10 +347,15 @@ impl Unflushed {
     {
         let Self {
             sends,
-            timers,
+            mut timers,
             answers,
             refused,
         } = self;
+        if let Some(change) = &mut timers
+            && matches!(publish, Some(Plan::Attempt { .. }))
+        {
+            change.1 = Flush::Final;
+        }
         let sends = (refused.is_some() || !sends.is_empty())
             .then(|| send(context, outbox, sends, refused, cancel, publish));
         let timers = timers

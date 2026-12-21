@@ -14,7 +14,8 @@
 //! inner runs. The filter reads the message marker: the dedup id of the
 //! session `EventRef`, or the override of a deferred message or timer reload
 //! (`message_marker()`).
-//! The `settle` boundary writes the marker.
+//! The `settle` boundary writes the marker. A confirmed miss lets the timer
+//! queue restore a tentative change before the handler runs.
 //!
 //! Deduplication is mandatory. It has no disabled variant.
 //!
@@ -68,6 +69,17 @@ pub use self::config::{
 };
 pub use self::memory::{MemoryDeduplicationStore, MemoryDeduplicationStoreProvider};
 pub use self::store::{DeduplicationStore, DeduplicationStoreProvider};
+
+/// The store confirmed that it has no record of the timer reload.
+#[doc(hidden)]
+pub struct TimerMiss(());
+
+/// Only a store read can confirm a miss.
+enum Lookup {
+    Untracked,
+    Hit,
+    Miss,
+}
 
 /// Shared state for the deduplication middleware.
 #[derive(Clone, Debug)]
@@ -184,7 +196,7 @@ where
         H: HandlerMethod<T>,
         C: EventContext<Payload = T::Payload>,
     {
-        if self.recorded(&context).await? {
+        if matches!(self.lookup(&context).await?, Lookup::Hit) {
             info_span!(parent: message.span(), "message.filtered", reason = "deduplicated")
                 .in_scope(|| debug!("message deduplicated"));
             return Ok(None);
@@ -195,25 +207,21 @@ where
             .map_err(DeduplicationError::Inner)
     }
 
-    /// Returns `true` when the store holds the dedup id of `context`.
-    ///
-    /// The filter reads the identity that the settle boundary records: the
-    /// session dedup id or the reload override. Thus, the filter and the
-    /// record cannot disagree. An event without a dedup id passes.
-    async fn recorded<C>(&self, context: &C) -> Result<bool, DeduplicationError<T::Error>>
+    /// Read the same id that settlement records, including any reload override.
+    async fn lookup<C>(&self, context: &C) -> Result<Lookup, DeduplicationError<T::Error>>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let marker = context
-            .marker_identity()
-            .ok()
-            .and_then(|marker| marker.message_marker());
-        let Some(marker) = marker else {
-            return Ok(false);
+        let Ok(marker) = context.marker_identity() else {
+            return Ok(Lookup::Untracked);
+        };
+        let Some(marker) = marker.message_marker() else {
+            return Ok(Lookup::Untracked);
         };
         self.store
             .exists(marker.into_uuid())
             .await
+            .map(|found| if found { Lookup::Hit } else { Lookup::Miss })
             .map_err(|error| DeduplicationError::Store(Box::new(error)))
     }
 }
@@ -380,10 +388,17 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        if self.recorded(&context).await? {
-            info_span!(parent: trigger.span(), "timer.filtered", reason = "deduplicated")
-                .in_scope(|| debug!("timer deduplicated"));
-            return Ok(None);
+        match self.lookup(&context).await? {
+            Lookup::Hit => {
+                info_span!(parent: trigger.span(), "timer.filtered", reason = "deduplicated")
+                    .in_scope(|| debug!("timer deduplicated"));
+                return Ok(None);
+            }
+            Lookup::Miss => context
+                .retry_timer(TimerMiss(()))
+                .await
+                .map_err(|error| DeduplicationError::Store(Box::new(error)))?,
+            Lookup::Untracked => {}
         }
         self.inner
             .on_timer(context, trigger, demand_type)
@@ -396,12 +411,7 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // `Store(_)` arises only from the `exists` read before dispatch —
-        // the inner never ran — so suppressing the inner's apply hook is
-        // correct. `Store(_)` is classified Transient (see `ClassifyError`
-        // below), so the outer retry layer redrives the whole stack and the
-        // inner sees a fresh invocation. Apply hooks are best-effort by
-        // design. See `FallibleHandler::after_commit`.
+        // A failed lookup or timer repair stops dispatch before the inner call.
         match result {
             Ok(Some(output)) => self.inner.after_commit(context, Ok(output)).await,
             Ok(None) | Err(DeduplicationError::Store(_)) => {}
@@ -415,8 +425,6 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // See `after_commit`: `Err(Store(_))` is the pre-inner read failure;
-        // the inner never ran, so suppress its hook and let retry redrive.
         match result {
             Ok(Some(output)) => self.inner.after_abort(context, Ok(output)).await,
             Ok(None) | Err(DeduplicationError::Store(_)) => {}
@@ -441,10 +449,7 @@ where
             // Inner ran: its result is the dispatch's outcome.
             Ok(Some(output)) => T::settlement(Ok(output)),
             Err(DeduplicationError::Inner(error)) => T::settlement(Err(error)),
-            // `Ok(None)` — dedup hit: the message already committed on an
-            // earlier dispatch; nothing here may stage or re-record.
-            // `Store(_)` — the filter's read failed before the inner ran: a
-            // layer failure, not the event's outcome.
+            // A hit or a store failure bypasses the inner handler.
             Ok(None) | Err(DeduplicationError::Store(_)) => Settlement::Bypassed,
         }
     }

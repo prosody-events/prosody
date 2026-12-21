@@ -1,5 +1,6 @@
 use super::*;
 use crate::cassandra::TABLE_DEFERRED_TIMERS;
+use crate::timers::duration::CompactDuration;
 
 /// Tolerance for the gap between our local clock reading of `target` and
 /// the wall-clock the cluster used when it bound the TTL: request latency
@@ -25,10 +26,11 @@ async fn seed_low_then_high(
     k: &Key,
     low: CompactDateTime,
     high: CompactDateTime,
-) -> color_eyre::Result<()> {
-    store.defer_first_timer(&trigger(k, low)).await?;
+) -> color_eyre::Result<i32> {
+    let first = trigger(k, low);
+    store.defer_first_timer(&first).await?;
     store.append_deferred_timer(&trigger(k, high)).await?;
-    Ok(())
+    Ok(first.tag)
 }
 
 /// Reads `TTL(next_timer)` directly from Cassandra. `Ok(None)` means the
@@ -89,9 +91,9 @@ async fn test_complete_retry_success_fifo_ttl_matches_successor() -> color_eyre:
     let k = key("ttl-drift-complete");
     let low = future_time(30);
     let high = future_time(7200);
-    seed_low_then_high(&store, &k, low, high).await?;
+    let tag = seed_low_then_high(&store, &k, low, high).await?;
 
-    store.complete_retry_success(&k, low).await?;
+    store.complete_retry_success(&k, low, tag).await?;
 
     assert_next_timer_ttl_anchored(&store, &k, high, "complete_retry_success").await
 }
@@ -121,4 +123,83 @@ async fn test_legacy_repair_ttl_matches_min_clustering_row() -> color_eyre::Resu
     assert!(got.is_some());
 
     assert_next_timer_ttl_anchored(&store, &k, t, "repair_legacy_partition").await
+}
+
+/// The queue can advance to an old row or repair the same row after its
+/// hint expires. Neither path can give the hint a fresh retention period.
+#[tokio::test]
+async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Result<()> {
+    let store = build_test_store().await?;
+    let key = key("pending-expiry");
+    let segment = store.segment_id().await?;
+    let low = CompactDateTime::from(10_u32);
+    let time = CompactDateTime::from(11_u32);
+    let high = CompactDateTime::from(12_u32);
+    store.defer_first_timer(&trigger(&key, low)).await?;
+    store.append_deferred_timer(&trigger(&key, high)).await?;
+
+    let span = HashMap::<String, String>::new();
+    let saved = StoredSuccessor {
+        delivery: Some((32, span.clone(), time, CompactDuration::new(600))),
+        cancelling: Some(false),
+    };
+    let ttl = 180_i32;
+    store
+        .session()
+        .execute_unpaged(
+            &store.queries.put,
+            (
+                segment,
+                key.as_ref(),
+                time,
+                &span,
+                31_i32,
+                &saved,
+                Unset,
+                Unset,
+                time,
+                ttl,
+            ),
+        )
+        .await?;
+    store.evict(&key);
+    store.remove_deferred_timer(&key, low).await?;
+
+    for repair in [false, true] {
+        if repair {
+            store
+                .session()
+                .query_unpaged(
+                    format!(
+                        "DELETE next_timer, retry_count FROM prosody_test.{TABLE_DEFERRED_TIMERS} \
+                         WHERE segment_id = ? AND key = ?"
+                    ),
+                    (segment, key.as_ref()),
+                )
+                .await?;
+        }
+        store.evict(&key);
+        let (head, _, next) = store
+            .get_next_deferred_timer(&key)
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("the live pending timer disappeared"))?;
+        assert_eq!(
+            (head.time, head.tag),
+            (time, 31),
+            "the hint changed the delivery"
+        );
+        assert_eq!(
+            next.replacement().map(|saved| saved.tag),
+            Some(32),
+            "the hint lost the successor"
+        );
+        let remaining = read_next_timer_ttl(&store, &key).await?;
+        assert!(
+            matches!(remaining, Some(seconds) if seconds>0 && seconds<=ttl),
+            "the hint outlived its pending row after repair={repair}, ttl={remaining:?}"
+        );
+    }
+    store.complete_retry_success(&key, time, 31).await?;
+    store.delete_key(&key).await?;
+    Ok(())
 }

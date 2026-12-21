@@ -20,7 +20,8 @@ use crate::state::access::StateAccessError;
 use crate::state::identity::CollectionId;
 use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
-use crate::state::{EventRef, StateBackend, StateKey};
+use crate::state::{EventRef, StateBackend, StateKey, TimerEventRef};
+use crate::timers::duration::CompactDuration;
 use futures::future::join;
 use smallvec::SmallVec;
 use std::future::Future;
@@ -326,6 +327,24 @@ impl<B, L> MarkerIdentity for KeyedStateSession<B, L>
 where
     B: StateBackend,
 {
+    fn recorded_timer(
+        &self,
+        timer: TimerEventRef,
+    ) -> impl Future<Output = Result<bool, StateAccessError>> + Send {
+        let StateKey { segment_id, key } = &self.inner.state_key;
+        let marker = Reload::Timer(timer).marker(*segment_id, key);
+        let read = self.inner.dedup.exists(marker.into_uuid());
+        async move { read.await.map_err(|e| StateAccessError::store(&e)) }
+    }
+
+    fn dedup_ttl(&self) -> CompactDuration {
+        self.inner.dedup_ttl
+    }
+
+    fn rejected(&self) -> bool {
+        matches!(*self.inner.stage.lock(), Some(StageResult::Rejected(_)))
+    }
+
     fn set_reload(&self, reload: Reload) {
         *self.inner.reload.lock() = Some(reload);
     }

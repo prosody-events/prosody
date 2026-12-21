@@ -21,7 +21,7 @@ pub type TestStoreResult = Result<(), String>;
 /// ```
 #[macro_export]
 macro_rules! timer_defer_store_tests {
-    ($store_constructor:expr) => {
+    ($store_constructor:expr $(, $cases:expr)?) => {
         use quickcheck::{QuickCheck, TestResult};
         use tokio::runtime::Builder;
         use tracing::Instrument;
@@ -33,7 +33,7 @@ macro_rules! timer_defer_store_tests {
             $crate::tracing::init_test_logging();
             let _span = tracing::info_span!("test").entered();
 
-            QuickCheck::new()
+            QuickCheck::new()$(.tests($cases))?
                 .quickcheck(prop_model_equivalence as fn(TimerDeferTestInput) -> TestResult);
         }
 

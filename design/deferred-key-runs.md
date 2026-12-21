@@ -166,11 +166,11 @@ heads and remove them through ordinary covered completion. Never infer a
 removal bound from a Kafka output offset. Retain the IDs until the queue
 drains. Queue cleanup needs no second decision or durable removal cursor.
 
-A deferred timer follows the same removal rule. Its dedup id is the send
-source of the stored timer. The queue holds one row for each time. So the
-commit hook also applies a timer that the reload schedules at its own time,
-after it removes the row. A crash after the decision and before the hook
-loses that timer.
+A deferred timer keeps its original tag until settlement. When its handler
+requests another delivery at the same time, the queue row holds one
+successor with a new tag. After a crash, the next owner checks the original
+dedup ID before it retries or completes the delivery. A completion can
+replace only the original tag.
 
 ### Commit inside a call
 

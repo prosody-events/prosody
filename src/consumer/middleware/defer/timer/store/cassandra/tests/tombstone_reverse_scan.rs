@@ -26,8 +26,19 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
         store
             .session()
             .execute_unpaged(
-                &store.queries.insert_deferred_timer_without_retry_count,
-                (&segment_id, k.as_ref(), t, &empty_span, None::<i32>, ttl),
+                &store.queries.put,
+                (
+                    &segment_id,
+                    k.as_ref(),
+                    t,
+                    &empty_span,
+                    None::<i32>,
+                    Unset,
+                    Unset,
+                    Unset,
+                    Unset,
+                    ttl,
+                ),
             )
             .await?;
         store
@@ -46,19 +57,22 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
         time: live_time,
         span: empty_span.clone(),
         tag: None,
+        successor: None,
     };
     store
         .session()
         .execute_unpaged(
-            &store.queries.insert_deferred_timer_with_retry_count,
+            &store.queries.put,
             (
                 &segment_id,
                 k.as_ref(),
                 live_time,
                 &empty_span,
                 None::<i32>,
+                Unset,
                 0_i32,
                 &next_udt,
+                Unset,
                 live_ttl,
             ),
         )
@@ -68,7 +82,7 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
     // Forward `LIMIT 1` walked the graveyard; reverse `LIMIT 1`
     // resolves on the live tail.
     let got = store.get_next_deferred_timer(&k).await?;
-    let (trigger, rc) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
+    let (trigger, rc, _) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
     assert_eq!(trigger.time, live_time);
     assert_eq!(rc, 0);
 

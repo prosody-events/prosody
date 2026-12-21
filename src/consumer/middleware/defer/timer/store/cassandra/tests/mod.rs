@@ -8,9 +8,10 @@ use crate::cassandra::{CassandraConfiguration, CassandraStore};
 use crate::consumer::middleware::defer::timer::store::{
     TimerDeferStore, TimerRetryCompletionResult,
 };
-use crate::test_util::TEST_KEYSPACE;
+use crate::test_util::{TEST_KEYSPACE, integration_test_count};
 use crate::{ConsumerGroup, Partition, Topic};
 use chrono::Utc;
+use scylla::value::Unset;
 
 /// Test helper methods on the store. The test modules use them to read raw
 /// Cassandra partition state and to seed legacy fixtures.
@@ -89,8 +90,19 @@ impl CassandraTimerDeferStore {
             let span_map: HashMap<String, String> = HashMap::new();
             self.session()
                 .execute_unpaged(
-                    &self.queries.insert_deferred_timer_without_retry_count,
-                    (&segment_id, key.as_ref(), time, &span_map, None::<i32>, ttl),
+                    &self.queries.put,
+                    (
+                        &segment_id,
+                        key.as_ref(),
+                        time,
+                        &span_map,
+                        None::<i32>,
+                        Unset,
+                        Unset,
+                        Unset,
+                        Unset,
+                        ttl,
+                    ),
                 )
                 .await?;
         }
@@ -147,7 +159,16 @@ pub(crate) async fn build_test_store() -> color_eyre::Result<CassandraTimerDefer
     ))
 }
 
-crate::timer_defer_store_tests!(async { build_test_store().await });
+crate::timer_defer_store_tests!(
+    async { build_test_store().await },
+    integration_test_count(25)
+);
+
+impl Reload for CassandraTimerDeferStore {
+    fn evict(&self, key: &Key) {
+        self.cache.remove(key);
+    }
+}
 
 /// End-to-end smoke test of the single-key lifecycle against a live cluster:
 /// absent → `defer_first_timer` → `get_next_deferred_timer` → `delete_key` →
@@ -171,7 +192,7 @@ async fn test_cassandra_timer_defer_store() -> color_eyre::Result<()> {
     defer_store.defer_first_timer(&trigger).await?;
     assert_eq!(defer_store.is_deferred(&key).await?, Some(0));
 
-    let (retrieved, retry_count) = defer_store
+    let (retrieved, retry_count, _) = defer_store
         .get_next_deferred_timer(&key)
         .await?
         .ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;

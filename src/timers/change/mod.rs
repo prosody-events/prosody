@@ -9,6 +9,7 @@ use crate::timers::store::TriggerStore;
 use crate::timers::{TimerManager, TimerRequest, TimerType};
 use opentelemetry::Context;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::fmt::Display;
 use tracing::{Instrument, Span, info_span};
 
@@ -32,10 +33,19 @@ const APPLICATION: TimerType = TimerType::Application;
 ///
 /// Only the leaf builds a change, as the handler calls its context. A key
 /// with deferred timers also builds the change of its unschedules.
-#[derive(Debug, Default)]
-pub struct TimerChange(Change);
+#[derive(Clone, Debug, Default)]
+pub struct TimerChange(Change, pub(crate) Flush);
 
-#[derive(Debug)]
+/// A commit applies a timer change immediately. The end of a call waits
+/// for settlement before it makes a successor eligible.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Flush {
+    #[default]
+    Commit,
+    Final,
+}
+
+#[derive(Clone, Debug)]
 enum Change {
     /// No clear.
     NoClear(Entries<Entry>),
@@ -53,7 +63,7 @@ enum Change {
 }
 
 /// The last call at one time, without a clear after it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Entry {
     Schedule(Context),
     Unschedule,
@@ -170,6 +180,51 @@ impl TimerChange {
         match &self.0 {
             Change::NoClear(entries) => Some(entries),
             Change::ClearScheduled(_) | Change::ClearAndSchedule { .. } => None,
+        }
+    }
+
+    /// Split out a reload's own request. A clear cancels the successor
+    /// unless a schedule survives at its time. The manager receives the rest.
+    pub(crate) fn without(&self, time: CompactDateTime) -> (Option<Entry>, Cow<'_, Self>) {
+        match &self.0 {
+            Change::NoClear(entries) => {
+                let Ok(index) = entries.binary_search_by_key(&time, |(at, _)| *at) else {
+                    return (None, Cow::Borrowed(self));
+                };
+                let mut rest = entries.clone();
+                let (_, request) = rest.remove(index);
+                (
+                    Some(request),
+                    Cow::Owned(Self(Change::NoClear(rest), self.1)),
+                )
+            }
+            Change::ClearAndSchedule {
+                time: at,
+                context,
+                unscheduled,
+                others,
+            } if *at == time => {
+                let request = if *unscheduled {
+                    Entry::Unschedule
+                } else {
+                    Entry::Schedule(context.clone())
+                };
+                (
+                    Some(request),
+                    Cow::Owned(Self(Change::ClearScheduled(others.clone()), self.1)),
+                )
+            }
+            Change::ClearScheduled(others) | Change::ClearAndSchedule { others, .. } => {
+                let Ok(index) = others.binary_search_by_key(&time, |(at, _)| *at) else {
+                    return (Some(Entry::Unschedule), Cow::Borrowed(self));
+                };
+                let mut rest = self.clone();
+                rest.unschedule(time);
+                (
+                    Some(Entry::Schedule(others[index].1.clone())),
+                    Cow::Owned(rest),
+                )
+            }
         }
     }
 
