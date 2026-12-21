@@ -220,7 +220,7 @@ where
         allowed_events.as_ref(),
     );
 
-    let Some((timer_stream, timer_manager)) = retry_init(
+    let (timer_stream, timer_manager) = retry_init(
         &shutdown_rx,
         &partition_info,
         "start the timer manager",
@@ -239,10 +239,7 @@ where
             )
         },
     )
-    .await
-    else {
-        return None;
-    };
+    .await?;
 
     let stop = Stop::new(partition_info.topic, partition_info.partition);
     let services = Services {
