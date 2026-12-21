@@ -62,8 +62,8 @@ impl Outbox<Value> for Broker {
         Ok(Record::new(topic, key, None, id))
     }
 
-    fn bytes(&self, record: &Record) -> usize {
-        record.bytes("")
+    fn source_system(&self) -> &str {
+        ""
     }
 
     fn send_timeout(&self) -> Option<Duration> {

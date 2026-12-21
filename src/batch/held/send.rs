@@ -80,8 +80,9 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     /// Returns `Unregistered` without a producer.
     fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError>;
 
-    /// The bytes of `record` that this outbox sends. See [`Record::bytes`].
-    fn bytes(&self, record: &Record) -> usize;
+    /// The source system that each record of this outbox carries in a
+    /// header. [`Record::bytes`] counts it.
+    fn source_system(&self) -> &str;
 
     /// The longest wait of one flush for room in the producer queue. `None`
     /// waits until the signal fires.
@@ -164,6 +165,11 @@ impl Record {
     /// The bytes of the record before compression: its key, its value, and
     /// the headers that the producer adds for `source_system`, as
     /// [`header_bytes`](crate::producer::header_bytes) counts them.
+    ///
+    /// This is the one measure of a record. The call check at its push and
+    /// the capacity of its transaction each call it. Do not store the size in
+    /// the record, box `Err(Sends)`, or make `Sends` a `Vec` to save the
+    /// second pass, because each costs more than a few additions.
     pub(crate) fn bytes(&self, source_system: &str) -> usize {
         use crate::producer::header_bytes;
 
@@ -283,8 +289,8 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
     }
 
     /// No record reaches it, because each hold fails.
-    fn bytes(&self, record: &Record) -> usize {
-        record.bytes("")
+    fn source_system(&self) -> &str {
+        ""
     }
 
     fn send_timeout(&self) -> Option<Duration> {

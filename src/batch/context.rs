@@ -85,8 +85,8 @@ impl<C: EventContext, O> HoldingContext<C, O> {
         O: Outbox<C::Payload>,
     {
         let session = self.session().map_err(|_| BatchAccessError::Terminated)?;
-        let limit =
-            (session.transactional().call_limit()).map(|limit| (limit, self.outbox.bytes(&record)));
+        let limit = (session.transactional().call_limit())
+            .map(|limit| (limit, record.bytes(self.outbox.source_system())));
         session
             .attempt_view()
             .held_work(|held| held.push(record, limit))?
