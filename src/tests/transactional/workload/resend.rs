@@ -24,13 +24,15 @@ use super::{Case, REQUIRED, TRANSACTION, emit};
 use crate::Topic;
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
-use crate::decision::store::{DecisionStore, DecisionWriter, MemoryDecisionStore, Pending};
+use crate::decision::store::{
+    CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, Pending,
+};
 use crate::loader::{LoaderConfiguration, OutcomeReader};
 use crate::otel::SpanRelation;
 use crate::recovery::{Prove, Recovering, Sending};
 use crate::state::manager::Recover;
-use crate::test_util::TEST_RUNTIME;
 use crate::test_util::kafka::{BOOTSTRAP, create_topic, delete_topic};
+use crate::test_util::{TEST_KEYSPACE, TEST_RUNTIME, test_cassandra_store};
 use crate::timers::test_support::setup_timer_manager;
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
@@ -111,6 +113,22 @@ fn ten_thousand_outputs_resend_once_after_a_broker_abort() -> Result<()> {
     TEST_RUNTIME.block_on(async {
         let case = Case::REQUIRED;
         let store = MemoryDecisionStore::default();
+        let resent = Box::pin(resend(case, store, prover(case.limits()?)?)).await?;
+        exactly_once(case, &resent)
+    })
+}
+
+/// The same resend with the segment row in Cassandra. The row keeps the
+/// decision across the owners, and the new owner retires it there.
+///
+/// Falsify: treat a proven abort as a commit.
+#[test]
+fn ten_thousand_outputs_resend_once_through_cassandra() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let case = Case::REQUIRED;
+        let shared = test_cassandra_store().await?.clone();
+        let store = CassandraDecisionStore::new(shared, TEST_KEYSPACE).await?;
         let resent = Box::pin(resend(case, store, prover(case.limits()?)?)).await?;
         exactly_once(case, &resent)
     })
