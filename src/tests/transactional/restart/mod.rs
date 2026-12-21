@@ -292,9 +292,9 @@ async fn interrupted(
 ) -> Result<Broker> {
     let saved = decided(store, dispatch.segment).await?;
     let begins = owner.begins();
-    let mut checks = owner.checks();
+    let mut checks = owner.checker().checks();
     let first = *checks.borrow();
-    owner.fail_checks(matches!(interrupt, Interrupt::Check));
+    owner.checker().fail(matches!(interrupt, Interrupt::Check));
     let stop = async {
         let held = match interrupt {
             Interrupt::BeforeUpdate => {
@@ -329,7 +329,7 @@ async fn interrupted(
     };
     // The producers of the interrupted owner die before its waits end.
     let next = owner.restarted();
-    owner.fail_checks(false);
+    owner.checker().fail(false);
     drop(held);
     let row = decided(store, dispatch.segment).await?;
     ensure!(

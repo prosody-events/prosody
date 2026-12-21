@@ -344,14 +344,9 @@ impl Broker {
         Partition::try_from((hash + self.epoch) % PARTITIONS).unwrap_or(0)
     }
 
-    /// Makes each later destination check fail while `failing` is set.
-    pub(in crate::tests::transactional) fn fail_checks(&self, failing: bool) {
-        self.log.verify.failing.store(failing, Ordering::SeqCst);
-    }
-
-    /// The destination checks so far.
-    pub(in crate::tests::transactional) fn checks(&self) -> watch::Receiver<usize> {
-        self.log.verify.checks.subscribe()
+    /// The destination checks that the broker answers.
+    pub(in crate::tests::transactional) fn checker(&self) -> &verify::Verify {
+        &self.log.verify
     }
 }
 

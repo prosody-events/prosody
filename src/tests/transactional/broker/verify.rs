@@ -14,11 +14,11 @@ use tokio::sync::watch;
 
 /// The destination checks that the broker answered.
 #[derive(Default)]
-pub(super) struct Verify {
+pub(in crate::tests::transactional) struct Verify {
     /// While set, each check fails.
-    pub(super) failing: AtomicBool,
+    failing: AtomicBool,
     /// Counts each check, so a test can wait for one.
-    pub(super) checks: watch::Sender<usize>,
+    checks: watch::Sender<usize>,
 }
 
 impl Verify {
@@ -29,6 +29,16 @@ impl Verify {
             return Err(DestinationError::Bytes(topic));
         }
         Ok(())
+    }
+
+    /// Makes each later check fail while `failing` is set.
+    pub(in crate::tests::transactional) fn fail(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
+
+    /// The checks so far.
+    pub(in crate::tests::transactional) fn checks(&self) -> watch::Receiver<usize> {
+        self.checks.subscribe()
     }
 }
 
@@ -51,9 +61,9 @@ fn each_verify_checks_the_destination_again() -> Result<()> {
 
         transactions.verify(topic, window).await?;
         transactions.verify(topic, window).await?;
-        broker.fail_checks(true);
+        broker.checker().fail(true);
         let failed = transactions.verify(topic, window).await;
-        let checks = *broker.checks().borrow();
+        let checks = *broker.checker().checks().borrow();
         ensure!(
             checks == 3 && matches!(failed, Err(DestinationError::Bytes(_))),
             "{checks} checks, and the failed check returned {failed:?}"

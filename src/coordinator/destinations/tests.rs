@@ -2,7 +2,7 @@
 
 use super::{DestinationError, TopicSettings};
 use crate::Topic;
-use quickcheck::{Arbitrary, Gen};
+use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use std::time::Duration;
 
@@ -49,7 +49,7 @@ impl Arbitrary for Case {
 ///
 /// Falsify: accept a positive `retention.bytes`, or skip the compaction lag.
 #[quickcheck]
-fn prop_check_names_the_first_unsafe_setting(case: Case) -> bool {
+fn prop_check_names_the_first_unsafe_setting(case: Case) -> TestResult {
     let Case {
         window_ms,
         settings,
@@ -84,5 +84,10 @@ fn prop_check_names_the_first_unsafe_setting(case: Case) -> bool {
         Err(DestinationError::Time { setting, .. }) => Some(setting),
         Err(DestinationError::Kafka(_)) => Some("kafka"),
     };
-    actual == expected
+    if actual == expected {
+        return TestResult::passed();
+    }
+    TestResult::error(format!(
+        "the check of {settings:?} over {window_ms} ms named {actual:?}, expected {expected:?}"
+    ))
 }
