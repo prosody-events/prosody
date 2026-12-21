@@ -41,8 +41,8 @@ use crate::coordinator::Transactional;
 use crate::coordinator::Unpublished;
 use futures::future::join;
 use publish::publish;
-pub(crate) use sources::{Many, One, RecordedAll};
-use sources::{Recorded, Sources, record, record_all, settle_lifecycle};
+pub(crate) use sources::{Many, One, Recorded, RecordedAll};
+use sources::{Sources, record, record_completed, settle_lifecycle};
 
 /// The dedup record of a final success. It repeats every failure, so its
 /// rejection text says so.
@@ -162,25 +162,16 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
     run_to_end(&session, async move {
         // The checkpoint holds the session gate until it drops.
         let mut checkpoint = steps.checkpoint().await?;
-        if let Some((persisted, returned)) = checkpoint.completed.take() {
-            // Each durability sequence has its own alert, as each settle does.
-            let alert = RetryAlert::default();
-            let shutdown = || context.is_shutdown();
-            let recorded = match returned.unrecorded() {
-                Some((markers, count)) => {
-                    Some(record_all(&steps, markers, count, &persisted, &alert, shutdown).await)
-                }
-                None => None,
-            };
-            if let Some(recorded) = recorded {
-                let recorded = recorded.ok_or(StateAccessError::Terminated)?;
-                steps.attempt_view().run_view().recorded(returned, recorded);
-            }
-        }
+        // Each durability sequence has its own alert, as each settle does.
+        let alert = RetryAlert::default();
+        let shutdown = || context.is_shutdown();
+        let completed = checkpoint.completed.take();
+        let recorded = record_completed(&steps, completed, &alert, shutdown).await;
+        let recorded = recorded.ok_or(StateAccessError::Terminated)?;
         // The decision clears only after the records of the calls that it
         // completes. A stopped record keeps it for recovery.
         if let Some(batch) = checkpoint.batch.take() {
-            steps.transactional().retire(batch).await;
+            steps.transactional().retire(batch, &recorded).await;
         }
         Ok(())
     })
@@ -258,16 +249,17 @@ where
     let shutdown = || context.is_shutdown();
     let stage = lifecycle.take_stage(&permit);
     let prepared = lifecycle.take_prepared(&permit);
-    // The proof that the sources can commit, with the batch of a published
-    // transaction. Only a publish gives a batch, and always with its proof.
-    let proof = match (settlement, category, stage, prepared) {
+    // The proof that the sources can commit. A publish gives it only after
+    // its batch retires, so the permit and the uncommitted sources stay held
+    // until the retire ends.
+    let recorded = match (settlement, category, stage, prepared) {
         (
             Settlement::Final,
             None,
             Some(stage @ (StageResult::Staged(_) | StageResult::Clean(_))),
             Some(prepared),
         ) => match publish(&lifecycle, prepared, stage, &alert, shutdown).await {
-            Ok((recorded, committed)) => Some((recorded, Some(committed))),
+            Ok(recorded) => Some(recorded),
             // The event runs again after redelivery: admission or recovery
             // first resolves what it left.
             Err(Unpublished::Restored) => None,
@@ -280,21 +272,15 @@ where
         (settlement, category, stage, prepared) => {
             let resolved = resolve(&lifecycle, settlement, category, stage, &alert, shutdown);
             let abort = lifecycle.transactional().abort_open(prepared);
-            let ((), recorded) = join(abort, resolved).await;
-            recorded.map(|recorded| (recorded, None))
+            join(abort, resolved).await.1
         }
     };
 
-    let Some((recorded, committed)) = proof else {
+    let Some(recorded) = recorded else {
         // Admission completes any residue after source redelivery.
         abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
         return Settled::Abandoned;
     };
-    // A published batch retires before its sources commit. The permit and
-    // the uncommitted sources stay held until the retire ends.
-    if let Some(committed) = committed {
-        lifecycle.transactional().retire(committed).await;
-    }
     let (results, discarded) = sources.commit(recorded).await;
     lifecycle.discard_dirty(&permit);
     drop(permit);

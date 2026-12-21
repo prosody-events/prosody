@@ -222,7 +222,7 @@ fn break_invariant(last: &mut Run, invariant: Invariant) -> InvalidDecision {
         Invariant::Collections => {
             last.stage = Stage::Staged {
                 id: StageId::from_uuid(Uuid::nil()),
-                collections: Vec::new().into(),
+                collections: SmallVec::new(),
             };
             InvalidDecision::Collections
         }
@@ -269,7 +269,7 @@ fn last_run(g: &mut Gen) -> Run {
             id: StageId::from_uuid(uuid(g)),
             collections: collections.into_iter().collect(),
         },
-        outputs: vec![output("y", g), output("z", g)],
+        outputs: smallvec![output("y", g), output("z", g)],
     }
 }
 

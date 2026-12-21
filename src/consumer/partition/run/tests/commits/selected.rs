@@ -170,7 +170,7 @@ pub(super) fn check_commit_run(
     let expected: Vec<MessageMarker> = named.map(|index| MessageMarker::new(ids[index])).collect();
     ensure!(
         run.key.as_ref() == KEY
-            && run.source == Source::Messages(expected.clone())
+            && run.source == Source::Messages(expected.as_slice().into())
             && run.outputs.len() == outputs,
         "a commit decided {run:?}, expected the messages {expected:?} and {outputs} records"
     );

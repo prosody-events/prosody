@@ -8,27 +8,24 @@ use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use futures::future::join;
 
-/// The committed batch of a session's partition.
-pub(super) type Committed<L> = <<L as StateLifecycle>::Transactional as Transactional>::Committed;
-
 /// The open transaction of a session's partition.
 pub(super) type Prepared<L> = <<L as StateLifecycle>::Transactional as Transactional>::Prepared;
 
 /// Publishes `prepared`, the transaction of the final success of `lifecycle`,
 /// whose stage result is `stage`, in the order of [`crate::coordinator`].
 ///
-/// Returns the proof that the dedup ids recorded together with the committed
-/// batch. The caller retires the batch and then commits the sources. A
-/// batch that stops after its decision returns [`Unpublished::Stopped`]. The
-/// step that stopped it logs the cause: the coordinator logs a failed Kafka
-/// commit and a lost decision write, and shutdown stops the other steps.
+/// Returns the proof that the dedup ids recorded, after the batch retired.
+/// The caller then commits the sources. A batch that stops after its
+/// decision returns [`Unpublished::Stopped`]. The step that stopped it logs
+/// the cause: the coordinator logs a failed Kafka commit and a lost decision
+/// write, and shutdown stops the other steps.
 pub(super) async fn publish<L>(
     lifecycle: &L,
     prepared: Prepared<L>,
     stage: StageResult<L::Cell, L::Checks>,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
-) -> Result<(Recorded, Committed<L>), Unpublished>
+) -> Result<Recorded, Unpublished>
 where
     L: StateLifecycle + MarkerIdentity,
 {
@@ -43,12 +40,12 @@ where
         alert,
         shutdown,
     );
-    let (decided, persisted) = decided.await?;
+    let (publishable, persisted) = decided.await?;
 
     // Every promotion finished, so the commit can start. The dedup records of
     // a promoted stage run beside it. A clean stage records in offset order
     // after Kafka succeeds.
-    let commit = transactional.commit(decided, &persisted);
+    let commit = transactional.commit(publishable);
     let (committed, recorded) = if matches!(persisted, Persisted::Promoted(_)) {
         join(commit, record(lifecycle, &persisted, alert, shutdown)).await
     } else {
@@ -58,8 +55,9 @@ where
             record(lifecycle, &persisted, alert, shutdown).await,
         )
     };
-    committed
-        .zip(recorded)
-        .map(|(committed, recorded)| (recorded, committed))
-        .ok_or(Unpublished::Stopped)
+    let (Some(committed), Some(recorded)) = (committed, recorded) else {
+        return Err(Unpublished::Stopped);
+    };
+    transactional.retire(committed, &recorded).await;
+    Ok(recorded)
 }

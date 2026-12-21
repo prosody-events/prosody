@@ -68,7 +68,7 @@ impl Decision {
         batch: BatchId,
         version: Arc<str>,
         deadline: CompactDateTime,
-        runs: Vec<Run>,
+        runs: SmallVec<[Run; 1]>,
         limits: Limits,
     ) -> Result<Self, InvalidDecision> {
         let decision = Self {

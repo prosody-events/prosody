@@ -120,7 +120,7 @@ impl Arbitrary for Trace {
                 let update = match unresolved[key].take() {
                     Some(update) if bool::arbitrary(g) => update,
                     _ if bool::arbitrary(g) => Pending::Idle,
-                    _ => Pending::Decided(Decision::arbitrary(g)),
+                    _ => Pending::Decided(Box::new(Decision::arbitrary(g))),
                 };
                 let faults = (0..[0_usize, 0, 0, 1, 2][below(g, 5)])
                     .map(|_| {

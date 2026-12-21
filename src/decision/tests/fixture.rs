@@ -136,10 +136,11 @@ fn decision() -> Result<Decision> {
             source: Source::Messages(
                 [0xA1, 0xA2, 0xA3]
                     .map(|id| MessageMarker::new(Uuid::from_u128(id)))
-                    .into(),
+                    .into_iter()
+                    .collect(),
             ),
             stage: staged(0x5A, &["cart", "totals"])?,
-            outputs: vec![
+            outputs: smallvec![
                 output(orders, 0, 42, "event-1"),
                 output(orders, 0, 43, "event-2"),
             ],
@@ -151,7 +152,7 @@ fn decision() -> Result<Decision> {
                 reload: Some(Reload::Message(MessageMarker::new(Uuid::from_u128(0xB1)))),
             },
             stage: Stage::Clean,
-            outputs: vec![output(audit, 3, 9, "event-3")],
+            outputs: smallvec![output(audit, 3, 9, "event-3")],
         },
         Run {
             key: "k3".into(),
@@ -164,7 +165,7 @@ fn decision() -> Result<Decision> {
                 ))),
             },
             stage: staged(0x5B, &["cleared"])?,
-            outputs: vec![output(orders, 1, 0, "event-4")],
+            outputs: smallvec![output(orders, 1, 0, "event-4")],
         },
         Run {
             key: "k4".into(),
@@ -173,20 +174,20 @@ fn decision() -> Result<Decision> {
                 reload: None,
             },
             stage: Stage::Clean,
-            outputs: vec![output(orders, 4, 5, "event-6")],
+            outputs: smallvec![output(orders, 4, 5, "event-6")],
         },
         Run {
             key: "k5".into(),
-            source: Source::Messages(Vec::new()),
+            source: Source::Messages(SmallVec::new()),
             stage: Stage::Clean,
-            outputs: vec![output(audit, 2, Offset::MAX, "event-5")],
+            outputs: smallvec![output(audit, 2, Offset::MAX, "event-5")],
         },
     ];
     Ok(Decision::new(
         BatchId(Uuid::from_u128(0xBA7C)),
         "1".into(),
         CompactDateTime::from(1_800_000_000),
-        runs,
+        runs.into(),
         Limits::DEFAULT,
     )?)
 }

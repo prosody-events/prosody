@@ -204,9 +204,10 @@ where
                 return Err(RecoveryError::Revoked);
             }
         }
-        let Pending::Decided(mut decision) = pending else {
+        let Pending::Decided(decision) = pending else {
             return Ok(writer);
         };
+        let mut decision = *decision;
         if *decision.version() != self.settings.version {
             return Err(RecoveryError::Version(decision.version().clone()));
         }
@@ -339,7 +340,7 @@ fn replaced(
         decision.batch(),
         decision.version().clone(),
         decision.deadline(),
-        runs,
+        runs.into(),
         limits,
     )
 }

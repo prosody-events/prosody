@@ -151,12 +151,12 @@ where
         &alert,
         shutdown,
     );
-    let (decided, persisted) = match decided.await {
+    let (publishable, persisted) = match decided.await {
         Ok(decided) => decided,
         Err(Unpublished::Restored) => return Err(StateAccessError::Terminated),
         Err(Unpublished::Stopped) => return Err(to_recovery(session)),
     };
-    let Some(committed) = transactional.commit(decided, &persisted).await else {
+    let Some(committed) = transactional.commit(publishable).await else {
         return Err(to_recovery(session));
     };
     drain(inner, names);

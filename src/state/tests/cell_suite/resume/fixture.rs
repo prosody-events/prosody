@@ -5,6 +5,7 @@ use crate::decision::{Run, Source, Stage};
 use crate::state::marker::ProvisionalStage;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::MessageMarker;
+use smallvec::{SmallVec, smallvec};
 
 /// The committed cells of one collection, by `(section, coordinate)`.
 type Model = BTreeMap<(u8, u8), Bytes>;
@@ -99,12 +100,12 @@ impl DecidedFixture {
 
         let run = Run {
             key: state_key.key.clone(),
-            source: Source::Messages(vec![MessageMarker::new(dedup_id)]),
+            source: Source::Messages(smallvec![MessageMarker::new(dedup_id)]),
             stage: Stage::Staged {
                 id: evidence.stage,
-                collections: touched,
+                collections: touched.iter().cloned().collect(),
             },
-            outputs: Vec::new(),
+            outputs: SmallVec::new(),
         };
         Ok(Self {
             refs,

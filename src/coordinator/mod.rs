@@ -11,11 +11,13 @@
 //!
 //! 1. [`Transactional::decide`] saves the decision of the batch.
 //! 2. The caller promotes each staged collection. [`decide_and_promote`] runs
-//!    the first two steps for both callers.
+//!    the first two steps for both callers. Only it makes the [`Publishable`]
+//!    batch that the commit takes.
 //! 3. [`Transactional::commit`] commits the transaction. The dedup records of
 //!    the completed calls are written beside it for a promoted stage, and after
 //!    it for a clean stage.
-//! 4. [`Transactional::retire`] clears the decision.
+//! 4. [`Transactional::retire`] clears the decision. It takes the [`Recorded`]
+//!    proof of the dedup records.
 //! 5. Settle commits the sources.
 //!
 //! A `read_committed` reader can see a record only after every promotion of
@@ -26,9 +28,10 @@
 //! fails, the partition processes no events until its next assignment.
 
 use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
+use crate::consumer::middleware::Recorded;
 use crate::error::ClassifyError;
 use crate::state::session::StageResult;
-use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, Pending, pending};
@@ -42,7 +45,7 @@ mod publish;
 pub(crate) use destinations::{DestinationError, describe};
 #[cfg(test)]
 pub(crate) use partition::{Coordinator, Settings};
-pub(crate) use publish::{Unpublished, decide_and_promote};
+pub(crate) use publish::{Publishable, Unpublished, decide_and_promote};
 
 /// The stage result of the session `L`.
 pub type SessionStage<L> = StageResult<<L as StateLifecycle>::Cell, <L as StateLifecycle>::Checks>;
@@ -109,8 +112,8 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// next admission finishes the batch.
     type Decided: Send + 'static;
 
-    /// A decided batch whose transaction committed. Dropping it keeps the
-    /// decision, as [`Self::Decided`] does.
+    /// A decided batch whose transaction committed. Only [`Self::commit`]
+    /// makes it. Dropping it keeps the decision, as [`Self::Decided`] does.
     type Committed: Send + 'static;
 
     /// The failure of a prepare.
@@ -180,19 +183,23 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     where
         L: StateLifecycle + MarkerIdentity;
 
-    /// Commits the transaction of `decided`. `promoted` shows that every
-    /// promotion of its stage finished. Returns `None` when Kafka did not
-    /// commit. Recovery then owns the batch.
-    fn commit<'a>(
-        &'a self,
-        decided: Self::Decided,
-        promoted: &'a Persisted,
-    ) -> impl Future<Output = Option<Self::Committed>> + Send + 'a;
+    /// Commits the transaction of `publishable`, a decided batch whose
+    /// promotions finished. Returns `None` when Kafka did not commit.
+    /// Recovery then owns the batch.
+    fn commit(
+        &self,
+        publishable: Publishable<Self::Decided>,
+    ) -> impl Future<Output = Option<Self::Committed>> + Send + '_;
 
-    /// Clears the decision of `committed`, before its sources commit. The
-    /// partition can then decide its next batch. The write retries until it
-    /// succeeds or the client loses the partition.
-    fn retire(&self, committed: Self::Committed) -> impl Future<Output = ()> + Send + '_;
+    /// Clears the decision of `committed`, before its sources commit.
+    /// `recorded` shows that each dedup id that the batch completes is
+    /// recorded. The partition can then decide its next batch. The write
+    /// retries until it succeeds or the client loses the partition.
+    fn retire<'a>(
+        &'a self,
+        committed: Self::Committed,
+        recorded: &'a Recorded,
+    ) -> impl Future<Output = ()> + Send + 'a;
 }
 
 /// A source partition that never sends transactionally. It never prepares, so
@@ -234,15 +241,18 @@ impl Transactional for () {
         pending()
     }
 
-    fn commit<'a>(
-        &'a self,
-        _decided: Infallible,
-        _promoted: &'a Persisted,
-    ) -> impl Future<Output = Option<Infallible>> + Send + 'a {
+    fn commit(
+        &self,
+        _publishable: Publishable<Infallible>,
+    ) -> impl Future<Output = Option<Infallible>> + Send + '_ {
         pending()
     }
 
-    fn retire(&self, _committed: Infallible) -> impl Future<Output = ()> + Send + '_ {
+    fn retire<'a>(
+        &'a self,
+        _committed: Infallible,
+        _recorded: &'a Recorded,
+    ) -> impl Future<Output = ()> + Send + 'a {
         pending()
     }
 }

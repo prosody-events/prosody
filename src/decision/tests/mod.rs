@@ -9,6 +9,7 @@ use color_eyre::eyre::ensure;
 use malformed::{Damage, Malformed};
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
+use smallvec::smallvec;
 use strum::VariantArray;
 
 mod fixture;
@@ -129,11 +130,11 @@ fn smallest_run_without_outputs_is_invalid() -> Result<()> {
         batch: BatchId(Uuid::nil()),
         version: "".into(),
         deadline: CompactDateTime::from(0_u32),
-        runs: vec![Run {
+        runs: smallvec![Run {
             key: "".into(),
-            source: Source::Messages(Vec::new()),
+            source: Source::Messages(SmallVec::new()),
             stage: Stage::Clean,
-            outputs: Vec::new(),
+            outputs: SmallVec::new(),
         }],
     };
     let rebuilt = rebuild(&decision, Limits::DEFAULT)?;
@@ -153,7 +154,7 @@ fn rebuild(decision: &Decision, limits: Limits) -> Result<Result<Decision, Inval
         decision.batch(),
         decision.version.clone(),
         decision.deadline(),
-        decision.runs().to_vec(),
+        decision.runs().into(),
         limits,
     );
     let decoded = Decision::decode(decision.encode(), limits);
