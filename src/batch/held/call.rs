@@ -2,10 +2,12 @@
 //! records and bytes that the call holds.
 
 use crate::Topic;
+use crate::batch::BatchAccessError;
 use crate::record::Sender;
 use ahash::{HashMap, RandomState};
 use smallvec::SmallVec;
 use std::hash::Hasher;
+use tracing::error;
 use uuid::Uuid;
 use xxhash_rust::xxh3::Xxh3Default;
 
@@ -26,6 +28,19 @@ pub struct Weight {
     pub(crate) bytes: usize,
 }
 
+/// A handler call over its limit: the records and bytes that it needs, and
+/// the limit of its call.
+///
+/// The type is `pub` only because the `pub` error
+/// [`BatchAccessError`](crate::batch::BatchAccessError) holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Excess {
+    /// The records and bytes of the call with the record that broke the limit.
+    pub(crate) needed: Weight,
+    /// The limit of the call.
+    pub(crate) limit: Weight,
+}
+
 /// The sends of the running handler call, which give the positions of its
 /// records. One call handles one event, so a retry or a split counts its
 /// sends from zero. An identical record at the same position then repeats its
@@ -44,8 +59,8 @@ pub(super) struct CallSends {
     /// The records and bytes that the call held, also the ones that a commit
     /// of the call flushed.
     pub(super) held: Weight,
-    /// Whether a record of the call broke the limit of the call.
-    pub(super) refused: bool,
+    /// The excess of the call, after a record broke the limit of the call.
+    pub(super) refused: Option<Excess>,
 }
 
 /// The count of records for each hash of a topic and key in one call. Two
@@ -98,19 +113,35 @@ impl CallSends {
         }
     }
 
-    /// Counts one more record of `bytes` against `limit`. Returns `false`,
-    /// and counts nothing, when the call is refused or the record does not
-    /// fit. The call is then refused.
-    pub(super) fn admit(&mut self, bytes: usize, limit: Weight) -> bool {
-        match self
-            .held
-            .add(bytes)
-            .filter(|held| !self.refused && held.fits(limit))
-        {
-            Some(held) => self.held = held,
-            None => self.refused = true,
+    /// Counts one more record of `bytes` against `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Excess`] of the call, and counts nothing, when the call
+    /// is refused or the record does not fit. The call is then refused.
+    pub(super) fn admit(&mut self, bytes: usize, limit: Weight) -> Result<(), Excess> {
+        if let Some(excess) = self.refused {
+            return Err(excess);
         }
-        !self.refused
+        let held = self.held.add(bytes);
+        if let Some(held) = held.filter(|held| held.fits(limit)) {
+            self.held = held;
+            return Ok(());
+        }
+
+        let needed = held.unwrap_or(Weight {
+            records: usize::MAX,
+            bytes: usize::MAX,
+        });
+        let excess = Excess { needed, limit };
+        error!(
+            error = %BatchAccessError::CallLimit(excess),
+            "Prosody refuses the sends of a transactional handler call over its limit. The \
+             attempt fails and retries with backoff, and the key processes no later event \
+             until the call fits."
+        );
+        self.refused = Some(excess);
+        Err(excess)
     }
 }
 

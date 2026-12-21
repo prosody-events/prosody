@@ -145,11 +145,11 @@ fn check(trace: &Trace) -> TestResult {
                 let taken = held.take_unflushed();
                 let flushed = taken.sends.len();
                 let fails = refused || call.refused;
-                if flushed != unflushed.len() || taken.refused != fails {
+                if flushed != unflushed.len() || taken.refused.is_some() != fails {
                     return TestResult::error(format!(
                         "op {at}: the commit took {flushed} records, refused {}; the model {} \
                          records, refused {fails}",
-                        taken.refused,
+                        taken.refused.is_some(),
                         unflushed.len()
                     ));
                 }

@@ -15,6 +15,7 @@ mod tests;
 
 pub use answer::Answer;
 pub(crate) use answer::{Unsent, hold_answer};
+pub use call::Excess;
 pub(crate) use call::Weight;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
@@ -82,8 +83,8 @@ const SEND: &str = "prosody::send";
 
 /// The work that one flush applies: the records, the timer calls, and the
 /// answers since the last commit. `timers` is `None` when the handler made no
-/// timer call. `refused` is whether a call refused a record over its limit,
-/// which fails the flush before any send.
+/// timer call. `refused` is the excess of a call that refused a record over
+/// its limit, which fails the flush before any send.
 ///
 /// Do not put the work of a failed flush back: the attempt fails, and a
 /// retry holds the work again.
@@ -92,7 +93,7 @@ pub(crate) struct Unflushed {
     sends: Sends,
     timers: Option<TimerChange>,
     answers: Answers,
-    refused: bool,
+    refused: Option<Excess>,
 }
 
 impl HeldWork {
@@ -124,11 +125,11 @@ impl HeldWork {
         limit: Option<(Weight, usize)>,
     ) -> Result<(), BatchAccessError> {
         if let Some((limit, bytes)) = limit
-            && !self.call.admit(bytes, limit)
+            && let Err(excess) = self.call.admit(bytes, limit)
         {
             self.unflushed.sends.truncate(self.layer.sends);
             self.call.held = self.layer.held;
-            return Err(BatchAccessError::CallLimit);
+            return Err(BatchAccessError::CallLimit(excess));
         }
         self.unflushed.sends.push(record);
         Ok(())
@@ -161,9 +162,9 @@ impl HeldWork {
         unflushed.sends.is_empty()
             && unflushed.timers.is_none()
             && unflushed.answers.is_empty()
-            && !unflushed.refused
+            && unflushed.refused.is_none()
             && self.layer.timers.is_none()
-            && !self.call.refused
+            && self.call.refused.is_none()
     }
 
     /// Refuses a commit that no transaction can publish when the work holds
@@ -207,7 +208,7 @@ impl HeldWork {
         self.unflushed.answers.truncate(*answers);
         *timers = None;
         self.call.held = *held;
-        self.call.refused = false;
+        self.call.refused = None;
     }
 
     /// Closes the layer of the running call: its timer calls join the
@@ -222,7 +223,7 @@ impl HeldWork {
         self.layer.sends = self.unflushed.sends.len();
         self.layer.answers = self.unflushed.answers.len();
         self.layer.held = self.call.held;
-        self.unflushed.refused |= self.call.refused;
+        self.unflushed.refused = self.unflushed.refused.or(self.call.refused);
     }
 }
 
@@ -247,7 +248,7 @@ async fn send<C, O, F>(
     context: &C,
     outbox: &O,
     sends: Sends,
-    refused: bool,
+    refused: Option<Excess>,
     cancel: CancelSignal<'_>,
     publishes: bool,
 ) -> Option<PhaseFailure<F>>
@@ -255,8 +256,9 @@ where
     C: EventContext,
     O: Outbox<C::Payload>,
 {
-    if refused {
-        return flush_held(SEND, cancel, ready(Err(BatchAccessError::CallLimit))).await;
+    if let Some(excess) = refused {
+        let refused = ready(Err(BatchAccessError::CallLimit(excess)));
+        return flush_held(SEND, cancel, refused).await;
     }
     let Ok(lifecycle) = context.state(Registered::new(LifecycleAccess)) else {
         return flush_held(SEND, cancel, sends.flush(outbox, cancel)).await;
@@ -314,7 +316,7 @@ impl Unflushed {
             answers,
             refused,
         } = self;
-        let sends = (refused || !sends.is_empty())
+        let sends = (refused.is_some() || !sends.is_empty())
             .then(|| send(context, outbox, sends, refused, cancel, publishes));
         let timers = timers
             .as_ref()

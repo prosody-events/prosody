@@ -159,6 +159,14 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         self.writer.try_lock().is_ok_and(|writer| writer.is_none())
     }
 
+    /// The verified destination of `topic`.
+    fn destination(&self, topic: Topic) -> Result<Destination, PartitionError> {
+        (self.settings.destinations.iter())
+            .find(|destination| destination.name == topic)
+            .copied()
+            .ok_or(PartitionError::Unverified(topic))
+    }
+
     /// The outputs of `records`, in call order, before Kafka places them.
     /// Checks each destination and the limits that the records decide. A
     /// call over its limits fails before it reserves capacity.
@@ -171,10 +179,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         let mut destinations = SmallVec::<[Destination; 4]>::new();
         let mut outputs = Vec::with_capacity(records.len());
         for record in records {
-            let destination = (self.settings.destinations.iter())
-                .find(|destination| destination.name == record.topic)
-                .copied()
-                .ok_or(PartitionError::Unverified(record.topic))?;
+            let destination = self.destination(record.topic)?;
             if !destinations.contains(&destination) {
                 destinations.push(destination);
             }
@@ -425,10 +430,13 @@ impl ClassifyError for PartitionError {
             | Self::Stopped
             | Self::Lease(LeaseError::Revoked)
             | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
+            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
+                ErrorCategory::Permanent
+            }
+            // A call or a decision over its limits shows a limit that does not
+            // match the handler. No data is corrupt, so the key retries.
             Self::Invalid(_)
-            | Self::Capacity(CapacityError::Exceeded)
-            | Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
-            Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
+            | Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
             | Self::Clock(_)
             | Self::Cancelled
             | Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => {
