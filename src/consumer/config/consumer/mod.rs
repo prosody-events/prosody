@@ -272,8 +272,8 @@ pub struct ConsumerConfiguration {
     ///
     /// Upgrade every owner to a release that reads larger decisions before
     /// you raise this limit. Drain pending work before you lower it. A
-    /// decision written under a larger limit does not decode under a smaller
-    /// one. Dispatch then stops on that partition and keeps the decision.
+    /// decision above the configured limit is incompatible. Prosody keeps it,
+    /// retries the partition, and logs that you must restore the larger limit.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL\", \
                    MIN_SENDS_PER_CALL)?",
