@@ -2,8 +2,8 @@
 
 use super::capacity::Reservation;
 use super::member::{Factory, Member, Members};
-use super::{Coordinates, SendError, TransactionError};
-use crate::batch::{EnqueueError, Record};
+use super::{Coordinates, Outgoing, SendError, TransactionError};
+use crate::batch::EnqueueError;
 use crate::otel::mark_failed;
 use deadpool::managed::Object;
 use rdkafka::error::KafkaError;
@@ -96,9 +96,9 @@ impl<F: Factory> Lease<F> {
     /// Returns [`Failed`] with [`SendError::Unreserved`] when the records do
     /// not fit in the rest of the reservation, and otherwise with the first
     /// failure. The transaction can then only abort.
-    pub(crate) async fn send(
+    pub(crate) async fn send<R: Outgoing>(
         mut self,
-        records: &[Record],
+        records: &[R],
     ) -> Result<(Self, Vec<Coordinates>), Failed<F>> {
         match self.deliver(records).await {
             Ok(coordinates) => Ok((self, coordinates)),
@@ -118,7 +118,7 @@ impl<F: Factory> Lease<F> {
         }
     }
 
-    async fn deliver(&mut self, records: &[Record]) -> Result<Vec<Coordinates>, SendError> {
+    async fn deliver<R: Outgoing>(&mut self, records: &[R]) -> Result<Vec<Coordinates>, SendError> {
         let held = self
             .held
             .as_mut()
@@ -127,9 +127,9 @@ impl<F: Factory> Lease<F> {
 
         let mut deliveries = SmallVec::<[_; 1]>::with_capacity(records.len());
         for record in records {
-            let span = record.span();
-            match held.member.enqueue(record, &span) {
-                Ok(delivery) => deliveries.push((record.topic, delivery, span)),
+            let span = record.send_span();
+            match record.enqueue(&held.member, &span) {
+                Ok(delivery) => deliveries.push((record.topic(), delivery, span)),
                 Err(EnqueueError::Full(error) | EnqueueError::Failed(error)) => {
                     mark_failed(&span, &error);
                     return Err(error);

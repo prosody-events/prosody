@@ -39,6 +39,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, error, instrument};
 
+// The coordinator of a partition will take its ownership from here. Until
+// then, only its tests compile it, as with `crate::producer::transaction`.
+#[cfg(test)]
+mod assignment;
 pub(crate) mod dispatch;
 mod keyed;
 mod metrics;

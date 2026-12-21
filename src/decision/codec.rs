@@ -95,6 +95,11 @@ impl Decision {
         self.batch
     }
 
+    /// The dedup version that derived the dedup ids of the runs.
+    pub(crate) fn version(&self) -> &Arc<str> {
+        &self.version
+    }
+
     /// The recovery deadline of the first decision of the batch.
     pub(crate) fn deadline(&self) -> CompactDateTime {
         self.deadline

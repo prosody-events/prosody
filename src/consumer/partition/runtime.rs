@@ -11,6 +11,7 @@ use tokio::spawn;
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
 use tokio::time::sleep;
+use tracing::error;
 
 use super::dispatch::{Services, build_message_stream};
 use super::strategy::Strategy;
@@ -225,6 +226,25 @@ async fn run_partition<T, D, S, M, P, Q>(
     else {
         return;
     };
+
+    // The pending batch of an earlier owner finishes before the first
+    // admission. A revoke stops recovery, and the next owner recovers again.
+    let mut drain = shutdown_rx.clone();
+    tokio::select! {
+        recovered = state_manager.recover(&timer_manager) => {
+            if let Err(error) = recovered {
+                error!(
+                    topic = %partition_info.topic,
+                    partition = partition_info.partition,
+                    "Prosody cannot finish the pending transactional batch of the partition: \
+                     {error:#}. The partition processes no events until its next assignment, \
+                     and the batch stays for the next owner. Inspect the batch."
+                );
+                return;
+            }
+        }
+        _ = drain.wait_for(|phase| *phase >= ShutdownPhase::Draining) => return,
+    }
 
     spawn(metrics::run(
         timer_manager.clone(),

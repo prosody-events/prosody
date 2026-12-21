@@ -1,8 +1,7 @@
 //! The capacity of one client for transactional records that wait for the
 //! end of their transaction.
 
-use super::SendError;
-use crate::batch::Record;
+use super::{Outgoing, SendError};
 use crate::decision::limits::Budget;
 use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
@@ -67,7 +66,10 @@ impl Capacity {
     ///
     /// Returns [`CapacityError::Exceeded`] when the batch is larger than the
     /// whole capacity, and [`CapacityError::Closed`] after the client stops.
-    pub(super) async fn reserve(&self, records: &[Record]) -> Result<Reservation, CapacityError> {
+    pub(super) async fn reserve<R: Outgoing>(
+        &self,
+        records: &[R],
+    ) -> Result<Reservation, CapacityError> {
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.limit) {
             return Err(CapacityError::Exceeded);
@@ -104,7 +106,7 @@ impl Reservation {
     ///
     /// Returns [`SendError::Unreserved`] when the records do not fit in the
     /// unused part. The reservation then stays the same.
-    pub(super) fn consume(&mut self, records: &[Record]) -> Result<(), SendError> {
+    pub(super) fn consume<R: Outgoing>(&mut self, records: &[R]) -> Result<(), SendError> {
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.unused) {
             return Err(SendError::Unreserved);
@@ -126,13 +128,13 @@ impl Reservation {
     }
 }
 
-/// The budget of `records`. Its bytes are those of [`Record::bytes`].
-fn weight(records: &[Record], source_system: &str) -> Budget {
+/// The budget of `records`. Its bytes are those of [`Outgoing::size`].
+fn weight<R: Outgoing>(records: &[R], source_system: &str) -> Budget {
     Budget {
         records: records.len(),
         bytes: records
             .iter()
-            .map(|record| record.bytes(source_system))
+            .map(|record| record.size(source_system))
             .sum(),
     }
 }
