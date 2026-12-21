@@ -260,7 +260,7 @@ A context commit can have no completed message IDs.
 
 | Result | Action before the first send |
 | --- | --- |
-| The call cannot fit alone | Reject it. Do not retry the same size. |
+| The call cannot fit alone | Reject the attempt before the decision. Retry the whole call with backoff. |
 | The call fits alone but exceeds a target | Finish the earlier prefix first. Run this call alone. Close the batch to further joins. |
 | Only the combination exceeds a target | Finish the current batch. Leave the next run queued. |
 | The combination fits | Add the complete run. |
