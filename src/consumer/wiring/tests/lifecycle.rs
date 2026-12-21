@@ -60,7 +60,7 @@ async fn peer_teardown_follows_drop_and_the_sweep() -> Result<()> {
             .any(|event| matches!(event, Event::Registered { .. })),
         "startup must register the peer"
     );
-    retain_manager(&config, &managers, Arc::clone(&log))?;
+    retain_manager(&config, &managers, Arc::clone(&log)).await?;
 
     drop(consumer);
     router.shutdown().await?;
@@ -108,7 +108,7 @@ async fn a_second_shutdown_sweeps_nothing() -> Result<()> {
 
     consumer.shutdown().await;
     // Retained after the winner finished, so only the loser could sweep it.
-    retain_manager(&config, &managers, Arc::clone(&log))?;
+    retain_manager(&config, &managers, Arc::clone(&log)).await?;
     loser.shutdown().await;
 
     assert_eq!(

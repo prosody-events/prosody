@@ -13,7 +13,7 @@ use crate::consumer::middleware::deduplication::{
     DEFAULT_IDEMPOTENCE_VERSION, MemoryDeduplicationStoreProvider,
 };
 use crate::consumer::partition::Singles;
-use crate::consumer::storage::StoreCreationError;
+use crate::consumer::storage::{SegmentRows, StoreCreationError};
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::state::{KeyedStateInputs, memory_state_provider};
 use crate::heartbeat::HeartbeatRegistry;
@@ -23,7 +23,6 @@ use crate::state::config::KeyedStateConfiguration;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore};
 use crate::state::publisher::Routes;
 use crate::telemetry::Telemetry;
-use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
@@ -144,18 +143,20 @@ async fn initialize_direct<T, P, C>(
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
-    P: TriggerStoreProvider,
+    P: SegmentRows,
     C: Codec,
     C::Payload: EventIdentity + EventType + Clone,
 {
-    let state = memory_state_provider::<C>(
+    let state = memory_state_provider::<C, _>(
         keyed_state,
         MemoryDeduplicationStoreProvider::new(),
         MemoryCells::new(),
         MemoryDescriptorIdentityStore::new(),
         MemoryLoader::new(),
         Routes::Unpublished,
-    )?;
+        &trigger,
+    )
+    .await?;
     initialize_consumer::<_, _, _, C, _>(
         consumer,
         handler,

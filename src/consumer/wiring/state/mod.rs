@@ -8,7 +8,7 @@ use crate::consumer::error::{ConsumerError, KeyedStateInitError, RoutingError};
 use crate::consumer::middleware::deduplication::{
     CassandraDeduplicationStoreProvider, MemoryDeduplicationStoreProvider,
 };
-use crate::decision::store::{DecisionStore, MemoryDecisionStore};
+use crate::consumer::storage::SegmentRows;
 use crate::error::ClassifyError;
 use crate::kafka::{LogContext, base_config};
 use crate::loader::{KafkaLoader, MemoryLoader};
@@ -32,8 +32,8 @@ use rdkafka::metadata::Metadata;
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
 
-pub(crate) type MemoryStateProvider<C> = StateManagerProvider<
-    MemoryStateBackendFactory<MemoryDeduplicationStoreProvider, C>,
+pub(crate) type MemoryStateProvider<C, D> = StateManagerProvider<
+    MemoryStateBackendFactory<MemoryDeduplicationStoreProvider, C, D>,
     MemoryLoader<<C as Codec>::Payload>,
 >;
 
@@ -106,11 +106,12 @@ impl KeyedStateInputs {
         self.sends.with_producer(producer);
     }
 
-    /// The transactional sends of the client over the decision store `store`.
-    pub(in crate::consumer) fn sends<C: Codec, S: DecisionStore + Clone>(
+    /// The transactional sends of the client. Their decision rows live in
+    /// the store that [`SegmentRows`] pairs with `triggers`.
+    pub(in crate::consumer) async fn sends<C: Codec, P: SegmentRows>(
         &self,
-        store: S,
-    ) -> Result<ClientSends<C, S>, ConsumerError> {
+        triggers: &P,
+    ) -> Result<ClientSends<C, P::Rows>, ConsumerError> {
         let (version, registry, group) = (
             self.version.clone(),
             self.registry.clone(),
@@ -118,7 +119,7 @@ impl KeyedStateInputs {
         );
         Ok(ClientSends::new(
             &self.sends,
-            store,
+            triggers.rows().await?,
             version,
             registry,
             group,
@@ -220,21 +221,22 @@ impl KeyedStateInputs {
 /// and the caller's in-memory message loader, wrapped in the partition state
 /// provider. The pipeline also hands this loader to message defer. Other arms
 /// take their concrete bundle's loader.
-/// The returned provider supports any trigger backend.
-pub(in crate::consumer) fn memory_state_provider<C: Codec>(
+/// The decision rows live in the store of `triggers`.
+pub(in crate::consumer) async fn memory_state_provider<C: Codec, P: SegmentRows>(
     keyed_state: &KeyedStateInputs,
     dedup_provider: MemoryDeduplicationStoreProvider,
     cells: MemoryCells,
     identities: MemoryDescriptorIdentityStore,
     loader: MemoryLoader<C::Payload>,
     routes: Routes<MemoryPublicationStore>,
-) -> Result<MemoryStateProvider<C>, ConsumerError>
+    triggers: &P,
+) -> Result<MemoryStateProvider<C, P::Rows>, ConsumerError>
 where
     C::Payload: EventType + Clone + EventIdentity + Send + Sync + 'static,
 {
     // `cells` and `identities` come from the shared bundle. A reader built from
     // the same bundle observes this consumer's committed writes.
-    let sends = keyed_state.sends(MemoryDecisionStore::default())?;
+    let sends = keyed_state.sends(triggers).await?;
     let backend = MemoryStateBackendFactory::new(cells, identities, dedup_provider, routes, sends);
     Ok(keyed_state.provider(backend, loader))
 }

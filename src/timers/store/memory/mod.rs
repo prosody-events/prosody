@@ -18,6 +18,7 @@
 //! in [`BTreeSet`] to maintain sorted order where needed.
 
 use crate::Key;
+use crate::decision::store::MemoryDecisionStore;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::slab::SlabId;
@@ -140,6 +141,8 @@ pub fn memory_store(segment: Segment) -> TableAdapter<InMemoryTriggerStore> {
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryTriggerStoreProvider {
     inner: Arc<Inner>,
+    /// The decision rows of the segments, which share their lifetime.
+    decisions: MemoryDecisionStore,
 }
 
 impl InMemoryTriggerStoreProvider {
@@ -147,6 +150,11 @@ impl InMemoryTriggerStoreProvider {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The decision rows of the segments of this provider.
+    pub(crate) fn decisions(&self) -> &MemoryDecisionStore {
+        &self.decisions
     }
 }
 
