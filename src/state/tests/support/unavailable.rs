@@ -325,6 +325,10 @@ where
         None
     }
 
+    fn publishing(&self) -> bool {
+        false
+    }
+
     fn give_to_recovery(&self) {}
 
     fn recovery_owns(&self) -> bool {

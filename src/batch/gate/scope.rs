@@ -80,10 +80,6 @@ pub(super) struct Tickets {
     /// The commit of the last ticket. The session gate lets one commit
     /// flush at a time, so each ticket has one kind.
     pub(super) kind: CommitKind,
-    /// Whether the serve of the last ticket left an open Kafka transaction
-    /// that its commit did not take yet. The commit takes it at once when it
-    /// sees the serve. A call that returns before then fails the attempt.
-    pub(super) untaken: bool,
 }
 
 /// The guard of one handler call. Its drop ends the call on every exit: a

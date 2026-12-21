@@ -148,16 +148,22 @@ pub(super) async fn owner<D: DeduplicationStore>(
     ))
 }
 
-/// Checks the log of a partition that published `commits` Kafka
-/// transactions. Each decision has one run of the key with at least one
-/// record, so an empty flush adds no transaction. Each transaction has its
-/// decision. Each decision of a staged run is written before its stage
-/// promotes: a promotion comes between its write and its clear.
-pub(super) fn check_log(log: &Log, commits: usize) -> Result<()> {
+/// Checks the log of a partition over `broker`. Each Kafka transaction holds
+/// a record, so a flush with no sends begins none. Each Kafka commit has its
+/// decision, and each decision has one run of the key. Each decision of a
+/// staged run is written before its stage promotes: a promotion comes between
+/// its write and its clear.
+pub(super) fn check_log(log: &Log, broker: &Broker) -> Result<()> {
+    let empty = broker.empty();
+    ensure!(
+        empty == 0,
+        "{empty} Kafka transactions ended with no record, so a flush with no sends began one"
+    );
+    let commits = broker.commits();
     let log = log.lock();
     ensure!(
         log.len() == commits,
-        "{} decisions for {commits} Kafka transactions",
+        "{} decisions for {commits} Kafka commits",
         log.len()
     );
     for logged in log.iter() {
@@ -167,10 +173,7 @@ pub(super) fn check_log(log: &Log, commits: usize) -> Result<()> {
                 logged.decision.runs().len()
             ));
         };
-        ensure!(
-            run.key.as_ref() == KEY && !run.outputs.is_empty(),
-            "a decision has the run {run:?}"
-        );
+        ensure!(run.key.as_ref() == KEY, "a decision has the run {run:?}");
         let promoted = logged.cleared.map(|cleared| cleared > logged.written);
         ensure!(
             !matches!(run.stage, Stage::Staged { .. }) || promoted != Some(false),

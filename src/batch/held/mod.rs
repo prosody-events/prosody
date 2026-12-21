@@ -234,9 +234,12 @@ impl HeldWork {
 #[error("a collection commit cannot publish the held sends of a transactional input")]
 struct CommitWithSends;
 
+/// A collection commit with held sends is an error in the handler code, not
+/// corrupt data. The attempt retries, so the key stops and the alert names
+/// the error, but no event is lost.
 impl ClassifyError for CommitWithSends {
     fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Permanent
+        ErrorCategory::Transient
     }
 }
 

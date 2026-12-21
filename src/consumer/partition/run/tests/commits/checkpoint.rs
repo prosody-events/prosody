@@ -30,13 +30,14 @@ use super::super::crash::{owner, redeliver};
 use super::super::leaf::{Script, Step};
 use super::super::{Adapter, drain, events, tracker};
 use super::selected::{self, Decisions, check_commit_run, check_log};
-use super::{Commit, Expect, Plan, Publisher, Tally, filter};
+use super::{Commit, Expect, Leave, Plan, Publisher, Tally, filter};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
+use crate::error::ErrorCategory;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::tests::transactional::broker::Broker;
 use crate::timers::TimerManager;
@@ -57,7 +58,7 @@ struct Case {
     /// dedup record never finishes. The commit then never returns.
     stalls: Option<usize>,
     /// On a selected partition, whether the store rejects the first stage, so
-    /// the first whole commit fails before its decision.
+    /// the first whole commit aborts after it takes the transaction.
     rejects: bool,
     /// Whether the broker delivers each record after a delay, so a serve is
     /// still open when a call leaves its commit.
@@ -104,12 +105,13 @@ impl Case {
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
         let length = usize::from(u8::arbitrary(g) % 6 + 1);
-        let commit = match u8::arbitrary(g) % 3 {
+        let commit = match u8::arbitrary(g) % 4 {
             0 => Commit::Whole,
             1 => Commit::Collection,
-            _ => Commit::Left,
+            2 => Commit::Left(Leave::Serve),
+            _ => Commit::Left(Leave::Abort),
         };
-        let crash = commit != Commit::Left && bool::arbitrary(g);
+        let crash = matches!(commit, Commit::Whole | Commit::Collection) && bool::arbitrary(g);
         let plan = Plan {
             at: usize::arbitrary(g) % length,
             commit,
@@ -124,9 +126,13 @@ impl Arbitrary for Case {
             .then(|| usize::arbitrary(g) % plan.at);
         let selected = bool::arbitrary(g);
         // A run of one message is a single attempt, which a permanent failure
-        // settles without a retry.
-        let rejects =
-            selected && commit == Commit::Whole && !crash && length > 1 && bool::arbitrary(g);
+        // settles without a retry. A call that leaves fails as `Transient`.
+        let aborts = match commit {
+            Commit::Whole => !crash && length > 1,
+            Commit::Left(leave) => leave == Leave::Abort,
+            Commit::Collection => false,
+        };
+        let rejects = selected && aborts && bool::arbitrary(g);
         Self {
             length,
             plan,
@@ -152,12 +158,13 @@ impl Arbitrary for Case {
 /// - On a selected partition, a whole commit saves one decision. It names the
 ///   dedup ids of exactly the earlier calls of its run, also an empty list, and
 ///   the records that it publishes. A collection commit fails and publishes
-///   nothing. Each decision comes before the promotion of its stage, each
-///   decision has a record, and each Kafka transaction has its decision.
+///   nothing. Each decision comes before the promotion of its stage, each Kafka
+///   commit has its decision, and each Kafka transaction holds a record.
 /// - On a selected partition, a whole commit whose stage the store rejects, or
-///   that its call leaves, fails its attempt. The attempt publishes nothing and
-///   settles no call, even when the call returns `Ok`. The earlier calls run
-///   again, and the call then runs alone.
+///   that its call leaves before its decision, fails its attempt. The call
+///   leaves before the commit takes the transaction, or while the commit aborts
+///   it. The attempt publishes nothing and settles no call, even when the call
+///   returns `Ok`. The earlier calls run again, and the call then runs alone.
 /// - After a crash, the next owner calls no message that a whole commit
 ///   completed. A stalled record leaves the admission of the key to record its
 ///   id from the Committed row. On a selected partition, the stalled record
@@ -260,7 +267,13 @@ async fn commit_in_run(case: Case) -> Result<()> {
             !again.iter().copied().any(retired),
             "the next owner called a retired message: {again:?}"
         );
-    } else if !plan.crash {
+    }
+    // A Kafka transaction that the run left can stop the run, so this check
+    // comes first.
+    if selected {
+        check_log(&tally.decisions, &tally.broker)?;
+    }
+    if !plan.crash {
         ensure!(
             first.shutdown().await == Some(i64::try_from(length)? - 1),
             "an offset never committed"
@@ -290,10 +303,10 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
     } = *case;
     let at = plan.at;
     // An ordinary partition has no serve to leave, so its call waits.
-    let whole = matches!(plan.commit, Commit::Whole | Commit::Left);
+    let whole = matches!(plan.commit, Commit::Whole | Commit::Left(_));
     let refused = selected && plan.commit == Commit::Collection;
     // The first attempt of the committing call fails, and publishes nothing.
-    let aborted = selected && (plan.commit == Commit::Left || rejects);
+    let aborted = selected && (plan.commit == Commit::Left(Leave::Serve) || rejects);
     let commits = match (plan.crash, stalls, restarts(case)) {
         (false, ..) if aborted => plan.heals.max(2),
         (false, ..) => plan.heals,
@@ -301,9 +314,15 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
         (true, Some(_), true) => 1,
         (true, Some(_), false) => 0,
     };
+    // The store rejects the stage of a commit that the call awaits as
+    // `Permanent`. A collection commit with held sends fails as `Transient`.
+    let first = match plan.commit {
+        Commit::Left(_) => Err(None),
+        _ => Err(Some(ErrorCategory::Permanent)),
+    };
     tally.check_commits(at, commits, ids, |attempt| match (aborted, attempt) {
         (true, 1) => Expect {
-            committed: false,
+            outcome: first,
             retired: Vec::new(),
             own: 0,
             earlier: false,
@@ -311,7 +330,7 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
         },
         // The earlier calls ran again first, and the call runs alone.
         (true, _) => Expect {
-            committed: true,
+            outcome: Ok(()),
             retired: (0..at).collect(),
             own: attempt - 1,
             earlier: true,
@@ -325,7 +344,11 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
                 _ => (0..0, 1),
             });
             Expect {
-                committed: !refused,
+                outcome: if refused {
+                    Err(Some(ErrorCategory::Transient))
+                } else {
+                    Ok(())
+                },
                 retired: (0..at).filter(|_| earlier).collect(),
                 own: if refused { 0 } else { attempt },
                 earlier: !refused || attempt > 1,
@@ -333,10 +356,6 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
             }
         }
     })?;
-    if selected {
-        check_log(&tally.decisions, tally.broker.commits())?;
-    }
-
     if !restarts(case) {
         let Some(saved) = decisions.saved().await? else {
             bail!("the stalled commit left no decision for recovery");

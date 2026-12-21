@@ -211,9 +211,6 @@ impl<'a> AttemptView<'a> {
                     tickets.asked
                 });
                 if tickets.done >= ticket {
-                    // The commit takes the open transaction of the serve
-                    // before it next waits.
-                    tickets.untaken = false;
                     return Ok(emptied());
                 }
                 let locks = access.take().map(|access| (ticket, access));

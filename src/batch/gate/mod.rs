@@ -84,7 +84,11 @@ pub(super) struct OpenAttempt {
     /// retired their objects. A current object of such a definition can
     /// hold work of the call. It clears when a call of a run returns `Ok`.
     pub(super) call_used: u8,
-    /// The error of the first serve that failed. It never changes.
+    /// The error of the first failure of the attempt: a failed serve, a whole
+    /// commit that aborted its Kafka transaction, or a call that returned
+    /// before its whole commit saved its decision. It never changes after it
+    /// is set. It refuses the later commits and serves of the attempt and the
+    /// discard of a call, and it fails the attempt.
     failed: Option<FlushError>,
 }
 

@@ -61,6 +61,10 @@ struct Log {
     first: Mutex<Option<CompactDateTime>>,
     /// The aborts that ended.
     aborts: AtomicUsize,
+    /// Notified when an abort starts.
+    aborting: Notify,
+    /// The transactions that ended with no record.
+    empty: AtomicUsize,
     /// Each abort waits to read it. A test holds its write lock to stop
     /// them.
     hold: Arc<RwLock<()>>,
@@ -156,8 +160,18 @@ impl Broker {
     }
 
     /// Stops each abort until the guard drops.
-    pub(super) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
+    pub(crate) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
         self.0.hold.clone().write_owned().await
+    }
+
+    /// Completes when an abort starts after the first poll.
+    pub(crate) fn aborting(&self) -> Notified<'_> {
+        self.0.aborting.notified()
+    }
+
+    /// The count of the transactions that ended with no record.
+    pub(crate) fn empty(&self) -> usize {
+        self.0.empty.load(Ordering::SeqCst)
     }
 }
 
@@ -191,14 +205,21 @@ impl Member for Producer {
         if log.failing.load(Ordering::SeqCst) {
             return Err(Failure::Unknown(KafkaError::Canceled));
         }
-        log.visible.lock().extend(take(&mut *self.open.lock()));
+        let open = take(&mut *self.open.lock());
+        if open.is_empty() {
+            log.empty.fetch_add(1, Ordering::SeqCst);
+        }
+        log.visible.lock().extend(open);
         Ok(())
     }
 
     fn abort(&self) -> Result<(), Failure> {
         let log = &self.broker.0;
+        log.aborting.notify_waiters();
         drop(log.hold.blocking_read());
-        self.open.lock().clear();
+        if take(&mut *self.open.lock()).is_empty() {
+            log.empty.fetch_add(1, Ordering::SeqCst);
+        }
         log.aborts.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

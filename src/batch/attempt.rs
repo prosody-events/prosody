@@ -3,12 +3,12 @@
 
 use super::context::HoldingContext;
 use super::error::{AttemptError, PhaseFailure};
-use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt};
+use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt, ServeView};
 use super::held::{Outbox, SEND, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
 use super::tables::{Stage, Tables, phases};
-use super::{CommitKind, FlushError, Flushed};
+use super::{CommitKind, Flushed};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
@@ -215,11 +215,9 @@ where
     loop {
         let (used, unflushed, ticket, access) = select! {
             biased;
-            output = &mut call => return (output, committed(serves.left())),
+            output = &mut call => return (output, left(serves, context)),
             asked = serves.asked() => asked,
         };
-        // Only a whole commit of a transactional partition prepares.
-        let prepares = ticket.kind == CommitKind::Whole && unflushed.transactional(context);
         let mut flush = pin!(async move {
             let mut held = used.map_or_else(T::Entries::default, |used| tables.take(used));
             drop(access);
@@ -236,11 +234,7 @@ where
             )
             .await;
             T::retire(held).await;
-            serves.served(
-                ticket,
-                failure.as_ref().map(PhaseFailure::applied),
-                prepares,
-            );
+            serves.served(ticket, failure.as_ref().map(PhaseFailure::applied));
             failure
         });
         let failure = select! {
@@ -249,7 +243,7 @@ where
             output = &mut call => {
                 drop(live);
                 let failure = flush.await;
-                return (output, failure.or_else(|| committed(serves.left())));
+                return (output, failure.or_else(|| left(serves, context)));
             }
         };
         if failure.is_some() {
@@ -258,10 +252,15 @@ where
     }
 }
 
-/// The failure of an attempt whose commit failed with `error` after its
-/// serve: the held sends of the serve did not publish.
-fn committed<F>(error: Option<FlushError>) -> Option<PhaseFailure<F>> {
-    error.map(|error| PhaseFailure::HeldWork {
+/// Ends the serves of a call that returned. Returns the failure of its
+/// attempt when a commit failed after its serve, or when the call left a
+/// whole commit before its decision: the held sends of the serve did not
+/// publish.
+fn left<C: EventContext, F>(serves: ServeView<'_>, context: &C) -> Option<PhaseFailure<F>> {
+    let publishing = (context.state(Registered::new(LifecycleAccess)))
+        .is_ok_and(|lifecycle| lifecycle.publishing());
+    let error = serves.left(publishing)?;
+    Some(PhaseFailure::HeldWork {
         batch: SEND,
         category: error.classify_error(),
     })

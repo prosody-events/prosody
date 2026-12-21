@@ -107,8 +107,8 @@ pub struct Checkpoint<'a, B> {
 
 /// Shows that an attempt left no stage to resolve: a [`restore`] finished, or
 /// the attempt never staged. Only this module creates this value. Settle
-/// records each other message of an ended attempt only with it. A checkpoint records
-/// with its [`Checkpoint`].
+/// records each other message of an ended attempt only with it. A checkpoint
+/// records with its [`Checkpoint`].
 pub struct Restored(());
 
 impl Persisted {
@@ -121,9 +121,9 @@ impl Persisted {
     }
 }
 
-/// Framework-only lifecycle of a dispatch session. It stages an attempt, takes a
-/// checkpoint, takes the stage result, records the message dedup id, and moves
-/// between attempts, calls, and teardown.
+/// Framework-only lifecycle of a dispatch session. It stages an attempt, takes
+/// a checkpoint, takes the stage result, records the message dedup id, and
+/// moves between attempts, calls, and teardown.
 pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The uniform durable cell store the session settles against —
     /// [`KeyedStateSession`](super::KeyedStateSession) projects its
@@ -165,6 +165,11 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
         &self,
         permit: &OpPermit<'_>,
     ) -> Option<<Self::Transactional as Transactional>::Prepared>;
+
+    /// Whether the open transaction of a whole commit has not yet passed its
+    /// decision or failed the attempt. A call that returns then fails its
+    /// attempt.
+    fn publishing(&self) -> bool;
 
     /// Gives the event to recovery: a batch of the event failed after its
     /// decision write. Retry, the run dispatch and settle then abandon the
@@ -316,9 +321,9 @@ pub trait MarkerIdentity {
     ///
     /// The last call wins, and nothing clears the override. An unclear queue
     /// advance can happen. Then a retry of the same defer timer can load the
-    /// next queued message, so the override must move to that id. A clear is not
-    /// necessary. Each settle path that reads [`Self::message_marker`] ran the
-    /// inner handler of the final attempt. That attempt's reload set the
+    /// next queued message, so the override must move to that id. A clear is
+    /// not necessary. Each settle path that reads [`Self::message_marker`] ran
+    /// the inner handler of the final attempt. That attempt's reload set the
     /// override.
     fn set_reload(&self, reload: Reload);
 

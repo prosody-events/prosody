@@ -215,7 +215,7 @@ async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()
     }
 
     tally.check_commits(0, heals, &[], |attempt| Expect {
-        committed: true,
+        outcome: Ok(()),
         retired: Vec::new(),
         own: attempt,
         earlier: true,
@@ -227,7 +227,7 @@ async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()
             commits == heals,
             "{commits} Kafka transactions for {heals} commits, so the final empty flush added one"
         );
-        check_log(&tally.decisions, commits)?;
+        check_log(&tally.decisions, &tally.broker)?;
     }
     let source = reload.unwrap_or_else(|| timer_source(segment, &key, original));
     tally.check(1, |_| (heals, heals), |_| source)?;

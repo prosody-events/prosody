@@ -88,30 +88,19 @@ impl ServeView<'_> {
     }
 
     /// Records the end of the serve of `ticket`, with its error if it
-    /// `failed`. `prepared` tells whether the serve left an open Kafka
-    /// transaction for the commit to take. Releases the access locks that no
-    /// later serve takes. Wakes the commits that wait. The leaf handler ends
-    /// each serve before it takes the attempt, so the attempt is still open.
-    ///
-    /// A transaction that no commit can take fails the attempt: the call
-    /// ended during the serve, so its commit ended too.
+    /// `failed`. Releases the access locks that no later serve takes. Wakes
+    /// the commits that wait. The leaf handler ends each serve before it
+    /// takes the attempt, so the attempt is still open.
     pub(in crate::batch) fn served(
         self,
-        Ticket { id: ticket, kind }: Ticket,
+        Ticket { id: ticket, .. }: Ticket,
         failed: Option<FlushError>,
-        prepared: bool,
     ) {
         let mut guard = self.0.state.lock();
         let state = &mut *guard;
-        let untaken = prepared && failed.is_none() && kind == CommitKind::Whole;
-        let failed = match &mut state.lifecycle {
-            Lifecycle::InCall(tickets) => {
-                tickets.done = tickets.done.max(ticket);
-                tickets.untaken = untaken;
-                failed
-            }
-            _ => failed.or_else(|| untaken.then(|| unpublished(ErrorCategory::Transient))),
-        };
+        if let Lifecycle::InCall(tickets) = &mut state.lifecycle {
+            tickets.done = tickets.done.max(ticket);
+        }
         let mut ends = state.access.0 <= ticket;
         if let AttemptStatus::Open(open) = &mut state.status {
             open.failed = open.failed.take().or(failed);
@@ -123,24 +112,19 @@ impl ServeView<'_> {
         self.0.changed.notify_waiters();
     }
 
-    /// Ends the serves of a call that returned. A whole commit that did not
-    /// take the transaction of its serve fails the attempt. Returns the
-    /// error of a failed commit of the attempt: a commit that aborted its
-    /// transaction, or one that the call left.
+    /// Ends the serves of a call that returned. A call that returns while a
+    /// whole commit is `publishing` fails the attempt: the transaction of the
+    /// commit has not yet passed its decision. Returns the error of a failed
+    /// commit of the attempt.
     ///
     /// A failed serve ends the serves with its own error, so the error here
     /// is never the error of a serve.
-    pub(in crate::batch) fn left(self) -> Option<FlushError> {
-        let mut guard = self.0.state.lock();
-        let state = &mut *guard;
-        let untaken = match &mut state.lifecycle {
-            Lifecycle::InCall(tickets) => take(&mut tickets.untaken),
-            _ => false,
-        };
+    pub(in crate::batch) fn left(self, publishing: bool) -> Option<FlushError> {
+        let mut state = self.0.state.lock();
         let AttemptStatus::Open(open) = &mut state.status else {
             return None;
         };
-        if untaken {
+        if publishing {
             open.failed
                 .get_or_insert_with(|| unpublished(ErrorCategory::Transient));
         }
@@ -150,8 +134,8 @@ impl ServeView<'_> {
 
 /// The error of a whole commit whose held sends did not publish, with the
 /// category of its cause. A commit that its call left has a `Transient`
-/// error: the reset of the attempt aborts its Kafka transaction, and a retry
-/// sends again.
+/// error: the reset of the attempt aborts or waits for its Kafka
+/// transaction, and a retry sends again.
 pub(crate) fn unpublished(category: ErrorCategory) -> FlushError {
     FlushError::Batch {
         batch: Arc::from(SEND),

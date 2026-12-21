@@ -29,6 +29,7 @@ use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::{EventRef, StateBackend, StateKey};
 use crate::timers::duration::CompactDuration;
+use checkpoint::Publish;
 use parking_lot::Mutex as SyncMutex;
 pub(in crate::state) use sealed::MutatePermit;
 use sealed::{MarkerIdentity, StateLifecycle};
@@ -165,10 +166,10 @@ where
     /// The transactional sends of the partition.
     transactional: B::Transactional,
     /// The open transaction of the current attempt's held sends, beside its
-    /// stage result. Settle publishes it. Every other end of the attempt
-    /// awaits its abort.
-    prepared: SyncMutex<Option<<B::Transactional as Transactional>::Prepared>>,
-    /// Whether recovery owns the event. See [`StateLifecycle::give_to_recovery`].
+    /// stage result. See [`Publish`].
+    prepared: SyncMutex<Publish<<B::Transactional as Transactional>::Prepared>>,
+    /// Whether recovery owns the event. See
+    /// [`StateLifecycle::give_to_recovery`].
     recovery: AtomicBool,
     dedup_ttl: CompactDuration,
     checks: B::Checks,

@@ -523,6 +523,9 @@ The leaf moves the held work out, flushes it, and runs both batch phases on the 
 Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event.
 Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
 A failed flush fails the checkpoint and the attempt. A checkpoint waits for each running batch access, and the flushed objects retire.
+On a transactional input, the serve of a whole commit sends the held sends in an open Kafka transaction. The checkpoint takes it, saves its decision, promotes, and commits it. The decision names only the earlier calls of the run.
+A call that returns before that decision fails its attempt. A whole commit that aborts its transaction before the decision also fails the attempt, even when the handler ignores its error. So no call settles without its sends.
+A collection commit with held sends on a transactional input fails as `Transient`. A failure after the decision gives the event to recovery, and each later commit of the call fails as `Terminated`.
 Every path takes locks in one order: the access lock of a batch object first, then the session gate. A checkpoint takes the access locks before the session gate. Its serve releases them after it takes the objects.
 
 **Answers.** The respond layer sits inside the leaf. An `Ok` call of a requesting message holds its answer beside the sends of the call. The flush that applies the work of the call delivers it.

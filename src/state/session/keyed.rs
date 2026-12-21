@@ -1,6 +1,6 @@
 //! The per-event keyed-state session and its operations.
 
-use super::checkpoint::{Extent, checkpoint, refuse_after_recovery, run_to_end};
+use super::checkpoint::{Extent, Publish, checkpoint, refuse_after_recovery, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::{SessionInner, SessionParts};
 use crate::batch::{Access, AttemptGate, CommitKind, HandleScope};
@@ -90,7 +90,7 @@ where
         let inner = Arc::new(SessionInner {
             stage: SyncMutex::new(None),
             transactional,
-            prepared: SyncMutex::new(None),
+            prepared: SyncMutex::new(Publish::Idle),
             recovery: AtomicBool::new(false),
             overlay: Overlay::new(dirty, cell),
             dedup,
