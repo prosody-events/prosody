@@ -1,15 +1,16 @@
 //! Shared reader components for the high-level client.
 
 use crate::Codec;
-use crate::consumer::TypedConsumerSetup;
 use crate::consumer::startup::MaxUncommitted;
 use crate::consumer::{CommonConfiguration, ConsumerConfiguration};
+use crate::consumer::{TransactionalProducer, TypedConsumerSetup};
 use crate::high_level::ClientBackend;
 use crate::high_level::config::ModeConfiguration;
 use crate::high_level::error::HighLevelClientError;
 use crate::loader::LoaderConfiguration;
 use crate::producer::ProducerConfiguration;
 use crate::state_reader::StateReaderDependencies;
+use crate::telemetry::sender::TelemetrySender;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -73,6 +74,7 @@ pub(super) fn consumer_setup<'a, C, B>(
     common: &'a CommonConfiguration,
     deps: &StateReaderDependencies<C, B::Reader>,
     producer: &'a ProducerConfiguration,
+    telemetry: TelemetrySender,
 ) -> TypedConsumerSetup<'a, C, B::Reader>
 where
     C: Codec,
@@ -82,6 +84,9 @@ where
         consumer,
         common,
         deps: deps.clone(),
-        producer: Some(producer),
+        producer: Some(TransactionalProducer {
+            config: producer,
+            telemetry,
+        }),
     }
 }

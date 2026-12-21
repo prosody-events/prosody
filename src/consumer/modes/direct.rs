@@ -155,7 +155,7 @@ where
         MemoryDescriptorIdentityStore::new(),
         MemoryLoader::new(),
         Routes::Unpublished,
-    );
+    )?;
     initialize_consumer::<_, _, _, C, _>(
         consumer,
         handler,

@@ -14,11 +14,11 @@ pub use consumer::{
     ConsumerConfiguration, ConsumerConfigurationBuilder, ConsumerConfigurationBuilderError,
     MockConfigurationError,
 };
-pub(crate) use modes::TypedConsumerSetup;
 pub use modes::{
     CommonConfiguration, ConsumerSetup, LowLatencyMiddlewareConfiguration,
     PipelineMiddlewareConfiguration,
 };
+pub(crate) use modes::{TransactionalProducer, TypedConsumerSetup};
 pub use startup::StartupError;
 pub use transactional::{CallLimitError, TransactionalLimitError, TransactionalSendLimits};
 

@@ -115,6 +115,16 @@ impl TransactionalSendLimits {
     }
 }
 
+impl ConsumerConfiguration {
+    /// The limits of one batch decision of this consumer.
+    pub(crate) fn decision_limits(&self) -> Result<Limits, TransactionalLimitError> {
+        limits(
+            self.max_transactional_sends_per_call,
+            self.max_transactional_bytes_per_call,
+        )
+    }
+}
+
 /// The limits of a consumer that allows `records` and `bytes` for one call.
 /// Each sum and product is checked, and no value rounds down.
 ///
@@ -122,7 +132,7 @@ impl TransactionalSendLimits {
 ///
 /// [`TransactionalLimitError`] for a call limit below its target, or for a
 /// limit that this platform cannot count.
-pub(super) fn limits(records: usize, bytes: ByteSize) -> Result<Limits, TransactionalLimitError> {
+fn limits(records: usize, bytes: ByteSize) -> Result<Limits, TransactionalLimitError> {
     let overflow = |setting, value| TransactionalLimitError::Overflow { setting, value };
     let call_bytes = usize::try_from(bytes.get()).map_err(|_| overflow(BYTES_VAR, bytes.get()))?;
 

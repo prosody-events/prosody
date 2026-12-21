@@ -19,6 +19,7 @@ use crate::consumer::wiring::state::{
     CassandraStateProvider, KeyedStateInputs, MemoryStateProvider, cassandra_state_provider,
     memory_state_provider,
 };
+use crate::decision::store::CassandraDecisionStore;
 use crate::loader::MessageLoader;
 use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::otel::SpanRelation;
@@ -91,7 +92,7 @@ pub(crate) async fn memory<C>(
     ConsumerComponents<
         InMemoryTriggerStoreProvider,
         MemoryDeduplicationStoreProvider,
-        MemoryStateProvider<C::Payload>,
+        MemoryStateProvider<C>,
         MemoryLoader<C::Payload>,
     >,
     ConsumerError,
@@ -109,7 +110,7 @@ where
         identities,
         loader.clone(),
         routes,
-    );
+    )?;
     Ok(ConsumerComponents {
         trigger: InMemoryTriggerStoreProvider::new(),
         dedup,
@@ -146,9 +147,10 @@ where
     let store = cells.session.clone();
     let keyspace = store.keyspace();
     let session = store.session();
-    let (trigger, dedup_queries, routes, cache) = try_join!(
+    let (trigger, dedup_queries, decisions, routes, cache) = try_join!(
         CassandraTriggerStoreProvider::with_store(store.clone(), keyspace).err_into(),
         DeduplicationQueries::new(session, keyspace).map_err(creation_error),
+        CassandraDecisionStore::new(store.clone(), keyspace).map_err(creation_error),
         keyed_state.cassandra_routes(publications),
         keyed_state.open_cache(),
     )?;
@@ -167,7 +169,8 @@ where
         cache,
         loader.clone(),
         routes,
-    );
+        decisions,
+    )?;
     Ok(ConsumerComponents {
         trigger,
         dedup,

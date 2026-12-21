@@ -50,6 +50,7 @@ where
                     common,
                     &shared,
                     producer_config,
+                    telemetry.sender(),
                 ),
                 PipelineMiddlewareConfiguration {
                     retry: retry.clone(),
@@ -73,6 +74,7 @@ where
                     common,
                     &shared,
                     producer_config,
+                    telemetry.sender(),
                 ),
                 LowLatencyMiddlewareConfiguration {
                     retry: retry.clone(),
@@ -96,6 +98,7 @@ where
                         common,
                         &shared,
                         producer_config,
+                        telemetry.sender(),
                     ),
                     telemetry,
                     handler,

@@ -103,6 +103,17 @@ pub enum ConsumerError {
     /// The peer runtime could not start.
     #[error("peer initialization failed: {0:#}")]
     Peer(#[from] PeerInitError),
+
+    /// The transactional sends could not start. The source is
+    /// crate-internal, so the variant carries its rendered message and its
+    /// classification, as [`KeyedStateInitError::Cache`] does.
+    #[error("transactional sends cannot start: {message}")]
+    Transactional {
+        /// The rendered error, with its full source chain.
+        message: String,
+        /// The classification of the error.
+        category: ErrorCategory,
+    },
 }
 
 /// Errors raised while the peer runtime starts.

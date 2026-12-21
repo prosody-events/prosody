@@ -132,7 +132,9 @@ pub use crate::consumer::config::{
     PipelineMiddlewareConfiguration, StartupError, TransactionalLimitError,
     TransactionalSendLimits,
 };
-pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
+pub(crate) use crate::consumer::config::{
+    MAX_UNCOMMITTED, TransactionalProducer, TypedConsumerSetup, startup,
+};
 pub use crate::consumer::error::{
     ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, ShutdownError,
 };
