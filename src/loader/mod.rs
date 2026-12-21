@@ -36,7 +36,7 @@ mod memory;
 mod tiered;
 
 #[cfg(test)]
-pub(crate) use kafka::{At, Outcome, OutcomeError, RawRecord, Reason};
+pub(crate) use kafka::{At, Outcome, OutcomeError, RawRecord, Reason, Replay, Targets};
 pub use kafka::{
     KafkaLoader, KafkaLoaderConfigError, KafkaLoaderConfiguration, KafkaLoaderError,
     LoaderConfiguration,

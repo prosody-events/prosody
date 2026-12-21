@@ -80,13 +80,10 @@ impl Outgoing for RawRecord {
         )
     }
 
+    /// A sum that overflows counts as the largest size, so no capacity
+    /// holds the record.
     fn size(&self, _source_system: &str) -> usize {
-        let headers = self.headers.iter();
-        let headers =
-            headers.map(|(name, value)| name.len() + value.as_ref().map_or(0, |v| v.len()));
-        self.key.as_ref().map_or(0, |key| key.len())
-            + self.payload.as_ref().map_or(0, |payload| payload.len())
-            + headers.sum::<usize>()
+        self.bytes().unwrap_or(usize::MAX)
     }
 
     fn enqueue<'a, M: Member>(

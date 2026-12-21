@@ -113,8 +113,20 @@ impl Targets {
         self.slots
     }
 
+    /// The coordinates and the record fingerprint of each output, in slot
+    /// order, for a test prover.
+    #[cfg(test)]
+    pub(crate) fn outputs(&self) -> Vec<(At, RecordFingerprint)> {
+        let mut outputs: Vec<_> = (self.partitions.iter())
+            .flat_map(|partition| &partition.targets)
+            .map(|target| (target.slot, target.at, target.record))
+            .collect();
+        outputs.sort_unstable_by_key(|&(slot, ..)| slot);
+        outputs.into_iter().map(|(_, at, record)| (at, record)).collect()
+    }
+
     /// The error that stops the proof for `reason` at `at`.
-    pub(super) fn stop(&self, reason: Reason, at: At) -> OutcomeError {
+    pub(crate) fn stop(&self, reason: Reason, at: At) -> OutcomeError {
         OutcomeError::Stopped {
             segment: self.segment,
             batch: self.batch,

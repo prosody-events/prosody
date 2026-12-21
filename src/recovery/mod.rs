@@ -30,7 +30,7 @@ use crate::decision::store::{
 };
 use crate::decision::{Decision, InvalidDecision, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
-use crate::loader::{Outcome, OutcomeError, RawRecord};
+use crate::loader::{Outcome, OutcomeError, RawRecord, Targets};
 use crate::producer::transaction::{
     CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, SendError, Transactions,
 };
@@ -42,6 +42,7 @@ use std::error::Error;
 use std::future::Future;
 use std::mem::replace;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -52,6 +53,10 @@ pub(crate) use keyed::Keyed;
 pub(crate) use partition::{Recovering, Sending};
 
 /// The step that reads the segment row.
+/// The longest read of one proof. A proof without complete evidence then
+/// returns, and recovery proves again.
+const WAIT: Duration = Duration::from_secs(5);
+
 const OPEN: Step<'static> = Step {
     action: "read the pending batch of a partition",
     key: None,
@@ -78,21 +83,22 @@ const RESEND: Step<'static> = Step {
 
 /// Proves the Kafka outcome of a decision from the brokers.
 pub(crate) trait Prove: Send + Sync {
-    /// Proves the outcome of the transaction of `decision`, the decision of
-    /// `segment`. The proof uses no producer.
+    /// Proves the outcome of the transaction of `targets`, the outputs of a
+    /// decision. Every valid decision has an output, so `targets` is never
+    /// empty. The proof uses no producer, and reads for up to `wait`.
     ///
-    /// [`Outcome::Aborted`] holds one record for each output of the decision,
-    /// in run order and then call order. A decision without outputs had no
-    /// transaction, so its proof is an empty abort.
+    /// [`Outcome::Aborted`] holds one record for each output, in run order
+    /// and then call order. Its replay keeps a proof permit until it drops.
     ///
     /// # Errors
     ///
     /// Returns [`OutcomeError::Stopped`] for evidence that no transaction can
-    /// give.
+    /// give, and [`OutcomeError::Oversized`] for records over the call byte
+    /// limit.
     fn prove(
         &self,
-        segment: SegmentKey,
-        decision: &Decision,
+        targets: &Arc<Targets>,
+        wait: Duration,
     ) -> impl Future<Output = Result<Outcome, OutcomeError>> + Send;
 }
 
@@ -167,17 +173,20 @@ where
         let transactions = self.transactions.ok_or(RecoveryError::NoProducer)?;
 
         loop {
-            let records = match self.prove(segment, &decision, &alert).await? {
+            // A valid decision has an output, so absent targets are corrupt
+            // data. Recovery never infers an abort from them.
+            let targets = Targets::new(segment, &decision).ok_or(InvalidDecision::Outputs)?;
+            let replay = match self.prove(segment, &Arc::new(targets), &decision, &alert).await? {
                 Outcome::Committed => break,
                 Outcome::Unresolved => continue,
-                Outcome::Aborted(records) => records,
+                Outcome::Aborted(replay) => replay,
             };
             self.keyed.finish(decision.runs(), &alert, lost).await?;
-            if records.is_empty() {
-                break;
-            }
 
-            let (lease, coordinates) = self.resend(transactions, &records, &alert).await?;
+            // The replay keeps its proof permit until the resend commits or
+            // fails, so the copies of its records stay within the bound.
+            let records = replay.records();
+            let (lease, coordinates) = self.resend(transactions, records, &alert).await?;
             let replacement = replaced(&decision, &coordinates, limits)?;
             writer = writer
                 .write(Update::decide(&replacement), &alert, lost)
@@ -204,11 +213,12 @@ where
     async fn prove<E: Error + 'static>(
         &self,
         segment: SegmentKey,
+        targets: &Arc<Targets>,
         decision: &Decision,
         alert: &RetryAlert,
     ) -> Result<Outcome, RecoveryError<E, C::Error>> {
         let lost = || !self.owner.owned();
-        let prove = || self.prover.prove(segment, decision);
+        let prove = || self.prover.prove(targets, WAIT);
         match retry_step(alert, lost, PROVE, prove).await {
             StepOutcome::Done(Outcome::Unresolved) => {
                 debug!(

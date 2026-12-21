@@ -95,6 +95,15 @@ impl Replay {
     pub(crate) fn records(&self) -> &[RawRecord] {
         &self.records
     }
+
+    /// A replay of `records` that holds `permit`, for a test prover.
+    #[cfg(test)]
+    pub(crate) fn new(records: Vec<RawRecord>, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            records,
+            _permit: permit,
+        }
+    }
 }
 
 impl RawRecord {
