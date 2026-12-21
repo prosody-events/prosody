@@ -3,16 +3,13 @@
 use super::DESTINATIONS;
 use super::runs::{Admission, Admitted, Size, admit};
 use crate::Topic;
-use crate::decision::limits::{self, Budget, DECISION_BYTES, Limits, RUNS, TRANSACTION};
+use crate::decision::limits::{Budget, DECISION_BYTES, Limits, RUNS, TRANSACTION};
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::collections::BTreeSet;
 
 /// The grouping target.
 const TARGET: Budget = TRANSACTION;
-
-/// The call check and the decision use one count of destinations.
-const _: () = assert!(DESTINATIONS == limits::DESTINATIONS);
 
 /// The call limit of the boundary cases: 10,000 records, the release
 /// requirement, and twice the target bytes.

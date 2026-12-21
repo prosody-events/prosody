@@ -31,7 +31,7 @@ const COLLECTIONS: [&str; 3] = ["c0", "c1", "c2"];
 
 /// A startup configuration near the edges of each startup rule. Durations
 /// count whole nanoseconds, so a quarter can truncate to zero.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Startup {
     stall: Duration,
     /// `None` takes the default timeout of the stall threshold.
@@ -160,7 +160,8 @@ fn prop_startup_check(input: Startup) -> Result<()> {
     if input.selected {
         consumer.transactional_sends_from_topics = consumer.subscribed_topics.clone();
     }
-    for (name, &(uncommitted, ttl)) in COLLECTIONS.iter().zip(&input.collections) {
+    let collections = input.collections;
+    for (name, &(uncommitted, ttl)) in COLLECTIONS.iter().zip(&collections) {
         let mut definition = CollectionDef::new(ttl.then_some(CompactDuration::new(3_600)));
         if uncommitted {
             definition.commit_mode = CommitMode::ReadUncommitted;
@@ -201,7 +202,7 @@ fn prop_startup_check(input: Startup) -> Result<()> {
         },
         COLLECTIONS
             .iter()
-            .zip(&input.collections)
+            .zip(&collections)
             .filter(|_| input.selected)
             .find_map(|(&name, &collection)| match collection {
                 (true, _) => Some(StartupRule::Uncommitted(name)),
