@@ -13,8 +13,8 @@
 //! 2. The caller promotes each staged collection. [`decide_and_promote`] runs
 //!    the first two steps for both callers.
 //! 3. [`Transactional::commit`] commits the transaction. The dedup records of
-//!    the completed calls are written beside it for a promoted stage, and
-//!    after it for a clean stage.
+//!    the completed calls are written beside it for a promoted stage, and after
+//!    it for a clean stage.
 //! 4. [`Transactional::retire`] clears the decision.
 //! 5. Settle commits the sources.
 //!

@@ -4,6 +4,9 @@
 use super::ConsumerConfiguration;
 use super::startup::MaxUncommitted;
 use crate::ByteSize;
+use crate::decision::limits::{
+    Budget, DECISION_BYTES, DESTINATIONS, Limits, LimitsError, RUNS, TRANSACTION,
+};
 use thiserror::Error;
 use validator::ValidationError;
 
@@ -13,35 +16,11 @@ const SENDS_VAR: &str = "PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL";
 /// The environment variable of `max_transactional_bytes_per_call`.
 const BYTES_VAR: &str = "PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL";
 
-/// The most records that one batch combines.
-const TARGET_RECORDS: usize = 1_024;
-
-/// The most output bytes that one batch combines.
-const TARGET_BYTES: usize = 8 << 20_u32;
-
-/// The largest decision of a combined batch.
-const TARGET_DECISION_BYTES: usize = 64 << 10_u32;
-
-/// The fewest queued and in-flight records of one client: eight batches.
-const QUEUE_RECORDS: usize = 8 * TARGET_RECORDS;
-
-/// The fewest queued and in-flight output bytes of one client: eight batches.
-const QUEUE_BYTES: usize = 8 * TARGET_BYTES;
-
-/// The most distinct destination topics of one transaction.
-const DESTINATIONS: usize = 32;
-
-/// The most ready runs of one source partition, before `max_uncommitted`.
-const READY_RUNS: usize = 64;
-
-/// The bytes of one record pointer of a decision, with its fixed-width offset.
-const POINTER_BYTES: usize = 32;
-
 /// The default and the smallest `max_transactional_sends_per_call`.
-pub(super) const MIN_SENDS_PER_CALL: usize = TARGET_RECORDS;
+pub(super) const MIN_SENDS_PER_CALL: usize = TRANSACTION.records;
 
 /// The default and the smallest `max_transactional_bytes_per_call`.
-pub(super) const MIN_BYTES_PER_CALL: ByteSize = ByteSize::bytes(TARGET_BYTES as u64);
+pub(super) const MIN_BYTES_PER_CALL: ByteSize = ByteSize::bytes(TRANSACTION.bytes as u64);
 
 /// The effective limits of the transactional sends of one consumer.
 ///
@@ -76,56 +55,22 @@ pub struct TransactionalSendLimits {
 }
 
 impl TransactionalSendLimits {
-    /// Resolves the limits of a consumer that allows `records` and `bytes` for
-    /// one call. Each sum and product is checked, and no value rounds down.
-    ///
-    /// # Errors
-    ///
-    /// [`TransactionalLimitError`] for a call limit below its target, or for a
-    /// limit that this platform cannot count.
-    pub(super) fn resolve(
-        records: usize,
-        bytes: ByteSize,
-        max_uncommitted: MaxUncommitted,
-    ) -> Result<Self, TransactionalLimitError> {
-        if records < MIN_SENDS_PER_CALL {
-            return Err(TransactionalLimitError::BelowTarget {
-                setting: SENDS_VAR,
-                value: records as u64,
-                minimum: MIN_SENDS_PER_CALL as u64,
-            });
-        }
-        if bytes.get() < MIN_BYTES_PER_CALL.get() {
-            return Err(TransactionalLimitError::BelowTarget {
-                setting: BYTES_VAR,
-                value: bytes.get(),
-                minimum: MIN_BYTES_PER_CALL.get(),
-            });
-        }
-
-        let call_decision_bytes =
-            decision_bytes(records).ok_or(TransactionalLimitError::Overflow {
-                setting: SENDS_VAR,
-                value: records as u64,
-            })?;
-        let call_bytes =
-            usize::try_from(bytes.get()).map_err(|_| TransactionalLimitError::Overflow {
-                setting: BYTES_VAR,
-                value: bytes.get(),
-            })?;
-
-        Ok(Self {
-            target_records: TARGET_RECORDS,
-            target_bytes: TARGET_BYTES,
-            target_decision_bytes: TARGET_DECISION_BYTES,
-            call_records: records,
-            call_bytes,
-            call_decision_bytes,
-            queue_records: QUEUE_RECORDS.max(records),
-            queue_bytes: QUEUE_BYTES.max(call_bytes),
+    /// Reports `limits` for a consumer whose `max_uncommitted` resolves to
+    /// `max_uncommitted`.
+    pub(super) fn new(limits: Limits, max_uncommitted: MaxUncommitted) -> Self {
+        let (call, queue) = (limits.call(), limits.queue());
+        Self {
+            target_records: TRANSACTION.records,
+            target_bytes: TRANSACTION.bytes,
+            target_decision_bytes: DECISION_BYTES,
+            call_records: call.records,
+            call_bytes: call.bytes,
+            call_decision_bytes: limits.decision(),
+            queue_records: queue.records,
+            queue_bytes: queue.bytes,
             destinations: DESTINATIONS,
-            ready_runs: READY_RUNS.min(max_uncommitted.get()),
-        })
+            ready_runs: RUNS.min(max_uncommitted.get()),
+        }
     }
 
     /// Checks whether one call with `records` records of `bytes` bytes and
@@ -170,15 +115,36 @@ impl TransactionalSendLimits {
     }
 }
 
-/// The decision limit of a call of `records` sends: the target decision plus
-/// one pointer for each record above the target. It returns `None` below the
-/// target or on overflow. It repeats the size rule of the decision codec.
-/// Replace it with the codec's own function when the codec exports one.
-fn decision_bytes(records: usize) -> Option<usize> {
-    let extra = records.checked_sub(TARGET_RECORDS)?;
-    extra
-        .checked_mul(POINTER_BYTES)?
-        .checked_add(TARGET_DECISION_BYTES)
+/// The limits of a consumer that allows `records` and `bytes` for one call.
+/// Each sum and product is checked, and no value rounds down.
+///
+/// # Errors
+///
+/// [`TransactionalLimitError`] for a call limit below its target, or for a
+/// limit that this platform cannot count.
+pub(super) fn limits(records: usize, bytes: ByteSize) -> Result<Limits, TransactionalLimitError> {
+    let overflow = |setting, value| TransactionalLimitError::Overflow { setting, value };
+    let call_bytes = usize::try_from(bytes.get()).map_err(|_| overflow(BYTES_VAR, bytes.get()))?;
+
+    Limits::new(Budget {
+        records,
+        bytes: call_bytes,
+    })
+    .map_err(|error| match error {
+        LimitsError::Below(call) if call.records < TRANSACTION.records => {
+            TransactionalLimitError::BelowTarget {
+                setting: SENDS_VAR,
+                value: records as u64,
+                minimum: MIN_SENDS_PER_CALL as u64,
+            }
+        }
+        LimitsError::Below(_) => TransactionalLimitError::BelowTarget {
+            setting: BYTES_VAR,
+            value: bytes.get(),
+            minimum: MIN_BYTES_PER_CALL.get(),
+        },
+        LimitsError::Overflow(_) => overflow(SENDS_VAR, records as u64),
+    })
 }
 
 /// Rejects a transactional selection that names a pattern, a topic twice, or

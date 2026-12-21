@@ -9,7 +9,7 @@ use super::bounds::{
 use super::startup::MaxUncommitted;
 use super::transactional::{
     MIN_BYTES_PER_CALL, MIN_SENDS_PER_CALL, TransactionalLimitError, TransactionalSendLimits,
-    validate_transactional,
+    limits, validate_transactional,
 };
 use super::{Assignor, PROSODY_GROUP_ID};
 use crate::ByteSize;
@@ -487,12 +487,13 @@ impl ConsumerConfiguration {
     pub fn transactional_send_limits(
         &self,
     ) -> Result<TransactionalSendLimits, TransactionalLimitError> {
-        // A derived `max_uncommitted` is at least 64, so it never lowers the
-        // ready runs.
-        TransactionalSendLimits::resolve(
+        let limits = limits(
             self.max_transactional_sends_per_call,
             self.max_transactional_bytes_per_call,
-            MaxUncommitted::without_scheduler(self),
-        )
+        )?;
+        // A derived `max_uncommitted` is at least 64, so it never lowers the
+        // ready runs.
+        let max_uncommitted = MaxUncommitted::without_scheduler(self);
+        Ok(TransactionalSendLimits::new(limits, max_uncommitted))
     }
 }

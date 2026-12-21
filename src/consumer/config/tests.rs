@@ -4,7 +4,6 @@ use super::{
     CallLimitError, ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalSendLimits,
 };
 use crate::ByteSize;
-use crate::decision::limits::{CLIENT, DECISION_BYTES, DESTINATIONS, TRANSACTION};
 use crate::test_util::kafka::{consumer, near_bound};
 use color_eyre::Result;
 use quickcheck_macros::quickcheck;
@@ -162,32 +161,6 @@ fn prop_transactional_selection_accepts_only_subscribed_topics(
         .transactional_sends_from_topics(selected)
         .build()?;
     Ok(config.validate().is_ok() == accepted)
-}
-
-/// The resolved targets equal the limits that batches use. The batch limits
-/// compile only in tests, so this test keeps the two sets equal.
-///
-/// Falsify: change a target or a queue floor in one set only.
-#[test]
-fn the_targets_match_the_batch_limits() -> Result<()> {
-    let limits = consumer().build()?.transactional_send_limits()?;
-    let (batch, client) = (TRANSACTION, CLIENT);
-    assert_eq!(
-        (
-            limits.target_records,
-            limits.target_bytes,
-            limits.target_decision_bytes
-        ),
-        (batch.records, batch.bytes, DECISION_BYTES),
-        "the targets"
-    );
-    assert_eq!(
-        (limits.queue_records, limits.queue_bytes),
-        (client.records, client.bytes),
-        "queue"
-    );
-    assert_eq!(limits.destinations, DESTINATIONS, "destinations");
-    Ok(())
 }
 
 /// The effective limits that a model computes in 128-bit integers from the
