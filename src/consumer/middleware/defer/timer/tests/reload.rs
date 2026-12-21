@@ -17,7 +17,7 @@ use crate::consumer::partition::ShutdownPhase;
 use crate::otel::SpanRelation;
 use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
-use crate::timers::change::tests::{Call, TIMES, hold, instants, issue};
+use crate::timers::change::tests::{Call, hold, instants, issue};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::TriggerStore;
 use crate::timers::store::memory::memory_store;
@@ -34,22 +34,33 @@ use uuid::Uuid;
 
 const APPLICATION: TimerType = TimerType::Application;
 
+/// The most flushes of one case. The calls use four times, so short traces
+/// reach each order of the calls.
+const FLUSHES: usize = 3;
+
+/// The most calls in one flush.
+const CALLS: usize = 6;
+
 /// A reload keeps its row with its tag until the completion. Then its calls
 /// leave the timers that they leave after the removal of that row.
 ///
 /// The reloaded row is at the first instant, so it is the queue head while
-/// it exists. `queued` adds rows at later instants. Each flush of `flushes`
-/// is one held change, as at a checkpoint. With `held` false, each call
-/// writes at once.
+/// it exists. Bit `i` of `queued` adds a row at the instant `i + 1`. Each
+/// flush of `flushes` is one held change, as at a checkpoint. With `held`
+/// false, each call writes at once.
 #[test]
 fn prop_a_reload_leaves_its_row_to_its_completion() {
-    fn prop(queued: Vec<u8>, held: bool, flushes: Vec<Vec<Call>>) -> Result<()> {
+    fn prop(queued: u8, held: bool, mut flushes: Vec<Vec<Call>>) -> Result<()> {
+        flushes.truncate(FLUSHES);
+        for calls in &mut flushes {
+            calls.truncate(CALLS);
+        }
         TEST_RUNTIME.block_on(reload_leaves_its_row(queued, held, flushes))
     }
-    QuickCheck::new().quickcheck(prop as fn(Vec<u8>, bool, Vec<Vec<Call>>) -> Result<()>);
+    QuickCheck::new().quickcheck(prop as fn(u8, bool, Vec<Vec<Call>>) -> Result<()>);
 }
 
-async fn reload_leaves_its_row(queued: Vec<u8>, held: bool, flushes: Vec<Vec<Call>>) -> Result<()> {
+async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) -> Result<()> {
     let telemetry = Telemetry::new();
     let timers = memory_store(test_segment("test-segment", 300_u32));
     let (_stream, manager, shutdown) =
@@ -76,10 +87,11 @@ async fn reload_leaves_its_row(queued: Vec<u8>, held: bool, flushes: Vec<Vec<Cal
         store
             .defer_first_timer(&Trigger::new(key.clone(), first, APPLICATION, Span::none()))
             .await?;
-        for index in &queued {
-            let time = instants[1 + usize::from(*index) % (TIMES - 1)];
-            let trigger = Trigger::new(key.clone(), time, APPLICATION, Span::none());
-            store.defer_additional_timer(&trigger).await?;
+        for (bit, time) in instants[1..].iter().enumerate() {
+            if queued & (1 << bit) != 0 {
+                let trigger = Trigger::new(key.clone(), *time, APPLICATION, Span::none());
+                store.defer_additional_timer(&trigger).await?;
+            }
         }
     }
     let tag = row(&store, &keys[0]).await?.tag;
