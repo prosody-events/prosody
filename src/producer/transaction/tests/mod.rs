@@ -8,6 +8,7 @@ use super::{
     Transactions,
 };
 use crate::batch::{EnqueueError, Record};
+use crate::coordinator::DestinationError;
 use crate::decision::limits::{Budget, CLIENT};
 use crate::loader::RawRecord;
 use crate::record::RecordId;
@@ -169,6 +170,10 @@ impl Factory for Scripts {
             enqueued: AtomicUsize::new(0),
             offsets: Mutex::new([0; PARTITIONS]),
         })
+    }
+
+    async fn verify(&self, _: Topic, _: Duration) -> Result<(), DestinationError> {
+        Ok(())
     }
 
     fn source_system(&self) -> &str {
