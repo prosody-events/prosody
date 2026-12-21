@@ -1,7 +1,7 @@
 //! The capacity of a client. The partitions of a client share it, and a
 //! member reserves its share before its batch requests a producer, so no
-//! lease waits for queue space. A cancelled member returns its reservation
-//! when its batch ends, and the other members of its batch publish.
+//! lease waits for queue space. A cancelled batch returns its capacity
+//! even when it still waits for a producer.
 
 use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, Setup, sent};
@@ -21,6 +21,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
 
+/// Partitions of one consumer group share these limits and producers.
+struct Client {
+    broker: Broker,
+    limits: Limits,
+    transactions: Arc<Transactions<Broker>>,
+}
+
 /// Where a test cancels a member of a batch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Point {
@@ -28,6 +35,33 @@ enum Point {
     Checkout,
     /// While the member stages, after every record of the batch arrived.
     Decide,
+}
+
+impl Client {
+    fn new(producers: NonZeroU16) -> Result<Self> {
+        let broker = Broker::default();
+        let limits = Limits::new(REQUIRED)?;
+        let config = TransactionConfiguration {
+            max_concurrent_transactions: producers,
+            timeout: Duration::from_secs(10),
+            capacity: limits.queue(),
+        };
+        let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
+        Ok(Self {
+            broker,
+            limits,
+            transactions,
+        })
+    }
+
+    fn setup(&self, partition: i32, sends: usize) -> Setup<'static> {
+        let mut setup = Setup::new("tx_capacity", self.broker.clone());
+        setup.partition = partition;
+        setup.client = Some(self.transactions.clone());
+        setup.limits = self.limits;
+        setup.sends = sends;
+        setup
+    }
 }
 
 impl Display for Point {
@@ -46,31 +80,17 @@ impl Display for Point {
 fn the_partitions_of_a_client_share_its_capacity() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        let limits = Limits::new(REQUIRED)?;
-        let config = TransactionConfiguration {
-            max_concurrent_transactions: NonZeroU16::MIN.saturating_add(2),
-            timeout: Duration::from_secs(10),
-            capacity: limits.queue(),
-        };
-        let client = Arc::new(Transactions::new(broker.clone(), config)?);
-        let start = async |partition, sends| {
-            let mut setup = Setup::new("tx_capacity", broker.clone());
-            setup.partition = partition;
-            setup.client = Some(client.clone());
-            setup.limits = limits;
-            setup.sends = sends;
-            Dispatch::start(setup).await
-        };
+        let client = Client::new(NonZeroU16::MIN.saturating_add(2))?;
+        let broker = &client.broker;
         let commits = broker.hold_commits().await;
-        let mut first = start(0, REQUIRED.records / 2).await?;
+        let mut first = Dispatch::start(client.setup(0, REQUIRED.records / 2)).await?;
         timeout(GUARD, broker.committing()).await?;
-        let mut second = start(1, REQUIRED.records / 2).await?;
+        let mut second = Dispatch::start(client.setup(1, REQUIRED.records / 2)).await?;
         timeout(GUARD, broker.committing()).await?;
 
-        let mut large = start(2, REQUIRED.records).await?;
+        let mut large = Dispatch::start(client.setup(2, REQUIRED.records)).await?;
         ensure!(
-            timeout(GUARD, client.waited(1)).await?,
+            timeout(GUARD, client.transactions.waited(1)).await?,
             "the large call never waited for capacity"
         );
         ensure!(
@@ -83,7 +103,9 @@ fn the_partitions_of_a_client_share_its_capacity() -> Result<()> {
         second.finished().await?;
         large.finished().await?;
         ensure!(
-            broker.begins() == 3 && broker.commits() == 3 && client.reservations() == 3,
+            broker.begins() == 3
+                && broker.commits() == 3
+                && client.transactions.reservations() == 3,
             "each partition must reserve once and commit one transaction"
         );
         ensure!(
@@ -91,9 +113,59 @@ fn the_partitions_of_a_client_share_its_capacity() -> Result<()> {
             "a reader did not see both prefixes and the complete large call"
         );
         ensure!(
-            timeout(GUARD, client.idle()).await?,
+            timeout(GUARD, client.transactions.idle()).await?,
             "a reservation remains"
         );
+        Ok(())
+    })
+}
+
+/// Batch A holds one producer. Batch B waits for A on the same partition.
+/// If B loses its only member, the other partition can use all of B's slots
+/// with the second producer before A finishes.
+#[test]
+fn a_cancelled_batch_releases_capacity_before_checkout() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let client = Client::new(NonZeroU16::MIN.saturating_add(1))?;
+        let broker = &client.broker;
+        broker.deliveries().arm(1);
+        let mut setup = client.setup(0, 1);
+        setup.key = "first".to_owned();
+        let mut first = Dispatch::start(setup).await?;
+        timeout(GUARD, broker.deliveries().entered()).await?;
+
+        let remaining = REQUIRED.records - 1;
+        first.writer.sends = remaining;
+        let (waiting, _) = first.other("test-key-1", EVENT + 1, None).await?;
+        first.placed(2).await?;
+        let mut other = Dispatch::start(client.setup(1, remaining)).await?;
+        ensure!(timeout(GUARD, client.transactions.waited(1)).await?);
+        ensure!(
+            broker.begins() == 1,
+            "batch B acquired a producer before A finished"
+        );
+
+        waiting.abort();
+        ensure!(
+            timeout(GUARD, waiting)
+                .await?
+                .is_err_and(|error| error.is_cancelled())
+        );
+        timeout(GUARD, &mut other.handle)
+            .await
+            .map_err(|_| eyre!("the second partition never acquired the cancelled capacity"))??;
+        ensure!(
+            broker.commits() == 1
+                && broker.committed().len() == remaining
+                && other.fixture.recorded(EVENT).await?,
+            "the second partition did not commit all {remaining} records before A finished"
+        );
+
+        broker.deliveries().release();
+        first.finished().await?;
+        ensure!(broker.begins() == 2 && broker.commits() == 2);
+        ensure!(timeout(GUARD, client.transactions.idle()).await?);
         Ok(())
     })
 }
