@@ -242,6 +242,7 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Resu
     {
         bail!("the last recovery stopped");
     }
+    visible_once(&broker, sends)?;
     let writes = store.writes.load(Ordering::SeqCst) - before;
     let expected = if matches!(crash, Crash::Committed) {
         1
@@ -259,7 +260,6 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Resu
         committed == state,
         "the committed state is {committed:?}, not {state:?}"
     );
-    visible_once(&broker, sends)?;
     ensure!(
         dispatch.fixture.recorded(EVENT).await?,
         "the event has no dedup record"
