@@ -240,6 +240,7 @@ pub struct ConsumerConfiguration {
     /// Only this list enables transactional sends. The source partition of
     /// an event selects the mode, never a destination. The list never adds a
     /// subscription. Each topic must be subscribed, once, and not a pattern.
+    /// Drain pending work before you delete or recreate a destination topic.
     #[builder(
         default = "from_optional_vec_env(\"PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS\")?.\
                    unwrap_or_default()",
