@@ -27,6 +27,8 @@ use crate::{Key, Partition, Topic};
 pub use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
+#[cfg(test)]
+use crate::timers::store::SegmentVersion;
 use crate::timers::store::TriggerStore;
 use crate::timers::{
     DELETE_CONCURRENCY, PendingTimer, TimerRequest, TimerSemaphores, TimerType, Trigger, TriggerId,
@@ -83,6 +85,11 @@ pub struct TimerManagerInner<T: TriggerStore> {
     telemetry: TelemetryPartitionSender,
     /// Consumer group ID used as the `source` field in telemetry events.
     source: Arc<str>,
+    /// The segment version that the acquisition of the partition read.
+    // Partition recovery reads it. Until partition startup recovers, only
+    // its tests compile it.
+    #[cfg(test)]
+    version: SegmentVersion,
 }
 
 impl<T> TimerManager<T>
@@ -114,11 +121,16 @@ where
     {
         // Ensure the segment exists in persistent storage.
         let segment = get_or_create_segment(&config.store).await?;
+        #[cfg(test)]
+        let version = segment.version();
 
         // The scheduler actor owns timer memory and slab metadata. The manager
         // keeps its own `store` clone for row writes.
         let (trigger_rx, scheduler) =
             TriggerScheduler::new(config.store.clone(), segment, &heartbeats, shutdown_rx);
+        #[cfg(test)]
+        let manager = Self::assemble(config, scheduler, version);
+        #[cfg(not(test))]
         let manager = Self::assemble(config, scheduler);
         let cloned_manager = manager.clone();
 
@@ -144,12 +156,15 @@ where
     pub(in crate::timers) fn assemble(
         config: TimerManagerConfig<T>,
         scheduler: TriggerScheduler<T::Error>,
+        #[cfg(test)] version: SegmentVersion,
     ) -> Self {
         Self(Arc::new(TimerManagerInner {
             store: config.store,
             scheduler,
             telemetry: config.telemetry,
             source: config.source,
+            #[cfg(test)]
+            version,
         }))
     }
 
@@ -395,6 +410,26 @@ where
     /// Returns the topic and partition that own these timers.
     pub(crate) fn partition(&self) -> (Topic, Partition) {
         self.0.telemetry.source()
+    }
+
+    /// The segment version that the acquisition of the partition read.
+    #[cfg(test)]
+    pub(crate) fn version(&self) -> SegmentVersion {
+        self.0.version
+    }
+
+    /// Writes `version` as the segment version. The value that
+    /// [`Self::version`] returns stays the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimerManagerError::Store`] when the write fails.
+    #[cfg(test)]
+    pub(crate) async fn raise_version(
+        &self,
+        version: SegmentVersion,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        (self.0.store.update_segment_version(version).await).map_err(TimerManagerError::Store)
     }
 
     /// Aborts a timer delivery, or its delivered attempt with `tag` that

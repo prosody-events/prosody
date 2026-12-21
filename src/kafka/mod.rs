@@ -152,14 +152,24 @@ fn line_level(level: RDKafkaLogLevel, fac: &str) -> Level {
 /// Maps a librdkafka client error to a tracing level. A connection failure
 /// that librdkafka retries logs at warn.
 fn error_level(error: &KafkaError) -> Level {
-    match error.rdkafka_error_code() {
+    if is_connection_failure(error) {
+        Level::WARN
+    } else {
+        Level::ERROR
+    }
+}
+
+/// Whether `error` reports a failed broker connection or a timeout. librdkafka
+/// retries these by itself.
+pub(crate) fn is_connection_failure(error: &KafkaError) -> bool {
+    matches!(
+        error.rdkafka_error_code(),
         Some(
             RDKafkaErrorCode::BrokerTransportFailure
-            | RDKafkaErrorCode::Resolve
-            | RDKafkaErrorCode::OperationTimedOut
-            | RDKafkaErrorCode::RequestTimedOut
-            | RDKafkaErrorCode::NetworkException,
-        ) => Level::WARN,
-        _ => Level::ERROR,
-    }
+                | RDKafkaErrorCode::Resolve
+                | RDKafkaErrorCode::OperationTimedOut
+                | RDKafkaErrorCode::RequestTimedOut
+                | RDKafkaErrorCode::NetworkException,
+        )
+    )
 }

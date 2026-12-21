@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::state::store::sorted_unique_coordinates;
-use crate::state::tests::cell_suite::run_reader_lists_cells;
+use crate::state::tests::cell_suite::{
+    Fault, ResumeCase, run_reader_lists_cells, run_resume_equivalence, run_resume_stops,
+};
 use crate::state::tests::support::listed;
 use std::collections::BTreeSet;
 
@@ -57,6 +59,40 @@ pub(super) fn prop_memory_cell_crash_equivalence() {
         ))
     }
     QuickCheck::new().quickcheck(property as fn(Trace) -> Result<bool>);
+}
+
+/// Recovery finishes a decided stage after interrupted promotes. Each owner
+/// gets the same memory stores, as a reassignment does.
+#[test]
+pub(super) fn prop_memory_resume_equivalence() {
+    fn property(case: ResumeCase) -> Result<bool> {
+        let cells = MemoryCells::new();
+        let make = |handle: &PoisonHandle| {
+            Ok(FailingCellStore::with_handle(
+                MemoryCellStore::new(cells.clone()),
+                handle.clone(),
+            ))
+        };
+        let probe = MemoryShapeProbe(cells.clone());
+        TEST_RUNTIME.block_on(run_resume_equivalence(make, case, &probe))
+    }
+    QuickCheck::new().quickcheck(property as fn(ResumeCase) -> Result<bool>);
+}
+
+/// Recovery stops on memory state that contradicts the decision.
+#[test]
+pub(super) fn prop_memory_resume_stops() {
+    fn property(case: ResumeCase, fault: Fault) -> Result<bool> {
+        let cells = MemoryCells::new();
+        let make = |handle: &PoisonHandle| {
+            Ok(FailingCellStore::with_handle(
+                MemoryCellStore::new(cells.clone()),
+                handle.clone(),
+            ))
+        };
+        TEST_RUNTIME.block_on(run_resume_stops(make, case, fault))
+    }
+    QuickCheck::new().quickcheck(property as fn(ResumeCase, Fault) -> Result<bool>);
 }
 
 /// Posture-parity test over the memory store: a blind `write_resolved` leaves a

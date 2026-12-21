@@ -14,4 +14,5 @@ mod large;
 mod oracle;
 mod probes;
 mod publish;
+mod restart;
 mod visibility;

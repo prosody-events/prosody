@@ -167,19 +167,6 @@ impl CassandraTriggerStore {
         v1::V1Operations::new(self.store.clone(), Arc::clone(&self.queries))
     }
 
-    /// Writes the segment version: the commit point of a version migration.
-    #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn update_segment_version(
-        &self,
-        version: SegmentVersion,
-    ) -> Result<(), CassandraTriggerStoreError> {
-        self.execute_unpaged_discard(
-            &self.queries().update_segment_version,
-            (version, self.segment.id),
-        )
-        .await
-    }
-
     /// Writes the slab size and slab watermark of `segment` in one batch:
     /// the commit point of a slab-size migration. The watermark gets the same
     /// TTL as the other watermark writes.
