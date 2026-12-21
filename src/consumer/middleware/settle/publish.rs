@@ -1,7 +1,7 @@
 //! The settlement of a final success whose held sends wait in an open Kafka
 //! transaction.
 
-use super::sources::{Recorded, record};
+use super::sources::{Recorded, Sources, record};
 use crate::coordinator::{Completes, Transactional, Unpublished, decide_and_promote};
 use crate::error::RetryAlert;
 use crate::state::session::StageResult;
@@ -14,15 +14,14 @@ pub(super) type Prepared<L> = <<L as StateLifecycle>::Transactional as Transacti
 /// Publishes `prepared`, the transaction of the final success of `lifecycle`,
 /// whose stage result is `stage`, in the order of [`crate::coordinator`].
 ///
-/// Returns the proof that the dedup ids recorded, after the batch retired.
-/// The caller then commits the sources. A batch that stops after its
-/// decision returns [`Unpublished::Stopped`]. The step that stopped it logs
-/// the cause: the coordinator logs a failed Kafka commit and a lost decision
-/// write, and shutdown stops the other steps.
-pub(super) async fn publish<L>(
+/// Returns the dedup proof after the batch retires. The caller can then
+/// commit offsets and release the guards. If a step stops after the
+/// decision, recovery owns the batch.
+pub(super) async fn publish<L, O, E>(
     lifecycle: &L,
     prepared: Prepared<L>,
     stage: StageResult<L::Cell, L::Checks>,
+    sources: &mut impl Sources<O, E>,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> Result<Recorded, Unpublished>
@@ -58,6 +57,12 @@ where
     let (Some(committed), Some(recorded)) = (committed, recorded) else {
         return Err(Unpublished::Stopped);
     };
+
+    // A timer with no reload or state change has no other replay protection.
+    // Drop the committed member on shutdown so recovery keeps its decision.
+    if !sources.retire_timer(&recorded).await {
+        return Err(Unpublished::Stopped);
+    }
     transactional.retire(committed, &recorded).await;
     Ok(recorded)
 }

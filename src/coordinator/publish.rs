@@ -11,7 +11,7 @@ use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle, r
 /// it. So Kafka commits a batch only after its decision and its promotions.
 pub struct Publishable<D>(D);
 
-/// A publish that did not reach the Kafka commit.
+/// A publication that stopped before the batch could retire.
 pub(crate) enum Unpublished {
     /// No decision write started. The transaction aborted, and the stage
     /// restored. Admission resolves the stage if the restore stopped.

@@ -276,6 +276,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
     let publisher = Publisher {
         plan,
         writes: true,
+        reschedule: false,
         ids: ids.clone(),
         shapes: Arc::from([]),
         dedup: dedup.clone(),

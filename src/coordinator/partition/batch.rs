@@ -91,8 +91,8 @@ pub(super) enum Progress {
     Ended,
 }
 
-/// The place of one member in its batch. When it drops before the member
-/// retired, the member leaves the batch.
+/// The place of one member in its batch. The batch only appends entries,
+/// so the index stays valid until the link drops.
 pub(super) struct Link {
     batch: Arc<Batch>,
     index: usize,
@@ -202,13 +202,10 @@ impl Link {
     }
 
     /// Applies `report` to the entry of the member, and wakes the task.
-    fn report(&self, report: impl FnOnce(&mut Entry)) {
-        self.batch.with(|entries| {
-            if let Some(entry) = entries.get_mut(self.index) {
-                report(entry);
-            }
-        });
+    fn report<R>(&self, report: impl FnOnce(&mut Entry) -> R) -> R {
+        let result = self.batch.with(|entries| report(&mut entries[self.index]));
         self.batch.changed.notify_one();
+        result
     }
 
     /// Waits until the progress of the batch passes `passed`. Returns `None`
@@ -281,22 +278,30 @@ impl Link {
         self.wait(|progress| progress == Progress::Ended).await;
     }
 
-    /// Leaves the batch before its decision, and waits until the batch
-    /// aborted its transaction.
-    pub(super) async fn abort(&self) {
-        self.report(|entry| entry.left = true);
-        let open = |progress: Progress| matches!(progress, Progress::Open | Progress::Sent);
-        self.wait(|progress| !open(progress)).await;
+    /// Leave under the same lock that freezes the batch. Only a frozen
+    /// member has already given its reservation to the transaction.
+    fn leave(&self) -> bool {
+        self.report(|entry| {
+            entry.left |= entry.step != Step::Retired;
+            entry.reservation.take().is_none()
+        })
+    }
+
+    /// Before the freeze, return capacity immediately. After the freeze,
+    /// wait for the transaction to abort before the handler can run again.
+    pub(super) async fn abort(&self, sends: Arc<Sends>) {
+        let frozen = self.leave();
+        drop(sends);
+        if frozen {
+            self.wait(|progress| !matches!(progress, Progress::Open | Progress::Sent))
+                .await;
+        }
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.report(|entry| {
-            entry.left |= entry.step != Step::Retired;
-            // Before checkout the entry still owns its reservation.
-            entry.reservation = None;
-        });
+        self.leave();
     }
 }
 

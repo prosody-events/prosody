@@ -20,8 +20,7 @@ pub(crate) struct Budget {
     pub(crate) bytes: usize,
 }
 
-/// The effective limits of one client: the largest call, the queue of its
-/// outputs, and the largest decision. Every user of a limit reads it here.
+/// The call, queue, decision and batch limits of one client.
 ///
 /// **Invariant:** the call is at least [`TRANSACTION`], and the decision
 /// limit holds the pointers of every record of the call.
@@ -29,6 +28,7 @@ pub(crate) struct Budget {
 pub(crate) struct Limits {
     call: Budget,
     decision: usize,
+    ready_runs: usize,
 }
 
 /// The grouping target of one transaction. It is also the default and the
@@ -67,6 +67,7 @@ impl Limits {
     pub(crate) const DEFAULT: Self = Self {
         call: TRANSACTION,
         decision: DECISION_BYTES,
+        ready_runs: RUNS,
     };
 
     /// The limits of a client whose calls can hold `call`. Each record above
@@ -85,7 +86,23 @@ impl Limits {
             .checked_mul(OUTPUT)
             .and_then(|pointers| pointers.checked_add(DECISION_BYTES))
             .ok_or(LimitsError::Overflow(call))?;
-        Ok(Self { call, decision })
+        Ok(Self {
+            call,
+            decision,
+            ready_runs: RUNS,
+        })
+    }
+
+    /// Limits new batches across message and timer sources. Each source
+    /// has its own permits. Recovery still accepts up to [`RUNS`] runs.
+    pub(crate) fn with_max_uncommitted(mut self, max_uncommitted: usize) -> Self {
+        self.ready_runs = RUNS.min(max_uncommitted);
+        self
+    }
+
+    /// The most ready runs that can join one batch.
+    pub(crate) fn ready_runs(self) -> usize {
+        self.ready_runs
     }
 
     /// The largest outputs of one call.

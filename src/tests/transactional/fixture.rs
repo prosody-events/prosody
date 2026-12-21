@@ -26,7 +26,7 @@ use crate::state::tests::support::{
     promote_fully, stage_one_attempt,
 };
 use crate::state::{
-    CollectionId, MemoryBackend, STATE_FANOUT_CONCURRENCY, StateKey, StateName, StateType,
+    CollectionId, EventRef, MemoryBackend, STATE_FANOUT_CONCURRENCY, StateKey, StateName, StateType,
 };
 use crate::timers::duration::CompactDuration;
 use color_eyre::eyre::{Report, Result, bail, eyre};
@@ -206,6 +206,16 @@ impl Fixture {
         event: u128,
         transactional: T,
     ) -> SessionOver<Store, MemoryDeduplicationStore, MemoryLoader<Value>, T> {
+        self.event_session(key, probe(event), transactional)
+    }
+
+    /// A message or timer session on this partition.
+    pub(super) fn event_session<T: Transactional>(
+        &self,
+        key: &str,
+        event: EventRef,
+        transactional: T,
+    ) -> SessionOver<Store, MemoryDeduplicationStore, MemoryLoader<Value>, T> {
         let (_shutdown, shutdown) = watch::channel(ShutdownPhase::default());
         let (_cancel, cancel) = watch::channel(false);
         KeyedStateSession::new(SessionParts::<MemoryBackend<_, _, T>, _> {
@@ -215,7 +225,7 @@ impl Fixture {
             loader: MemoryLoader::new(),
             registry: self.registry.clone(),
             state_key: self.state_key(key),
-            event: probe(event),
+            event,
             dedup_ttl: CompactDuration::new(30),
             checks: (),
             routes: TopicRoutes::Unpublished,

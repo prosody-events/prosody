@@ -16,9 +16,11 @@
 //! 3. [`Transactional::commit`] commits the transaction. The dedup records of
 //!    the completed calls are written beside it for a promoted stage, and after
 //!    it for a clean stage.
-//! 4. [`Transactional::retire`] retires the run from its batch. It takes the
+//! 4. Settle retires the fired timer after Kafka and the dedup records succeed.
+//!    A context commit leaves its current event eligible.
+//! 5. [`Transactional::retire`] retires the run from its batch. It takes the
 //!    [`Recorded`] proof of the dedup records.
-//! 5. Settle commits the sources.
+//! 6. Settle commits the offsets and releases the source guards.
 //!
 //! One batch holds the runs of several keys of the partition. Each caller
 //! takes these steps for its own run, and the batch takes each shared step
@@ -138,8 +140,9 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// The future first sizes the decision of the transaction. It then
     /// reserves capacity for the records and leases a producer. It reads the
     /// clock for the recovery deadline before the first enqueue, and then
-    /// waits for each delivery. It stops when `cancel` fires. A failed
-    /// prepare aborts its transaction, so no part of it commits.
+    /// waits for each delivery. Before the batch freezes, cancellation
+    /// returns the reservation immediately. After the freeze, a cancelled
+    /// prepare waits for the transaction to abort before it returns.
     ///
     /// # Errors
     ///
@@ -195,9 +198,9 @@ pub trait Transactional: Clone + Send + Sync + 'static {
         publishable: Publishable<Self::Decided>,
     ) -> impl Future<Output = Option<Self::Committed>> + Send + '_;
 
-    /// Retires the run of `committed` from its batch, before its sources
-    /// commit. `recorded` shows that each dedup id that the run completes is
-    /// recorded. It waits until every run of the batch retired. The partition
+    /// Retires the run of `committed` after any timer retirement and before
+    /// offset commit. `recorded` proves each required dedup write succeeded.
+    /// It waits until every run of the batch retired. The partition
     /// can then decide its next batch, whose decision replaces this one. When
     /// no later batch runs, the decision clears. The write retries until it
     /// succeeds or the client loses the partition.

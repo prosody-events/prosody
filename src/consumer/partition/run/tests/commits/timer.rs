@@ -51,6 +51,8 @@ use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerManager, TimerType, Trigger};
 
+mod retirement;
+
 /// A layer outside the dedup filter. With `reload`, a timer call points its
 /// dedup id at that message before the inner layers run, as the reload of a
 /// deferred message does.
@@ -159,7 +161,7 @@ impl<T: SettlementHandler> SettlementHandler for Reloading<T> {
 #[test]
 fn prop_a_timer_commit_keeps_its_identity() {
     fn property(heals: u8, deferred: bool, selected: bool, stall: u8) -> Result<()> {
-        let stall = [None, Some(Stall::Decided), Some(Stall::Cleared)][usize::from(stall % 3)];
+        let stall = [None, Some(Stall::Decided), Some(Stall::Clearing)][usize::from(stall % 3)];
         let stall = stall.filter(|_| selected);
         paused(timer_commit(
             usize::from(heals % 3 + 1),
@@ -233,6 +235,7 @@ async fn timer_commit(
             overflows: false,
         },
         writes: true,
+        reschedule: true,
         ids: Arc::from_iter(fired.reload),
         shapes: Arc::from([]),
         dedup: dedup.clone(),

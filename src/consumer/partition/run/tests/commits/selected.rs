@@ -55,7 +55,9 @@ pub(super) enum Stall {
     Deciding,
     /// After the store saved a decision. Its Kafka transaction stays open.
     Decided,
-    /// At the clear of a decision, after Kafka committed its transaction.
+    /// After Kafka commits, before the store clears the decision.
+    Clearing,
+    /// After the store clears the decision, before it returns.
     Cleared,
 }
 
@@ -133,9 +135,10 @@ impl DecisionStore for Decisions {
     }
 
     async fn write(&self, key: SegmentKey, bytes: Bytes) -> Result<(), Self::Error> {
-        let stall = (self.stalls.as_ref())
-            .filter(|(stall, _)| (*stall == Stall::Cleared) == bytes.is_empty());
-        if let Some((Stall::Deciding | Stall::Cleared, crashed)) = stall {
+        let stall = (self.stalls.as_ref()).filter(|(stall, _)| {
+            matches!(stall, Stall::Clearing | Stall::Cleared) == bytes.is_empty()
+        });
+        if let Some((Stall::Deciding | Stall::Clearing, crashed)) = stall {
             crashed.notify_one();
             pending::<()>().await;
         }
@@ -152,7 +155,7 @@ impl DecisionStore for Decisions {
             });
         }
         self.inner.write(key, bytes).await?;
-        if let Some((Stall::Decided, crashed)) = stall {
+        if let Some((Stall::Decided | Stall::Cleared, crashed)) = stall {
             crashed.notify_one();
             pending::<()>().await;
         }

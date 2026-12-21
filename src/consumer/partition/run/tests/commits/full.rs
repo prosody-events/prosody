@@ -420,7 +420,8 @@ async fn dispatch(key: &str, shapes: &[Shape], commit: Option<usize>) -> Result<
     let config = SchedulerConfiguration::builder()
         .max_concurrency(1)
         .build()?;
-    let scheduler = SchedulerMiddleware::new(&config, &Telemetry::new())?;
+    let telemetry = Telemetry::new();
+    let scheduler = SchedulerMiddleware::new(&config, &telemetry)?;
     let provider = scheduler.with_provider(FallibleCloneProvider::new(leaf));
     let handler = retry(DeduplicationHandler {
         inner: provider.handler_for_partition("test-topic".into(), 0),

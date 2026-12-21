@@ -17,7 +17,7 @@ use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::future::{Future, ready};
+use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -30,8 +30,7 @@ pub(super) enum Keys {
     Index,
 }
 
-/// The kind of the event of a call. An excise record makes the same call as
-/// a message.
+/// The kind of message that starts a dispatch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Input {
     /// A message with a payload.
@@ -90,14 +89,14 @@ impl FallibleHandler for Writer {
 
     fn on_timer<C>(
         &self,
-        _context: C,
+        context: C,
         _trigger: Trigger,
         _demand_type: DemandType,
     ) -> impl Future<Output = Result<(), TestError>> + Send
     where
         C: EventContext<Payload = Value>,
     {
-        ready(Err(TestError(ErrorCategory::Permanent)))
+        self.call(context)
     }
 
     async fn after_commit<C>(&self, _context: C, result: Result<(), TestError>)
@@ -123,7 +122,7 @@ impl Writer {
         self.hooks.lock().clone()
     }
 
-    /// One call of a message or an excise record.
+    /// One call of a message, excise record or timer.
     async fn call<C>(&self, context: C) -> Result<(), TestError>
     where
         C: EventContext<Payload = Value>,

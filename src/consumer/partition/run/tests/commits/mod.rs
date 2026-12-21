@@ -58,6 +58,7 @@ mod resume;
 mod selected;
 mod split;
 mod timer;
+mod timeout;
 
 /// The topic of the records that the calls send.
 /// The hang guard of each fixture wait. It is never the assertion.
@@ -158,13 +159,14 @@ struct Tally {
 /// The leaf of the fixtures. Each call writes the count collection, if
 /// `writes`, and sends the records of its shape. Its first record has the
 /// event index as its tag. The call of the event at `plan.at` then commits. A
-/// timer call first schedules a replacement at its own time.
+/// timer call can also schedule a replacement at its own time.
 #[derive(Clone)]
 struct Publisher {
     plan: Plan,
     /// Whether each call writes the count collection. A call without a write
     /// stages no cells, so only its decision names its dedup id.
     writes: bool,
+    reschedule: bool,
     /// The dedup id of each event, by index.
     ids: Arc<[Uuid]>,
     /// The sends of the call of each event, by index. The call of an event
@@ -450,10 +452,12 @@ impl FallibleHandler for Publisher {
     where
         C: EventContext<Payload = Value>,
     {
-        context
-            .schedule(trigger.time, TimerType::Application)
-            .await
-            .map_err(terminal)?;
+        if self.reschedule {
+            context
+                .schedule(trigger.time, TimerType::Application)
+                .await
+                .map_err(terminal)?;
+        }
         self.call(context, 0).await
     }
 

@@ -350,6 +350,7 @@ async fn split_run(case: Case) -> Result<()> {
             overflows: false,
         },
         writes: true,
+        reschedule: false,
         ids: ids.clone(),
         shapes: Arc::from(case.shapes.as_slice()),
         dedup: dedup.clone(),

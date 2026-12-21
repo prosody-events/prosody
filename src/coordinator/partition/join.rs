@@ -7,14 +7,15 @@
 
 use super::batch::{Batch, Entry, Link};
 use super::error::PartitionError;
-use super::{Inner, Plan};
+use super::{Inner, Plan, Prepared};
 use crate::batch::{Admission, Sends, Size, admit};
 use crate::decision::Decision;
 use crate::decision::store::DecisionStore;
 use crate::producer::transaction::{CapacityError, Factory, Ownership, Reservation};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::spawn;
+use tokio::{select, spawn};
 use tracing::error;
 
 /// The size of a run before its outputs. Only a single call may exceed
@@ -53,23 +54,56 @@ where
     O: Ownership + 'static,
     S: DecisionStore,
 {
-    /// Joins a batch and waits until the batch delivers `sends`.
-    /// Returns `None` if another member fails and releases this member.
-    /// The member then joins a later batch with the same sends.
-    ///
+    /// Join another batch if a peer fails before delivery. After placement,
+    /// keep the link through cancellation so a retry waits for the abort.
+    pub(super) async fn join_until_sent(
+        self: &Arc<Self>,
+        sends: Arc<Sends>,
+        planned: Planned,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Prepared, PartitionError> {
+        let mut cancel = pin!(cancel);
+        loop {
+            let link = select! {
+                biased;
+                () = &mut cancel => return Err(PartitionError::Cancelled),
+                link = self.join(&sends, planned) => link?,
+            };
+            let delivery = async {
+                #[cfg(test)]
+                self.probe.joined(&sends).await;
+                link.sent().await
+            };
+            let delivered = select! {
+                biased;
+                () = &mut cancel => {
+                    link.abort(sends).await;
+                    return Err(PartitionError::Cancelled);
+                }
+                sent = delivery => sent?,
+            };
+            if delivered {
+                return Ok(Prepared {
+                    link,
+                    sends,
+                    planned,
+                });
+            }
+        }
+    }
+
     /// A stopped partition, a decision over a limit, and an unsafe
     /// destination fail before any capacity is reserved. Capacity is
     /// reserved before the member joins, so no lease waits for it.
     ///
     /// # Errors
     ///
-    /// Returns the failure of the checks, of the reservation, or of the batch
-    /// for this member.
-    pub(super) async fn join(
+    /// Returns an error if a check, reservation or admission fails.
+    async fn join(
         self: &Arc<Self>,
         sends: &Arc<Sends>,
         planned: Planned,
-    ) -> Result<Option<Link>, PartitionError> {
+    ) -> Result<Link, PartitionError> {
         if self.stopped() {
             return Err(PartitionError::Stopped);
         }
@@ -93,11 +127,7 @@ where
             Decision::planned_len(version, &destinations, planned.bytes(), records.len());
         let topics = destinations.iter().map(|destination| destination.name);
         let size = Size::run(reservation.budget(), decision, topics.collect());
-        let link = self.place(sends, reservation, size)?;
-        #[cfg(test)]
-        self.probe.joined(sends).await;
-        let sent = link.sent().await?;
-        Ok(sent.then_some(link))
+        self.place(sends, reservation, size)
     }
 
     /// Places the member with `sends`, `reservation` and `size` in a batch.

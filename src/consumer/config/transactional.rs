@@ -5,7 +5,7 @@ use super::ConsumerConfiguration;
 use super::startup::{MaxUncommitted, Producer, StartupRule};
 use crate::batch::{CallLimitError, Weight, check_call};
 use crate::decision::limits::{
-    Budget, DECISION_BYTES, DESTINATIONS, Limits, LimitsError, RUNS, TRANSACTION, metadata_budget,
+    Budget, DECISION_BYTES, DESTINATIONS, Limits, LimitsError, TRANSACTION, metadata_budget,
 };
 use crate::decision::{Decision, Destination, Run, Stage, TransactionalSource};
 use crate::high_level::mode::Mode;
@@ -64,9 +64,8 @@ pub struct TransactionalSendLimits {
 }
 
 impl TransactionalSendLimits {
-    /// Reports `limits` for a consumer whose `max_uncommitted` resolves to
-    /// `max_uncommitted`.
-    pub(super) fn new(limits: Limits, max_uncommitted: MaxUncommitted) -> Self {
+    /// Reports the same limits that admission applies.
+    pub(super) fn new(limits: Limits) -> Self {
         let (call, queue) = (limits.call(), limits.queue());
         Self {
             target_records: TRANSACTION.records,
@@ -78,7 +77,7 @@ impl TransactionalSendLimits {
             queue_records: queue.records,
             queue_bytes: queue.bytes,
             destinations: DESTINATIONS,
-            ready_runs: RUNS.min(max_uncommitted.get()),
+            ready_runs: limits.ready_runs(),
         }
     }
 
@@ -195,7 +194,10 @@ pub(crate) fn decision_limits(
             maximum: BYTES_PER_CALL.get(),
         });
     }
-    Ok(limits)
+    // A derived value is at least 64, so only an explicit value can lower the
+    // target.
+    let max_uncommitted = MaxUncommitted::without_scheduler(consumer);
+    Ok(limits.with_max_uncommitted(max_uncommitted.get()))
 }
 
 /// Rejects a transactional selection that names a pattern, a topic twice, or

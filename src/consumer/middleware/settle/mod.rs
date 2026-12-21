@@ -207,7 +207,7 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> 
 /// A final success without a complete stage breaks an invariant. The leaf
 /// stages every successful attempt, and it fails an attempt whose stage
 /// shutdown stopped. Settle logs the defect and abandons the sources.
-pub(crate) async fn settle<T, C, S>(handler: &T, context: C, sources: S) -> Settled
+pub(crate) async fn settle<T, C, S>(handler: &T, context: C, mut sources: S) -> Settled
 where
     T: SettlementHandler,
     C: EventContext<Payload = T::Payload>,
@@ -249,16 +249,14 @@ where
     let shutdown = || context.is_shutdown();
     let stage = lifecycle.take_stage(&permit);
     let prepared = lifecycle.take_prepared(&permit);
-    // The proof that the sources can commit. A publish gives it only after
-    // its batch retires, so the permit and the uncommitted sources stay held
-    // until the retire ends.
+    // Hold the source guards and session permit until the batch retires.
     let recorded = match (settlement, category, stage, prepared) {
         (
             Settlement::Final,
             None,
             Some(stage @ (StageResult::Staged(_) | StageResult::Clean(_))),
             Some(prepared),
-        ) => match publish(&lifecycle, prepared, stage, &alert, shutdown).await {
+        ) => match publish(&lifecycle, prepared, stage, &mut sources, &alert, shutdown).await {
             Ok(recorded) => Some(recorded),
             // The event runs again after redelivery: admission or recovery
             // first resolves what it left. The coordinator stopped the
