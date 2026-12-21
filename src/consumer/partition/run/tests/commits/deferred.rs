@@ -114,6 +114,7 @@ async fn reload(timer: bool, stall: Option<Stall>) -> Result<()> {
             commit: Commit::Whole,
             heals: 1,
             crash: false,
+            overflows: false,
         },
         ids: Arc::from([]),
         dedup: fixture.dedup.clone(),
