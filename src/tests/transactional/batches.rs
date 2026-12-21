@@ -1,14 +1,15 @@
 //! The ready runs of several keys of one partition share one batch: one
 //! Kafka transaction and one decision. A batch that fails before its
 //! decision releases its other members, and they publish in a later batch
-//! with no second handler call.
+//! with no second handler call. A batch whose Kafka commit fails keeps its
+//! decision, and the next batch makes none.
 //!
-//! Each test holds the first lease of the partition, so every member joins
-//! while it waits.
+//! Each test holds the first lease or the first commit of the partition, so
+//! the later members join while it waits.
 
 use super::broker::{Broker, Seen};
 use super::dispatch::{Dispatch, EVENT, KEY, Setup, TAG, TOPIC};
-use super::fixture::GUARD;
+use super::fixture::{GUARD, LEDGER};
 use super::handler::Keys;
 use super::oracle::{Call, expect};
 use crate::Key;
@@ -118,6 +119,47 @@ fn a_failed_member_releases_the_others() -> Result<()> {
             broker.aborts()
         );
         published(&dispatch, &calls, 1, Keys::State).await
+    })
+}
+
+/// Batch A fails its Kafka commit while batch B of another key waits for
+/// it. B sends, but it makes no decision, and its transaction never commits.
+/// The row keeps the decision of A for recovery, and neither event settles.
+#[test]
+fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let mut setup = Setup::new("tx_batches_failed_commit", broker.clone());
+        setup.gated = &[LEDGER];
+        let mut dispatch = Dispatch::start(setup).await?;
+        let gate = dispatch.gate(LEDGER)?;
+        timeout(GUARD, gate.entered())
+            .await
+            .map_err(|_| eyre!("batch A never reached its promotion"))?;
+        let (later, _) = dispatch.other(&key(1), event(1)?, None).await?;
+        dispatch.placed(2).await?;
+        broker.fail_commits();
+        gate.release();
+
+        dispatch.abandoned().await?;
+        timeout(GUARD, later)
+            .await
+            .map_err(|_| eyre!("the member of batch B never finished"))??;
+        let Pending::Decided(decision) = dispatch.pending().await? else {
+            bail!("the row lost the decision of A");
+        };
+        let keys: Vec<&str> = (decision.runs().iter()).map(|run| &*run.key).collect();
+        ensure!(
+            keys == [KEY] && broker.begins() == 2,
+            "the row holds the runs of {keys:?} after {} transactions, not the run of A after 2",
+            broker.begins()
+        );
+        ensure!(
+            !dispatch.fixture.recorded(event(1)?).await?,
+            "the event of batch B recorded its dedup id"
+        );
+        Ok(())
     })
 }
 
