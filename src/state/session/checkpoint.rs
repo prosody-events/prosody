@@ -30,11 +30,10 @@ const STAGE: Step<'static> = Step {
 /// The open Kafka transaction of the held sends of an attempt, from the serve
 /// that prepares it to its end. One mutex of the session holds it.
 ///
-/// **Invariant:** a call that returns while the slot is not `Idle` fails its
-/// attempt. Its transaction then never publishes, so no call settles without
-/// its sends. A serve therefore prepares only into an `Idle` slot: a whole
-/// commit takes the slot under the session gate before the next serve, and
-/// the reset of a failed attempt empties it.
+/// A call that returns with a `Prepared` or `Taken` transaction fails its
+/// attempt. No call can settle without its sends. A serve prepares only
+/// into an idle slot. A whole commit takes the slot before the next serve.
+/// A reset empties it. The end of the event closes it permanently.
 pub(super) enum Publish<P> {
     /// No transaction is open.
     Idle,

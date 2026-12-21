@@ -25,6 +25,7 @@ use futures::future::join;
 use smallvec::SmallVec;
 use std::future::Future;
 use std::iter::once;
+use std::mem::replace;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
 use uuid::Uuid;
@@ -271,7 +272,9 @@ where
     fn terminate(&self) {
         self.inner.attempt_gate.end();
         // A retained handle must not keep the batch open after cancellation.
-        *self.inner.prepared.lock() = Publish::Terminated;
+        // Release the slot lock before the transaction leaves the batch.
+        let slot = replace(&mut *self.inner.prepared.lock(), Publish::Terminated);
+        drop(slot);
     }
 
     async fn ended(&self) {
