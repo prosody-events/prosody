@@ -28,9 +28,7 @@ fn the_send_overlaps_the_stage() -> Result<()> {
         timeout(GUARD, stage.stage().entered())
             .await
             .map_err(|_| eyre!("the stage never reached its gate"))?;
-        timeout(GUARD, dispatch.seen.prepared())
-            .await
-            .map_err(|_| eyre!("the send waited for the stage"))?;
+        dispatch.prepared(1).await?;
         let sent_records = broker.sent().len();
         ensure!(
             broker.begins() == 1 && sent_records == 1,

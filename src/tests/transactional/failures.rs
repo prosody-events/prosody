@@ -245,6 +245,11 @@ fn an_event_of_recovery_never_runs_again() -> Result<()> {
 /// Member B of another key fails at its stage after the first batch sent, so
 /// member A rejoins at its decide. The next enqueue, which is the send of
 /// the rejoin, fails once with the error of each category.
+///
+/// The stage runs beside the send, so member A can still wait for the send
+/// when member B fails. A release there fails the prepare of A and stops
+/// nothing. So member A parks after its join, and member B fails only after
+/// the prepare of A succeeded.
 #[test]
 fn a_rejoin_retries_only_a_transient_failure() -> Result<()> {
     init_test_logging();
@@ -274,6 +279,7 @@ async fn rejoined(category: ErrorCategory, code: RDKafkaErrorCode) -> Result<()>
     let mut setup = Setup::new(&name, broker.clone());
     // Member A has a clean stage, so the stage gate parks only member B.
     setup.ops = Vec::new();
+    setup.parked_joins = 1;
     let mut dispatch = Dispatch::start(setup).await?;
     let holds = dispatch.fixture.holds.clone();
     holds.stage().arm(1);
@@ -282,20 +288,21 @@ async fn rejoined(category: ErrorCategory, code: RDKafkaErrorCode) -> Result<()>
     let (member, _) = dispatch.member("test-key-1", ops, EVENT + 1, None).await?;
     dispatch.placed(2).await?;
     drop(begins);
-    timeout(GUARD, dispatch.seen.prepared())
-        .await
-        .map_err(|_| eyre!("the first batch never sent"))?;
+    // Member A waits at the join gate, so this prepare is the one of B.
+    dispatch.prepared(1).await?;
     timeout(GUARD, holds.stage().entered())
         .await
         .map_err(|_| eyre!("member B never staged"))?;
+    dispatch.coordinator.inner().parked().release();
+    dispatch.prepared(2).await?;
 
     broker.fail_next_send(KafkaError::MessageProduction(code));
     dispatch.fixture.reject_stages(INDEX)?;
     holds.stage().release();
-    dispatch.finished().await?;
     timeout(GUARD, member)
         .await
         .map_err(|_| eyre!("member B never finished"))??;
+    dispatch.finished().await?;
 
     let calls = *dispatch.calls.borrow();
     ensure!(calls == 1, "member A ran its handler {calls} times");

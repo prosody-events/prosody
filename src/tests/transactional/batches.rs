@@ -164,7 +164,8 @@ fn a_member_that_gives_up_its_decision_stops_the_partition() -> Result<()> {
             .await
             .map_err(|_| eyre!("the first batch never aborted"))?;
 
-        // The abort releases member 0, and the later batch waits to begin.
+        // Member 0 read the send, so the abort releases it at its decide.
+        dispatch.prepared(2).await?;
         let begins = broker.hold_begins().await;
         drop(aborts);
         dispatch.placed(3).await?;
