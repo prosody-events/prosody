@@ -143,10 +143,17 @@ where
         let alert = RetryAlert::default();
         let lost = || !self.owner.owned();
         let limits = self.settings.limits;
-        let open = || DecisionWriter::open(store.clone(), segment, limits);
+        // Only a store failure retries. Missing or unreadable evidence stays
+        // so on a retry, so it stops recovery at once.
+        let open = || async {
+            match DecisionWriter::open(store.clone(), segment, limits).await {
+                Err(OpenError::Store(error)) => Err(error),
+                opened => Ok(opened),
+            }
+        };
         let (mut writer, pending) = match retry_step(&alert, lost, OPEN, open).await {
-            StepOutcome::Done(opened) => opened,
-            StepOutcome::Skip(error) => return Err(RecoveryError::Open(error)),
+            StepOutcome::Done(opened) => opened.map_err(RecoveryError::Open)?,
+            StepOutcome::Skip(error) => return Err(RecoveryError::Open(OpenError::Store(error))),
             StepOutcome::Abandon => return Err(RecoveryError::Revoked),
         };
         let Pending::Decided(mut decision) = pending else {
@@ -309,8 +316,13 @@ pub(crate) enum RecoveryError<E: Error + 'static, C: Error + 'static> {
 /// A failed resend of the records of an aborted batch.
 #[derive(Debug, Error)]
 pub(crate) enum ResendError {
-    /// The records do not fit in the client capacity.
-    #[error(transparent)]
+    /// The records do not fit in the client capacity. A valid decision fits
+    /// the limits of the client that decided it, so the limits of this
+    /// client are smaller.
+    #[error(
+        "{0}. Prosody keeps the decision and tries again. Set the transactional limits of the \
+         client to at least the limits of the client that decided the batch."
+    )]
     Capacity(#[from] CapacityError),
 
     /// No producer began the transaction.
@@ -325,13 +337,12 @@ pub(crate) enum ResendError {
 impl ClassifyError for ResendError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
-                ErrorCategory::Permanent
-            }
+            Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
             Self::Capacity(CapacityError::Closed(_)) | Self::Lease(LeaseError::Revoked) => {
                 ErrorCategory::Terminal
             }
-            Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
+            Self::Capacity(CapacityError::Exceeded)
+            | Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
             | Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => {
                 ErrorCategory::Transient
             }

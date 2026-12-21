@@ -15,9 +15,12 @@
 //! committed state of the call, exactly one visible copy of the original
 //! record, the dedup id of the event, an idle row, and one handler call.
 
+mod stop;
+
 use super::broker::{Broker, Owner};
 use super::dispatch::{Dispatch, EVENT, Setup, TOPIC, WINDOW};
 use super::fixture::{GUARD, INDEX, LEDGER};
+use super::handler::Keys;
 use super::oracle::expect;
 use super::probes::{Decisions, Lost};
 use crate::coordinator::Settings;
@@ -43,6 +46,9 @@ use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
 use tokio::time::timeout;
 use uuid::Uuid;
+
+/// The records of the large call: the release requirement for one call.
+const LARGE: usize = 10_000;
 
 /// The dedup version of every owner.
 const VERSION: &str = "v1";
@@ -74,16 +80,19 @@ enum Interrupt {
 #[derive(Clone)]
 struct Gated {
     inner: Decisions,
+    /// The limits of the client that owns the row.
+    limits: Limits,
     writes: Arc<AtomicUsize>,
     hold: Arc<RwLock<()>>,
     writing: Arc<Notify>,
 }
 
 impl Gated {
-    /// A store over `inner`.
-    fn over(inner: Decisions) -> Self {
+    /// A store over `inner`, for a client with `limits`.
+    fn over(inner: Decisions, limits: Limits) -> Self {
         Self {
             inner,
+            limits,
             writes: Arc::default(),
             hold: Arc::default(),
             writing: Arc::default(),
@@ -129,7 +138,7 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
             .flat_map(|crash| interrupts.map(move |interrupt| (crash, interrupt)))
             .chain([(Crash::Committed, None)]);
         for (crash, interrupt) in cases {
-            restart(crash, interrupt)
+            restart(crash, interrupt, 1)
                 .await
                 .map_err(|error| eyre!("crash {crash:?}, interrupt {interrupt:?}: {error:#}"))?;
         }
@@ -137,155 +146,24 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
     })
 }
 
-/// A row that no batch can explain stops recovery before any change: a
-/// missing row, damaged bytes, an unsupported format, a decision of another
-/// dedup version, or a decision over the limits of the client. The row keeps
-/// its bytes, and the next owner with the expected row finishes the batch.
+/// A call of 10,000 records, each with its own key, decides one batch. The
+/// first owner crashes before any promotion, and the next owner crashes
+/// after it saved the new offsets. The last owner sends the whole batch
+/// again in one transaction, and a reader sees each original record once.
 #[test]
-fn a_recovery_stops_on_evidence_it_cannot_use() -> Result<()> {
+fn a_restart_resends_a_large_batch_whole() -> Result<()> {
     init_test_logging();
-    TEST_RUNTIME.block_on(async {
-        let name = "tx_restart_stops";
-        let broker = Broker::default();
-        let setup = Setup {
-            gated: &[LEDGER, INDEX],
-            ..Setup::new(name, broker.clone())
-        };
-        let call = setup.call();
-        let mut dispatch = Dispatch::start(setup).await?;
-        stop_at(&dispatch, Crash::Decided).await?;
-        let owner = broker.restarted();
-        dispatch.handle.abort();
-        drop((&mut dispatch.handle).await);
-
-        let segment = dispatch.segment;
-        let Some(saved) = dispatch.decisions.read(segment).await? else {
-            bail!("the first owner saved no decision");
-        };
-        stops(&dispatch, &owner, &saved).await?;
-
-        let store = Gated::over(dispatch.decisions.clone());
-        let never = pending::<Result<()>>();
-        recover(
-            &dispatch,
-            &owner,
-            &store,
-            &format!("{name}_last"),
-            VERSION,
-            never,
-        )
-        .await?;
-        let state = expect([&call]);
-        let committed = dispatch.fixture.committed(state.keys()).await?;
-        ensure!(
-            committed == state,
-            "the committed state is {committed:?}, not {state:?}"
-        );
-        ensure!(
-            dispatch.fixture.recorded(EVENT).await?,
-            "the event has no dedup record"
-        );
-        Ok(())
-    })
+    TEST_RUNTIME.block_on(restart(Crash::Decided, Some(Interrupt::AfterUpdate), LARGE))
 }
 
-/// Recovers `saved`, the decision of `dispatch`, from rows that no batch can
-/// explain, and checks that each recovery stops without a write.
-async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()> {
-    let segment = dispatch.segment;
-    let mut unsupported = saved.to_vec();
-    if let Some(format) = unsupported.first_mut() {
-        *format = 99;
-    }
-    let rows: [(&str, Option<Bytes>, &str, &str); 6] = [
-        ("missing", None, VERSION, "the segment row is missing"),
-        (
-            "truncated",
-            Some(saved.slice(..saved.len() / 2)),
-            VERSION,
-            "the batch decision ends inside a field",
-        ),
-        (
-            "unsupported",
-            Some(unsupported.into()),
-            VERSION,
-            "the batch decision has format 99",
-        ),
-        (
-            "trailing",
-            Some([&saved[..], &[0]].concat().into()),
-            VERSION,
-            "the batch decision has 1 bytes after its last field",
-        ),
-        (
-            "version",
-            Some(saved.clone()),
-            "v2",
-            "the decided batch uses dedup version v1",
-        ),
-        (
-            "limits",
-            Some(wider(saved)?),
-            VERSION,
-            "more than the limit of 65536",
-        ),
-    ];
-    for (case, row, version, reason) in rows {
-        let store = Gated::over(Decisions::new(Owner::default()));
-        if let Some(row) = &row {
-            store.inner.write(segment, row.clone()).await?;
-        }
-        let never = pending::<Result<()>>();
-        let name = format!("tx_restart_stops_{case}");
-        let Err(error) = recover(dispatch, owner, &store, &name, version, never).await else {
-            bail!("{case}: the recovery did not stop");
-        };
-        ensure!(
-            format!("{error:#}").contains(reason),
-            "{case}: the recovery stopped with {error:#}, not {reason}"
-        );
-        let writes = store.writes.load(Ordering::SeqCst);
-        ensure!(
-            writes == 0,
-            "{case}: the stopped recovery wrote the row {writes} times"
-        );
-        let kept = store.inner.read(segment).await?;
-        ensure!(kept == row, "{case}: the stopped recovery changed the row");
-    }
-    Ok(())
-}
-
-/// `saved` with 2,100 copies of its first output, which take more than
-/// 64 KiB. Only a client whose call
-/// limit allows 10,000 records writes it. The default limits reject it.
-fn wider(saved: &Bytes) -> Result<Bytes> {
-    let large = Limits::new(Budget {
-        records: 10_000,
-        bytes: TRANSACTION.bytes,
-    })?;
-    let decision = Decision::decode(saved.clone(), Limits::DEFAULT)?;
-    let mut runs = decision.runs().to_vec();
-    let Some(run) = runs.first_mut() else {
-        bail!("the decision has no run");
-    };
-    let Some(&output) = run.outputs.first() else {
-        bail!("the first run has no output");
-    };
-    run.outputs = vec![output; 2_100];
-    let wide = Decision::new(
-        decision.batch(),
-        decision.version().clone(),
-        decision.deadline(),
-        runs,
-        large,
-    )?;
-    Ok(wide.encode())
-}
-
-/// Runs the first owner until `crash`. With `interrupt`, the next owner
-/// crashes in its recovery there. The last owner then recovers the batch.
-async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
-    let name = format!("tx_restart_{crash:?}_{interrupt:?}").to_lowercase();
+/// Runs the first owner until `crash`, with a call that sends `sends`
+/// records. With `interrupt`, the next owner crashes in its recovery there.
+/// The last owner then recovers the batch.
+///
+/// A call of more than one record gives each record its own key, under a
+/// call limit of exactly `sends` records.
+async fn restart(crash: Crash, interrupt: Option<Interrupt>, sends: usize) -> Result<()> {
+    let name = format!("tx_restart_{crash:?}_{interrupt:?}_{sends}").to_lowercase();
     let broker = Broker::default();
     let gated: &[&str] = match crash {
         Crash::Decided | Crash::OnePromoted => &[LEDGER, INDEX],
@@ -296,10 +174,19 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
         Crash::Committed => Some(broker.hold_returns().await),
         Crash::Decided | Crash::OnePromoted => None,
     };
-    let setup = Setup {
+    let mut setup = Setup {
         gated,
         ..Setup::new(&name, broker.clone())
     };
+    if sends > 1 {
+        setup.sends = sends;
+        setup.keys = Keys::Index;
+        setup.limits = Limits::new(Budget {
+            records: sends.max(TRANSACTION.records),
+            bytes: TRANSACTION.bytes,
+        })?;
+    }
+    let limits = setup.limits;
     let call = setup.call();
     let mut dispatch = Dispatch::start(setup).await?;
     stop_at(&dispatch, crash).await?;
@@ -310,7 +197,7 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
     drop((&mut dispatch.handle).await);
     drop(commits);
 
-    let store = Gated::over(dispatch.decisions.clone());
+    let store = Gated::over(dispatch.decisions.clone(), limits);
     if let Some(interrupt) = interrupt {
         owner = interrupted(&dispatch, &owner, &store, &name, interrupt).await?;
     }
@@ -347,20 +234,29 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>) -> Result<()> {
         committed == state,
         "the committed state is {committed:?}, not {state:?}"
     );
+    // The first owner sent the original records before any resend.
     let sent = broker.sent();
-    let Some(original) = sent.first() else {
-        bail!("the first owner sent no record");
+    let Some(originals) = sent.get(..sends) else {
+        bail!("the first owner sent {} records, not {sends}", sent.len());
     };
-    ensure!(
-        broker.committed() == [original.clone()],
-        "a reader sees {:?}, not the one original record {original:?}",
-        broker.committed()
-    );
+    let committed = broker.committed();
+    if committed != originals {
+        let first = committed
+            .iter()
+            .zip(originals)
+            .position(|(seen, sent)| seen != sent);
+        bail!(
+            "a reader sees {} records, not the {sends} original records; the first difference is \
+             at {first:?}: {:?}",
+            committed.len(),
+            first.and_then(|index| committed.get(index)),
+        );
+    }
     ensure!(
         dispatch.fixture.recorded(EVENT).await?,
         "the event has no dedup record"
     );
-    let (_, pending) = DecisionWriter::open(store.inner, dispatch.segment, Limits::DEFAULT).await?;
+    let (_, pending) = DecisionWriter::open(store.inner, dispatch.segment, limits).await?;
     ensure!(pending == Pending::Idle, "the batch did not retire");
     let calls = *dispatch.calls.borrow();
     ensure!(calls == 1, "the handler ran {calls} times");
@@ -433,7 +329,7 @@ async fn recover<H>(
 ) -> Result<Option<H>> {
     let restarted = dispatch.fixture.restarted(name)?;
     let (_timers, timers, _shutdown) = setup_timer_manager().await?;
-    let limits = Limits::DEFAULT;
+    let limits = store.limits;
     let config = TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::MIN,
         timeout: Duration::from_secs(10),
@@ -488,7 +384,7 @@ async fn recover<H>(
 
 /// The decision in the row of `segment`.
 async fn decided(store: &Gated, segment: SegmentKey) -> Result<Decision> {
-    match DecisionWriter::open(store.inner.clone(), segment, Limits::DEFAULT).await? {
+    match DecisionWriter::open(store.inner.clone(), segment, store.limits).await? {
         (_, Pending::Decided(decision)) => Ok(decision),
         (_, Pending::Idle) => bail!("the row lost its decision before recovery finished"),
     }
