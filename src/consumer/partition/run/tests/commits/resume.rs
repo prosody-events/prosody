@@ -46,7 +46,7 @@ where
         drain(VecDeque::from([event]), None, handler, services).await;
         // The tracker commits on its own task, so let it run.
         let position = Some(i64::try_from(index)?);
-        for _ in 0..100 {
+        for _ in 0_u8..100 {
             if source.watermark() >= position {
                 break;
             }
