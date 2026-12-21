@@ -65,6 +65,9 @@ async fn an_unready_delivery_fails_the_flush() -> Result<()> {
 /// flush of its attempt. The flush sends no record, also none of an earlier
 /// call, so it neither prepares an empty transaction nor drops a record. The
 /// refused call holds none of its own records.
+///
+/// Each call fits a limit of one record alone. The second call does not fit
+/// in the transaction of the first, so its first push is refused.
 #[tokio::test]
 async fn an_ignored_call_limit_fails_the_flush() -> Result<()> {
     let context: Context = MockEventContext::new();
@@ -78,15 +81,13 @@ async fn an_ignored_call_limit_fails_the_flush() -> Result<()> {
     held.push(record(TOPIC.into(), KEY, 0), limit)?;
     held.close_call();
     held.start_call(Uuid::from_u128(2));
-    held.push(record(TOPIC.into(), KEY, 1), limit)?;
-    let refused = held.push(record(TOPIC.into(), KEY, 2), limit);
-    let over = CallLimitError::Records {
-        required: 2,
-        available: 1,
-    };
+    let refused = held.push(record(TOPIC.into(), KEY, 1), limit);
     ensure!(
-        matches!(refused, Err(BatchAccessError::CallLimit(error)) if error == over),
-        "the push over the limit gave {refused:?}, not CallLimit"
+        matches!(
+            refused,
+            Err(BatchAccessError::CallLimit(CallLimitError::Run))
+        ),
+        "the push over the transaction gave {refused:?}, not CallLimit(Run)"
     );
 
     let model = Model::new(&[], None);
