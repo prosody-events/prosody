@@ -13,7 +13,7 @@ use color_eyre::eyre::{Result, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
-use tokio::time::timeout;
+use tokio::time::{interval, timeout};
 
 /// The hang guard of each wait.
 const GUARD: Duration = Duration::from_secs(10);
@@ -289,7 +289,7 @@ async fn recovery_ends_before_the_first_admission() -> Result<()> {
 }
 
 /// A stopped recovery ends the partition before any admission, so the
-/// partition processes no events.
+/// partition processes no events, and the stall detection reports it.
 #[tokio::test]
 async fn a_stopped_recovery_processes_no_events() -> Result<()> {
     init_test_logging();
@@ -311,6 +311,7 @@ async fn a_stopped_recovery_processes_no_events() -> Result<()> {
     );
     let processed = handler.inner.processed_offsets.lock().await.len();
     ensure!(processed == 0, "the partition processed {processed} events");
+    reports_stall(&partition).await?;
     partition.shutdown().await;
     Ok(())
 }
@@ -318,7 +319,8 @@ async fn a_stopped_recovery_processes_no_events() -> Result<()> {
 /// A recovery that fails before an admission stops the partition, as a
 /// stopped recovery at the assignment does. The partition ends, and no later
 /// event on any key admits, runs, or commits its offset. A message of the
-/// same key that waited for the failed event releases its offset too.
+/// same key that waited for the failed event releases its offset too. The
+/// stall detection reports the partition.
 #[tokio::test]
 async fn a_failed_refill_stops_the_partition() -> Result<()> {
     init_test_logging();
@@ -350,6 +352,23 @@ async fn a_failed_refill_stops_the_partition() -> Result<()> {
     ensure!(processed == [0, 3], "the partition processed {processed:?}");
     let watermark = partition.watermark();
     ensure!(watermark == Some(0), "the watermark moved to {watermark:?}");
+    reports_stall(&partition).await?;
     partition.shutdown().await;
     Ok(())
+}
+
+/// Waits until the heartbeats of `partition` report a stall. A stopped
+/// partition keeps its heartbeat until it drains, and never beats it again.
+/// The heartbeat reads the wall clock, so the wait checks it once for each
+/// interval.
+async fn reports_stall(partition: &PartitionManager) -> Result<()> {
+    let mut ticks = interval(Duration::from_millis(50));
+    let stalled = async {
+        while !partition.heartbeats.any_stalled() {
+            ticks.tick().await;
+        }
+    };
+    timeout(GUARD, stalled)
+        .await
+        .map_err(|_| eyre!("the stall detection does not report the stopped partition"))
 }
