@@ -29,6 +29,9 @@ impl Producer {
         }
         let log = &self.broker.log;
         let open = take(&mut *self.open.lock());
+        if open.is_empty() {
+            log.empty.fetch_add(1, Ordering::SeqCst);
+        }
         {
             let mut entries = log.entries.lock();
             for &index in &open {
@@ -83,6 +86,7 @@ impl Member for Producer {
 
     fn abort(&self) -> Result<(), Failure> {
         let log = &self.broker.log;
+        log.aborting.notify_waiters();
         drop(log.hold.blocking_read());
         self.end(State::Aborted)?;
         log.aborts.fetch_add(1, Ordering::SeqCst);
@@ -126,6 +130,7 @@ impl Member for Producer {
             ],
         };
         let (_, offset) = broker.append(self, raw);
+        broker.log.enqueued.notify_waiters();
         Ok(self.delivery(partition, offset))
     }
 

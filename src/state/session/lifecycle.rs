@@ -1,7 +1,7 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
-use super::checkpoint::{Extent, checkpoint, publish};
+use super::checkpoint::{Extent, Publish, checkpoint, publish, refuse_after_recovery};
 use super::sealed::DecisionRun;
 use super::sealed::{
     Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, Reload, StageResult, StageStatus,
@@ -65,7 +65,7 @@ where
             .prepare(sends, self, plan, cancel)?;
         Ok(async move {
             let prepared = prepare.await?;
-            *self.inner.prepared.lock() = Some(prepared);
+            *self.inner.prepared.lock() = Publish::Prepared(prepared);
             Ok(())
         })
     }
@@ -74,7 +74,11 @@ where
         &self,
         _permit: &OpPermit<'_>,
     ) -> Option<<B::Transactional as Transactional>::Prepared> {
-        self.inner.prepared.lock().take()
+        self.inner.prepared.lock().end()
+    }
+
+    fn publishing(&self) -> bool {
+        self.inner.prepared.lock().open()
     }
 
     fn give_to_recovery(&self) {
@@ -217,19 +221,15 @@ where
     {
         let access = self.attempt_view().lock_accesses().await;
         let permit = self.mutate_permit().await?;
+        refuse_after_recovery(self)?;
+        // A failed flush leaves the transaction of its serve in the slot. Its
+        // call then fails the attempt, and the reset aborts the transaction.
         let emptied = (self.attempt_view())
             .flush(access, &permit, CommitKind::Whole)
-            .await;
+            .await?;
         // The serve of this flush leaves the open transaction of its sends in
         // the slot. The permit keeps it there until the take.
-        let prepared = self.take_prepared(&permit);
-        let emptied = match emptied {
-            Ok(emptied) => emptied,
-            Err(error) => {
-                self.inner.transactional.abort_open(prepared).await;
-                return Err(error);
-            }
-        };
+        let prepared = self.inner.prepared.lock().take();
         let (completed, batch) = match prepared {
             Some(prepared) => {
                 let (completed, batch) = publish(self, prepared, emptied).await?;

@@ -9,33 +9,43 @@
 //! A collection commit completes no call. On an ordinary partition it
 //! publishes the held records too. On a partition that sends transactionally,
 //! it fails before it takes work, and the end of the attempt publishes them.
+//!
+//! On a partition that sends transactionally, a whole commit can also fail
+//! before its decision, or its call can leave it before it returns. Its
+//! attempt then fails, publishes nothing, and settles no call.
 
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, bail, ensure};
+use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use tokio::select;
 use tokio::sync::{Notify, watch};
-use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::super::crash::{owner, redeliver};
 use super::super::leaf::{Script, Step};
 use super::super::{Adapter, drain, events, tracker};
-use super::selected::{self, Decisions, check_commit_run, check_log};
-use super::{Commit, Expect, Plan, Publisher, Tally, filter};
+use super::selected::{self, Decisions, Stall, check_log};
+use super::{Commit, Expect, GUARD, Leave, Plan, Publisher, Tally, filter};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::error::ErrorCategory;
+use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
+use crate::tests::transactional::broker::Broker;
 use crate::timers::TimerManager;
 use crate::timers::test_support::setup_timer_manager;
+
+/// The delivery delay of the broker in a case that `delays`.
+const DELIVERY: Duration = Duration::from_millis(1);
 
 /// A run of `length` messages of one key, and the plan of its committing
 /// call.
@@ -45,9 +55,25 @@ struct Case {
     plan: Plan,
     /// Whether the partition sends transactionally.
     selected: bool,
-    /// With a crash of a whole commit, the index of an earlier message whose
-    /// dedup record never finishes. The commit then never returns.
-    stalls: Option<usize>,
+    /// With a crash of a whole commit, the point inside the commit where its
+    /// first attempt stops. The commit then never returns.
+    stalls: Option<Point>,
+    /// On a selected partition, whether the store rejects the first stage, so
+    /// the first whole commit aborts after it takes the transaction.
+    rejects: bool,
+    /// Whether the broker delivers each record after a delay, so a serve is
+    /// still open when a call leaves its commit.
+    delays: bool,
+}
+
+/// Where the first attempt of a whole commit stops, as at a crash.
+#[derive(Clone, Copy, Debug)]
+enum Point {
+    /// At the dedup record of the earlier message at this index.
+    Record(usize),
+    /// On a selected partition, after the coordinator saved the decision.
+    /// Its Kafka transaction stays open, and Kafka aborts it at the restart.
+    Decision,
 }
 
 /// The dedup store of the first owner. The insert of the id `stalls`
@@ -76,17 +102,30 @@ impl DeduplicationStore for Stalling {
     }
 }
 
+impl Case {
+    /// The broker of the case.
+    fn broker(&self) -> Broker {
+        Broker::delayed(if self.delays {
+            DELIVERY
+        } else {
+            Duration::ZERO
+        })
+    }
+}
+
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
         let length = usize::from(u8::arbitrary(g) % 6 + 1);
-        let crash = bool::arbitrary(g);
+        let commit = match u8::arbitrary(g) % 4 {
+            0 => Commit::Whole,
+            1 => Commit::Collection,
+            2 => Commit::Left(Leave::Serve),
+            _ => Commit::Left(Leave::Abort),
+        };
+        let crash = matches!(commit, Commit::Whole | Commit::Collection) && bool::arbitrary(g);
         let plan = Plan {
             at: usize::arbitrary(g) % length,
-            commit: if bool::arbitrary(g) {
-                Commit::Whole
-            } else {
-                Commit::Collection
-            },
+            commit,
             heals: if crash {
                 1
             } else {
@@ -94,13 +133,31 @@ impl Arbitrary for Case {
             },
             crash,
         };
-        let stalls = (crash && plan.commit == Commit::Whole && plan.at > 0 && bool::arbitrary(g))
-            .then(|| usize::arbitrary(g) % plan.at);
+        let selected = bool::arbitrary(g);
+        let stalls = if crash && plan.commit == Commit::Whole {
+            match u8::arbitrary(g) % 3 {
+                1 if plan.at > 0 => Some(Point::Record(usize::arbitrary(g) % plan.at)),
+                2 if selected => Some(Point::Decision),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // A run of one message is a single attempt, which a permanent failure
+        // settles without a retry. A call that leaves fails as `Transient`.
+        let aborts = match commit {
+            Commit::Whole => !crash && length > 1,
+            Commit::Left(leave) => leave == Leave::Abort,
+            Commit::Collection => false,
+        };
+        let rejects = selected && aborts && bool::arbitrary(g);
         Self {
             length,
             plan,
-            selected: bool::arbitrary(g),
+            selected,
             stalls,
+            rejects,
+            delays: bool::arbitrary(g),
         }
     }
 }
@@ -119,15 +176,25 @@ impl Arbitrary for Case {
 /// - On a selected partition, a whole commit saves one decision. It names the
 ///   dedup ids of exactly the earlier calls of its run, also an empty list, and
 ///   the records that it publishes. A collection commit fails and publishes
-///   nothing. The first decision comes before every promotion, each decision
-///   has a record, and each Kafka transaction has its decision.
+///   nothing. Each decision comes before the promotion of its stage, each Kafka
+///   commit has its decision, and each Kafka transaction holds a record.
+/// - On a selected partition, a whole commit whose stage the store rejects, or
+///   that its call leaves before its decision, fails its attempt. The call
+///   leaves before the commit takes the transaction, or while the commit aborts
+///   it. The attempt publishes nothing and settles no call, even when the call
+///   returns `Ok`. The earlier calls run again, and the call then runs alone.
 /// - After a crash, the next owner calls no message that a whole commit
 ///   completed. A stalled record leaves the admission of the key to record its
-///   id from the Committed row. On a selected partition, the stalled record
-///   keeps the decision of the commit for recovery.
+///   id from the Committed row. On a selected partition, the next owner
+///   recovers the saved decision of the commit first: it records the ids of the
+///   decision and clears the row, and it resends nothing that Kafka committed.
+///   A crash after the decision write leaves its Kafka transaction open, and
+///   Kafka aborts it. Recovery then sends its records again. After recovery,
+///   each event of a whole commit has exactly one visible copy. The last owner
+///   leaves the row idle.
 /// - Each event has its expected calls and its expected copies. A retry of the
-///   current call adds a call. Only a call adds a copy, so a flush never
-///   publishes twice and recovery resends nothing.
+///   current call adds a call. Only a call adds a visible copy, so a flush
+///   never publishes twice and recovery resends only what Kafka aborted.
 /// - Every copy of a message's record has the identity that its dedup id
 ///   derives.
 ///
@@ -143,18 +210,26 @@ async fn commit_in_run(case: Case) -> Result<()> {
         plan,
         selected,
         stalls,
+        ..
     } = case;
     let raw = MemoryCellStore::new(MemoryCells::new());
+    let cells = selected::cells(&raw, case.rejects)?;
     let dedup = MemoryDeduplicationStore::new();
     let segment = Uuid::new_v4();
     let script = Arc::new(Script::one_key(&vec![Step::Count; length], length));
     let first = tracker(length);
     let ([queue, ..], ids) = events(&script, &first).await?;
     let ids: Arc<[Uuid]> = Arc::from(ids);
-    let tally = Tally::default();
+    let tally = Tally {
+        broker: case.broker(),
+        ..Tally::default()
+    };
     let stalling = Stalling {
         inner: dedup.clone(),
-        stalls: stalls.map(|index| ids[index]),
+        stalls: match stalls {
+            Some(Point::Record(index)) => Some(ids[index]),
+            Some(Point::Decision) | None => None,
+        },
         crashed: tally.crashed.clone(),
     };
     let publisher = Publisher {
@@ -163,7 +238,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
         dedup: dedup.clone(),
         tally: tally.clone(),
     };
-    let decisions = Decisions::new(&raw, segment, tally.decisions.clone()).await?;
+    let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
 
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shared = Shared {
@@ -173,29 +248,21 @@ async fn commit_in_run(case: Case) -> Result<()> {
     };
     let handler = retry(filter(publisher.clone(), stalling.clone()))?;
     let runs = Runs::new(length);
-    let crashed = if selected {
-        let manager = selected::owner(&raw, stalling, segment, &tally.broker, decisions.clone());
-        let manager = manager.await?;
-        until_crash(
-            drain(queue, runs, &handler, shared.services(&manager)),
-            &tally,
-        )
-        .await
+    if selected {
+        let store = match stalls {
+            Some(Point::Decision) => decisions.stalling(Stall::Decided, tally.crashed.clone()),
+            Some(Point::Record(_)) | None => decisions.clone(),
+        };
+        let manager = selected::owner(&cells, stalling, segment, &tally.broker, store)?;
+        let process = drain(queue, runs, &handler, shared.services(&manager));
+        until_crash(process, &tally, plan).await?;
     } else {
         let manager = owner(&raw, stalling, segment)?;
-        until_crash(
-            drain(queue, runs, &handler, shared.services(&manager)),
-            &tally,
-        )
-        .await
-    };
-    ensure!(
-        crashed.as_ref().ok() == Some(&plan.crash),
-        "the first owner ended with {crashed:?}, expected Ok({}). An error is a hang",
-        plan.crash
-    );
+        let process = drain(queue, runs, &handler, shared.services(&manager));
+        until_crash(process, &tally, plan).await?;
+    }
 
-    if plan.crash && restarts(&case) {
+    if plan.crash {
         let interrupted = tally.calls.lock().len();
         let healed = Publisher {
             plan: Plan {
@@ -206,14 +273,11 @@ async fn commit_in_run(case: Case) -> Result<()> {
         };
         let handler = retry(filter(healed, dedup.clone()))?;
         if selected {
-            let next = selected::owner(
-                &raw,
-                dedup.clone(),
-                segment,
-                &tally.broker,
-                decisions.clone(),
-            );
-            let next = next.await?;
+            let broker = tally.broker.restarted();
+            broker.expire();
+            let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
+            timeout(GUARD, next.recover(&shared.timers)).await??;
+            check_recovered(&case, &tally, &ids)?;
             redeliver(&script, None, &handler, shared.services(&next)).await?;
         } else {
             let next = owner(&raw, dedup.clone(), segment)?;
@@ -225,7 +289,13 @@ async fn commit_in_run(case: Case) -> Result<()> {
             !again.iter().copied().any(retired),
             "the next owner called a retired message: {again:?}"
         );
-    } else if !plan.crash {
+    }
+    // A Kafka transaction that the run left can stop the run, so this check
+    // comes first.
+    if selected {
+        check_log(&tally.decisions, &tally.broker)?;
+    }
+    if !plan.crash {
         ensure!(
             first.shutdown().await == Some(i64::try_from(length)? - 1),
             "an offset never committed"
@@ -233,13 +303,6 @@ async fn commit_in_run(case: Case) -> Result<()> {
     }
     shutdown.send_replace(ShutdownPhase::Cancelling);
     check_case(&case, &tally, &ids, &decisions).await
-}
-
-/// Whether a next owner processes the messages again after a crash. A
-/// stalled record of a selected partition keeps the decision of the commit.
-/// Recovery of a saved decision comes with #168.
-fn restarts(case: &Case) -> bool {
-    !(case.selected && case.stalls.is_some())
 }
 
 /// Checks what the commits of `case` saw, and the calls and the copies of
@@ -250,61 +313,105 @@ async fn check_case(case: &Case, tally: &Tally, ids: &[Uuid], decisions: &Decisi
         plan,
         selected,
         stalls,
+        rejects,
+        ..
     } = *case;
+    let at = plan.at;
+    // An ordinary partition has no serve to leave, so its call waits.
+    let whole = matches!(plan.commit, Commit::Whole | Commit::Left(_));
     let refused = selected && plan.commit == Commit::Collection;
-    let commits = match (plan.crash, stalls, restarts(case)) {
-        (false, ..) => plan.heals,
-        (true, None, _) => 2,
-        (true, Some(_), true) => 1,
-        (true, Some(_), false) => 0,
+    // The first attempt of the committing call fails, and publishes nothing.
+    let aborted = selected && (plan.commit == Commit::Left(Leave::Serve) || rejects);
+    let commits = match (plan.crash, stalls) {
+        (false, _) if aborted => plan.heals.max(2),
+        (false, _) => plan.heals,
+        (true, None) => 2,
+        (true, Some(_)) => 1,
     };
-    tally.check_commits(plan.at, commits, ids, |attempt| {
-        let earlier = plan.commit == Commit::Whole || attempt > 1;
-        // Only the first attempt runs in the run. A later one runs alone.
-        let decision = (selected && plan.commit == Commit::Whole).then(|| match attempt {
-            1 => (0..plan.at, plan.at + 1),
-            _ => (0..0, 1),
-        });
-        Expect {
-            committed: !refused,
-            retired: (0..plan.at).filter(|_| earlier).collect(),
-            own: if refused { 0 } else { attempt },
-            earlier: !refused || attempt > 1,
-            decision,
+    // The store rejects the stage of a commit that the call awaits as
+    // `Permanent`. A collection commit with held sends fails as `Transient`.
+    let first = match plan.commit {
+        Commit::Left(_) => Err(None),
+        _ => Err(Some(ErrorCategory::Permanent)),
+    };
+    tally.check_commits(at, commits, ids, |attempt| match (aborted, attempt) {
+        (true, 1) => Expect {
+            outcome: first,
+            retired: Vec::new(),
+            own: 0,
+            earlier: false,
+            decision: None,
+        },
+        // The earlier calls ran again first, and the call runs alone.
+        (true, _) => Expect {
+            outcome: Ok(()),
+            retired: (0..at).collect(),
+            own: attempt - 1,
+            earlier: true,
+            decision: Some((0..0, 1)),
+        },
+        (false, _) => {
+            let earlier = whole || attempt > 1;
+            // Only the first attempt runs in the run. A later one runs alone.
+            let decision = (selected && whole).then(|| match attempt {
+                1 => (0..at, at + 1),
+                _ => (0..0, 1),
+            });
+            Expect {
+                outcome: if refused {
+                    Err(Some(ErrorCategory::Transient))
+                } else {
+                    Ok(())
+                },
+                retired: (0..at).filter(|_| earlier).collect(),
+                own: if refused { 0 } else { attempt },
+                earlier: !refused || attempt > 1,
+                decision,
+            }
         }
     })?;
-    if selected {
-        check_log(&tally.decisions, tally.broker.commits())?;
-    }
+    // Recovery of a stalled commit clears its decision before the next owner
+    // admits a key, and each later decision clears after its commit.
+    let saved = decisions.saved().await?;
+    ensure!(
+        saved.is_none(),
+        "the last owner left the decision {saved:?}"
+    );
 
-    if !restarts(case) {
-        let Some(saved) = decisions.saved().await? else {
-            bail!("the stalled commit left no decision for recovery");
-        };
-        let [run] = saved.runs() else {
-            bail!("the saved decision is {saved:?}");
-        };
-        check_commit_run(run, ids, 0..plan.at, plan.at + 1)?;
-        let first = |index: usize| usize::from(index <= plan.at);
-        return tally.check(
-            length,
-            |index| (first(index), first(index)),
-            |index| ids[index],
-        );
-    }
-
-    let calls = |index: usize| match (plan.crash, plan.commit) {
-        (false, _) if index == plan.at => plan.heals,
+    let calls = |index: usize| match (plan.crash, whole) {
+        (false, _) if aborted && index < at => 2,
+        (false, _) if aborted && index == at => plan.heals.max(2),
+        (false, _) if index == at => plan.heals,
         (false, _) => 1,
-        (true, Commit::Whole) => 1 + usize::from(index == plan.at),
-        (true, Commit::Collection) => 1 + usize::from(index <= plan.at),
+        (true, true) => 1 + usize::from(index == at),
+        (true, false) => 1 + usize::from(index <= at),
     };
     // A refused commit publishes nothing, so only the attempt that ends
-    // publishes its records.
-    let copies = |index| if refused { 1 } else { calls(index) };
+    // publishes its records. An aborted first attempt publishes nothing.
+    let copies = |index| match (refused, aborted && index == at) {
+        (true, _) => 1,
+        (false, true) => calls(index) - 1,
+        (false, false) if aborted => 1,
+        (false, false) => calls(index),
+    };
     tally.check(
         length,
         |index| (calls(index), copies(index)),
+        |index| ids[index],
+    )
+}
+
+/// Checks the calls and the copies of a selected `case` after the next owner
+/// recovered and before it dispatches. The first owner called each event up
+/// to the committing call once. A whole commit leaves exactly one visible copy
+/// of each of their records: Kafka committed it, or recovery sent it again
+/// after an abort. A refused collection commit leaves none.
+fn check_recovered(case: &Case, tally: &Tally, ids: &[Uuid]) -> Result<()> {
+    let refused = case.plan.commit == Commit::Collection;
+    let calls = |index| usize::from(index <= case.plan.at);
+    tally.check(
+        case.length,
+        |index| (calls(index), if refused { 0 } else { calls(index) }),
         |index| ids[index],
     )
 }
@@ -330,14 +437,25 @@ impl Shared {
 }
 
 /// Drives the first owner until `process` ends or the committing call
-/// reaches its crash point. Returns whether it crashed, or an error at a
-/// hang.
-async fn until_crash(process: impl Future<Output = ()>, tally: &Tally) -> Result<bool, Elapsed> {
-    timeout(Duration::from_secs(600), async {
+/// reaches its crash point. Checks that it crashed only by `plan`, and that
+/// it did not hang.
+async fn until_crash(process: impl Future<Output = ()>, tally: &Tally, plan: Plan) -> Result<()> {
+    let crashed = timeout(GUARD, async {
         select! {
             () = process => false,
             () = tally.crashed.notified() => true,
         }
     })
-    .await
+    .await;
+    ensure!(
+        !tally.runaway.load(Ordering::SeqCst),
+        "the committing call ran more than {} times, so a commit failed each attempt",
+        plan.heals.max(2)
+    );
+    ensure!(
+        crashed == Ok(plan.crash),
+        "the first owner ended with {crashed:?}, expected Ok({}). An error is a hang",
+        plan.crash
+    );
+    Ok(())
 }

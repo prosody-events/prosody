@@ -84,7 +84,7 @@ struct CallLayer {
 }
 
 /// The name of the held sends in spans, logs, and failures.
-const SEND: &str = "prosody::send";
+pub(in crate::batch) const SEND: &str = "prosody::send";
 
 /// The work that one flush applies: the records, the timer calls, and the
 /// answers since the last commit. `timers` is `None` when the handler made no
@@ -262,9 +262,12 @@ impl HeldWork {
 #[error("a collection commit cannot publish the held sends of a transactional input")]
 struct CommitWithSends;
 
+/// A collection commit with held sends is an error in the handler code, not
+/// corrupt data. The attempt retries, so the key stops and the alert names
+/// the error, but no event is lost.
 impl ClassifyError for CommitWithSends {
     fn classify_error(&self) -> ErrorCategory {
-        ErrorCategory::Permanent
+        ErrorCategory::Transient
     }
 }
 

@@ -165,6 +165,11 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
         permit: &OpPermit<'_>,
     ) -> Option<<Self::Transactional as Transactional>::Prepared>;
 
+    /// Whether the open transaction of a whole commit has not yet passed its
+    /// decision or failed the attempt. A call that returns then fails its
+    /// attempt.
+    fn publishing(&self) -> bool;
+
     /// Gives the event to recovery: a batch of the event failed after its
     /// decision write. Retry, the run dispatch and settle then abandon the
     /// event, so no handler call runs for it again.

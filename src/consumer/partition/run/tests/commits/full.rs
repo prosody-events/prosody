@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::super::{Event, drain, registry, tracker};
-use super::selected::{Decisions, WINDOW, row};
+use super::selected::{self, Decisions, WINDOW, row};
 use super::{KEY, SENDS, Tally, terminal};
 use crate::Topic;
 use crate::batch::CallLimitError;
@@ -236,7 +236,7 @@ impl FallibleHandler for Flood {
 /// [`Flood`] with `sends` records for each call, on a partition that sends
 /// transactionally with the default limits.
 async fn dispatch(key: &str, length: usize, sends: usize) -> Result<Outcome> {
-    let raw = MemoryCellStore::new(MemoryCells::new());
+    let cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?;
     let dedup = MemoryDeduplicationStore::new();
     let segment = Uuid::new_v4();
     let tracker = tracker(length);
@@ -248,20 +248,19 @@ async fn dispatch(key: &str, length: usize, sends: usize) -> Result<Outcome> {
         tally: tally.clone(),
         refused: Arc::default(),
     };
-    let decisions = Decisions::new(&raw, segment, tally.decisions.clone()).await?;
+    let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
     let coordinator = coordinator(
         &tally.broker,
         Owner::default(),
         decisions,
         row(),
-        SENDS,
         WINDOW,
         Limits::DEFAULT,
     );
     let coordinator = Watched::new(coordinator.await?);
     let seen = coordinator.seen();
     let manager = transactional_test_manager(
-        raw,
+        cells,
         dedup.clone(),
         registry()?,
         segment,

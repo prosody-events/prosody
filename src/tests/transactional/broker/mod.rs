@@ -39,6 +39,7 @@ use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, Semaphore, watch};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -79,6 +80,12 @@ struct Log {
     first: Mutex<Option<CompactDateTime>>,
     /// The aborts that ended.
     aborts: AtomicUsize,
+    /// Notified when an abort starts.
+    aborting: Notify,
+    /// Notified when a producer enqueues a record.
+    enqueued: Notify,
+    /// The transactions that ended with no record.
+    empty: AtomicUsize,
     /// Each abort waits to read it. A test holds its write lock to stop
     /// them.
     hold: Arc<RwLock<()>>,
@@ -156,7 +163,7 @@ impl Default for Broker {
 
 impl Broker {
     /// A broker that delivers each record `delay` after its enqueue.
-    pub(super) fn delayed(delay: Duration) -> Self {
+    pub(crate) fn delayed(delay: Duration) -> Self {
         Self {
             log: Arc::new(Log {
                 delay,
@@ -169,7 +176,7 @@ impl Broker {
 
     /// The broker as the next owner sees it. Every producer of an earlier
     /// owner is dead from now on.
-    pub(super) fn restarted(&self) -> Self {
+    pub(crate) fn restarted(&self) -> Self {
         let epoch = self.log.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
             log: self.log.clone(),
@@ -180,7 +187,7 @@ impl Broker {
 
     /// Aborts each open transaction of a dead producer, as Kafka does after
     /// its transaction timeout.
-    pub(super) fn expire(&self) {
+    pub(crate) fn expire(&self) {
         let current = self.log.epoch.load(Ordering::SeqCst);
         for entry in self.log.entries.lock().iter_mut() {
             if entry.state == State::Open && entry.epoch < current {
@@ -281,8 +288,23 @@ impl Broker {
     }
 
     /// Stops each abort until the guard drops.
-    pub(super) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
+    pub(crate) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
         self.log.hold.clone().write_owned().await
+    }
+
+    /// Completes when an abort starts after the first poll.
+    pub(crate) fn aborting(&self) -> Notified<'_> {
+        self.log.aborting.notified()
+    }
+
+    /// Completes when a producer enqueues a record after the first poll.
+    pub(crate) fn enqueued(&self) -> Notified<'_> {
+        self.log.enqueued.notified()
+    }
+
+    /// The count of the transactions that ended with no record.
+    pub(crate) fn empty(&self) -> usize {
+        self.log.empty.load(Ordering::SeqCst)
     }
 
     /// Stops each commit before it applies, until the guard drops.
