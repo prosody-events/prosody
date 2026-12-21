@@ -65,7 +65,6 @@ pub struct StagedCollection {
 
 /// The run of one session in a batch decision. It wraps [`Run`] because this
 /// public sealed trait cannot name a crate-private type.
-#[cfg(test)]
 pub struct DecisionRun(pub(crate) Run);
 
 /// Shows that a promote finished, so a Committed row names the messages of

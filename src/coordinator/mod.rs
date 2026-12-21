@@ -32,10 +32,9 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, Pending, pending};
 
-#[cfg(test)]
 mod partition;
 mod publish;
-#[cfg(test)]
+mod selection;
 pub(crate) use partition::{Coordinator, Settings};
 pub(crate) use publish::{Unpublished, decide_and_promote};
 
