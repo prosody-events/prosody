@@ -393,7 +393,7 @@ async fn interrupted(
 /// The decision in the row of `segment`.
 async fn decided(store: &Gated, segment: SegmentKey) -> Result<Decision> {
     match DecisionWriter::open(store.inner.clone(), segment, store.limits).await? {
-        (_, Pending::Decided(decision)) => Ok(decision),
+        (_, Pending::Decided(decision)) => Ok(*decision),
         (_, Pending::Idle) => bail!("the row lost its decision before recovery finished"),
     }
 }

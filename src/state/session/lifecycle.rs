@@ -22,6 +22,8 @@ use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
 use futures::future::join;
+#[cfg(test)]
+use smallvec::SmallVec;
 use std::future::Future;
 use std::iter::once;
 use std::sync::atomic::Ordering;
@@ -127,7 +129,7 @@ where
         // only the earlier calls, also in a timer event.
         let source = match (completes, self.inner.event) {
             (Completes::Commit(earlier), _) => {
-                Source::Messages(earlier.map_or_else(Vec::new, |earlier| {
+                Source::Messages(earlier.map_or_else(SmallVec::new, |earlier| {
                     let (head, later) = earlier.evidence();
                     once(head)
                         .chain(later.ids().map(MessageMarker::new))
@@ -148,7 +150,7 @@ where
             key: self.inner.state_key.key.clone(),
             source,
             stage,
-            outputs: Vec::new(),
+            outputs: SmallVec::new(),
         }))
     }
 

@@ -1,34 +1,35 @@
 //! The coordinator of one source partition, over the producer pool of its
 //! client and the segment row of the partition.
 
-use super::{
-    Completes, DestinationError, Destinations, Plan, SessionStage, Transactional, Undecided,
-};
+use super::{Completes, Destinations, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends, Weight};
+use crate::consumer::middleware::Recorded;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{
     BatchId, Decision, Destination, InvalidDecision, Output, OverLimit, RecordFingerprint,
     SegmentKey, check_destinations,
 };
-use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::error::RetryAlert;
 use crate::producer::transaction::{
-    CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, Requester, SendError,
-    TransactionError, Transactions,
+    Coordinates, Factory, Lease, Ownership, Requester, TransactionError, Transactions,
 };
-use crate::state::session::sealed::{DecisionRun, MarkerIdentity, Persisted, StateLifecycle};
-use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
+use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
+use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use futures::future::try_join_all;
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use thiserror::Error;
 use tokio::select;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, warn};
+
+mod error;
+
+use error::PartitionError;
 
 /// The coordinator of the transactional sends of one source partition.
 ///
@@ -78,8 +79,9 @@ struct Inner<F: Factory, O, S> {
 /// An open transaction that delivered every record of one attempt.
 pub(crate) struct Prepared<F: Factory> {
     lease: Lease<F>,
-    /// The address of each record, in call order.
-    outputs: Vec<Output>,
+    /// The address of each record, in call order. They become the outputs
+    /// of the decision.
+    outputs: SmallVec<[Output; 1]>,
     /// The recovery deadline of the batch. The clock read that sets it comes
     /// before the first enqueue, so no record is older than the deadline
     /// allows.
@@ -299,7 +301,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
                 }
             };
         // Kafka places each record on the topic of the record, in call order.
-        let mut outputs = Vec::with_capacity(records.len());
+        let mut outputs = SmallVec::with_capacity(records.len());
         let mut unplaced = records.iter();
         let place = |placed: Coordinates| {
             let Some(record) = unplaced.next() else {
@@ -405,7 +407,7 @@ where
             BatchId::new(),
             version,
             deadline,
-            vec![run],
+            smallvec![run],
             settings.limits,
         );
         let decision = match decision {
@@ -446,8 +448,8 @@ where
         Ok(Decided { lease, batch })
     }
 
-    async fn commit(&self, decided: Decided<F, S>, _promoted: &Persisted) -> Option<Retiring<S>> {
-        let Decided { lease, batch } = decided;
+    async fn commit(&self, publishable: Publishable<Decided<F, S>>) -> Option<Retiring<S>> {
+        let Decided { lease, batch } = publishable.into_decided();
         if let Err(failure) = lease.commit().await {
             error!(
                 segment = ?self.inner.segment,
@@ -461,7 +463,7 @@ where
         Some(batch)
     }
 
-    async fn retire(&self, committed: Retiring<S>) {
+    async fn retire(&self, committed: Retiring<S>, _recorded: &Recorded) {
         let Retiring { mut slot, writer } = committed;
         let alert = RetryAlert::default();
         let clear = writer.write(Update::CLEAR, &alert, || self.inner.revoked());
@@ -488,77 +490,5 @@ fn confirm(aborted: Result<(), TransactionError>) {
              the next transaction of its transactional ID fences the open one. No record of the \
              transaction becomes visible."
         );
-    }
-}
-
-/// A failed prepare.
-#[derive(Debug, Error)]
-pub(crate) enum PartitionError {
-    /// A destination can remove a record before recovery reads it.
-    #[error(transparent)]
-    Destination(#[from] DestinationError),
-
-    /// The records break a limit of one batch decision.
-    #[error(transparent)]
-    Invalid(#[from] InvalidDecision),
-
-    /// The records break a limit that each send checks before the prepare.
-    /// This is a defect.
-    #[error("a prepare broke a limit that each send checks: {0}")]
-    Unchecked(InvalidDecision),
-
-    /// The records do not fit in the client capacity.
-    #[error(transparent)]
-    Capacity(#[from] CapacityError),
-
-    /// No producer began the transaction.
-    #[error(transparent)]
-    Lease(#[from] LeaseError),
-
-    /// The clock cannot give the recovery deadline.
-    #[error(transparent)]
-    Clock(#[from] CompactDateTimeError),
-
-    /// A record failed.
-    #[error(transparent)]
-    Send(SendError),
-
-    /// The lease did not place each record once. This is a defect.
-    #[error("the producer did not place each record of the transaction once")]
-    Unplaced,
-
-    /// The cancel signal of the attempt stopped the prepare.
-    #[error("the attempt stopped before every record arrived")]
-    Cancelled,
-
-    /// A decided batch of the partition did not retire, so the partition
-    /// publishes nothing more until recovery finishes the batch.
-    #[error("a decided batch of the partition waits for recovery")]
-    Stopped,
-}
-
-impl ClassifyError for PartitionError {
-    fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Destination(error) => error.classify_error(),
-            Self::Unchecked(_)
-            | Self::Stopped
-            | Self::Unplaced
-            | Self::Lease(LeaseError::Revoked)
-            | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
-            Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
-                ErrorCategory::Permanent
-            }
-            // A call or a decision over its limits shows a limit that does not
-            // match the handler. No data is corrupt, so the key retries.
-            Self::Invalid(_)
-            | Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
-            | Self::Clock(_)
-            | Self::Cancelled
-            | Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => {
-                ErrorCategory::Transient
-            }
-            Self::Send(SendError::Kafka(error)) => error.classify_error(),
-        }
     }
 }

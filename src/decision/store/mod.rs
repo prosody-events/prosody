@@ -57,8 +57,9 @@ pub(crate) enum Stored {
 pub(crate) enum Pending {
     /// The partition has no decided batch.
     Idle,
-    /// The owner must finish this batch.
-    Decided(Decision),
+    /// The owner must finish this batch. It is boxed, because a decision
+    /// keeps one run inline.
+    Decided(Box<Decision>),
 }
 
 /// The bytes of one write of a segment row: an encoded decision, or empty
@@ -172,7 +173,7 @@ fn pending<E>(stored: Stored, limits: Limits) -> Result<Pending, OpenError<E>> {
         Stored::Missing => Err(OpenError::Missing),
         Stored::Null => Err(OpenError::Null),
         Stored::Value(bytes) if bytes.is_empty() => Ok(Pending::Idle),
-        Stored::Value(bytes) => Ok(Pending::Decided(Decision::decode(bytes, limits)?)),
+        Stored::Value(bytes) => Ok(Pending::Decided(Box::new(Decision::decode(bytes, limits)?))),
     }
 }
 

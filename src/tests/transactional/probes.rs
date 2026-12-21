@@ -7,14 +7,15 @@
 use super::broker::Owner;
 use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
+use crate::consumer::middleware::Recorded;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
-use crate::coordinator::{Completes, Plan, SessionStage, Transactional, Undecided};
+use crate::coordinator::{Completes, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::manager::Recover;
-use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::state::tests::support::Hold;
 use crate::timers::TimerManager;
@@ -248,12 +249,11 @@ impl<T: Transactional> Transactional for Watched<T> {
         self.inner.decide(prepared, session, stage, completes)
     }
 
-    fn commit<'a>(
-        &'a self,
-        decided: T::Decided,
-        promoted: &'a Persisted,
-    ) -> impl Future<Output = Option<T::Committed>> + Send + 'a {
-        let commit = self.inner.commit(decided, promoted);
+    fn commit(
+        &self,
+        publishable: Publishable<T::Decided>,
+    ) -> impl Future<Output = Option<T::Committed>> + Send + '_ {
+        let commit = self.inner.commit(publishable);
         async move {
             let committed = commit.await;
             let witness = self.seen.witness.lock().clone();
@@ -265,7 +265,11 @@ impl<T: Transactional> Transactional for Watched<T> {
         }
     }
 
-    fn retire(&self, committed: T::Committed) -> impl Future<Output = ()> + Send + '_ {
-        self.inner.retire(committed)
+    fn retire<'a>(
+        &'a self,
+        committed: T::Committed,
+        recorded: &'a Recorded,
+    ) -> impl Future<Output = ()> + Send + 'a {
+        self.inner.retire(committed, recorded)
     }
 }

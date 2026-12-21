@@ -3,9 +3,10 @@
 use super::{Keyed, Prove, Recovery, RecoveryError};
 use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
+use crate::consumer::middleware::Recorded;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::coordinator::{
-    Completes, Coordinator, Plan, SessionStage, Settings, Transactional, Undecided,
+    Completes, Coordinator, Plan, Publishable, SessionStage, Settings, Transactional, Undecided,
 };
 use crate::decision::SegmentKey;
 use crate::decision::store::DecisionStore;
@@ -13,7 +14,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::producer::transaction::{Factory, Ownership, Transactions};
 use crate::state::manager::Recover;
 use crate::state::registry::CollectionDefRegistry;
-use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
+use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::{SegmentVersion, TriggerStore};
@@ -268,17 +269,13 @@ where
         }
     }
 
-    async fn commit<'a>(
-        &'a self,
-        decided: Self::Decided,
-        promoted: &'a Persisted,
-    ) -> Option<Self::Committed> {
-        self.coordinator()?.commit(decided, promoted).await
+    async fn commit(&self, publishable: Publishable<Self::Decided>) -> Option<Self::Committed> {
+        self.coordinator()?.commit(publishable).await
     }
 
-    async fn retire(&self, committed: Self::Committed) {
+    async fn retire<'a>(&'a self, committed: Self::Committed, recorded: &'a Recorded) {
         if let Some(coordinator) = self.coordinator() {
-            coordinator.retire(committed).await;
+            coordinator.retire(committed, recorded).await;
         }
     }
 }

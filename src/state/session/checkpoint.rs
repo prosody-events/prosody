@@ -207,7 +207,7 @@ where
         &alert,
         shutdown,
     );
-    let (decided, persisted) = match decided.await {
+    let (publishable, persisted) = match decided.await {
         Ok(decided) => decided,
         Err(Unpublished::Restored) => {
             fail_attempt(session, ErrorCategory::Transient);
@@ -217,7 +217,7 @@ where
     };
     // The decision is durable, so the call may return.
     let _ = inner.prepared.lock().end();
-    let Some(committed) = transactional.commit(decided, &persisted).await else {
+    let Some(committed) = transactional.commit(publishable).await else {
         return Err(to_recovery(session));
     };
     drain(inner, names);
