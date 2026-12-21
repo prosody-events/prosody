@@ -1,11 +1,11 @@
 //! A broker abort after the decision, then a new owner that resends.
 //!
 //! The first owner decides one call and publishes it in one transaction. The
-//! broker aborts that transaction after the decision, so the row keeps the
-//! batch and the source stays uncommitted. A new owner then takes the
-//! partition. Its recovery proves the abort on Kafka, sends the decided
-//! records again in one transaction without a handler call, and retires the
-//! row.
+//! broker aborts that transaction after the decision, in place of the commit
+//! or by the transaction timeout. So the row keeps the batch and the source
+//! stays uncommitted. A new owner then takes the partition. Its recovery
+//! proves the abort on Kafka, sends the decided records again in one
+//! transaction without a handler call, and retires the row.
 //!
 //! The proof of the new owner reads Kafka through the outcome reader of the
 //! client. A probe holds the commit of the resend open, so the run measures
@@ -19,10 +19,12 @@ use super::super::fixture::{Fixture, GUARD};
 use super::super::oracle::{State, expect};
 use super::counted::Counted;
 use super::dispatch::{
-    EVENT, Factory, KEY, Writer, call, coordinator, finished, pool, rss, settings, start,
+    EVENT, Factory, Fault, KEY, TIMEOUT, Writer, call, coordinator, finished, pool, rss, settings,
+    start,
 };
+use super::first::abort_first;
 use super::member::{End, Probe, Timed, Transaction};
-use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, delay, joined};
+use super::reader::{EXPIRED, ORDINARY, Ordinary, Reader, Seen, WARM, delay, joined};
 use super::tests::outputs;
 use super::{Case, REQUIRED, TRANSACTION, emit};
 use crate::Topic;
@@ -58,9 +60,6 @@ use uuid::Uuid;
 /// exactly the call limit, so a change of this value fails that check.
 const BASE: usize = 1_748_890;
 
-/// The transaction timeout of both owners.
-const TIMEOUT: Duration = Duration::from_secs(60);
-
 /// 10,000 outputs whose bytes fill the 8 MiB call limit exactly.
 const EXACT: Case = Case {
     records: REQUIRED.records,
@@ -70,7 +69,7 @@ const EXACT: Case = Case {
 };
 
 /// What the resend run observed.
-struct Resent {
+pub(super) struct Resent {
     /// The transactions of the first owner. The broker aborted the first.
     aborted: Vec<Transaction>,
     /// The transactions of the recovering owner.
@@ -122,8 +121,8 @@ fn ten_thousand_outputs_resend_once_after_a_broker_abort() -> Result<()> {
     TEST_RUNTIME.block_on(async {
         let case = Case::REQUIRED;
         let store = MemoryDecisionStore::default();
-        let resent = Box::pin(resend(case, store, prover(case.limits()?)?)).await?;
-        exactly_once(case, &resent)
+        let resent = Box::pin(resend(case, store, prover(case.limits()?)?, Fault::Abort)).await?;
+        exactly_once(case, &resent, End::Injected)
     })
 }
 
@@ -138,8 +137,8 @@ fn ten_thousand_outputs_resend_once_through_cassandra() -> Result<()> {
         let case = Case::REQUIRED;
         let shared = test_cassandra_store().await?.clone();
         let store = CassandraDecisionStore::new(shared, TEST_KEYSPACE).await?;
-        let resent = Box::pin(resend(case, store, prover(case.limits()?)?)).await?;
-        exactly_once(case, &resent)
+        let resent = Box::pin(resend(case, store, prover(case.limits()?)?, Fault::Abort)).await?;
+        exactly_once(case, &resent, End::Injected)
     })
 }
 
@@ -153,21 +152,22 @@ fn a_call_at_its_byte_limit_resends_once_after_a_broker_abort() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let store = MemoryDecisionStore::default();
-        let resent = Box::pin(resend(EXACT, store, prover(EXACT.limits()?)?)).await?;
+        let resent = Box::pin(resend(EXACT, store, prover(EXACT.limits()?)?, Fault::Abort)).await?;
         let reserved = resent.aborted.first().map_or(0, |aborted| aborted.bytes);
         ensure!(
             reserved == EXACT.call.bytes,
             "the call reserved {reserved} bytes, not the {} bytes of its limit",
             EXACT.call.bytes
         );
-        exactly_once(EXACT, &resent)
+        exactly_once(EXACT, &resent, End::Injected)
     })
 }
 
-/// Runs `case` under a broker abort after the decision, then recovers the
-/// partition as a new owner that proves the abort with `prover`. The row
-/// lives in `store`. The run deletes its topics on every path.
-async fn resend<P, S>(case: Case, store: S, prover: P) -> Result<Resent>
+/// Runs `case` under the broker abort `fault` after the decision, then
+/// recovers the partition as a new owner that proves the abort with
+/// `prover`. The row lives in `store`. The run deletes its topics on every
+/// path.
+pub(super) async fn resend<P, S>(case: Case, store: S, prover: P, fault: Fault) -> Result<Resent>
 where
     P: Prove + 'static,
     S: DecisionStore + Clone,
@@ -176,7 +176,15 @@ where
     let control = format!("tx-workload-resend-control-{}", Uuid::new_v4());
     create_topic(&destination, 1).await?;
     create_topic(&control, 1).await?;
-    let resent = Box::pin(resend_on(case, store, prover, &destination, &control)).await;
+    let resent = Box::pin(resend_on(
+        case,
+        store,
+        prover,
+        fault,
+        &destination,
+        &control,
+    ))
+    .await;
     delete_topic(&destination).await?;
     delete_topic(&control).await?;
     resent
@@ -188,6 +196,7 @@ async fn resend_on<P, S>(
     case: Case,
     store: S,
     prover: P,
+    fault: Fault,
     destination: &str,
     control: &str,
 ) -> Result<Resent>
@@ -220,6 +229,7 @@ where
         writer.clone(),
         Counted::new(store.clone()),
         segment,
+        fault,
     )
     .await?;
     let aborted = rss()?;
@@ -255,7 +265,7 @@ where
 
     let mut read = joined(read).await?;
     let ordinary = delay(&read, sent)?;
-    read.retain(|seen| seen.key != ORDINARY);
+    read.retain(|seen| seen.key != ORDINARY && seen.key != EXPIRED);
     let replayed = second.ended();
     let to_resend = replayed.first().map_or(Duration::ZERO, |transaction| {
         transaction.begun.saturating_duration_since(begun)
@@ -288,38 +298,6 @@ where
         control,
         rss: [before, aborted, open, rss()?],
     })
-}
-
-/// Runs the call of `writer` as the first owner of the idle row `segment`
-/// in `decisions`. The broker aborts its transaction after the decision.
-/// Returns the probe of its producers, the encoded decision, and the
-/// committed source offset.
-async fn abort_first<S: DecisionStore + Clone>(
-    fixture: &Fixture,
-    writer: Writer,
-    decisions: Counted<S>,
-    segment: SegmentKey,
-) -> Result<(Arc<Probe>, Bytes, Option<i64>)> {
-    let limits = writer.case.limits()?;
-    decisions.write(segment, Bytes::new()).await?;
-    let first = Arc::new(Probe::default());
-    first.abort_next();
-    let transactions = pool(limits, TIMEOUT, NonZeroU16::MIN, &first)?;
-    let coordinator = coordinator(limits, transactions, &decisions, segment).await?;
-    let started = start(fixture, coordinator, writer, KEY, EVENT).await?;
-    finished(started.handle).await?;
-    let (_, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
-    ensure!(
-        matches!(pending, Pending::Decided(_)),
-        "the row lost its decision after the broker abort"
-    );
-    let decision = decisions
-        .log()
-        .decisions()
-        .next()
-        .cloned()
-        .unwrap_or_default();
-    Ok((first, decision, started.tracker.shutdown().await))
 }
 
 /// Runs `recover` until the held commit of `probe` waits. Meanwhile it sends
@@ -356,13 +334,14 @@ async fn behind<E: Display>(
     Ok((open, sent, control))
 }
 
-/// Checks that the new owner published each output of `case` exactly once,
-/// in call order and in one transaction, without a handler call. The
+/// Checks that the first owner ended its one transaction with `end`, and
+/// that the new owner published each output of `case` exactly once, in call
+/// order and in one transaction, without a handler call. The
 /// outputs keep the fingerprints of the decision, at the offsets of the
 /// replacement decision. Both collections hold the state of the call, and
 /// the row is idle. The source commits as in an uninterrupted run, and only
 /// after the resend and the dedup record.
-fn exactly_once(case: Case, resent: &Resent) -> Result<()> {
+pub(super) fn exactly_once(case: Case, resent: &Resent, end: End) -> Result<()> {
     report(case, resent)?;
     let ends = |transactions: &[Transaction]| {
         (transactions.iter())
@@ -370,8 +349,8 @@ fn exactly_once(case: Case, resent: &Resent) -> Result<()> {
             .collect::<Vec<_>>()
     };
     ensure!(
-        ends(&resent.aborted) == [(End::Injected, case.records)],
-        "the first owner ended {:?}, not one broker abort",
+        ends(&resent.aborted) == [(end, case.records)],
+        "the first owner ended {:?}, not one transaction that ended {end:?}",
         ends(&resent.aborted)
     );
     ensure!(
@@ -458,7 +437,7 @@ fn report(case: Case, resent: &Resent) -> Result<()> {
 }
 
 /// The outcome reader of a client under `limits` on the local broker.
-fn prover(limits: Limits) -> Result<OutcomeReader> {
+pub(super) fn prover(limits: Limits) -> Result<OutcomeReader> {
     let config = LoaderConfiguration {
         bootstrap_servers: vec![BOOTSTRAP.to_owned()],
         group_id: "prosody-test".to_owned(),

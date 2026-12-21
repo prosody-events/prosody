@@ -42,6 +42,9 @@ pub(super) struct Writer {
     pub(super) ops: Arc<[Op]>,
     pub(super) sends: usize,
     pub(super) tombstone: bool,
+    /// Whether the event is an excise record. An excise record makes the
+    /// same call as a message.
+    pub(super) excise: bool,
     pub(super) schedules: bool,
     pub(super) gives_up: bool,
     /// The apply hook of each call: `true` for `after_commit` with `Ok`.
@@ -53,12 +56,67 @@ impl FallibleHandler for Writer {
     type Output = ();
     type Payload = Value;
 
-    async fn on_message<C>(
+    fn on_message<C>(
         &self,
         context: C,
         _message: ConsumerMessage<Value>,
         _demand_type: DemandType,
-    ) -> Result<(), TestError>
+    ) -> impl Future<Output = Result<(), TestError>> + Send
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.call(context)
+    }
+
+    fn on_excise<C>(
+        &self,
+        context: C,
+        _message: ConsumerMessage<()>,
+        _demand_type: DemandType,
+    ) -> impl Future<Output = Result<(), TestError>> + Send
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.call(context)
+    }
+
+    fn on_timer<C>(
+        &self,
+        _context: C,
+        _trigger: Trigger,
+        _demand_type: DemandType,
+    ) -> impl Future<Output = Result<(), TestError>> + Send
+    where
+        C: EventContext<Payload = Value>,
+    {
+        ready(Err(TestError(ErrorCategory::Permanent)))
+    }
+
+    async fn after_commit<C>(&self, _context: C, result: Result<(), TestError>)
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.hooks.lock().push(result.is_ok());
+    }
+
+    async fn after_abort<C>(&self, _context: C, _result: Result<(), TestError>)
+    where
+        C: EventContext<Payload = Value>,
+    {
+        self.hooks.lock().push(false);
+    }
+
+    async fn shutdown(self) {}
+}
+
+impl Writer {
+    /// The apply hook of each call: `true` for `after_commit` with `Ok`.
+    pub(super) fn hooks(&self) -> Vec<bool> {
+        self.hooks.lock().clone()
+    }
+
+    /// One call of a message or an excise record.
+    async fn call<C>(&self, context: C) -> Result<(), TestError>
     where
         C: EventContext<Payload = Value>,
     {
@@ -102,53 +160,6 @@ impl FallibleHandler for Writer {
             schedule.await.map_err(failed)?;
         }
         Ok(())
-    }
-
-    fn on_excise<C>(
-        &self,
-        _context: C,
-        _message: ConsumerMessage<()>,
-        _demand_type: DemandType,
-    ) -> impl Future<Output = Result<(), TestError>> + Send
-    where
-        C: EventContext<Payload = Value>,
-    {
-        ready(Err(TestError(ErrorCategory::Permanent)))
-    }
-
-    fn on_timer<C>(
-        &self,
-        _context: C,
-        _trigger: Trigger,
-        _demand_type: DemandType,
-    ) -> impl Future<Output = Result<(), TestError>> + Send
-    where
-        C: EventContext<Payload = Value>,
-    {
-        ready(Err(TestError(ErrorCategory::Permanent)))
-    }
-
-    async fn after_commit<C>(&self, _context: C, result: Result<(), TestError>)
-    where
-        C: EventContext<Payload = Value>,
-    {
-        self.hooks.lock().push(result.is_ok());
-    }
-
-    async fn after_abort<C>(&self, _context: C, _result: Result<(), TestError>)
-    where
-        C: EventContext<Payload = Value>,
-    {
-        self.hooks.lock().push(false);
-    }
-
-    async fn shutdown(self) {}
-}
-
-impl Writer {
-    /// The apply hook of each call: `true` for `after_commit` with `Ok`.
-    pub(super) fn hooks(&self) -> Vec<bool> {
-        self.hooks.lock().clone()
     }
 }
 

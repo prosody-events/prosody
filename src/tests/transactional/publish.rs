@@ -67,6 +67,25 @@ fn a_clean_stage_publishes_its_record() -> Result<()> {
     })
 }
 
+/// An excise record of a selected partition makes the same call as a
+/// message. Its held record publishes once, after its stage promotes and
+/// before the source commits.
+///
+/// Falsify: end an excise record without the settle boundary.
+#[test]
+fn an_excise_record_publishes_its_held_record() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let mut setup = Setup::new("tx_publish_excise", Broker::default());
+        setup.excise = true;
+        let state = expect([&setup.call()]);
+        Dispatch::start(setup)
+            .await?
+            .published(&[sent()], &state)
+            .await
+    })
+}
+
 /// A call with no send makes no prepare, so it reserves no capacity, leases
 /// no producer, begins no transaction and writes no decision. A tombstone
 /// counts as one send.
