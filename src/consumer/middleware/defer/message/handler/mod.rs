@@ -23,6 +23,9 @@
 //! [`MessageDeferOutput`] encodes the routing:
 //!
 //! * `Inner` — inner ran; forward the framework's chosen hook.
+//! * `Reloaded` — a reload succeeded. `after_commit` removes its queue entry
+//!   and forwards `after_commit(Ok(..))`. `after_abort` keeps the entry and
+//!   forwards `after_abort(Ok(..))`.
 //! * `Deferred` — inner ran and returned a transient error that we captured for
 //!   retry. Both hooks route to `after_abort(Err(..))`: a retry is coming even
 //!   though the dispatch's offset itself commits.
@@ -44,8 +47,11 @@ use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::{ConsumerGroup, Partition, Topic};
 use std::sync::Arc;
 
+mod completion;
 mod dispatch;
 mod operations;
+
+pub use completion::Completion;
 
 /// Property-based tests for defer handler invariants.
 #[cfg(test)]
@@ -60,6 +66,8 @@ pub mod tests;
 pub enum MessageDeferOutput<O, E> {
     /// Inner ran and produced an output.
     Inner(O),
+    /// A reload succeeded, and its queue entry waits for the commit.
+    Reloaded(O, Completion),
     /// Inner did not run (queue-append, orphan-timer, loader failure,
     /// key-mismatch) — suppress both apply hooks.
     NoInner,
@@ -259,7 +267,9 @@ where
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         match result {
             // Inner ran: its result is the dispatch's outcome.
-            Ok(MessageDeferOutput::Inner(output)) => T::settlement(Ok(output)),
+            Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, _)) => {
+                T::settlement(Ok(output))
+            }
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error)) => T::settlement(Err(error)),
             // `Deferred`/`NoInner` — parked for retry / queued behind /

@@ -14,8 +14,8 @@
 //!    one
 //! 4. **Retry Fires**: `DeferredTimer` fires, load from store, retry inner
 //!    handler
-//! 5. **Success/Failure**: On success advance queue, on transient re-defer, on
-//!    permanent skip
+//! 5. **Success/Failure**: On success advance the queue after the commit, on
+//!    transient re-defer, on permanent skip
 //!
 //! # Invariants
 //!
@@ -30,7 +30,9 @@
 //! encodes the routing: `Inner` forwards the framework's chosen hook,
 //! `Deferred` always fires `after_abort` (the original timer's retry is
 //! coming even though this dispatch's own commit still advances — `Bypassed`,
-//! no message marker records), and `NoInner` suppresses both.
+//! no message marker records), and `NoInner` suppresses both. `Reloaded`
+//! forwards the framework's chosen hook with `Ok`, and `after_commit` first
+//! removes the queue entry.
 
 use super::context::TimerDeferContext;
 use super::store::TimerDeferStore;
@@ -48,7 +50,10 @@ use crate::timers::{TimerType, Trigger};
 use crate::{Partition, Topic};
 use std::sync::Arc;
 
+mod completion;
 mod operations;
+
+pub use completion::Completion;
 
 /// Output of [`TimerDeferHandler`] dispatches; drives apply-hook routing.
 ///
@@ -57,6 +62,8 @@ mod operations;
 pub enum TimerDeferOutput<O, E> {
     /// Inner ran and produced an output; forward the surrounding hook.
     Inner(O),
+    /// A reload succeeded, and its queue entry waits for the commit.
+    Reloaded(O, Completion),
     /// Inner did not run (orphan `DeferredTimer` or queue-append for an
     /// already-deferred key) — suppress both apply hooks.
     NoInner,
@@ -187,14 +194,20 @@ where
     {
         // Apply-hook routing (see module docs):
         // - Inner(o):     inner ran and succeeded         -> after_commit(Ok)
+        // - Reloaded(o, c): a reload succeeded -> remove its entry,
+        //   after_commit(Ok)
         // - NoInner:      no inner dispatch happened      -> suppress
         // - Deferred(e):  inner ran, transient err swallowed by defer ->
         //   after_abort(Err(e)) (a retry is coming)
         // - Handler(e):   inner ran and surfaced an error -> after_commit(Err)
-        // - Store/Timer/...: defer-layer error before/after inner work; no inner apply
-        //   work to forward -> suppress.
+        // - Store/Timer/...: defer-layer error before/after inner work; no
+        //   inner apply work to forward -> suppress.
         match result {
             Ok(TimerDeferOutput::Inner(output)) => {
+                self.handler.after_commit(context, Ok(output)).await;
+            }
+            Ok(TimerDeferOutput::Reloaded(output, completion)) => {
+                self.complete(&context, completion).await;
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(TimerDeferOutput::Deferred(inner_err)) => {
@@ -215,8 +228,9 @@ where
         // routes to after_abort(Err(e)) on the inner — the inner's prior
         // dispatch is being rolled back regardless of whether the outer
         // commit/abort decision advanced this dispatch's own commit.
+        // `Reloaded` drops its completion, so the entry runs again.
         match result {
-            Ok(TimerDeferOutput::Inner(output)) => {
+            Ok(TimerDeferOutput::Inner(output) | TimerDeferOutput::Reloaded(output, _)) => {
                 self.handler.after_abort(context, Ok(output)).await;
             }
             Ok(TimerDeferOutput::Deferred(inner_err)) => {
@@ -275,7 +289,9 @@ where
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         match result {
             // Inner ran: its result is the dispatch's outcome.
-            Ok(TimerDeferOutput::Inner(output)) => T::settlement(Ok(output)),
+            Ok(TimerDeferOutput::Inner(output) | TimerDeferOutput::Reloaded(output, _)) => {
+                T::settlement(Ok(output))
+            }
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error)) => T::settlement(Err(error)),
             // `Deferred`/`NoInner` — parked for retry / queued behind /
