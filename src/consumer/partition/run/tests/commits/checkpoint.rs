@@ -23,7 +23,6 @@ use color_eyre::eyre::{Result, bail, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use tokio::select;
 use tokio::sync::{Notify, watch};
-use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -222,26 +221,16 @@ async fn commit_in_run(case: Case) -> Result<()> {
     };
     let handler = retry(filter(publisher.clone(), stalling.clone()))?;
     let runs = Runs::new(length);
-    let crashed = if selected {
+    if selected {
         let manager = selected::owner(&cells, stalling, segment, &tally.broker, decisions.clone());
         let manager = manager.await?;
         let process = drain(queue, runs, &handler, shared.services(&manager));
-        until_crash(process, &tally).await
+        until_crash(process, &tally, plan).await?;
     } else {
         let manager = owner(&raw, stalling, segment)?;
         let process = drain(queue, runs, &handler, shared.services(&manager));
-        until_crash(process, &tally).await
-    };
-    ensure!(
-        !tally.runaway.load(Ordering::SeqCst),
-        "the committing call ran more than {} times, so a commit failed each attempt",
-        plan.heals.max(2)
-    );
-    ensure!(
-        crashed.as_ref().ok() == Some(&plan.crash),
-        "the first owner ended with {crashed:?}, expected Ok({}). An error is a hang",
-        plan.crash
-    );
+        until_crash(process, &tally, plan).await?;
+    }
 
     if plan.crash && restarts(&case) {
         let interrupted = tally.calls.lock().len();
@@ -420,14 +409,25 @@ impl Shared {
 }
 
 /// Drives the first owner until `process` ends or the committing call
-/// reaches its crash point. Returns whether it crashed, or an error at a
-/// hang.
-async fn until_crash(process: impl Future<Output = ()>, tally: &Tally) -> Result<bool, Elapsed> {
-    timeout(Duration::from_secs(600), async {
+/// reaches its crash point. Checks that it crashed only by `plan`, and that
+/// it did not hang.
+async fn until_crash(process: impl Future<Output = ()>, tally: &Tally, plan: Plan) -> Result<()> {
+    let crashed = timeout(Duration::from_secs(600), async {
         select! {
             () = process => false,
             () = tally.crashed.notified() => true,
         }
     })
-    .await
+    .await;
+    ensure!(
+        !tally.runaway.load(Ordering::SeqCst),
+        "the committing call ran more than {} times, so a commit failed each attempt",
+        plan.heals.max(2)
+    );
+    ensure!(
+        crashed == Ok(plan.crash),
+        "the first owner ended with {crashed:?}, expected Ok({}). An error is a hang",
+        plan.crash
+    );
+    Ok(())
 }
