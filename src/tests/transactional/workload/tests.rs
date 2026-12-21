@@ -8,6 +8,7 @@
 
 use super::dispatch::{Fault, Observed, output_key, run};
 use super::member::End;
+use super::reader::Seen;
 use super::{Case, emit};
 use crate::decision::store::{MemoryDecisionStore, Pending};
 use crate::decision::{Decision, RecordFingerprint};
@@ -144,7 +145,7 @@ fn published(case: Case, observed: &Observed) -> Result<()> {
         observed.calls
     );
     let decision = decision(case, observed)?;
-    outputs(case, &decision, observed)?;
+    outputs(case, &decision, &observed.outputs)?;
 
     let writes = observed.log.writes.iter().map(|row| !row.is_empty());
     ensure!(
@@ -240,20 +241,20 @@ fn decision(case: Case, observed: &Observed) -> Result<Decision> {
     Ok(Decision::decode(bytes.clone(), limits)?)
 }
 
-/// Checks that the destination shows each output of `case` once, in call
-/// order, at the offset and with the fingerprint that `decision` names.
-fn outputs(case: Case, decision: &Decision, observed: &Observed) -> Result<()> {
+/// Checks that `read` shows each output of `case` once, in call order, at the
+/// offset and with the fingerprint that `decision` names.
+pub(super) fn outputs(case: Case, decision: &Decision, read: &[Seen]) -> Result<()> {
     let [run] = decision.runs() else {
         bail!("the decision has {} runs", decision.runs().len());
     };
     ensure!(
-        run.outputs.len() == case.records && observed.outputs.len() == case.records,
+        run.outputs.len() == case.records && read.len() == case.records,
         "the decision names {} outputs, and the reader saw {} of {}",
         run.outputs.len(),
-        observed.outputs.len(),
+        read.len(),
         case.records
     );
-    for (n, (output, seen)) in run.outputs.iter().zip(&observed.outputs).enumerate() {
+    for (n, (output, seen)) in run.outputs.iter().zip(read).enumerate() {
         let id = seen
             .id
             .as_deref()

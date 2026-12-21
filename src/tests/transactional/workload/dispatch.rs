@@ -17,6 +17,7 @@ use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, delay, joined};
 use crate::codec::JsonCodec;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
+use crate::consumer::middleware::deduplication::DeduplicationHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, TestError, create_test_message,
@@ -338,7 +339,8 @@ pub(super) struct Started {
 }
 
 /// Starts one event for the source `key` as event `event`. Its partition
-/// sends through `coordinator`, and `writer` handles it.
+/// sends through `coordinator`, and `writer` handles it. The dedup filter of
+/// the fixture skips an event that it recorded.
 pub(super) async fn start<S: DecisionStore + Clone>(
     fixture: &Fixture,
     coordinator: Coordinator<Timed<Factory>, Owner, Counted<S>>,
@@ -346,8 +348,9 @@ pub(super) async fn start<S: DecisionStore + Clone>(
     key: &str,
     event: u128,
 ) -> Result<Started> {
-    let leaf = LeafHandler::with_tables(writer, (), outbox()?, FlushBudget::DEFAULT);
-    let handler = retry(leaf)?;
+    let inner = LeafHandler::with_tables(writer, (), outbox()?, FlushBudget::DEFAULT);
+    let store = fixture.dedup();
+    let handler = retry(DeduplicationHandler { inner, store })?;
     let tracker = OffsetTracker::new(
         "test-topic".into(),
         0,

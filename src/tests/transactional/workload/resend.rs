@@ -10,6 +10,9 @@
 //! The proof of the new owner reads Kafka through the outcome reader of the
 //! client. A probe holds the commit of the resend open, so the run measures
 //! the delay of an ordinary record behind it and on a control topic.
+//!
+//! After recovery, the source message comes again to the new owner. Its dedup
+//! filter skips the message, and the source commits only then.
 
 use super::super::broker::Owner;
 use super::super::fixture::{Fixture, GUARD};
@@ -20,13 +23,14 @@ use super::dispatch::{
 };
 use super::member::{End, Probe, Timed, Transaction};
 use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, delay, joined};
+use super::tests::outputs;
 use super::{Case, REQUIRED, TRANSACTION, emit};
 use crate::Topic;
-use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::{
     CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, Pending,
 };
+use crate::decision::{Decision, RecordFingerprint, SegmentKey};
 use crate::loader::{LoaderConfiguration, OutcomeReader};
 use crate::otel::SpanRelation;
 use crate::recovery::{Prove, Recovering, Sending};
@@ -71,22 +75,26 @@ struct Resent {
     aborted: Vec<Transaction>,
     /// The transactions of the recovering owner.
     replayed: Vec<Transaction>,
-    /// The output keys that a committed reader saw, in offset order.
+    /// The outputs that a committed reader saw, in offset order.
     read: Vec<Seen>,
     /// The committed state of both collections.
     state: State,
     /// The state that the call leaves when it commits.
     expected: State,
-    /// Whether the dedup store records the event.
+    /// Whether the dedup store records the event before the source message
+    /// comes again.
     recorded: bool,
+    /// The committed source offset of the first owner after the abort, and
+    /// of the new owner after the source message came again.
+    source: [Option<i64>; 2],
     /// Whether the segment row ends idle.
     idle: bool,
     /// The handler calls of both owners.
     calls: usize,
-    /// The encoded bytes of the original decision.
-    decision: usize,
-    /// The encoded bytes of each decision that recovery saved.
-    replacements: Vec<usize>,
+    /// The original decision.
+    decision: Bytes,
+    /// Each decision that recovery saved.
+    replacements: Vec<Bytes>,
     /// From the start of recovery to the begin of the resend: the proof of
     /// the abort and the reservation.
     proved: Duration,
@@ -106,7 +114,8 @@ struct Resent {
 /// reader sees each output key exactly once, in call order. Both
 /// collections hold the state of the call.
 ///
-/// Falsify: treat a proven abort as a commit.
+/// Falsify: treat a proven abort as a commit, keep the aborted offsets in
+/// the replacement decision, or let the dedup filter miss the source message.
 #[test]
 fn ten_thousand_outputs_resend_once_after_a_broker_abort() -> Result<()> {
     init_test_logging();
@@ -206,8 +215,13 @@ where
         lane: 0,
         calls: calls.clone(),
     };
-    let (first, decision) =
-        abort_first(&fixture, writer, Counted::new(store.clone()), segment).await?;
+    let (first, decision, aborted_source) = abort_first(
+        &fixture,
+        writer.clone(),
+        Counted::new(store.clone()),
+        segment,
+    )
+    .await?;
     let aborted = rss()?;
 
     // The new owner: recovery proves the abort and resends the batch. The
@@ -219,7 +233,7 @@ where
     let (_timers, timers, _shutdown) = setup_timer_manager().await?;
     let recovered_store = Counted::new(store.clone());
     let recovering: Recovering<Timed<Factory>, Owner, P, Counted<S>> = Recovering::new(
-        Sending::Selected(transactions),
+        Sending::Selected(transactions.clone()),
         Owner::default(),
         prover,
         recovered_store.clone(),
@@ -247,17 +261,27 @@ where
         transaction.begun.saturating_duration_since(begun)
     });
     let expected = expect([&call(case)]);
+    let recorded = fixture.recorded(EVENT).await?;
+    let idle = DecisionWriter::open(store, segment, limits).await?.1 == Pending::Idle;
+    let replacements = recovered_store.log().decisions().cloned().collect();
+
+    // The source message comes again to the new owner, after the resend
+    // committed and the dedup store recorded the event.
+    let coordinator = coordinator(limits, transactions, &recovered_store, segment).await?;
+    let again = start(&fixture, coordinator, writer, KEY, EVENT).await?;
+    finished(again.handle).await?;
     Ok(Resent {
         aborted: first.ended(),
         replayed,
         read,
         state: fixture.committed(expected.keys()).await?,
         expected,
-        recorded: fixture.recorded(EVENT).await?,
-        idle: DecisionWriter::open(store, segment, limits).await?.1 == Pending::Idle,
+        recorded,
+        source: [aborted_source, again.tracker.shutdown().await],
+        idle,
         calls: calls.load(Ordering::SeqCst),
         decision,
-        replacements: recovered_store.log().decisions().map(Bytes::len).collect(),
+        replacements,
         proved: to_resend,
         recovery,
         ordinary,
@@ -268,13 +292,14 @@ where
 
 /// Runs the call of `writer` as the first owner of the idle row `segment`
 /// in `decisions`. The broker aborts its transaction after the decision.
-/// Returns the probe of its producers and the encoded bytes of the decision.
+/// Returns the probe of its producers, the encoded decision, and the
+/// committed source offset.
 async fn abort_first<S: DecisionStore + Clone>(
     fixture: &Fixture,
     writer: Writer,
     decisions: Counted<S>,
     segment: SegmentKey,
-) -> Result<(Arc<Probe>, usize)> {
+) -> Result<(Arc<Probe>, Bytes, Option<i64>)> {
     let limits = writer.case.limits()?;
     decisions.write(segment, Bytes::new()).await?;
     let first = Arc::new(Probe::default());
@@ -288,8 +313,13 @@ async fn abort_first<S: DecisionStore + Clone>(
         matches!(pending, Pending::Decided(_)),
         "the row lost its decision after the broker abort"
     );
-    let decision = decisions.log().decisions().next().map_or(0, Bytes::len);
-    Ok((first, decision))
+    let decision = decisions
+        .log()
+        .decisions()
+        .next()
+        .cloned()
+        .unwrap_or_default();
+    Ok((first, decision, started.tracker.shutdown().await))
 }
 
 /// Runs `recover` until the held commit of `probe` waits. Meanwhile it sends
@@ -327,8 +357,11 @@ async fn behind<E: Display>(
 }
 
 /// Checks that the new owner published each output of `case` exactly once,
-/// in call order and in one transaction, without a handler call. Both
-/// collections hold the state of the call, and the row is idle.
+/// in call order and in one transaction, without a handler call. The
+/// outputs keep the fingerprints of the decision, at the offsets of the
+/// replacement decision. Both collections hold the state of the call, and
+/// the row is idle. The source commits as in an uninterrupted run, and only
+/// after the resend and the dedup record.
 fn exactly_once(case: Case, resent: &Resent) -> Result<()> {
     report(case, resent)?;
     let ends = |transactions: &[Transaction]| {
@@ -347,24 +380,20 @@ fn exactly_once(case: Case, resent: &Resent) -> Result<()> {
         ends(&resent.replayed),
         case.records
     );
-    let keys = (resent.read.iter())
-        .map(|seen| seen.key.as_str())
-        .collect::<Vec<_>>();
-    let expected = (0..case.records)
-        .map(|n| format!("out-0-{n:05}"))
-        .collect::<Vec<_>>();
-    if keys != expected {
-        let first = keys
-            .iter()
-            .zip(&expected)
-            .position(|(seen, key)| seen != key);
+    let limits = case.limits()?;
+    let decision = Decision::decode(resent.decision.clone(), limits)?;
+    let [replacement] = resent.replacements.as_slice() else {
         bail!(
-            "a reader sees {} keys, not each of the {} keys once in call order; the first \
-             difference is at {first:?}",
-            keys.len(),
-            case.records
+            "recovery saved {} decisions, not one",
+            resent.replacements.len()
         );
-    }
+    };
+    let replacement = Decision::decode(replacement.clone(), limits)?;
+    ensure!(
+        fingerprints(&replacement) == fingerprints(&decision),
+        "the replacement decision names other records than the decision"
+    );
+    outputs(case, &replacement, &resent.read)?;
     ensure!(
         resent.state == resent.expected,
         "the committed state is {:?}, not {:?}",
@@ -372,6 +401,11 @@ fn exactly_once(case: Case, resent: &Resent) -> Result<()> {
         resent.expected
     );
     ensure!(resent.recorded, "the event has no dedup record");
+    ensure!(
+        resent.source == [None, Some(0)],
+        "the source committed {:?}, not nothing before recovery and offset 0 after it",
+        resent.source
+    );
     ensure!(resent.idle, "the row did not retire");
     ensure!(
         resent.calls == 1,
@@ -379,6 +413,14 @@ fn exactly_once(case: Case, resent: &Resent) -> Result<()> {
         resent.calls
     );
     Ok(())
+}
+
+/// The record fingerprints of `decision`, in call order.
+fn fingerprints(decision: &Decision) -> Vec<RecordFingerprint> {
+    (decision.runs().iter())
+        .flat_map(|run| &run.outputs)
+        .map(|output| output.record)
+        .collect()
 }
 
 /// Writes the measurements of one resend.
@@ -391,7 +433,7 @@ fn report(case: Case, resent: &Resent) -> Result<()> {
         micros(transaction.map_or(Duration::ZERO, |t| t.duration))
     };
     let replacements = (resent.replacements.iter())
-        .map(usize::to_string)
+        .map(|replacement| replacement.len().to_string())
         .collect::<Vec<_>>()
         .join(",");
     emit(&[
@@ -400,7 +442,7 @@ fn report(case: Case, resent: &Resent) -> Result<()> {
         ("limit_bytes", case.call.bytes.to_string()),
         ("reserved_bytes", bytes(aborted)),
         ("resent_bytes", bytes(replayed)),
-        ("decision_bytes", resent.decision.to_string()),
+        ("decision_bytes", resent.decision.len().to_string()),
         ("replacement_bytes", replacements),
         ("transaction_us", took(aborted)),
         ("resend_us", took(replayed)),
