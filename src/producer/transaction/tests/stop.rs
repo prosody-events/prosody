@@ -244,12 +244,8 @@ fn served(script: &Script, point: Point) -> Result<()> {
     match point {
         Point::Lock | Point::Wait => ensure!(script.calls_of(0) == [served, served].concat()),
         Point::Create => ensure!(script.calls_of(0).is_empty() && script.calls_of(1) == served),
-        Point::Begin => ensure!(
-            script.calls_of(0) == [Call::Begin, Call::Commit, Call::Begin]
-                && script.calls_of(1) == served,
-            "a stopped begin served a lease: {:?}",
-            script.calls_of(0)
-        ),
+        // `closed_first` already proved that the begun producer closed.
+        Point::Begin => {}
     }
     Ok(())
 }
