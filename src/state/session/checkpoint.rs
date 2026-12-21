@@ -1,11 +1,11 @@
 //! Checkpoints: the stage and the promote of keyed state inside a handler
 //! call.
 
-use super::sealed::{Clean, Persisted, StageResult, StateLifecycle, restore};
+use super::sealed::{Clean, Persisted, StageResult, StateLifecycle};
 use super::stage::{new_evidence, stage};
 use super::{KeyedStateSession, SessionInner};
 use crate::batch::{EarlierCalls, Emptied, FlushError, holds_object};
-use crate::coordinator::{Completes, Transactional};
+use crate::coordinator::{Completes, Transactional, Unpublished, decide_and_promote};
 use crate::error::RetryAlert;
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
@@ -142,25 +142,19 @@ where
     };
 
     let completes = Completes::Commit(returned.as_ref());
-    let (decided, staged) = match transactional
-        .decide(prepared, session, staged, completes)
-        .await
-    {
+    let decided = decide_and_promote(
+        transactional,
+        session,
+        prepared,
+        staged,
+        completes,
+        &alert,
+        shutdown,
+    );
+    let (decided, persisted) = match decided.await {
         Ok(decided) => decided,
-        Err(Some(staged)) => {
-            // An incomplete restore leaves the residue to admission.
-            let _ = restore(Some(staged), &alert, shutdown).await;
-            return Err(StateAccessError::Terminated);
-        }
-        Err(None) => return Err(to_recovery(session)),
-    };
-    let persisted = match staged {
-        StageResult::Staged(staged) => staged.promote(&alert, shutdown).await,
-        StageResult::Clean(clean) => Some(Persisted::Clean(clean)),
-        StageResult::Rejected(_) | StageResult::Abandoned => None,
-    };
-    let Some(persisted) = persisted else {
-        return Err(to_recovery(session));
+        Err(Unpublished::Restored) => return Err(StateAccessError::Terminated),
+        Err(Unpublished::Stopped) => return Err(to_recovery(session)),
     };
     let Some(committed) = transactional.commit(decided, &persisted).await else {
         return Err(to_recovery(session));

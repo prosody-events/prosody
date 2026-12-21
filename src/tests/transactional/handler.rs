@@ -9,7 +9,7 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::tests::test_support::TestError;
-use crate::error::ErrorCategory;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -90,7 +90,8 @@ impl FallibleHandler for Writer {
                 Keys::State => self.key.to_string(),
                 Keys::Index => index.to_string(),
             };
-            context.send(TOPIC.into(), &key, payload).map_err(failed)?;
+            let sent = context.send(TOPIC.into(), &key, payload);
+            sent.map_err(|error| TestError(error.classify_error()))?;
         }
         if self.tombstone {
             context.excise(TOPIC.into(), &self.key).map_err(failed)?;

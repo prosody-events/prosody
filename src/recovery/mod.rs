@@ -49,7 +49,7 @@ mod keyed;
 mod partition;
 
 pub(crate) use keyed::Keyed;
-pub(crate) use partition::Recovering;
+pub(crate) use partition::{Recovering, Sending};
 
 /// The step that reads the segment row.
 const OPEN: Step<'static> = Step {
@@ -99,7 +99,9 @@ pub(crate) trait Prove: Send + Sync {
 /// The recovery of one source partition.
 pub(crate) struct Recovery<'a, F: Factory, O, P, C, D, T: TriggerStore> {
     /// The transactional producers of the client. A resend leases one.
-    pub(crate) transactions: &'a Transactions<F>,
+    /// `None` when the client has no producer: recovery then finishes only
+    /// an idle row, and stops on a decided batch.
+    pub(crate) transactions: Option<&'a Transactions<F>>,
     /// The ownership of the partition. Recovery stops when the client loses
     /// it.
     pub(crate) owner: O,
@@ -162,6 +164,7 @@ where
         if *decision.version() != self.settings.version {
             return Err(RecoveryError::Version(decision.version().clone()));
         }
+        let transactions = self.transactions.ok_or(RecoveryError::NoProducer)?;
 
         loop {
             let records = match self.prove(segment, &decision, &alert).await? {
@@ -174,7 +177,7 @@ where
                 break;
             }
 
-            let (lease, coordinates) = self.resend(&records, &alert).await?;
+            let (lease, coordinates) = self.resend(transactions, &records, &alert).await?;
             let replacement = replaced(&decision, &coordinates, limits)?;
             writer = writer
                 .write(Update::decide(&replacement), &alert, lost)
@@ -227,13 +230,14 @@ where
     /// `records`.
     async fn resend<E: Error + 'static>(
         &self,
+        transactions: &Transactions<F>,
         records: &[RawRecord],
         alert: &RetryAlert,
     ) -> Result<Resent<F>, RecoveryError<E, C::Error>> {
         let lost = || !self.owner.owned();
-        let requester = self.transactions.requester(self.owner.clone());
+        let requester = transactions.requester(self.owner.clone());
         let attempt = || async {
-            let reservation = self.transactions.reserve_raw(records).await?;
+            let reservation = transactions.reserve_raw(records).await?;
             let lease = requester.begin(reservation).await?;
             let mut coordinates = Vec::with_capacity(records.len());
             match lease.send(records, |placed| coordinates.push(placed)).await {
@@ -312,6 +316,14 @@ pub(crate) enum RecoveryError<E: Error + 'static, C: Error + 'static> {
     /// The client lost the partition.
     #[error("the client lost the partition during recovery")]
     Revoked,
+
+    /// The row holds a decided batch, and the client has no producer to
+    /// prove or send it.
+    #[error(
+        "the partition has a decided batch, and the client has no producer. Run a client with a \
+         producer to finish this batch"
+    )]
+    NoProducer,
 }
 
 /// A failed resend of the records of an aborted batch.

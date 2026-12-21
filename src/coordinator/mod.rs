@@ -42,14 +42,16 @@ pub(crate) use publish::{Unpublished, decide_and_promote};
 /// The stage result of the session `L`.
 pub type SessionStage<L> = StageResult<<L as StateLifecycle>::Cell, <L as StateLifecycle>::Checks>;
 
-/// The end of a decide.
-///
-/// `Ok` holds the decided batch and the stage result to promote.
-/// `Err(Some(stage))` means that the decision write did not start. The
-/// transaction aborted, and the caller restores the stage. `Err(None)` means
-/// that the write started and the loss of the partition stopped it. Recovery
-/// then owns the batch.
-pub type Decide<D, L> = Result<(D, SessionStage<L>), Option<SessionStage<L>>>;
+/// A decide that made no decision durable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undecided {
+    /// The decision write did not start, and the transaction aborted. The
+    /// caller restores the stage.
+    Aborted,
+    /// The decision write started, and the loss of the partition stopped it.
+    /// Recovery owns the batch.
+    Lost,
+}
 
 /// The calls that a flush completes. A decision names them as the sources
 /// that recovery may retire.
@@ -132,15 +134,19 @@ pub trait Transactional: Clone + Send + Sync + 'static {
 
     /// Saves the decision of `prepared`, a transaction of `session` whose
     /// stage result is `stage`. The decision names the calls of `completes`.
-    /// See [`Decide`].
+    /// The caller keeps the stage, and promotes or restores it by the result.
     /// The write retries until it succeeds or the client loses the partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Undecided`] when no decision became durable.
     fn decide<'a, L>(
         &'a self,
         prepared: Self::Prepared,
         session: &'a L,
-        stage: SessionStage<L>,
+        stage: &'a SessionStage<L>,
         completes: Completes<'a>,
-    ) -> impl Future<Output = Decide<Self::Decided, L>> + Send + 'a
+    ) -> impl Future<Output = Result<Self::Decided, Undecided>> + Send + 'a
     where
         L: StateLifecycle + MarkerIdentity;
 
@@ -187,9 +193,9 @@ impl Transactional for () {
         &'a self,
         _prepared: Infallible,
         _session: &'a L,
-        _stage: SessionStage<L>,
+        _stage: &'a SessionStage<L>,
         _completes: Completes<'a>,
-    ) -> impl Future<Output = Decide<Infallible, L>> + Send + 'a
+    ) -> impl Future<Output = Result<Infallible, Undecided>> + Send + 'a
     where
         L: StateLifecycle + MarkerIdentity,
     {

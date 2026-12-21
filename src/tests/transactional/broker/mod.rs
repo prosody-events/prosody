@@ -14,8 +14,8 @@
 //!
 //! The broker also proves the outcome of a decision from its log, as the
 //! outcome reader does from the brokers, and [`coordinator`] builds the
-//! coordinator of one source partition over it. A test can also fail each commit,
-//! forbid commits for a while, and revoke the source partition.
+//! coordinator of one source partition over it. A test can also fail each
+//! commit, forbid commits for a while, and revoke the source partition.
 
 mod coordinator;
 mod prove;
@@ -32,6 +32,7 @@ use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
 use std::future::Future;
 use std::mem::take;
+use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -236,7 +237,7 @@ impl Broker {
             .filter_map(|raw| {
                 let tag = *raw.payload.as_deref()?.first()?;
                 let (_, id) = (raw.headers.iter()).find(|(name, _)| &**name == RECORD_ID_HEADER)?;
-                let id = std::str::from_utf8(id.as_deref()?).ok()?;
+                let id = from_utf8(id.as_deref()?).ok()?;
                 Some((tag, RecordId::from(id)))
             })
             .collect()
