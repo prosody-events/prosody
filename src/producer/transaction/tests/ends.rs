@@ -158,12 +158,15 @@ fn ends_keep_the_producer(stop: Stop) -> Result<()> {
         let ending = script.ending.notified();
         let end = match stop {
             Stop::Commit => {
-                let (lease, _) = lease.send(&records).await.map_err(|failed| failed.error)?;
+                let lease = lease
+                    .send(&records, drop)
+                    .await
+                    .map_err(|failed| failed.error)?;
                 drop(lease.commit());
                 Call::Commit
             }
             Stop::Refused(_) => {
-                let Err(failed) = lease.send(&records).await else {
+                let Err(failed) = lease.send(&records, drop).await else {
                     bail!("the refused send returned its lease");
                 };
                 ensure!(matches!(failed.error, SendError::Kafka(_)), "{failed:?}");
@@ -171,7 +174,7 @@ fn ends_keep_the_producer(stop: Stop) -> Result<()> {
                 Call::Abort
             }
             Stop::Cancelled(_) => {
-                let sent = lease.send(&records).now_or_never();
+                let sent = lease.send(&records, drop).now_or_never();
                 ensure!(sent.is_none(), "the send did not wait for its delivery");
                 Call::Abort
             }

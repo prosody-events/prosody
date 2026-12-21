@@ -1,7 +1,7 @@
 //! The first two steps of a publish: the decision and the promotions. A
 //! final success and a whole context commit both run them.
 
-use super::{Completes, SessionStage, Transactional};
+use super::{Completes, SessionStage, Transactional, Undecided};
 use crate::error::RetryAlert;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle, restore};
@@ -35,17 +35,17 @@ where
     T: Transactional,
     L: StateLifecycle + MarkerIdentity,
 {
-    let (decided, stage) = match transactional
-        .decide(prepared, session, stage, completes)
+    let decided = match transactional
+        .decide(prepared, session, &stage, completes)
         .await
     {
         Ok(decided) => decided,
-        Err(Some(stage)) => {
+        Err(Undecided::Aborted) => {
             // An incomplete restore leaves the residue to admission.
             let _ = restore(Some(stage), alert, shutdown).await;
             return Err(Unpublished::Restored);
         }
-        Err(None) => return Err(Unpublished::Stopped),
+        Err(Undecided::Lost) => return Err(Unpublished::Stopped),
     };
 
     let persisted = match stage {

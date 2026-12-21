@@ -3,17 +3,26 @@
 //! handler holds them while the handler runs, and flushes them in phase 1
 //! beside the user's objects.
 
+// The coordinator of transactional batches will call this module. Until
+// then, only its tests compile it.
+#[cfg(test)]
+mod admission;
 mod answer;
+mod call;
 mod send;
+#[cfg(test)]
+mod tests;
 
 pub use answer::Answer;
 pub(crate) use answer::{Unsent, hold_answer};
+pub use call::Excess;
+pub(crate) use call::Weight;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
-use super::CancelSignal;
 use super::error::{FlushError, PhaseFailure};
 use super::method::flush_held;
+use super::{BatchAccessError, CancelSignal};
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
 use crate::coordinator::Transactional;
@@ -25,15 +34,13 @@ use crate::state::session::sealed::StateLifecycle;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 use answer::{Answers, deliver_all};
+use call::CallSends;
 use futures::future::{OptionFuture, join3};
-use smallvec::SmallVec;
 use std::future::ready;
-use std::hash::Hasher;
 use std::mem::take;
 use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
-use xxhash_rust::xxh3::Xxh3Default;
 
 /// The held work of one attempt.
 ///
@@ -61,29 +68,14 @@ pub(crate) struct HeldWork {
 
 /// The work of the running handler call that a discard drops: the records
 /// and the answers of `unflushed` from these positions, and the call's own
-/// timer calls. `timers` is `None` when the call made no timer call.
+/// timer calls. `timers` is `None` when the call made no timer call. `held`
+/// is what the call held when the layer started, which a discard restores.
 #[derive(Default)]
 struct CallLayer {
     sends: usize,
     answers: usize,
     timers: Option<TimerChange>,
-}
-
-/// The sends of the running handler call, which give the positions of its
-/// records. One call handles one event, so a retry or a split counts its
-/// sends from zero. An identical record at the same position then repeats its
-/// derived identity.
-#[derive(Default)]
-struct CallSends {
-    /// The send source of the call's event. See
-    /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
-    source: Uuid,
-    /// The count of records for each hash of a topic and key so far. A call
-    /// sends to few keys, so a scan finds the count. Two keys whose hashes
-    /// match share a count. Their positions still repeat on a retry, and
-    /// their identities still differ, because each identity hashes its topic
-    /// and key.
-    counts: SmallVec<[(u64, u32); 1]>,
+    held: Weight,
 }
 
 /// The name of the held sends in spans, logs, and failures.
@@ -91,7 +83,8 @@ const SEND: &str = "prosody::send";
 
 /// The work that one flush applies: the records, the timer calls, and the
 /// answers since the last commit. `timers` is `None` when the handler made no
-/// timer call.
+/// timer call. `refused` is the excess of a call that refused a record over
+/// its limit, which fails the flush before any send.
 ///
 /// Do not put the work of a failed flush back: the attempt fails, and a
 /// retry holds the work again.
@@ -100,30 +93,46 @@ pub(crate) struct Unflushed {
     sends: Sends,
     timers: Option<TimerChange>,
     answers: Answers,
+    refused: Option<Excess>,
 }
 
 impl HeldWork {
     /// Starts the call of the event `source`.
     pub(crate) fn start_call(&mut self, source: Uuid) {
-        self.call = CallSends {
-            source,
-            counts: SmallVec::new(),
-        };
+        self.call = CallSends::new(source);
+        self.layer.held = Weight::default();
     }
 
     /// The [`Sender`] of the next send of the call to `topic` and `key`. Each
     /// send of the call takes one, also a send whose payload has an event id.
     pub(crate) fn next_sender(&mut self, topic: Topic, key: &str) -> Sender {
-        let sends = self.call.count(topic, key);
-        Sender::Handler {
-            source: self.call.source,
-            sends,
-        }
+        self.call.sender(topic, key)
     }
 
-    /// Holds `record` after the others.
-    pub(crate) fn push(&mut self, record: Record) {
+    /// Holds `record` after the others. A call of a partition that sends
+    /// transactionally passes `limit`: the limit of the call, and the bytes
+    /// of the record.
+    ///
+    /// # Errors
+    ///
+    /// [`BatchAccessError::CallLimit`] when the record does not fit in the
+    /// limit of the call, or an earlier record of the call did not. The call
+    /// then drops its records since the layer started, and holds no more.
+    /// The records that a commit of the call flushed still count.
+    pub(crate) fn push(
+        &mut self,
+        record: Record,
+        limit: Option<(Weight, usize)>,
+    ) -> Result<(), BatchAccessError> {
+        if let Some((limit, bytes)) = limit
+            && let Err(excess) = self.call.admit(bytes, limit)
+        {
+            self.unflushed.sends.truncate(self.layer.sends);
+            self.call.held = self.layer.held;
+            return Err(BatchAccessError::CallLimit(excess));
+        }
         self.unflushed.sends.push(record);
+        Ok(())
     }
 
     /// Holds the answer of a call after the others.
@@ -146,13 +155,16 @@ impl HeldWork {
         }
     }
 
-    /// Whether no work waits for a flush.
+    /// Whether no work waits for a flush. A refused call waits for the flush
+    /// that fails.
     pub(crate) fn is_empty(&self) -> bool {
         let unflushed = &self.unflushed;
         unflushed.sends.is_empty()
             && unflushed.timers.is_none()
             && unflushed.answers.is_empty()
+            && unflushed.refused.is_none()
             && self.layer.timers.is_none()
+            && self.call.refused.is_none()
     }
 
     /// Refuses a commit that no transaction can publish when the work holds
@@ -175,26 +187,34 @@ impl HeldWork {
     /// running call so far.
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
         self.close_call();
-        self.layer = CallLayer::default();
+        self.layer = CallLayer {
+            held: self.call.held,
+            ..CallLayer::default()
+        };
         take(&mut self.unflushed)
     }
 
     /// Drops the work that the running call held since it started or since
-    /// the last flush. The work of the earlier calls stays.
+    /// the last flush, and restores what the call held then. The work of the
+    /// earlier calls stays.
     pub(crate) fn discard_call(&mut self) {
         let CallLayer {
             sends,
             answers,
             timers,
+            held,
         } = &mut self.layer;
         self.unflushed.sends.truncate(*sends);
         self.unflushed.answers.truncate(*answers);
         *timers = None;
+        self.call.held = *held;
+        self.call.refused = None;
     }
 
     /// Closes the layer of the running call: its timer calls join the
     /// change of the attempt and the change of the next flush, and the next
-    /// layer starts after its records and answers.
+    /// layer starts after its records and answers. A refused call fails the
+    /// next flush.
     pub(crate) fn close_call(&mut self) {
         if let Some(timers) = self.layer.timers.take() {
             self.attempt_timers.merge(&timers);
@@ -202,6 +222,8 @@ impl HeldWork {
         }
         self.layer.sends = self.unflushed.sends.len();
         self.layer.answers = self.unflushed.answers.len();
+        self.layer.held = self.call.held;
+        self.unflushed.refused = self.unflushed.refused.or(self.call.refused);
     }
 }
 
@@ -221,11 +243,12 @@ impl ClassifyError for CommitWithSends {
 /// Flushes `sends`. A partition that sends transactionally sends them in a
 /// transaction, which settle or the whole commit then publishes. Any other
 /// partition sends them through `outbox`. `publishes` is whether a
-/// transaction can follow this flush.
+/// transaction can follow this flush. A `refused` flush fails before any send.
 async fn send<C, O, F>(
     context: &C,
     outbox: &O,
     sends: Sends,
+    refused: Option<Excess>,
     cancel: CancelSignal<'_>,
     publishes: bool,
 ) -> Option<PhaseFailure<F>>
@@ -233,6 +256,10 @@ where
     C: EventContext,
     O: Outbox<C::Payload>,
 {
+    if let Some(excess) = refused {
+        let refused = ready(Err(BatchAccessError::CallLimit(excess)));
+        return flush_held(SEND, cancel, refused).await;
+    }
     let Ok(lifecycle) = context.state(Registered::new(LifecycleAccess)) else {
         return flush_held(SEND, cancel, sends.flush(outbox, cancel)).await;
     };
@@ -242,25 +269,6 @@ where
     match lifecycle.prepare(sends, cancel) {
         Ok(prepare) => flush_held(SEND, cancel, prepare).await,
         Err(sends) => flush_held(SEND, cancel, sends.flush(outbox, cancel)).await,
-    }
-}
-
-impl CallSends {
-    /// Counts a send to `topic` and `key`. Returns the count of earlier
-    /// sends of the call to them.
-    fn count(&mut self, topic: Topic, key: &str) -> u32 {
-        let mut hasher = Xxh3Default::new();
-        for part in [topic.as_bytes(), key.as_bytes()] {
-            hasher.write_u32(part.len() as u32);
-            hasher.write(part);
-        }
-        let hash = hasher.finish();
-        if let Some((_, sends)) = self.counts.iter_mut().find(|(held, _)| *held == hash) {
-            *sends += 1;
-            return *sends - 1;
-        }
-        self.counts.push((hash, 1));
-        0
     }
 }
 
@@ -306,8 +314,10 @@ impl Unflushed {
             sends,
             timers,
             answers,
+            refused,
         } = self;
-        let sends = (!sends.is_empty()).then(|| send(context, outbox, sends, cancel, publishes));
+        let sends = (refused.is_some() || !sends.is_empty())
+            .then(|| send(context, outbox, sends, refused, cancel, publishes));
         let timers = timers
             .as_ref()
             .map(|timers| flush_held("prosody::timer", cancel, context.apply_timers(timers)));
