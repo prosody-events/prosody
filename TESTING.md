@@ -50,7 +50,8 @@ homes — per-file scaffolding clones are how this test tree once doubled:
 | Batch objects (the scripted `Probe`, its `Script` and `Fault`, and its `Log` in `log.rs`) | `src/batch/tests/probe/` |
 | Batch twin subjects (the Rust batch and the client batch behind one `Subject` trait; the merger twin in `merge/`) | `src/batch/tests/subject.rs`, `src/batch/tests/merge/subject.rs` |
 | Kafka statistics (report fixtures: `Report`, `Topology`, `statistics_with`) | `src/consumer/statistics/tests/support.rs` |
-| Keyed state (cells, collections, `UnavailableState`) | `src/state/tests/support/mod.rs` |
+| Keyed state (cells, collections, `UnavailableState`, `session_over`) | `src/state/tests/support/mod.rs` |
+| Transactional sends (the promotion `Fixture` with a gate for each collection, the committed-state oracle) | `src/tests/transactional/` |
 | Timers (segment/trigger factories, in-memory `TimerManager` harness) | `src/timers/test_support.rs` |
 | Timer stores (store helpers, `KEY_POOL`, suite macros) | `src/timers/store/tests/` |
 | Timer scheduler actor (hand-stepped `Actor`; `serve_in` takes concurrent commands in a chosen order) | `src/timers/scheduler/tests/support.rs` |

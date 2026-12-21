@@ -5,6 +5,10 @@
 //! cache. Each statement uses the session consistency, `LOCAL_QUORUM`, and
 //! the driver stamps each write. A write binds a blob, never `NULL`, so it
 //! writes no tombstone.
+//!
+//! The timestamp generator is per session, so the writes of two successive
+//! owners order by their wall clocks. Keyed state makes the same assumption
+//! about clock skew: see [`crate::state`].
 
 use super::{DecisionStore, Stored};
 use crate::cassandra::errors::CassandraStoreError;
