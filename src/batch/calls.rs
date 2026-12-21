@@ -26,7 +26,9 @@ pub(crate) struct CallDiscarded(());
 /// abort.
 ///
 /// A commit in the call flushes as in a single attempt, and retires the
-/// objects that it flushed. A failed flush fails the call.
+/// objects that it flushed. A failed flush fails the call. A call that its
+/// held work refused also fails, when its handler ignored the refusal. The
+/// fold then discards it, so the calls before it settle.
 ///
 /// After each call, a current object at a limit or above cuts the run. A run
 /// passes a limit by the work of one call at most.
@@ -54,7 +56,7 @@ where
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
     let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
     let output = result.map_err(AttemptError::Handler)?;
-    if let Some(failure) = failed {
+    if let Some(failure) = failed.or_else(|| view.gate().refusal()) {
         return Err(AttemptError::Phase { output, failure });
     }
 

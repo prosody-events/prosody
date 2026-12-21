@@ -63,7 +63,8 @@ pub(crate) fn check_call(
 }
 
 /// A call that exceeds a limit of one transactional call. Prosody rejects
-/// such a call before its decision. A retry of the same size fails again.
+/// such a call before its decision. A retry of the same size fails again,
+/// except after [`Self::Run`].
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum CallLimitError {
     /// The call has more records than `max_transactional_sends_per_call`.
@@ -101,4 +102,14 @@ pub enum CallLimitError {
         /// The distinct destination topics of one transaction.
         available: usize,
     },
+
+    /// The call fits alone, but with the sends of the earlier calls of its
+    /// run it exceeds the limits of one transaction. The call fails, also
+    /// when its handler ignores this error. Prosody then settles the earlier
+    /// calls and runs this call again alone.
+    #[error(
+        "the earlier calls of this run and this call send more than one transaction allows. \
+         Prosody settles the earlier calls and runs this call again alone."
+    )]
+    Run,
 }

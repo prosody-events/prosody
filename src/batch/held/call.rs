@@ -44,21 +44,38 @@ pub struct Weight {
 ///
 /// A call of a partition that sends transactionally also counts what it
 /// holds, also the records that a whole commit of the call published. The
-/// limit applies to the call, not to each transaction. **Invariant:** the
-/// count always passes [`check_call`]. The first record that fails it
-/// refuses the call, and the call then holds no more records.
+/// limit applies to the call, not to each transaction. The first record
+/// that the count of [`Held`] refuses refuses the call, and the call then
+/// holds no more records.
 #[derive(Default)]
 pub(super) struct CallSends {
     /// The send source of the call's event. See
     /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
     source: Uuid,
     pub(super) counts: Counts,
-    /// The records and bytes that the call holds, also the published ones.
-    pub(super) held: Weight,
-    /// The distinct topics of the held records.
-    topics: SmallVec<[Topic; 4]>,
+    /// The records, bytes and topics that the call holds, also the
+    /// published ones.
+    pub(super) held: Held,
     /// The limit that a record of the call broke.
     pub(super) refused: Option<CallLimitError>,
+}
+
+/// The records and bytes of some held sends, and their distinct topics. The
+/// call counts its sends with it, and the held work counts the sends of the
+/// open transaction with it. **Invariant:** the count always passes
+/// [`check_call`] for the limit that [`Self::add`] took.
+#[derive(Default)]
+pub(super) struct Held {
+    pub(super) weight: Weight,
+    topics: SmallVec<[Topic; 4]>,
+}
+
+/// A count of [`Held`] at an earlier point, which [`Held::restore`] returns
+/// to. A count only adds topics, so the count of topics marks them.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Mark {
+    weight: Weight,
+    topics: usize,
 }
 
 /// The count of records for each hash of a topic and key in one call. Two
@@ -112,14 +129,7 @@ impl CallSends {
         if let Some(error) = self.refused {
             return Err(error);
         }
-
-        let held = Weight {
-            records: self.held.records.saturating_add(1),
-            bytes: self.held.bytes.saturating_add(bytes),
-        };
-        let new = !self.topics.contains(&record.topic);
-        let destinations = self.topics.len() + usize::from(new);
-        if let Err(error) = check_call(limit, held.records, held.bytes, destinations) {
+        if let Err(error) = self.held.add(record.topic, bytes, limit) {
             log_at!(
                 ALERT.once(),
                 topic = %record.topic,
@@ -131,18 +141,56 @@ impl CallSends {
             self.refused = Some(error);
             return Err(error);
         }
-
-        self.held = held;
-        if new {
-            self.topics.push(record.topic);
-        }
         Ok(())
     }
 
     /// Counts no held record.
     pub(super) fn clear(&mut self) {
-        self.held = Weight::default();
-        self.topics.clear();
+        self.held.restore(Mark::default());
+    }
+}
+
+impl Held {
+    /// Counts one more record, to `topic` and of `bytes`, when the count
+    /// with it fits `limit`.
+    ///
+    /// # Errors
+    ///
+    /// The limit that the count with the record breaks. The count does not
+    /// change.
+    pub(super) fn add(
+        &mut self,
+        topic: Topic,
+        bytes: usize,
+        limit: Weight,
+    ) -> Result<(), CallLimitError> {
+        let weight = Weight {
+            records: self.weight.records.saturating_add(1),
+            bytes: self.weight.bytes.saturating_add(bytes),
+        };
+        let new = !self.topics.contains(&topic);
+        let destinations = self.topics.len() + usize::from(new);
+        check_call(limit, weight.records, weight.bytes, destinations)?;
+
+        self.weight = weight;
+        if new {
+            self.topics.push(topic);
+        }
+        Ok(())
+    }
+
+    /// The count now.
+    pub(super) fn mark(&self) -> Mark {
+        Mark {
+            weight: self.weight,
+            topics: self.topics.len(),
+        }
+    }
+
+    /// Returns to the count of `mark`, which this count made.
+    pub(super) fn restore(&mut self, mark: Mark) {
+        self.weight = mark.weight;
+        self.topics.truncate(mark.topics);
     }
 }
 
