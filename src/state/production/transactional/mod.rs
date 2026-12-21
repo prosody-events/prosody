@@ -11,7 +11,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::{LoaderConfiguration, OutcomeError, OutcomeReader};
 use crate::producer::ProducerConfiguration;
 use crate::producer::transaction::{
-    FactoryError, KafkaFactory, TransactionConfiguration, Transactions,
+    Factory, FactoryError, KafkaFactory, TransactionConfiguration, Transactions,
 };
 use crate::recovery::{Recovering, Sending};
 use crate::state::registry::CollectionDefRegistry;
@@ -116,15 +116,8 @@ where
         partition: Partition,
         phase: watch::Receiver<ShutdownPhase>,
     ) -> PartitionSends<C, S> {
-        let sending = match &self.transactions {
-            None => Sending::NoProducer,
-            Some(transactions) if self.selected.contains(&topic) => {
-                Sending::Selected(transactions.clone())
-            }
-            Some(transactions) => Sending::Unselected(transactions.clone()),
-        };
         Recovering::new(
-            sending,
+            sending(self.transactions.as_ref(), &self.selected, topic),
             Assignment::new(phase),
             self.prover.clone(),
             self.store.clone(),
@@ -132,6 +125,21 @@ where
             self.settings.clone(),
             self.registry.clone(),
         )
+    }
+}
+
+/// How a partition of `topic` sends. Every partition of the client shares
+/// `transactions`. Selection decides only new sends, so recovery of an
+/// unselected partition can still finish a decided batch.
+fn sending<F: Factory>(
+    transactions: Option<&Arc<Transactions<F>>>,
+    selected: &[Topic],
+    topic: Topic,
+) -> Sending<F> {
+    match transactions {
+        None => Sending::NoProducer,
+        Some(transactions) if selected.contains(&topic) => Sending::Selected(transactions.clone()),
+        Some(transactions) => Sending::Unselected(transactions.clone()),
     }
 }
 
@@ -206,3 +214,6 @@ impl ClassifyError for SendsInitError {
         ErrorCategory::Terminal
     }
 }
+
+#[cfg(test)]
+mod tests;
