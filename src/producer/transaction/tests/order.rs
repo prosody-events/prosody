@@ -1,8 +1,8 @@
 //! A send returns the coordinates of each record in call order, whatever the
 //! order of the deliveries.
 
-use super::{Owner, PARTITIONS, Script, partition_of, pool, record};
-use crate::{Offset, Topic};
+use super::{Owner, Script, in_call_order, pool, record};
+use crate::Topic;
 use color_eyre::Result;
 use quickcheck_macros::quickcheck;
 use std::sync::Arc;
@@ -41,24 +41,17 @@ fn slots_keep_call_order(sends: Vec<(u8, Option<u8>)>, delays: Vec<u8>) -> Resul
         let reservation = transactions.reserve(&records).await?;
         let requester = transactions.requester(Owner::default());
         let lease = requester.begin(reservation).await?;
-        let (lease, coordinates) = lease.send(&records).await.map_err(|failed| failed.error)?;
+        let mut coordinates = Vec::with_capacity(records.len());
+        let lease = lease
+            .send(&records, |placed| coordinates.push(placed))
+            .await
+            .map_err(|failed| failed.error)?;
         lease.commit().await?;
 
-        let mut next = [0 as Offset; PARTITIONS];
-        let expected = records
-            .iter()
-            .map(|record| {
-                let partition = partition_of(&record.key);
-                let offset = next[partition];
-                next[partition] += 1;
-                (topic, partition as i32, offset)
-            })
-            .collect::<Vec<_>>();
-        let placed = coordinates
-            .iter()
-            .map(|placed| (placed.topic(), placed.partition(), placed.offset()))
-            .collect::<Vec<_>>();
-        assert_eq!(placed, expected, "the slots left call order");
+        assert!(
+            in_call_order(&records, &coordinates),
+            "the slots left call order: {coordinates:?}"
+        );
         Ok(())
     })
 }
