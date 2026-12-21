@@ -308,7 +308,7 @@ fn put_stage(buf: &mut BytesMut, stage: &Stage) {
             buf.put_u8(1);
             buf.put_u128(id.as_uuid().as_u128());
             buf.put_u32(collections.len() as u32);
-            for (state_type, name) in collections.iter() {
+            for (state_type, name) in collections {
                 buf.put_i8(i8::from(*state_type));
                 put_text(buf, name.as_str());
             }

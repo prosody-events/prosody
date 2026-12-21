@@ -88,7 +88,7 @@ pub(in crate::decision) struct Malformed {
 pub(in crate::decision) enum Damage {
     /// The decision breaks an invariant. [`Decision::new`] and the decoder
     /// reject it with this error.
-    Value(Decision, InvalidDecision),
+    Value(Box<Decision>, InvalidDecision),
     /// The bytes have a defect that only the decoder sees.
     Bytes(Bytes, DecodeError),
 }
@@ -142,12 +142,12 @@ impl Malformed {
         let field = match defect {
             Defect::Value(Invariant::Empty) => {
                 decision.runs.clear();
-                return Damage::Value(decision, InvalidDecision::Empty);
+                return Damage::Value(Box::new(decision), InvalidDecision::Empty);
             }
             Defect::Value(invariant) => {
                 let error = break_invariant(&mut last, invariant);
                 decision.runs.push(last);
-                return Damage::Value(decision, error);
+                return Damage::Value(Box::new(decision), error);
             }
             Defect::Bytes(field) => field,
         };
