@@ -5,7 +5,7 @@
 //! broker, the committed state, the dedup record, the segment row and the
 //! source offset. It shares no step with the coordinator.
 
-use super::broker::{Broker, Owner, Seen};
+use super::broker::{Broker, Owner, Seen, coordinator};
 use super::fixture::{Fixture, GUARD};
 use super::handler::{Keys, Writer};
 use super::oracle::{Call, Op, State};
@@ -17,20 +17,17 @@ use crate::consumer::middleware::tests::test_support::{MockEventContext, create_
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
-use crate::coordinator::{Coordinator, Settings};
+use crate::coordinator::Coordinator;
+use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
-use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::decision::{Destination, SegmentKey, TopicId};
-use crate::error::ErrorCategory;
-use crate::producer::transaction::{TransactionConfiguration, Transactions};
+use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Update};
+use crate::error::{ErrorCategory, RetryAlert};
 use crate::state::StateName;
 use crate::state::tests::support::Hold;
-use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use crossbeam_utils::CachePadded;
 use serde_json::json;
-use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -38,7 +35,6 @@ use tokio::spawn;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use uuid::Uuid;
 
 /// The topic of the held records.
 pub(super) const TOPIC: &str = "effects";
@@ -107,7 +103,7 @@ pub(super) struct Dispatch {
     /// The outbox of ordinary sends. A transactional call sends nothing
     /// here.
     pub(super) outbox: Model,
-    coordinator: Tx,
+    pub(super) coordinator: Tx,
     pub(super) handle: JoinHandle<()>,
 }
 
@@ -163,7 +159,16 @@ impl Dispatch {
         let segment = SegmentKey::new(TOPIC.into(), 0, setup.name);
         decisions.write(segment, Bytes::new()).await?;
         let coordinator = Watched::new(
-            coordinator(&setup.broker, owner, &decisions, segment, setup.limits).await?,
+            coordinator(
+                &setup.broker,
+                owner,
+                decisions.clone(),
+                segment,
+                TOPIC,
+                WINDOW,
+                setup.limits,
+            )
+            .await?,
         );
         if setup.loses {
             decisions.lose_decisions();
@@ -242,6 +247,20 @@ impl Dispatch {
         let (_, pending) =
             DecisionWriter::open(self.decisions.clone(), self.segment, self.limits).await?;
         Ok(pending)
+    }
+
+    /// Recovers the segment row in place of the recovery of a partition: it
+    /// checks that the row holds a decision, and clears it.
+    pub(super) async fn recover(&self) -> Result<DecisionWriter<Decisions>> {
+        let (writer, pending) =
+            DecisionWriter::open(self.decisions.clone(), self.segment, self.limits).await?;
+        ensure!(
+            matches!(pending, Pending::Decided(_)),
+            "recovery found no decision"
+        );
+        Ok(writer
+            .write(Update::CLEAR, &RetryAlert::default(), || false)
+            .await?)
     }
 
     /// Checks that no part of the event is visible at `moment`: the broker
@@ -366,40 +385,4 @@ async fn dispatch(
     Ok(spawn(async move {
         EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
     }))
-}
-
-/// A coordinator over `broker` for the partition of `owner`, whose decisions
-/// go to the idle row `segment` of `decisions`.
-async fn coordinator(
-    broker: &Broker,
-    owner: Owner,
-    decisions: &Decisions,
-    segment: SegmentKey,
-    limits: Limits,
-) -> Result<Coordinator<Broker, Owner, Decisions>> {
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: Duration::from_secs(10),
-        capacity: limits.queue(),
-    };
-    let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
-    let destination = Destination {
-        name: TOPIC.into(),
-        id: TopicId::from(Uuid::new_v4()),
-    };
-    let (writer, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
-    ensure!(pending == Pending::Idle, "the segment row is not idle");
-    let settings = Settings {
-        destinations: Arc::from([destination]),
-        version: Arc::from("v1"),
-        window: CompactDuration::new(WINDOW),
-        limits,
-    };
-    Ok(Coordinator::new(
-        transactions,
-        owner,
-        writer,
-        segment,
-        settings,
-    ))
 }

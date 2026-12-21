@@ -13,15 +13,19 @@
 //! its record again from the current owner changes the record.
 //!
 //! The broker also proves the outcome of a decision from its log, as the
-//! outcome reader does from the brokers. A test can also fail each commit,
+//! outcome reader does from the brokers, and [`coordinator`] builds the
+//! coordinator of one source partition over it. A test can also fail each commit,
 //! forbid commits for a while, and revoke the source partition.
 
+mod coordinator;
 mod prove;
+
+pub(crate) use coordinator::coordinator;
 
 use crate::batch::{EnqueueError, Record};
 use crate::loader::RawRecord;
 use crate::producer::transaction::{Factory, Failure, Member, Ownership, SendError};
-use crate::record::RECORD_ID_HEADER;
+use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, SOURCE_SYSTEM_HEADER, Topic};
 use parking_lot::Mutex;
@@ -40,11 +44,11 @@ use xxhash_rust::xxh3::xxh3_64;
 const PARTITIONS: usize = 3;
 
 /// A record as a reader sees it: its topic, its key, and its payload.
-pub(super) type Seen = (Topic, Key, Option<Box<[u8]>>);
+pub(crate) type Seen = (Topic, Key, Option<Box<[u8]>>);
 
 /// The broker of the test, as one owner sees it. Clones share the log.
 #[derive(Clone)]
-pub(super) struct Broker {
+pub(crate) struct Broker {
     log: Arc<Log>,
     /// The owner generation. The producers of an earlier generation are dead.
     epoch: usize,
@@ -123,7 +127,7 @@ enum State {
 }
 
 /// A producer of the broker. It holds the entries of its open transaction.
-pub(super) struct Producer {
+pub(crate) struct Producer {
     broker: Broker,
     open: Mutex<Vec<usize>>,
 }
@@ -131,7 +135,7 @@ pub(super) struct Producer {
 /// The owner of the source partition. Clones share it. It holds the
 /// partition until a test revokes it.
 #[derive(Clone, Default)]
-pub(super) struct Owner(Arc<watch::Sender<bool>>);
+pub(crate) struct Owner(Arc<watch::Sender<bool>>);
 
 impl Default for Broker {
     fn default() -> Self {
@@ -181,7 +185,7 @@ impl Broker {
     }
 
     /// The count of the commit requests so far.
-    pub(super) fn commits(&self) -> usize {
+    pub(crate) fn commits(&self) -> usize {
         self.log.commits.load(Ordering::SeqCst)
     }
 
@@ -220,6 +224,20 @@ impl Broker {
                 let key = raw.key.as_deref().map(String::from_utf8_lossy);
                 let key = key.as_deref().unwrap_or_default();
                 (raw.topic, Key::from(key), raw.payload)
+            })
+            .collect()
+    }
+
+    /// The tag and the identity of each record that a `read_committed`
+    /// reader sees, in commit order. The tag is the first payload byte.
+    pub(crate) fn published(&self) -> Vec<(u8, RecordId)> {
+        let committed = self.committed();
+        (committed.iter())
+            .filter_map(|raw| {
+                let tag = *raw.payload.as_deref()?.first()?;
+                let (_, id) = (raw.headers.iter()).find(|(name, _)| &**name == RECORD_ID_HEADER)?;
+                let id = std::str::from_utf8(id.as_deref()?).ok()?;
+                Some((tag, RecordId::from(id)))
             })
             .collect()
     }

@@ -3,7 +3,8 @@
 use super::checkpoint::{Extent, checkpoint, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::{SessionInner, SessionParts};
-use crate::batch::{Access, AttemptGate, HandleScope};
+use crate::batch::{Access, AttemptGate, CommitKind, HandleScope};
+use crate::coordinator::Transactional;
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
@@ -371,7 +372,10 @@ where
             let view = inner.attempt_gate.attempt_view(session.scope);
             let access = view.lock_accesses().await;
             let permit = session.mutate_permit().await?;
-            let emptied = view.flush(access, &permit).await?;
+            let kind = CommitKind::Collection {
+                transactional: inner.transactional.selected(),
+            };
+            let emptied = view.flush(access, &permit, kind).await?;
             if !inner.overlay.dirty().collection_dirty(&id) {
                 return Ok(StoreOutcome::NoOp);
             }

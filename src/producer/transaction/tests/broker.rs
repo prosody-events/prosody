@@ -6,9 +6,8 @@ use crate::batch::Record;
 use crate::codec::JsonCodec;
 use crate::decision::limits::CLIENT;
 use crate::kafka::base_config;
-use crate::producer::transaction::member::KafkaFactory;
 use crate::producer::transaction::{
-    Coordinates, LeaseError, Requester, TransactionConfiguration, Transactions,
+    Coordinates, KafkaFactory, LeaseError, Requester, TransactionConfiguration, Transactions,
 };
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
@@ -60,7 +59,10 @@ async fn read_committed_sees_only_committed_sends() -> Result<()> {
             .map(|n| record(topic, &format!("aborted-{n}"), Some(16)))
             .collect::<Vec<_>>();
         let lease = requester.begin(pool.reserve(&aborted).await?).await?;
-        let (lease, _) = lease.send(&aborted).await.map_err(|failed| failed.error)?;
+        let lease = lease
+            .send(&aborted, drop)
+            .await
+            .map_err(|failed| failed.error)?;
 
         let waiter = Owner::default();
         let waiting_requester = pool.requester(waiter.clone());
@@ -115,7 +117,11 @@ async fn send_and_commit(
     records: &[Record],
 ) -> Result<Vec<Coordinates>> {
     let lease = requester.begin(pool.reserve(records).await?).await?;
-    let (lease, coordinates) = lease.send(records).await.map_err(|failed| failed.error)?;
+    let mut coordinates = Vec::with_capacity(records.len());
+    let lease = lease
+        .send(records, |placed| coordinates.push(placed))
+        .await
+        .map_err(|failed| failed.error)?;
     lease.commit().await?;
     Ok(coordinates)
 }

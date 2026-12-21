@@ -144,10 +144,10 @@ pub use error::{
     FlushError, Method, MissingMethod, PhaseFailure, SendError,
 };
 pub(crate) use gate::{
-    Access, AttemptGate, AttemptView, CallScope, EarlierCalls, Emptied, HandleScope, RunView,
-    phase_start, with_run_view,
+    Access, AttemptGate, AttemptView, CallScope, CommitKind, EarlierCalls, Emptied, HandleScope,
+    RunView, phase_start, with_run_view,
 };
-pub(crate) use held::{Answer, EnqueueError, Outbox, Record, Sends, Unsent, hold_answer};
+pub(crate) use held::{Answer, EnqueueError, Outbox, Record, Sends, Unsent, Weight, hold_answer};
 use limit::{Limit, MemberSize};
 pub(crate) use merge::Mergers;
 pub use set::DefinitionSet;

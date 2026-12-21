@@ -35,8 +35,10 @@ use super::{
     Adapter, COUNT, IDENTITY, Leaf, Script, Step, drain, events, one_run, registry, stack, tracker,
 };
 use crate::Key;
+use crate::consumer::EventHandler;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
+use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
@@ -163,7 +165,8 @@ async fn crash(
         state_manager: &next,
     };
     let limit = Runs::new(length).filter(|_| runs);
-    redeliver(&script, limit, &dedup, services).await?;
+    let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
+    redeliver(&script, limit, &handler, services).await?;
     check_ids(&dedup, &ids, |index| index < length, "the next owner").await?;
     let count = committed_json_value(&raw, state, COUNT).await?;
     ensure!(
@@ -301,7 +304,8 @@ async fn crash_checkpoint(
     };
     let counting = Arc::new(Script::one_key(&vec![Step::Count; length], length));
     let limit = Runs::new(length).filter(|_| runs);
-    redeliver(&counting, limit, &dedup, services).await?;
+    let handler = stack(Leaf::new(counting.clone(), None), dedup.clone())?;
+    redeliver(&counting, limit, &handler, services).await?;
     check_ids(&dedup, &ids, |index| index < length, "the next owner").await?;
     // The next owner processes again each message without a record, on the
     // checkpointed writes. With records, only the crashed message counts
@@ -320,7 +324,7 @@ async fn crash_checkpoint(
 
 /// The state manager of one owner of the partition `segment`, over the cells
 /// of `raw`, which outlive each owner.
-fn owner<D: DeduplicationStore>(
+pub(super) fn owner<D: DeduplicationStore>(
     raw: &MemoryCellStore,
     dedup: D,
     segment: Uuid,
@@ -345,24 +349,24 @@ async fn listed(raw: &MemoryCellStore, state: &StateKey) -> Result<Vec<usize>> {
     Ok(listed)
 }
 
-/// Delivers every message of `script` again to the owner of `services`, as
-/// after a crash before any offset commit. It processes them alone, or in
-/// runs up to `runs`, so a run can be the key's first dispatch. Checks that
-/// every offset commits.
-async fn redeliver<M>(
+/// Delivers every message of `script` again through `handler` to the owner
+/// of `services`, as after a crash before any offset commit. It processes
+/// them alone, or in runs up to `runs`, so a run can be the key's first
+/// dispatch. Checks that every offset commits.
+pub(super) async fn redeliver<T, M>(
     script: &Arc<Script>,
     runs: Option<Runs>,
-    dedup: &MemoryDeduplicationStore,
+    handler: &T,
     services: Services<'_, Adapter, M>,
 ) -> Result<()>
 where
+    T: RunHandler<Payload = Value> + EventHandler<Payload = Value>,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
 {
-    let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
     let total = script.messages.len();
     let tracker = tracker(total);
     let ([queue, ..], _ids) = events(script, &tracker).await?;
-    drain(queue, runs, &handler, services).await;
+    drain(queue, runs, handler, services).await;
     ensure!(
         tracker.shutdown().await == Some(i64::try_from(total)? - 1),
         "the next owner left an offset uncommitted"

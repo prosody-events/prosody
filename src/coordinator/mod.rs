@@ -13,8 +13,8 @@
 //! 2. The caller promotes each staged collection. [`decide_and_promote`] runs
 //!    the first two steps for both callers.
 //! 3. [`Transactional::commit`] commits the transaction. The dedup records of
-//!    the completed calls are written beside it for a promoted stage, and
-//!    after it for a clean stage.
+//!    the completed calls are written beside it for a promoted stage, and after
+//!    it for a clean stage.
 //! 4. [`Transactional::retire`] clears the decision.
 //! 5. Settle commits the sources.
 //!
@@ -24,7 +24,7 @@
 //! the event again. A failure then leaves the decision to recovery, and the
 //! partition publishes nothing more until the next assignment.
 
-use crate::batch::{CancelSignal, EarlierCalls, Sends};
+use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::error::ClassifyError;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
@@ -89,8 +89,14 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// The failure of a prepare.
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
+    /// The records and bytes that one handler call of the source partition
+    /// can hold. `None` when its handlers do not send transactionally.
+    fn call_limit(&self) -> Option<Weight>;
+
     /// Whether the handlers of the source partition send transactionally.
-    fn selected(&self) -> bool;
+    fn selected(&self) -> bool {
+        self.call_limit().is_some()
+    }
 
     /// Sends `sends` in a new transaction when the source partition sends
     /// transactionally. Returns `sends` when it does not.
@@ -161,8 +167,8 @@ impl Transactional for () {
     type Error = Infallible;
     type Prepared = Infallible;
 
-    fn selected(&self) -> bool {
-        false
+    fn call_limit(&self) -> Option<Weight> {
+        None
     }
 
     fn prepare<'a>(

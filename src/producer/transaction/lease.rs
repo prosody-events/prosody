@@ -79,13 +79,15 @@ impl<F: Factory> Lease<F> {
         Self { held: Some(held) }
     }
 
-    /// Sends `records` in the transaction. Returns the lease and the
-    /// coordinates of each record, in the order of `records`.
+    /// Sends `records` in the transaction, and gives `place` the coordinates
+    /// of each record, once and in the order of `records`.
     ///
     /// It enqueues every record in call order before it waits for a delivery.
     /// The idempotent producer keeps that order in each partition. It then
     /// waits for each delivery in call order. A failure marks the span of its
-    /// record failed.
+    /// record failed. A failed send can give `place` the coordinates of a
+    /// prefix of `records`. The transaction then aborts, so they never become
+    /// visible.
     ///
     /// The send owns the lease. Only a send that delivers every record returns
     /// it, so a commit always follows a complete send. A cancelled send drops
@@ -99,9 +101,10 @@ impl<F: Factory> Lease<F> {
     pub(crate) async fn send<R: Outgoing>(
         mut self,
         records: &[R],
-    ) -> Result<(Self, Vec<Coordinates>), Failed<F>> {
-        match self.deliver(records).await {
-            Ok(coordinates) => Ok((self, coordinates)),
+        place: impl FnMut(Coordinates),
+    ) -> Result<Self, Failed<F>> {
+        match self.deliver(records, place).await {
+            Ok(()) => Ok(self),
             Err(error) => Err(Failed {
                 error,
                 lease: Box::new(self),
@@ -118,7 +121,11 @@ impl<F: Factory> Lease<F> {
         }
     }
 
-    async fn deliver<R: Outgoing>(&mut self, records: &[R]) -> Result<Vec<Coordinates>, SendError> {
+    async fn deliver<R: Outgoing>(
+        &mut self,
+        records: &[R],
+        mut place: impl FnMut(Coordinates),
+    ) -> Result<(), SendError> {
         let held = self
             .held
             .as_mut()
@@ -137,20 +144,19 @@ impl<F: Factory> Lease<F> {
             }
         }
 
-        let mut coordinates = Vec::with_capacity(records.len());
         for (topic, delivery, span) in deliveries {
             let placed = cooperative(delivery)
                 .await
                 .and_then(|(partition, offset)| Coordinates::new(topic, partition, offset));
             match placed {
-                Ok(placed) => coordinates.push(placed),
+                Ok(placed) => place(placed),
                 Err(error) => {
                     mark_failed(&span, &error);
                     return Err(error);
                 }
             }
         }
-        Ok(coordinates)
+        Ok(())
     }
 
     /// Commits the transaction. If Kafka requires it, the transaction aborts

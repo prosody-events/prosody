@@ -235,8 +235,9 @@ where
         let attempt = || async {
             let reservation = self.transactions.reserve_raw(records).await?;
             let lease = requester.begin(reservation).await?;
-            match lease.send(records).await {
-                Ok(resent) => Ok(resent),
+            let mut coordinates = Vec::with_capacity(records.len());
+            match lease.send(records, |placed| coordinates.push(placed)).await {
+                Ok(lease) => Ok((lease, coordinates)),
                 Err(mut failed) => {
                     let error = replace(&mut failed.error, SendError::Unreserved);
                     if let Err(abort) = failed.abort().await {

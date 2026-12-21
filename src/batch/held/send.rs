@@ -80,6 +80,9 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     /// Returns `Unregistered` without a producer.
     fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError>;
 
+    /// The bytes of `record` that this outbox sends. See [`Record::bytes`].
+    fn bytes(&self, record: &Record) -> usize;
+
     /// The longest wait of one flush for room in the producer queue. `None`
     /// waits until the signal fires.
     fn send_timeout(&self) -> Option<Duration>;
@@ -159,53 +162,14 @@ impl Record {
     }
 
     /// The bytes of the record before compression: its key, its value, and
-    /// the name and value of each header that `ProsodyProducer::record` adds
-    /// for `source_system`.
-    ///
-    /// It always counts a trace parent and a trace state, because the send
-    /// span can start a trace that the call context lacks, and a reservation
-    /// must never undercount.
-    // The transactional producer measures records with it. Until the consumer
-    // sends transactions, only its tests compile it.
-    #[cfg(test)]
+    /// the headers that the producer adds for `source_system`, as
+    /// [`header_bytes`](crate::producer::header_bytes) counts them.
     pub(crate) fn bytes(&self, source_system: &str) -> usize {
-        use crate::SOURCE_SYSTEM_HEADER;
-        use crate::propagator::new_propagator;
-        use crate::record::RECORD_ID_HEADER;
-        use opentelemetry::propagation::{Injector, TextMapCompositePropagator, TextMapPropagator};
-        use std::sync::LazyLock;
+        use crate::producer::header_bytes;
 
-        const TRACEPARENT: &str = "traceparent";
-        const TRACEPARENT_VALUE: usize = 55;
-        const TRACESTATE: &str = "tracestate";
-        static PROPAGATOR: LazyLock<TextMapCompositePropagator> = LazyLock::new(new_propagator);
-
-        /// Counts the bytes of each header that a propagator sets.
-        #[derive(Default)]
-        struct Count {
-            bytes: usize,
-            parent: bool,
-        }
-
-        impl Injector for Count {
-            fn set(&mut self, key: &str, value: String) {
-                self.bytes += key.len() + value.len();
-                self.parent |= key == TRACEPARENT;
-            }
-        }
-
-        let mut trace = Count::default();
-        PROPAGATOR.inject_context(&self.context, &mut trace);
-        if !trace.parent {
-            trace.bytes += TRACEPARENT.len() + TRACEPARENT_VALUE + TRACESTATE.len();
-        }
         self.key.len()
             + self.payload.as_ref().map_or(0, |payload| payload.len())
-            + SOURCE_SYSTEM_HEADER.len()
-            + source_system.len()
-            + RECORD_ID_HEADER.len()
-            + self.id.as_str().len()
-            + trace.bytes
+            + header_bytes(source_system, &self.id, &self.context)
     }
 }
 
@@ -316,6 +280,11 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
         _sender: Sender,
     ) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
+    }
+
+    /// No record reaches it, because each hold fails.
+    fn bytes(&self, record: &Record) -> usize {
+        record.bytes("")
     }
 
     fn send_timeout(&self) -> Option<Duration> {

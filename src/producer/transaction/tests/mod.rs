@@ -4,7 +4,8 @@
 //! broker of `docker-compose.yaml`.
 
 use super::{
-    Factory, Failure, Member, Ownership, SendError, TransactionConfiguration, Transactions,
+    Coordinates, Factory, Failure, Member, Ownership, SendError, TransactionConfiguration,
+    Transactions,
 };
 use crate::batch::{EnqueueError, Record};
 use crate::decision::limits::{Budget, CLIENT};
@@ -22,6 +23,7 @@ use std::future::Ready;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, ThreadId};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
 use tokio::time::{Instant, sleep_until};
@@ -31,9 +33,11 @@ use tracing::Span;
 mod broker;
 mod ends;
 mod idle;
+mod large;
 mod measure;
 mod order;
 mod pool;
+mod stop;
 
 /// The partitions of the scripted topic.
 const PARTITIONS: usize = 3;
@@ -49,6 +53,13 @@ struct Script {
     /// Each creation waits to read it. A test holds its write lock to stop
     /// them.
     init: RwLock<()>,
+    /// The next creation fails.
+    fail_create: AtomicBool,
+    /// Each begin waits to read it. A test holds its write lock to stop
+    /// them.
+    begins: RwLock<()>,
+    /// The next begin fails.
+    fail_begin: AtomicBool,
     /// The failures of the next commits and aborts, in order. Each end
     /// succeeds when the queue is empty.
     failures: Mutex<VecDeque<Scripted>>,
@@ -62,6 +73,10 @@ struct Script {
     close: RwLock<()>,
     /// Notified when a member starts to close.
     closing: Notify,
+    /// The thread that runs the current-thread runtime of the test.
+    worker: Worker,
+    /// The number of members that closed on [`Script::worker`].
+    worker_closes: AtomicUsize,
     /// Each call, with the number of its member.
     calls: Mutex<Vec<(usize, Call)>>,
     /// The delay of each delivery, by the sequence of its enqueue.
@@ -69,6 +84,10 @@ struct Script {
     /// The sequence of the enqueue that the full queue refuses.
     refuse: Option<usize>,
 }
+
+/// The thread that created the script. Each test creates its script on the
+/// thread of its current-thread runtime.
+struct Worker(ThreadId);
 
 /// A scripted failure of a commit or an abort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,12 +148,21 @@ impl Script {
     }
 }
 
+impl Default for Worker {
+    fn default() -> Self {
+        Self(thread::current().id())
+    }
+}
+
 impl Factory for Scripts {
     type Member = ScriptedMember;
 
     fn create(&self, n: usize) -> KafkaResult<ScriptedMember> {
         self.0.created.fetch_add(1, Ordering::SeqCst);
         drop(self.0.init.blocking_read());
+        if self.0.fail_create.swap(false, Ordering::SeqCst) {
+            return Err(KafkaError::ClientCreation("scripted".to_owned()));
+        }
         Ok(ScriptedMember {
             n,
             script: self.0.clone(),
@@ -164,19 +192,24 @@ impl ScriptedMember {
 }
 
 impl Drop for ScriptedMember {
+    /// A close on the runtime thread never waits, and the script counts it.
     fn drop(&mut self) {
         self.script.closing.notify_one();
-        // A drop on a runtime thread never waits: only a test that holds the
-        // lock stops a close, and that close runs on a blocking thread.
-        if self.script.close.try_read().is_err() {
-            drop(self.script.close.blocking_read());
+        if thread::current().id() == self.script.worker.0 {
+            self.script.worker_closes.fetch_add(1, Ordering::SeqCst);
+            return;
         }
+        drop(self.script.close.blocking_read());
     }
 }
 
 impl Member for ScriptedMember {
     fn begin(&self) -> KafkaResult<()> {
+        drop(self.script.begins.blocking_read());
         self.script.calls.lock().push((self.n, Call::Begin));
+        if self.script.fail_begin.swap(false, Ordering::SeqCst) {
+            return Err(KafkaError::MessageProduction(RDKafkaErrorCode::Fail));
+        }
         Ok(())
     }
 
@@ -248,6 +281,22 @@ impl Ownership for Owner {
 /// The partition of `key`: its length modulo [`PARTITIONS`].
 fn partition_of(key: &str) -> usize {
     key.len() % PARTITIONS
+}
+
+/// Whether each of `placed` is the place of its record in `records`. The
+/// partition of a record follows its key, and its offset is the count of
+/// earlier records of that partition in call order.
+fn in_call_order(records: &[Record], placed: &[Coordinates]) -> bool {
+    let mut next = [0 as Offset; PARTITIONS];
+    records.len() == placed.len()
+        && records.iter().zip(placed).all(|(record, placed)| {
+            let partition = partition_of(&record.key);
+            let offset = next[partition];
+            next[partition] += 1;
+            placed.topic() == record.topic
+                && placed.partition() == partition as i32
+                && placed.offset() == offset
+        })
 }
 
 /// The settings of a test pool of `size` producers.

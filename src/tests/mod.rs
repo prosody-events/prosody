@@ -1,3 +1,3 @@
 mod config;
 pub(crate) mod test_util;
-mod transactional;
+pub(crate) mod transactional;

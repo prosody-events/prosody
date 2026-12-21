@@ -4,7 +4,7 @@ use super::{Keyed, Prove, Recovery, RecoveryError};
 use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::coordinator::{Completes, Coordinator, Decide, SessionStage, Settings, Transactional};
+use crate::coordinator::{Weight, Completes, Coordinator, Decide, SessionStage, Settings, Transactional};
 use crate::decision::SegmentKey;
 use crate::decision::store::DecisionStore;
 use crate::error::{ClassifyError, ErrorCategory};
@@ -16,7 +16,8 @@ use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
 use std::error::Error;
-use std::future::Future;
+use std::convert::Infallible;
+use std::future::{Future, ready};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
@@ -139,6 +140,29 @@ where
     }
 }
 
+/// A coordinator starts over the writer of an idle row, so it has no batch
+/// to recover.
+impl<F, O, S, C, D> Recover<C, D> for Coordinator<F, O, S>
+where
+    F: Factory,
+    O: Send + Sync,
+    S: DecisionStore,
+    C: CellStore,
+    D: DeduplicationStore,
+{
+    type Error = Infallible;
+
+    fn recover<'a, T: TriggerStore>(
+        &'a self,
+        _cell: &'a C,
+        _segment: SegmentId,
+        _dedup: &'a D,
+        _timers: &'a TimerManager<T>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a {
+        ready(Ok(()))
+    }
+}
+
 /// Each method that takes a transaction or a batch delegates to the
 /// coordinator. Only the coordinator creates them, so it exists.
 impl<F, O, P, S> Transactional for Recovering<F, O, P, S>
@@ -153,8 +177,8 @@ where
     type Error = Unrecovered<<Inner<F, O, S> as Transactional>::Error>;
     type Prepared = <Inner<F, O, S> as Transactional>::Prepared;
 
-    fn selected(&self) -> bool {
-        true
+    fn call_limit(&self) -> Option<Weight> {
+        self.coordinator()?.call_limit()
     }
 
     fn prepare<'a>(
