@@ -67,7 +67,9 @@ impl Arbitrary for Trace {
     fn arbitrary(g: &mut Gen) -> Self {
         let pool = *g.choose(&POOLS).unwrap_or(&3);
         let topics = *g.choose(&TOPICS).unwrap_or(&1);
-        let length = usize::arbitrary(g) % 400;
+        // A `usize` stays below the size of the generator, so draw the
+        // counts from fixed-width integers.
+        let length = usize::from(u16::arbitrary(g)) % 400;
         // A wide spread gives long calls, which reach the destinations of
         // one transaction.
         let spread = *g.choose(&SPREADS).unwrap_or(&40);
@@ -78,12 +80,12 @@ impl Arbitrary for Trace {
             _ => Op::Send {
                 topic: u8::arbitrary(g) % topics,
                 key: u16::arbitrary(g) % pool,
-                bytes: usize::arbitrary(g) % 64,
+                bytes: usize::from(u8::arbitrary(g)) % 64,
             },
         };
         let limit = bool::arbitrary(g).then(|| Weight {
-            records: usize::arbitrary(g) % 80,
-            bytes: usize::arbitrary(g) % 3_000,
+            records: usize::from(u8::arbitrary(g)) % 80,
+            bytes: usize::from(u16::arbitrary(g)) % 3_000,
         });
         Self {
             ops: (0..length).map(|_| op(g)).collect(),
@@ -325,6 +327,40 @@ fn a_commit_keeps_the_count_of_its_call() -> Result<()> {
         matches!(over, Err(BatchAccessError::CallLimit(error)) if error == expected),
         "the send after the commit gave {over:?}, not {expected:?}"
     );
+    Ok(())
+}
+
+/// A call to [`DESTINATIONS`] topics holds its records, and its first record
+/// to one more topic fails with the destinations of one transaction. Its
+/// later records to a known topic fail with the same error.
+#[test]
+fn a_call_holds_the_destinations_of_one_transaction() -> Result<()> {
+    let limit = Weight {
+        records: usize::MAX,
+        bytes: usize::MAX,
+    };
+    let mut held = HeldWork::default();
+    held.start_call(Uuid::from_u128(1));
+    let send = |held: &mut HeldWork, topic: usize| {
+        let topic = Topic::from(format!("{TOPIC}-{topic}").as_str());
+        let sender = held.next_sender(topic, TOPIC)?;
+        held.push(record(topic, TOPIC, sender), Some((limit, 1)))
+    };
+    for topic in 0..DESTINATIONS {
+        send(&mut held, topic)?;
+    }
+
+    let expected = CallLimitError::Destinations {
+        required: DESTINATIONS + 1,
+        available: DESTINATIONS,
+    };
+    for topic in [DESTINATIONS, 0] {
+        let over = send(&mut held, topic);
+        ensure!(
+            matches!(over, Err(BatchAccessError::CallLimit(error)) if error == expected),
+            "the send to topic {topic} gave {over:?}, not {expected:?}"
+        );
+    }
     Ok(())
 }
 
