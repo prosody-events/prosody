@@ -1,11 +1,9 @@
-//! The producers of the broker: the members that the transaction pool of
-//! the test leases. Each producer appends to the log of its broker, and ends
-//! its open transaction with a commit or an abort.
+//! A producer of the broker and its transactions.
 
 use super::{Broker, State};
 use crate::batch::{EnqueueError, Record};
 use crate::loader::RawRecord;
-use crate::producer::transaction::{Factory, Failure, Member, SendError};
+use crate::producer::transaction::{Failure, Member, SendError};
 use crate::record::RECORD_ID_HEADER;
 use crate::timers::datetime::CompactDateTime;
 use crate::{Offset, Partition, SOURCE_SYSTEM_HEADER};
@@ -19,8 +17,7 @@ use tracing::Span;
 
 /// A producer of the broker. It holds the entries of its open transaction.
 pub(crate) struct Producer {
-    broker: Broker,
-    /// The log entries of the open transaction.
+    pub(super) broker: Broker,
     pub(super) open: Mutex<Vec<usize>>,
 }
 
@@ -58,21 +55,6 @@ impl Producer {
             sleep(delay).await;
             Ok((partition, offset))
         }
-    }
-}
-
-impl Factory for Broker {
-    type Member = Producer;
-
-    fn create(&self, _n: usize) -> KafkaResult<Producer> {
-        Ok(Producer {
-            broker: self.clone(),
-            open: Mutex::default(),
-        })
-    }
-
-    fn source_system(&self) -> &str {
-        &self.source
     }
 }
 

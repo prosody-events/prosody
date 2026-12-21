@@ -14,24 +14,27 @@
 //!
 //! The broker also proves the outcome of a decision from its log, as the
 //! outcome reader does from the brokers, and [`coordinator`] builds the
-//! coordinator of one source partition over it. Its producers live in
-//! [`producer`]. A test can also fail each
+//! coordinator of one source partition over it. A test can also fail each
 //! commit, forbid commits for a while, and revoke the source partition.
 
 mod coordinator;
 mod producer;
 mod prove;
+mod verify;
+
+pub(crate) use producer::Producer;
 
 pub(crate) use coordinator::coordinator;
-use producer::Producer;
 
+use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
-use crate::producer::transaction::Ownership;
+use crate::producer::transaction::{Factory, Ownership};
 use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, Topic};
 use parking_lot::Mutex;
-use std::future::Future;
+use rdkafka::error::KafkaResult;
+use std::future::{Future, ready};
 use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -102,6 +105,7 @@ struct Log {
     proofs: watch::Sender<Proofs>,
     /// The permits of concurrent proofs. A replay keeps one until it drops.
     permits: Permits,
+    verify: verify::Verify,
 }
 
 /// The permits of concurrent proofs, as many as a real outcome reader has.
@@ -338,6 +342,34 @@ impl Broker {
     fn partition_of(&self, key: &str) -> Partition {
         let hash = usize::try_from(xxh3_64(key.as_bytes()) % PARTITIONS as u64).unwrap_or(0);
         Partition::try_from((hash + self.epoch) % PARTITIONS).unwrap_or(0)
+    }
+
+    /// The destination checks that the broker answers.
+    pub(in crate::tests::transactional) fn checker(&self) -> &verify::Verify {
+        &self.log.verify
+    }
+}
+
+impl Factory for Broker {
+    type Member = Producer;
+
+    fn create(&self, _n: usize) -> KafkaResult<Producer> {
+        Ok(Producer {
+            broker: self.clone(),
+            open: Mutex::default(),
+        })
+    }
+
+    fn source_system(&self) -> &str {
+        &self.source
+    }
+
+    fn verify(
+        &self,
+        topic: Topic,
+        _: Duration,
+    ) -> impl Future<Output = Result<(), DestinationError>> + Send {
+        ready(self.log.verify.check(topic))
     }
 }
 

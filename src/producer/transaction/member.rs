@@ -5,6 +5,7 @@ use super::lease::Failure;
 use super::{SendError, TransactionConfiguration};
 use crate::Codec;
 use crate::batch::{EnqueueError, Record};
+use crate::coordinator::{DestinationError, describe};
 use crate::kafka::LogContext;
 #[cfg(test)]
 use crate::loader::RawRecord;
@@ -12,9 +13,10 @@ use crate::producer::config::transactional_config;
 use crate::producer::{ProducerConfiguration, ProducerError, ProsodyProducer};
 use crate::propagator::new_propagator;
 use crate::telemetry::sender::TelemetrySender;
-use crate::{Offset, Partition};
+use crate::{Offset, Partition, Topic};
 use deadpool::managed::{Manager, Metrics, RecycleError, RecycleResult};
 use rdkafka::ClientConfig;
+use rdkafka::admin::AdminClient;
 #[cfg(test)]
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::error::{KafkaError, KafkaResult};
@@ -24,13 +26,13 @@ use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::FutureRecord;
 use rdkafka::producer::{FutureProducer, Producer};
 use rdkafka::util::Timeout;
-use std::future::ready;
+use std::future::{Future, ready};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 use tracing::Span;
@@ -105,6 +107,14 @@ pub(crate) trait Factory: Send + Sync + 'static {
     /// The source system that each record of its members carries in a
     /// header.
     fn source_system(&self) -> &str;
+
+    /// Checks that `topic` keeps each record for at least `window`, so
+    /// recovery can read it at its saved offset.
+    fn verify(
+        &self,
+        topic: Topic,
+        window: Duration,
+    ) -> impl Future<Output = Result<(), DestinationError>> + Send;
 }
 
 /// One place in the pool.
@@ -123,7 +133,7 @@ pub(crate) struct Slot<M> {
 
 /// The deadpool manager of the members of one client.
 pub(crate) struct Members<F> {
-    factory: Arc<F>,
+    pub(super) factory: Arc<F>,
     /// The number of the next member: the count of started creations.
     pub(super) next: AtomicUsize,
     /// One permit for each producer that can exist. A producer holds its
@@ -147,6 +157,8 @@ pub(crate) struct KafkaFactory<C> {
     telemetry: TelemetrySender,
     /// The longest wait to initialize transactions.
     timeout: Duration,
+    /// The admin client of [`Factory::verify`], created at its first use.
+    admin: OnceCell<Arc<AdminClient<LogContext>>>,
     _codec: PhantomData<fn() -> C>,
 }
 
@@ -258,6 +270,7 @@ impl<C: Codec> KafkaFactory<C> {
             source_system: config.source_system.clone().into_boxed_str(),
             telemetry,
             timeout: transactions.timeout,
+            admin: OnceCell::new(),
             _codec: PhantomData,
         })
     }
@@ -283,6 +296,19 @@ impl<C: Codec> Factory for KafkaFactory<C> {
 
     fn source_system(&self) -> &str {
         &self.source_system
+    }
+
+    /// Creates the admin client on a blocking thread, once for the client.
+    async fn verify(&self, topic: Topic, window: Duration) -> Result<(), DestinationError> {
+        let create = || async {
+            let client = self.client.clone();
+            let created = spawn_blocking(move || client.create_with_context(LogContext)).await;
+            created.map_err(|_| KafkaError::Canceled)?.map(Arc::new)
+        };
+        let admin = self.admin.get_or_try_init(create).await?;
+        describe(Arc::clone(admin), topic)
+            .await?
+            .check(topic, window)
     }
 }
 
