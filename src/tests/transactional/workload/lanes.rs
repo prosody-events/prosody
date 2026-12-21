@@ -15,18 +15,23 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 use std::time::Duration;
 
-/// The source partitions of the lease comparison: more than the most leases.
-const LANES: usize = 8;
+/// The source partitions of the lease comparison. With 100 lanes, the
+/// nearest-rank p99 is the second largest value, not the maximum.
+const LANES: usize = 100;
 
-/// The outputs of each call of the lease comparison.
-const RECORDS: usize = 256;
+/// The outputs of each call of the lease comparison. All lanes together fit
+/// in the client queue, so a lane waits only for a producer.
+const RECORDS: usize = 64;
 
-/// Eight source partitions share one, two, and then four producers. Every
+/// The lanes of the saturated run that fill the queue with full calls.
+const FILLERS: usize = 8;
+
+/// A hundred source partitions share one, two, and then four producers. Every
 /// call publishes once in its own transaction, and every source commits.
 ///
 /// Falsify: abort every transaction in place of its commit.
 #[test]
-fn eight_partitions_share_one_two_and_four_leases() -> Result<()> {
+fn many_partitions_share_one_two_and_four_leases() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         for leases in [1_u16, 2, 4] {
@@ -50,7 +55,7 @@ fn a_large_call_admits_after_other_partitions_fill_the_queue() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let leases = NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN);
-        let mut lanes = vec![TRANSACTION.records; LANES];
+        let mut lanes = vec![TRANSACTION.records; FILLERS];
         lanes.push(REQUIRED.records);
         let contended = Box::pin(contend(leases, REQUIRED, &lanes)).await?;
         report("saturated", leases, REQUIRED, &lanes, &contended)?;

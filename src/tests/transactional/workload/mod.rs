@@ -23,10 +23,10 @@ use color_eyre::eyre::{Result, ensure};
 use std::fmt::Write as _;
 use std::io::{Write as _, stdout};
 
+mod cancel;
 mod contention;
 mod counted;
 mod dispatch;
-mod kafka;
 mod lanes;
 mod member;
 mod reader;

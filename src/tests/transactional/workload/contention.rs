@@ -10,7 +10,7 @@
 use super::super::fixture::Fixture;
 use super::Case;
 use super::counted::Counted;
-use super::dispatch::{Writer, coordinator, finished, pool, start};
+use super::dispatch::{Pool, Started, Writer, coordinator, finished, pool, start};
 use super::member::{Probe, Transaction};
 use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, joined};
 use crate::decision::SegmentKey;
@@ -29,6 +29,83 @@ use uuid::Uuid;
 
 /// The transaction timeout of the producers.
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The source partitions of one run, which share one fixture, one pool and
+/// one decision store.
+pub(super) struct Lanes {
+    /// The keyed state of every lane.
+    pub(super) fixture: Fixture,
+    /// The producers of every lane.
+    pub(super) pool: Pool,
+    /// The producer reports of `pool`.
+    pub(super) probe: Arc<Probe>,
+    /// The destination of every output.
+    topic: Topic,
+    /// The batch limits of every lane.
+    limits: Limits,
+    /// The call limit of every lane.
+    call: Budget,
+    /// The decision rows of every lane.
+    store: MemoryDecisionStore,
+    /// The group of the segment of each lane.
+    group: String,
+    /// The handler calls of every lane.
+    calls: Arc<AtomicUsize>,
+}
+
+impl Lanes {
+    /// Lanes under the call limit `call` that share `leases` producers and
+    /// publish to `destination`.
+    pub(super) fn new(leases: NonZeroU16, call: Budget, destination: &str) -> Result<Self> {
+        let limits = Limits::new(call)?;
+        let probe = Arc::new(Probe::default());
+        Ok(Self {
+            fixture: Fixture::new(&format!("tx_lanes_{}", Uuid::new_v4().simple()))?,
+            pool: pool(limits, TIMEOUT, leases, &probe)?,
+            probe,
+            topic: Topic::from(destination),
+            limits,
+            call,
+            store: MemoryDecisionStore::default(),
+            group: Uuid::new_v4().to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// Starts one call of `records` outputs in lane `lane`. The lane has its
+    /// own idle segment row, source key `source-{lane}` and event.
+    pub(super) async fn start(&self, lane: usize, records: usize) -> Result<Started> {
+        let decisions = Counted::new(self.store.clone());
+        let segment = SegmentKey::new("test-topic".into(), i32::try_from(lane)?, &self.group);
+        decisions.write(segment, Bytes::new()).await?;
+        let coordinator = coordinator(
+            self.limits,
+            self.pool.clone(),
+            self.topic,
+            &decisions,
+            segment,
+        )
+        .await?;
+        let writer = Writer {
+            destination: self.topic,
+            case: Case {
+                records,
+                pad: 0,
+                call: self.call,
+            },
+            lane,
+            calls: self.calls.clone(),
+        };
+        let event = u128::try_from(lane)? + 1;
+        let key = format!("source-{lane}");
+        start(&self.fixture, coordinator, writer, &key, event).await
+    }
+
+    /// The handler calls of every lane.
+    pub(super) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
 
 /// What the lanes of one run observed.
 #[derive(Debug)]
@@ -70,8 +147,6 @@ async fn lanes_on(
     lanes: &[usize],
     destination: &str,
 ) -> Result<Contended> {
-    let topic = Topic::from(destination);
-    let fixture = Fixture::new(&format!("tx_lanes_{}", Uuid::new_v4().simple()))?;
     let reader = Reader::open(destination)?;
     let ordinary = Ordinary::new()?;
     ordinary.send(destination, WARM).await?;
@@ -79,34 +154,14 @@ async fn lanes_on(
     let total = lanes.iter().sum::<usize>();
     let read = spawn(async move { reader.until(ORDINARY, total + 1).await });
 
-    let limits = Limits::new(call)?;
-    let probe = Arc::new(Probe::default());
-    let pool = pool(limits, TIMEOUT, leases, &probe)?;
-    let store = MemoryDecisionStore::default();
-    let group = Uuid::new_v4().to_string();
-    let calls = Arc::new(AtomicUsize::new(0));
-
+    let run = Lanes::new(leases, call, destination)?;
     let started = Instant::now();
     let mut running = Vec::with_capacity(lanes.len());
     for (lane, &records) in lanes.iter().enumerate() {
-        let decisions = Counted::new(store.clone());
-        let segment = SegmentKey::new("test-topic".into(), i32::try_from(lane)?, &group);
-        decisions.write(segment, Bytes::new()).await?;
-        let coordinator = coordinator(limits, pool.clone(), topic, &decisions, segment).await?;
-        let writer = Writer {
-            destination: topic,
-            case: Case {
-                records,
-                pad: 0,
-                call,
-            },
-            lane,
-            calls: calls.clone(),
-        };
-        let event = u128::try_from(lane)? + 1;
-        let key = format!("source-{lane}");
         let begun = Instant::now();
-        let (handle, tracker) = start(&fixture, coordinator, writer, &key, event).await?;
+        let Started {
+            handle, tracker, ..
+        } = run.start(lane, records).await?;
         running.push((begun, handle, tracker));
     }
 
@@ -134,13 +189,13 @@ async fn lanes_on(
                 .unwrap_or_default()
         })
         .collect();
-    let transactions = probe.ended();
+    let transactions = run.probe.ended();
     let waits = transactions
         .iter()
         .map(|transaction| transaction.begun.saturating_duration_since(started))
         .collect();
     Ok(Contended {
-        calls: calls.load(Ordering::SeqCst),
+        calls: run.calls(),
         transactions,
         waits,
         visible,

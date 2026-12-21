@@ -12,7 +12,6 @@ use super::super::fixture::{Fixture, GUARD, LEDGER, index, ledger};
 use super::super::oracle::{Call, Op, State, expect};
 use super::Case;
 use super::counted::{Counted, Log};
-use super::kafka::{Kafka, SOURCE};
 use super::member::{Probe, Timed, Transaction};
 use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, delay, joined};
 use crate::codec::JsonCodec;
@@ -31,7 +30,7 @@ use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::decision::{Destination, SegmentKey, TopicId};
 use crate::error::ErrorCategory;
-use crate::producer::transaction::{TransactionConfiguration, Transactions};
+use crate::producer::transaction::{KafkaFactory, TransactionConfiguration, Transactions};
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::state::StateName;
 use crate::state::descriptor::Registered;
@@ -60,6 +59,9 @@ const KEY: &str = "test-key";
 
 /// The event of the dispatch.
 const EVENT: u128 = 11;
+
+/// The source system of the workload records.
+const SOURCE: &str = "tx-workload";
 
 /// The index entry that the call sets.
 const ENTRY: &str = "call";
@@ -95,8 +97,12 @@ pub(super) struct Writer {
     pub(super) calls: Arc<AtomicUsize>,
 }
 
+/// The client factory of transactional producers, which writes the source
+/// system and trace headers of each record.
+type Factory = KafkaFactory<JsonCodec>;
+
 /// The transactional producers of one client.
-pub(super) type Pool = Arc<Transactions<Timed<Kafka>>>;
+pub(super) type Pool = Arc<Transactions<Timed<Factory>>>;
 
 /// Everything that one run observed.
 #[derive(Debug)]
@@ -256,7 +262,9 @@ where
         calls: calls.clone(),
     };
     let before = rss()?;
-    let (handle, tracker) = start(&fixture, coordinator, writer, KEY, EVENT).await?;
+    let Started {
+        handle, tracker, ..
+    } = start(&fixture, coordinator, writer, KEY, EVENT).await?;
     pin!(handle);
     let entered = gate.entered();
     pin!(entered);
@@ -313,16 +321,25 @@ where
     })
 }
 
+/// A started dispatch.
+pub(super) struct Started {
+    /// The task of the dispatch.
+    pub(super) handle: JoinHandle<()>,
+    /// The offsets of the source partition.
+    pub(super) tracker: OffsetTracker,
+    /// A context that shares the cancel signal of the dispatch.
+    pub(super) cancel: MockEventContext,
+}
+
 /// Starts one event for the source `key` as event `event`. Its partition
-/// sends through `coordinator`, and `writer` handles it. Returns the dispatch
-/// task and the offsets of its source partition.
+/// sends through `coordinator`, and `writer` handles it.
 pub(super) async fn start<S: DecisionStore + Clone>(
     fixture: &Fixture,
-    coordinator: Coordinator<Timed<Kafka>, Owner, Counted<S>>,
+    coordinator: Coordinator<Timed<Factory>, Owner, Counted<S>>,
     writer: Writer,
     key: &str,
     event: u128,
-) -> Result<(JoinHandle<()>, OffsetTracker)> {
+) -> Result<Started> {
     let leaf = LeafHandler::with_tables(writer, (), outbox()?, FlushBudget::DEFAULT);
     let handler = retry(leaf)?;
     let tracker = OffsetTracker::new(
@@ -333,11 +350,18 @@ pub(super) async fn start<S: DecisionStore + Clone>(
         Arc::new(CachePadded::new(AtomicUsize::new(0))),
     );
     let message = create_test_message()?.into_uncommitted(tracker.take(0).await?);
-    let context = MockEventContext::new().with_session(fixture.session(key, event, coordinator));
+    let cancel = MockEventContext::new();
+    let context = cancel
+        .clone()
+        .with_session(fixture.session(key, event, coordinator));
     let handle = spawn(async move {
         EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
     });
-    Ok((handle, tracker))
+    Ok(Started {
+        handle,
+        tracker,
+        cancel,
+    })
 }
 
 /// A pool of at most `leases` producers under `limits`, whose transactions
@@ -353,7 +377,8 @@ pub(super) fn pool(
         timeout: expiry,
         capacity: limits.queue(),
     };
-    let factory = Timed::new(Kafka::new(expiry), probe.clone());
+    let factory = KafkaFactory::new(&producer()?, &config, Telemetry::new().sender())?;
+    let factory = Timed::new(factory, probe.clone());
     Ok(Arc::new(Transactions::new(factory, config)?))
 }
 
@@ -366,7 +391,7 @@ pub(super) async fn coordinator<S: DecisionStore + Clone>(
     topic: Topic,
     decisions: &Counted<S>,
     segment: SegmentKey,
-) -> Result<Coordinator<Timed<Kafka>, Owner, Counted<S>>> {
+) -> Result<Coordinator<Timed<Factory>, Owner, Counted<S>>> {
     let destination = Destination {
         name: topic,
         id: TopicId::from(Uuid::new_v4()),
@@ -400,14 +425,18 @@ pub(super) async fn finished(handle: impl Future<Output = Result<(), JoinError>>
 
 /// The producer that builds the held records of the handler.
 fn outbox() -> Result<Arc<ProsodyProducer<JsonCodec>>> {
-    let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-        .source_system(SOURCE)
-        .build()?;
     Ok(Arc::new(ProsodyProducer::new(
-        &config,
+        &producer()?,
         Telemetry::new().sender(),
     )?))
+}
+
+/// The producer settings of the workload client.
+fn producer() -> Result<ProducerConfiguration> {
+    Ok(ProducerConfiguration::builder()
+        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
+        .source_system(SOURCE)
+        .build()?)
 }
 
 /// The state change of the call of `case`.
