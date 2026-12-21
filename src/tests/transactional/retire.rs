@@ -95,16 +95,27 @@ fn a_cancelled_batch_releases_its_lease_before_the_writer_returns() -> Result<()
         let mut dispatch = retiring(Setup::new("tx_retire_cancel", broker.clone())).await?;
         let coordinator = dispatch.coordinator.inner();
         let (later, _) = dispatch.other("test-key-1", EVENT + 1, None).await?;
-        ensure!(timeout(GUARD, coordinator.ready(2)).await?, "B never requested the writer");
+        ensure!(
+            timeout(GUARD, coordinator.ready(2)).await?,
+            "B never requested the writer"
+        );
         let sends = coordinator.last_sends();
         later.abort();
         ensure!(later.await.is_err_and(|error| error.is_cancelled()));
         ensure!(
-            timeout(GUARD, coordinator.transactions().idle()).await.is_ok_and(|idle| idle),
+            timeout(GUARD, coordinator.transactions().idle())
+                .await
+                .is_ok_and(|idle| idle),
             "B kept its reservation until A retired"
         );
-        ensure!(broker.aborts() == 1 && sends.strong_count() == 0, "B did not release its sends");
-        ensure!(dispatch.decisions.writes() == 2, "B wrote a decision before A retired");
+        ensure!(
+            broker.aborts() == 1 && sends.strong_count() == 0,
+            "B did not release its sends"
+        );
+        ensure!(
+            dispatch.decisions.writes() == 2,
+            "B wrote a decision before A retired"
+        );
         dispatch.seen.retiring().release();
         dispatch.finished().await?;
         ensure!(broker.commits() == 1, "a cancelled batch committed");

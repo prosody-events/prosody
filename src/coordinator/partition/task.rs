@@ -272,7 +272,12 @@ where
             for (at, count) in members {
                 let mut run = entries[*at].run.take().ok_or_else(aborted)?;
                 let end = start + count;
-                run.outputs = outputs.get(start..end).ok_or_else(aborted)?.iter().copied().collect();
+                run.outputs = outputs
+                    .get(start..end)
+                    .ok_or_else(aborted)?
+                    .iter()
+                    .copied()
+                    .collect();
                 runs.push(run);
                 start = end;
             }
@@ -385,7 +390,10 @@ impl<'a> Iterator for Records<'a> {
 
 /// Close only this batch. A larger run can already have opened another.
 fn close(open: &mut Option<Open>, batch: &Batch) {
-    if open.as_ref().is_some_and(|open| ptr::eq(Arc::as_ptr(&open.batch), batch)) {
+    if open
+        .as_ref()
+        .is_some_and(|open| ptr::eq(Arc::as_ptr(&open.batch), batch))
+    {
         *open = None;
     }
 }

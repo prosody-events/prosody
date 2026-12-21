@@ -147,11 +147,15 @@ async fn a_group_never_crosses_transactions() -> Result<()> {
         // the actual pre-flush and flush of each object on these real sessions.
         let mut prepared = entries.iter().filter(|entry| entry.call == Call::PreFlush);
         ensure!(
-            prepared.clone().count() == flushes.len() && prepared.all(|pre| {
-                pre.ok == Some(true) && flushes.iter().any(|flush| {
-                    flush.object == pre.object && flush.records == pre.records && flush.members == pre.members
-                })
-            }),
+            prepared.clone().count() == flushes.len()
+                && prepared.all(|pre| {
+                    pre.ok == Some(true)
+                        && flushes.iter().any(|flush| {
+                            flush.object == pre.object
+                                && flush.records == pre.records
+                                && flush.members == pre.members
+                        })
+                }),
             "the group changed between the pre-flush and the flush"
         );
         let merged = log.count(Call::Merged);
