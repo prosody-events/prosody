@@ -382,18 +382,12 @@ async fn split_run(case: Case) -> Result<()> {
 }
 
 /// Checks what the dispatch of `case` left against [`Expected::of`]: the
-/// records, the refusals, the calls and the decisions in `tally`, and the
+/// records, the calls, the refusals and the decisions in `tally`, and the
 /// `aborts` and the `reserved` reservations of the partition. `ids` are the
 /// dedup ids of the events.
 fn check(case: &Case, tally: &Tally, aborts: usize, reserved: usize, ids: &[Uuid]) -> Result<()> {
     let expected = Expected::of(case);
     check_order(tally)?;
-    let refused = tally.refused.lock().clone();
-    ensure!(
-        refused == expected.refused,
-        "the calls were refused {refused:?}, expected {:?}",
-        expected.refused
-    );
     ensure!(
         aborts == expected.aborts,
         "the split awaited {aborts} aborts, expected {}",
@@ -407,6 +401,12 @@ fn check(case: &Case, tally: &Tally, aborts: usize, reserved: usize, ids: &[Uuid
         |index| (expected.calls[index], settled(index).count().min(1)),
         |index| ids[index],
     )?;
+    let refused = tally.refused.lock().clone();
+    ensure!(
+        refused == expected.refused,
+        "the calls were refused {refused:?}, expected {:?}",
+        expected.refused
+    );
 
     let decided: Vec<usize> = (tally.decisions.lock().iter())
         .map(|logged| outputs(&logged.decision))
