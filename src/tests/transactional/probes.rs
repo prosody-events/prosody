@@ -4,7 +4,7 @@
 
 use super::broker::Owner;
 use crate::batch::{CancelSignal, Sends, Weight};
-use crate::coordinator::{Completes, Decide, SessionStage, Transactional};
+use crate::coordinator::{Completes, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -165,9 +165,9 @@ impl<T: Transactional> Transactional for Watched<T> {
         &'a self,
         prepared: T::Prepared,
         session: &'a L,
-        stage: SessionStage<L>,
+        stage: &'a SessionStage<L>,
         completes: Completes<'a>,
-    ) -> impl Future<Output = Decide<T::Decided, L>> + Send + 'a
+    ) -> impl Future<Output = Result<T::Decided, Undecided>> + Send + 'a
     where
         L: StateLifecycle + MarkerIdentity,
     {

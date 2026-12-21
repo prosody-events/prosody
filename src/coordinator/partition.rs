@@ -1,7 +1,7 @@
 //! The coordinator of one source partition, over the producer pool of its
 //! client and the segment row of the partition.
 
-use super::{Completes, Decide, SessionStage, Transactional};
+use super::{Completes, SessionStage, Transactional, Undecided};
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::decision::limits::{DESTINATIONS, Limits};
@@ -21,6 +21,7 @@ use smallvec::SmallVec;
 use std::future::Future;
 use std::mem::replace;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tokio::select;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -62,6 +63,9 @@ struct Inner<F: Factory, O, S> {
     owner: O,
     /// The writer of the idle segment row. See [`Coordinator`].
     writer: Arc<Mutex<Option<DecisionWriter<S>>>>,
+    /// Whether a batch took the writer and did not put it back. Only a holder
+    /// of the slot lock changes it, so a clear flag shows a full slot.
+    taken: AtomicBool,
     segment: SegmentKey,
     settings: Settings,
 }
@@ -101,11 +105,11 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
 impl<F: Factory, O, S> Coordinator<F, O, S> {
     /// Fills an empty writer slot with the writer that `recover` returns.
     ///
-    /// A full slot returns at once and runs no I/O. An empty slot runs
-    /// `recover`, which must finish the batch that left the slot empty. The
-    /// call holds the slot lock throughout, so a concurrent decide waits for
-    /// recovery. A running batch holds the lock until it retires, so the call
-    /// also waits for that batch.
+    /// A full slot costs one atomic load, with no lock and no I/O. While a
+    /// batch holds the writer, the call waits for the slot lock until the
+    /// batch retires. An empty slot then runs `recover`, which must finish
+    /// the batch that left the slot empty. The call holds the slot lock
+    /// throughout, so a concurrent decide waits for recovery.
     ///
     /// # Errors
     ///
@@ -114,9 +118,13 @@ impl<F: Factory, O, S> Coordinator<F, O, S> {
     where
         Fut: Future<Output = Result<DecisionWriter<S>, E>>,
     {
+        if !self.inner.taken.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut slot = self.inner.writer.lock().await;
         if slot.is_none() {
             *slot = Some(recover().await?);
+            self.inner.taken.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -140,6 +148,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 requester,
                 owner,
                 writer: Arc::new(Mutex::new(Some(writer))),
+                taken: AtomicBool::new(false),
                 segment,
                 settings,
             }),
@@ -302,9 +311,9 @@ where
         &'a self,
         prepared: Prepared<F>,
         session: &'a L,
-        stage: SessionStage<L>,
+        stage: &'a SessionStage<L>,
         completes: Completes<'a>,
-    ) -> Decide<Decided<F, S>, L>
+    ) -> Result<Decided<F, S>, Undecided>
     where
         L: StateLifecycle + MarkerIdentity,
     {
@@ -314,9 +323,9 @@ where
             outputs,
             deadline,
         } = prepared;
-        let Some(DecisionRun(mut run)) = session.decision_run(&stage, completes) else {
+        let Some(DecisionRun(mut run)) = session.decision_run(stage, completes) else {
             abort(lease.abort()).await;
-            return Err(Some(stage));
+            return Err(Undecided::Aborted);
         };
         run.outputs = outputs;
 
@@ -342,23 +351,29 @@ where
                      the send and restores its keyed state. Reduce the records or the \
                      collections of one call."
                 );
-                return Err(Some(stage));
+                return Err(Undecided::Aborted);
             }
         };
 
         let mut guard = inner.writer.clone().lock_owned().await;
         let Some(writer) = guard.take() else {
             abort(lease.abort()).await;
-            return Err(Some(stage));
+            return Err(Undecided::Aborted);
         };
+        inner.taken.store(true, Ordering::Release);
         // From this write on, the batch belongs to recovery until the clear.
         let update = Update::decide(&decision);
         let alert = RetryAlert::default();
         let Ok(writer) = writer.write(update, &alert, || inner.lost()).await else {
-            return Err(None);
+            warn!(
+                segment = ?inner.segment,
+                "The client lost the partition during the decision write of a transactional \
+                 batch. Prosody stops the batch. The next owner of the partition finishes it."
+            );
+            return Err(Undecided::Lost);
         };
         let batch = Retiring { guard, writer };
-        Ok((Decided { lease, batch }, stage))
+        Ok(Decided { lease, batch })
     }
 
     async fn commit(&self, decided: Decided<F, S>, _promoted: &Persisted) -> Option<Retiring<S>> {
@@ -382,6 +397,7 @@ where
         let clear = writer.write(Update::CLEAR, &alert, || self.inner.lost());
         if let Ok(writer) = clear.await {
             *guard = Some(writer);
+            self.inner.taken.store(false, Ordering::Release);
         }
     }
 }
