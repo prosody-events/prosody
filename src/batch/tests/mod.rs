@@ -20,8 +20,8 @@ mod subject;
 mod timers;
 
 use super::{
-    AsyncHandle, AttemptError, BatchConfigurationError, BatchSettings, Definition, Flushed,
-    FromAsyncFactory, FromFactory, Handle, HoldingContext, batch, batch_async, register,
+    AsyncHandle, AttemptError, BatchConfigurationError, BatchSettings, CommitKind, Definition,
+    Flushed, FromAsyncFactory, FromFactory, Handle, HoldingContext, batch, batch_async, register,
 };
 use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
@@ -174,7 +174,7 @@ where
     let permit = session.gate().lock().await;
     session
         .attempt_view()
-        .flush(access, &permit)
+        .flush(access, &permit, CommitKind::Whole)
         .await
         .map(drop)
 }
