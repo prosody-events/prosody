@@ -1,9 +1,7 @@
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
-#[cfg(test)]
 use crate::coordinator::Completes;
 use crate::coordinator::Transactional;
-#[cfg(test)]
 use crate::decision::Run;
 use crate::state::TimerEventRef;
 use crate::state::access::StateAccessError;
@@ -176,7 +174,6 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The run of a batch decision for the stage result `stage`, with no
     /// outputs. Its source names the calls of `completes`. `None` when the
     /// stage cannot be decided.
-    #[cfg(test)]
     fn decision_run(
         &self,
         stage: &StageResult<Self::Cell, Self::Checks>,

@@ -2,7 +2,6 @@
 
 use super::KeyedStateSession;
 use super::checkpoint::{Extent, checkpoint};
-#[cfg(test)]
 use super::sealed::DecisionRun;
 use super::sealed::{
     Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, Reload, StageResult, StageStatus,
@@ -12,10 +11,8 @@ use super::stage::{new_evidence, stage};
 use crate::batch::{AttemptView, CallScope, CancelSignal, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
-#[cfg(test)]
 use crate::coordinator::Completes;
 use crate::coordinator::Transactional;
-#[cfg(test)]
 use crate::decision::{Run, Source, Stage};
 use crate::error::RetryAlert;
 use crate::record::timer_source;
@@ -26,7 +23,6 @@ use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
 use futures::future::join;
 use std::future::Future;
-#[cfg(test)]
 use std::iter::once;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
@@ -85,7 +81,6 @@ where
         self.inner.recovery.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     fn decision_run(
         &self,
         stage: &StageResult<B::Cell, B::Checks>,

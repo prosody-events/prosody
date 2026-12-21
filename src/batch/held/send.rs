@@ -167,7 +167,6 @@ impl Record {
     /// must never undercount.
     // The transactional producer measures records with it. Until the consumer
     // sends transactions, only its tests compile it.
-    #[cfg(test)]
     pub(crate) fn bytes(&self, source_system: &str) -> usize {
         use crate::SOURCE_SYSTEM_HEADER;
         use crate::propagator::new_propagator;
@@ -221,7 +220,6 @@ impl Sends {
     }
 
     /// The held records, in call order.
-    #[cfg(test)]
     pub(crate) fn records(&self) -> &[Record] {
         &self.0
     }
