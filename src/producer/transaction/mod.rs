@@ -30,6 +30,8 @@ pub(crate) use outgoing::Outgoing;
 use rdkafka::error::KafkaError;
 use std::num::NonZeroU16;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTimeError};
 use thiserror::Error;
 use tokio::select;
@@ -159,6 +161,12 @@ impl<F: Factory> Transactions<F> {
     #[cfg(test)]
     pub(crate) async fn idle(&self) -> bool {
         self.capacity.idle().await
+    }
+
+    /// The count of the reservations that started, for tests.
+    #[cfg(test)]
+    pub(crate) fn reservations(&self) -> usize {
+        self.capacity.reservations.load(Ordering::SeqCst)
     }
 
     /// Checks through the factory that `topic` keeps each record for at

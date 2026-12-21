@@ -97,8 +97,8 @@ enum FaultError<E> {
 impl Arbitrary for Trace {
     /// Writes only through a writer that exists, initializes a missing row
     /// and sometimes an existing row, and after an interrupted write often
-    /// repeats its update. A
-    /// damaged row stays damaged, so each later operation on it opens it.
+    /// repeats its update. A damaged row stays damaged, so each later
+    /// operation on it opens it.
     fn arbitrary(g: &mut Gen) -> Self {
         let mut exists = [false; KEYS];
         let mut damaged = [false; KEYS];

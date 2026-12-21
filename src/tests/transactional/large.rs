@@ -85,8 +85,13 @@ const RETRIES: usize = 3;
 /// capacity and begins no transaction. The key retries with backoff. While
 /// the limit holds, no decision is written, nothing publishes or promotes,
 /// and the source does not commit.
+///
+/// A call whose records fit, but whose key makes its decision exceed the
+/// byte limit, fails `Transient` at its prepare. The prepare sizes the
+/// decision before it reserves capacity, so it also reserves nothing and
+/// begins no transaction.
 #[test]
-fn a_call_over_its_limit_retries_before_its_prepare() -> Result<()> {
+fn a_call_over_its_limits_retries_before_any_reservation() -> Result<()> {
     init_test_logging();
     let records: fn(&mut Setup) = |setup| {
         setup.sends = TRANSACTION.records + 1;
@@ -97,8 +102,18 @@ fn a_call_over_its_limit_retries_before_its_prepare() -> Result<()> {
         setup.keys = Keys::State;
         setup.key = "k".repeat(TRANSACTION.bytes / (TRANSACTION.records / 4));
     };
+    let decision: fn(&mut Setup) = |setup| {
+        setup.sends = TRANSACTION.records;
+        setup.keys = Keys::Index;
+        setup.key = "k".repeat(40 * 1024);
+    };
     TEST_RUNTIME.block_on(async {
-        for (name, over) in [("tx_large_records", records), ("tx_large_bytes", bytes)] {
+        let cases = [
+            ("tx_large_records", records, false),
+            ("tx_large_bytes", bytes, false),
+            ("tx_large_metadata", decision, true),
+        ];
+        for (name, over, prepares) in cases {
             let mut setup = Setup::new(name, Broker::default());
             over(&mut setup);
             let after = expect([&setup.call()]);
@@ -116,39 +131,24 @@ fn a_call_over_its_limit_retries_before_its_prepare() -> Result<()> {
                 .map_err(|_| eyre!("{name}: the key did not retry"))??;
 
             unpublished(&dispatch, &after, 0).await?;
-            let prepares = dispatch.seen.prepares();
-            ensure!(prepares == 0, "{name}: the call ran {prepares} prepares");
+            let ran = dispatch.seen.prepares();
+            ensure!((ran > 0) == prepares, "{name}: the call ran {ran} prepares");
+            let reserved = dispatch.coordinator.inner().reservations();
+            ensure!(
+                reserved == 0,
+                "{name}: the call made {reserved} reservations"
+            );
+            let aborts = dispatch.broker.aborts();
+            ensure!(
+                aborts == 0,
+                "{name}: the call aborted {aborts} transactions"
+            );
             ensure!(
                 dispatch.tracker.watermark().is_none(),
                 "{name}: the source committed"
             );
             dispatch.handle.abort();
         }
-        Ok(())
-    })
-}
-
-/// A call whose records fit, but whose key makes the decision exceed its
-/// byte limit, aborts its transaction before the decision write. Nothing
-/// publishes or promotes, and nothing goes to the ordinary outbox.
-#[test]
-fn a_decision_over_its_bytes_aborts_before_the_write() -> Result<()> {
-    init_test_logging();
-    TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        let mut setup = Setup::new("tx_large_metadata", broker.clone());
-        setup.sends = TRANSACTION.records;
-        setup.keys = Keys::Index;
-        setup.key = "k".repeat(40 * 1024);
-        let after = expect([&setup.call()]);
-        let mut dispatch = Dispatch::start(setup).await?;
-        dispatch.finished().await?;
-
-        unpublished(&dispatch, &after, 1).await?;
-        ensure!(
-            broker.aborts() == 1 && dispatch.seen.prepares() == 1,
-            "the transaction did not abort once"
-        );
         Ok(())
     })
 }

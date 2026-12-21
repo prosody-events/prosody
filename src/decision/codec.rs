@@ -24,12 +24,13 @@
 //! order of first use. The encoder never writes empty bytes, because empty
 //! bytes mean an idle segment.
 
-use super::check::{InvalidDecision, check};
+use super::check::{InvalidDecision, OverLimit, check, check_limits};
 use super::decode::{DecodeError, decode};
 use super::limits::Limits;
 use super::{BatchId, Decision, Destination, Run, Source, Stage};
-use crate::state::TimerEventRef;
+use crate::Key;
 use crate::state::session::sealed::Reload;
+use crate::state::{StateName, TimerEventRef};
 use crate::timers::datetime::CompactDateTime;
 use bytes::{BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
@@ -177,10 +178,36 @@ impl Decision {
 
     /// The exact size of the encoding with `destinations`.
     pub(super) fn size(&self, destinations: &[Destination]) -> usize {
-        let destinations: usize = destinations.iter().map(Destination::encoded_len).sum();
-        let runs: usize = self.runs.iter().map(Run::encoded_len).sum();
-        Self::header_len(&self.version) + destinations + runs
+        let runs = self.runs.iter().map(Run::encoded_len).sum();
+        size(&self.version, destinations, runs)
     }
+
+    /// Checks that the decision of one planned run fits `limits`. The run
+    /// takes `run` bytes before its `records` outputs, per
+    /// [`Run::planned_len`]. Its outputs go to the distinct `destinations`,
+    /// and its dedup ids have the version `version`. A prepare checks it
+    /// before it reserves capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OverLimit`] when the decision needs a larger call limit.
+    pub(crate) fn check_planned(
+        version: &str,
+        destinations: &[Destination],
+        run: usize,
+        records: usize,
+        limits: Limits,
+    ) -> Result<(), OverLimit> {
+        let run = run + OUTPUT * records;
+        check_limits(size(version, destinations, run), records, limits)
+    }
+}
+
+/// The size of a decision with dedup version `version`, the distinct
+/// `destinations`, and runs of `runs` bytes.
+fn size(version: &str, destinations: &[Destination], runs: usize) -> usize {
+    let destinations: usize = destinations.iter().map(Destination::encoded_len).sum();
+    Decision::header_len(version) + destinations + runs
 }
 
 impl Destination {
@@ -195,27 +222,53 @@ impl Run {
     /// run adds [`Destination::encoded_len`].
     pub(crate) fn encoded_len(&self) -> usize {
         let source = match &self.source {
-            Source::Messages(completed) => 1 + LEN + ID * completed.len(),
-            Source::Timer { reload, .. } => {
-                let reload = match reload {
-                    None => 0,
-                    Some(Reload::Message(_)) => ID,
-                    Some(Reload::Timer(_)) => TIMER,
-                };
-                1 + TIMER + 1 + reload
-            }
+            Source::Messages(completed) => Source::messages_len(completed.len()),
+            Source::Timer { reload, .. } => Source::timer_len(*reload),
         };
         let stage = match &self.stage {
-            Stage::Clean => 1,
+            Stage::Clean => Stage::staged_len([]),
             Stage::Staged { collections, .. } => {
-                let names: usize = collections
-                    .iter()
-                    .map(|(_, name)| 1 + LEN + name.as_str().len())
-                    .sum();
-                1 + ID + LEN + names
+                Stage::staged_len(collections.iter().map(|(_, name)| name))
             }
         };
-        LEN + self.key.len() + source + stage + LEN + OUTPUT * self.outputs.len()
+        Self::planned_len(&self.key, source, stage) + OUTPUT * self.outputs.len()
+    }
+
+    /// The size in an encoding of a run of `key` without its outputs. Its
+    /// source takes `source` bytes and its stage `stage` bytes.
+    pub(crate) fn planned_len(key: &Key, source: usize, stage: usize) -> usize {
+        LEN + key.len() + source + stage + LEN
+    }
+}
+
+impl Source {
+    /// The size in an encoding of a source that names `count` messages.
+    pub(crate) fn messages_len(count: usize) -> usize {
+        1 + LEN + ID * count
+    }
+
+    /// The size in an encoding of a timer source whose deferred retry loaded
+    /// `reload`.
+    pub(crate) fn timer_len(reload: Option<Reload>) -> usize {
+        let reload = match reload {
+            None => 0,
+            Some(Reload::Message(_)) => ID,
+            Some(Reload::Timer(_)) => TIMER,
+        };
+        1 + TIMER + 1 + reload
+    }
+}
+
+impl Stage {
+    /// The size in an encoding of a stage that names the collections
+    /// `names`. No name is a clean stage.
+    pub(crate) fn staged_len<'a>(names: impl IntoIterator<Item = &'a StateName>) -> usize {
+        let mut names = names.into_iter().peekable();
+        if names.peek().is_none() {
+            return 1;
+        }
+        let names: usize = names.map(|name| 1 + LEN + name.as_str().len()).sum();
+        1 + ID + LEN + names
     }
 }
 

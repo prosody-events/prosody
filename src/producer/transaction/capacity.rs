@@ -5,6 +5,8 @@ use super::{Outgoing, SendError};
 use crate::decision::limits::Budget;
 use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
@@ -25,6 +27,10 @@ pub(super) struct Capacity {
     /// The source system of the client, which each record carries in a
     /// header.
     source_system: Arc<str>,
+    /// The count of the calls to [`Self::reserve`]. Tests read it to prove
+    /// that a refusal comes before any reservation.
+    #[cfg(test)]
+    pub(super) reservations: AtomicUsize,
 }
 
 /// The capacity that the runs of one transaction hold, and the part of it
@@ -53,6 +59,8 @@ impl Capacity {
             bytes: Arc::new(Semaphore::new(limit.bytes)),
             limit,
             source_system,
+            #[cfg(test)]
+            reservations: AtomicUsize::new(0),
         }
     }
 
@@ -70,6 +78,8 @@ impl Capacity {
         &self,
         records: &[R],
     ) -> Result<Reservation, CapacityError> {
+        #[cfg(test)]
+        self.reservations.fetch_add(1, Ordering::SeqCst);
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.limit) {
             return Err(CapacityError::Exceeded);

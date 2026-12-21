@@ -5,7 +5,7 @@ use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::coordinator::{
-    Completes, Coordinator, SessionStage, Settings, Transactional, Undecided,
+    Completes, Coordinator, Plan, SessionStage, Settings, Transactional, Undecided,
 };
 use crate::decision::SegmentKey;
 use crate::decision::store::DecisionStore;
@@ -174,8 +174,9 @@ where
             )),
             Sending::NoProducer | Sending::Unselected(_) => None,
         };
-        // The partition recovers once for each assignment, and the check
-        // above found the cell empty, so the set succeeds.
+        // Only the first recovery of an assignment comes here, before any
+        // dispatch, and a failed one stops the partition. So the set
+        // succeeds.
         drop(parts.recovered.set(coordinator));
         Ok(())
     }
@@ -222,9 +223,11 @@ where
         self.coordinator()?.call_limit()
     }
 
-    fn prepare<'a>(
+    fn prepare<'a, L: StateLifecycle>(
         &'a self,
         sends: Sends,
+        session: &'a L,
+        plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<Self::Prepared, Self::Error>> + Send + 'a, Sends> {
         if !matches!(self.parts.sending, Sending::Selected(_)) {
@@ -232,7 +235,7 @@ where
         }
         Ok(async move {
             let coordinator = self.coordinator().ok_or(Unrecovered::Pending)?;
-            match coordinator.prepare(sends, cancel) {
+            match coordinator.prepare(sends, session, plan, cancel) {
                 Ok(prepared) => prepared.await.map_err(Unrecovered::Coordinator),
                 Err(_) => Err(Unrecovered::Pending),
             }
