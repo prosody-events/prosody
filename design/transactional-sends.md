@@ -103,8 +103,9 @@ builders.consumer
     .max_transactional_sends_per_call(10_000);
 ```
 
-The default byte limit stays at 8 MiB. Set `max_transactional_bytes_per_call`
-only if the records need more space. Use the existing `ByteSize` type.
+Set `max_transactional_sends_per_call` to a value from 1,024 to 10,000.
+The default is 1,024. The only supported value for
+`max_transactional_bytes_per_call` is the default of 8 MiB (`ByteSize`).
 Neither setting selects inputs or changes the targets for small calls.
 For one transaction, hold all sends until settlement. An explicit
 [context commit](#context-commits) publishes its own flush.
@@ -233,9 +234,9 @@ unsupported settings before activation. Never round a request down.
 | Distinct destination topics per transaction | 32 |
 | One decision | 64 KiB plus 32 bytes per record allowed above 1,024 |
 
-Use the defaults as the minimum settings. Test a candidate maximum of
-16,384 records and 16 MiB together. Set the supported maximum from
-[integrated measurements](#verify-large-calls).
+Keep the 16,384-record and 16 MiB case in the
+[integrated measurements](#verify-large-calls) only.
+Reject it in the consumer configuration.
 
 Count the key, nullable value and all header names and values before
 compression. Include tombstones and framework headers. Measure each
