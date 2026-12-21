@@ -41,7 +41,11 @@ fn slots_keep_call_order(sends: Vec<(u8, Option<u8>)>, delays: Vec<u8>) -> Resul
         let reservation = transactions.reserve(&records).await?;
         let requester = transactions.requester(Owner::default());
         let lease = requester.begin(reservation).await?;
-        let (lease, coordinates) = lease.send(&records).await.map_err(|failed| failed.error)?;
+        let mut coordinates = Vec::with_capacity(records.len());
+        let lease = lease
+            .send(&records, |placed| coordinates.push(placed))
+            .await
+            .map_err(|failed| failed.error)?;
         lease.commit().await?;
 
         assert!(

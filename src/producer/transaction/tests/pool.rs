@@ -266,7 +266,7 @@ pub(super) async fn joined(runs: &[Vec<Option<usize>>], bytes: usize, end: End) 
     );
     let reservations = (1..runs.len()).map(reserve).collect::<Result<Vec<_>>>()?;
 
-    let Err(unreserved) = busy.send(run(0)).await else {
+    let Err(unreserved) = busy.send(run(0), drop).await else {
         bail!("a send exceeded its reservation");
     };
     ensure!(
@@ -284,11 +284,13 @@ pub(super) async fn joined(runs: &[Vec<Option<usize>>], bytes: usize, end: End) 
     let mut full = pin!(transactions.reserve(&late));
     ensure!(poll!(full.as_mut()).is_pending(), "capacity ran over");
 
-    match (end, lease.send(&batch).await) {
+    let mut coordinates = Vec::with_capacity(batch.len());
+    let sent = lease.send(&batch, |placed| coordinates.push(placed)).await;
+    match (end, sent) {
         (End::Full, Err(failed)) if matches!(failed.error, SendError::Kafka(_)) => {
             failed.abort().await?;
         }
-        (End::Commit | End::Abort | End::Drop, Ok((lease, coordinates))) => {
+        (End::Commit | End::Abort | End::Drop, Ok(lease)) => {
             ensure!(
                 in_call_order(&batch, &coordinates),
                 "the slots left call order"
@@ -370,7 +372,10 @@ fn reservations_fit_at_the_byte_limit(
             .requester(Owner::default())
             .begin(transactions.reserve(&records).await?)
             .await?;
-        let (lease, _) = lease.send(&records).await.map_err(|failed| failed.error)?;
+        let lease = lease
+            .send(&records, drop)
+            .await
+            .map_err(|failed| failed.error)?;
         lease.commit().await?;
         Ok(())
     })

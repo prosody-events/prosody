@@ -187,7 +187,10 @@ async fn stop(point: Point, cause: Cause, completed: bool) -> Result<()> {
 
     let mut lease = lease.await?;
     lease.join(reservation?);
-    let (lease, _) = lease.send(&records).await.map_err(|failed| failed.error)?;
+    let lease = lease
+        .send(&records, drop)
+        .await
+        .map_err(|failed| failed.error)?;
     lease.commit().await?;
     served(&script, point)
 }
