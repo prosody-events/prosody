@@ -6,9 +6,8 @@ use crate::batch::Record;
 use crate::codec::JsonCodec;
 use crate::decision::limits::CLIENT;
 use crate::kafka::base_config;
-use crate::producer::transaction::member::KafkaFactory;
 use crate::producer::transaction::{
-    Coordinates, LeaseError, Requester, TransactionConfiguration, Transactions,
+    Coordinates, KafkaFactory, LeaseError, Requester, TransactionConfiguration, Transactions,
 };
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;

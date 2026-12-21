@@ -20,14 +20,15 @@ use capacity::{Capacity, Reservation};
 use deadpool::managed::{BuildError, Pool, PoolError, QueueMode};
 use lease::Held;
 pub(crate) use lease::{Failure, Lease};
-use member::Members;
-pub(crate) use member::{Factory, Member};
+use member::{Blocking, Members};
+pub(crate) use member::{Factory, KafkaFactory, Member};
 use rdkafka::error::KafkaError;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, SystemTimeError};
 use thiserror::Error;
 use tokio::select;
+use tokio::spawn;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -45,7 +46,7 @@ pub(crate) struct TransactionConfiguration {
     pub(crate) timeout: Duration,
 
     /// The most records and bytes that the transactions of the client hold at
-    /// once. Production uses [`CLIENT`](crate::decision::limits::CLIENT).
+    /// once. Production uses [`Limits::queue`](crate::decision::limits::Limits::queue).
     pub(crate) capacity: Budget,
 }
 
@@ -109,7 +110,7 @@ impl<F: Factory> Transactions<F> {
             .queue_mode(QueueMode::Lifo)
             .build()?;
         let stop = CancellationToken::new();
-        tokio::spawn(idle::release(pool.clone(), capacity.clone(), stop.clone()));
+        spawn(idle::release(pool.clone(), capacity.clone(), stop.clone()));
         Ok(Self {
             pool,
             capacity,
@@ -158,7 +159,7 @@ impl<F: Factory, O: Ownership> Requester<F, O> {
     ///
     /// A caller that stops its wait releases the reservation and the request
     /// at once. A producer that the checkout created or began then closes on
-    /// its blocking thread.
+    /// a blocking thread.
     ///
     /// # Errors
     ///
@@ -188,11 +189,11 @@ impl<F: Factory, O: Ownership> Requester<F, O> {
             }
         };
 
-        // The blocking thread owns the member and its slot until the begin
-        // ends. A failed or abandoned begin drops the member there first, so
-        // the permit of its slot returns only after the producer has closed.
+        // A failed or abandoned begin drops the member before its slot, on a
+        // blocking thread. So the permit of the slot returns only after the
+        // producer has closed.
         let (member, slot) = spawn_blocking(move || match member.begin() {
-            Ok(()) => Ok((member, slot)),
+            Ok(()) => Ok(Blocking::new((member, slot))),
             Err(error) => {
                 drop(member);
                 drop(slot);
@@ -200,7 +201,9 @@ impl<F: Factory, O: Ownership> Requester<F, O> {
             }
         })
         .await
-        .map_err(|_| KafkaError::Canceled)??;
+        .map_err(|_| KafkaError::Canceled)??
+        .into_inner()
+        .ok_or(KafkaError::Canceled)?;
         Ok(Lease::new(Held {
             member,
             slot,

@@ -1,6 +1,6 @@
 //! The stateless session stub, which contexts without keyed state mount.
 
-use crate::batch::{self, AttemptGate, CallScope, CancelSignal, HandleScope, Sends};
+use crate::batch::{self, AttemptGate, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::coordinator::{Completes, Transactional};
 
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
@@ -362,7 +362,11 @@ where
     async fn checkpoint(&self) -> Result<Checkpoint<'_, Infallible>, StateAccessError> {
         let access = self.attempt_view().lock_accesses().await;
         let permit = MutatePermit::witness(self.gate.lock().await);
-        drop(self.attempt_view().flush(access, &permit).await?);
+        drop(
+            self.attempt_view()
+                .flush(access, &permit, CommitKind::Whole)
+                .await?,
+        );
         Ok(Checkpoint {
             _permit: permit,
             completed: None,

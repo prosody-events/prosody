@@ -12,7 +12,7 @@ pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
 use super::CancelSignal;
-use super::error::PhaseFailure;
+use super::error::{FlushError, PhaseFailure};
 use super::method::flush_held;
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
@@ -30,6 +30,7 @@ use smallvec::SmallVec;
 use std::future::ready;
 use std::hash::Hasher;
 use std::mem::take;
+use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
 use xxhash_rust::xxh3::Xxh3Default;
@@ -154,6 +155,22 @@ impl HeldWork {
             && self.layer.timers.is_none()
     }
 
+    /// Refuses a commit that no transaction can publish when the work holds
+    /// a send. The work stays held for the end of the attempt.
+    ///
+    /// # Errors
+    ///
+    /// The failure of [`CommitWithSends`], when the work holds a send.
+    pub(crate) fn refuse_sends(&self) -> Result<(), FlushError> {
+        if self.unflushed.sends.is_empty() {
+            return Ok(());
+        }
+        Err(FlushError::Batch {
+            batch: Arc::from(SEND),
+            category: CommitWithSends.classify_error(),
+        })
+    }
+
     /// Moves out the work since the last commit, with the work of the
     /// running call so far.
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
@@ -188,10 +205,11 @@ impl HeldWork {
     }
 }
 
-/// A context commit found held sends of a partition that sends
-/// transactionally. Only the end of an attempt can publish them.
+/// A collection commit found held sends of a partition that sends
+/// transactionally. Only a whole commit or the end of an attempt can publish
+/// them, so the call cannot run any other way.
 #[derive(Debug, Error)]
-#[error("a context commit cannot publish the held sends of a transactional input")]
+#[error("a collection commit cannot publish the held sends of a transactional input")]
 struct CommitWithSends;
 
 impl ClassifyError for CommitWithSends {
@@ -201,14 +219,15 @@ impl ClassifyError for CommitWithSends {
 }
 
 /// Flushes `sends`. A partition that sends transactionally sends them in a
-/// transaction that settle publishes. Any other partition sends them through
-/// `outbox`.
+/// transaction, which settle or the whole commit then publishes. Any other
+/// partition sends them through `outbox`. `publishes` is whether a
+/// transaction can follow this flush.
 async fn send<C, O, F>(
     context: &C,
     outbox: &O,
     sends: Sends,
     cancel: CancelSignal<'_>,
-    settles: bool,
+    publishes: bool,
 ) -> Option<PhaseFailure<F>>
 where
     C: EventContext,
@@ -217,7 +236,7 @@ where
     let Ok(lifecycle) = context.state(Registered::new(LifecycleAccess)) else {
         return flush_held(SEND, cancel, sends.flush(outbox, cancel)).await;
     };
-    if !settles && lifecycle.transactional().selected() {
+    if !publishes && lifecycle.transactional().selected() {
         return flush_held(SEND, cancel, ready(Err(CommitWithSends))).await;
     }
     match lifecycle.prepare(sends, cancel) {
@@ -269,15 +288,15 @@ impl Unflushed {
     /// part with no work does not run. Returns the more severe failure. An
     /// answer that does not arrive is no failure of the flush.
     ///
-    /// `settles` is whether settle ends the attempt after this flush. Only
-    /// then can the sends of a partition that sends transactionally flush,
-    /// because only settle publishes their transaction.
+    /// `publishes` is whether a transaction can follow this flush: the end of
+    /// an attempt and a whole commit. Only then can the sends of a partition
+    /// that sends transactionally flush.
     pub(crate) async fn flush<C, O, F>(
         self,
         context: &C,
         outbox: &O,
         cancel: CancelSignal<'_>,
-        settles: bool,
+        publishes: bool,
     ) -> Option<PhaseFailure<F>>
     where
         C: EventContext,
@@ -288,7 +307,7 @@ impl Unflushed {
             timers,
             answers,
         } = self;
-        let sends = (!sends.is_empty()).then(|| send(context, outbox, sends, cancel, settles));
+        let sends = (!sends.is_empty()).then(|| send(context, outbox, sends, cancel, publishes));
         let timers = timers
             .as_ref()
             .map(|timers| flush_held("prosody::timer", cancel, context.apply_timers(timers)));
