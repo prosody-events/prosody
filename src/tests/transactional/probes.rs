@@ -4,13 +4,19 @@
 //! finished prepare and each awaited abort.
 
 use super::broker::Owner;
+use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
+use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::coordinator::{Completes, Plan, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
+use crate::state::manager::Recover;
+use crate::state::store::CellStore;
 use crate::state::tests::support::Hold;
+use crate::timers::TimerManager;
+use crate::timers::store::TriggerStore;
 use bytes::Bytes;
 use std::future::Future;
 use std::sync::Arc;
@@ -153,6 +159,26 @@ impl Seen {
     /// The count of the awaited aborts that ended.
     pub(crate) fn aborts(&self) -> usize {
         self.aborts.load(Ordering::SeqCst)
+    }
+}
+
+/// Recovery delegates to the observed coordinator.
+impl<T, C, D> Recover<C, D> for Watched<T>
+where
+    T: Recover<C, D>,
+    C: CellStore,
+    D: DeduplicationStore,
+{
+    type Error = T::Error;
+
+    fn recover<'a, S: TriggerStore>(
+        &'a self,
+        cell: &'a C,
+        segment: SegmentId,
+        dedup: &'a D,
+        timers: &'a TimerManager<S>,
+    ) -> impl Future<Output = Result<(), T::Error>> + Send + 'a {
+        self.inner.recover(cell, segment, dedup, timers)
     }
 }
 
