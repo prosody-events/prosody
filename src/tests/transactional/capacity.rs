@@ -8,7 +8,7 @@ use super::dispatch::{Dispatch, EVENT, Setup, sent};
 use super::fixture::GUARD;
 use super::oracle::Op;
 use super::workload::REQUIRED;
-use crate::decision::limits::Limits;
+use crate::decision::limits::{Limits, TRANSACTION};
 use crate::decision::store::Pending;
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::state::session::sealed::StateLifecycle;
@@ -20,6 +20,7 @@ use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 /// Partitions of one consumer group share these limits and producers.
@@ -62,6 +63,53 @@ impl Client {
         setup.limits = self.limits;
         setup.sends = sends;
         setup
+    }
+
+    /// Hold the first delivery on partition 0. Start a second batch on that
+    /// partition and wait for its first member to reserve all its records.
+    async fn waiting(&self, sends: usize) -> Result<(Dispatch, JoinHandle<()>)> {
+        let broker = &self.broker;
+        broker.deliveries().arm(1);
+        let mut setup = self.setup(0, 1);
+        setup.key = "first".to_owned();
+        let mut first = Dispatch::start(setup).await?;
+        timeout(GUARD, broker.deliveries().entered()).await?;
+
+        first.writer.sends = sends;
+        let (waiting, _) = first.other("test-key-1", EVENT + 1, None).await?;
+        first.placed(2).await?;
+        Ok((first, waiting))
+    }
+
+    /// Partition 1 must acquire every available slot before the first
+    /// delivery on partition 0 completes.
+    async fn cancel(&self, waiting: JoinHandle<()>, remaining: usize) -> Result<()> {
+        let broker = &self.broker;
+        let mut other = Dispatch::start(self.setup(1, remaining)).await?;
+        ensure!(timeout(GUARD, self.transactions.waited(1)).await?);
+        ensure!(
+            broker.begins() == 1,
+            "the next batch acquired a producer before the first delivery"
+        );
+
+        waiting.abort();
+        ensure!(
+            timeout(GUARD, waiting)
+                .await?
+                .is_err_and(|error| error.is_cancelled())
+        );
+        timeout(GUARD, &mut other.handle)
+            .await
+            .map_err(|_| eyre!("the second partition never acquired the cancelled capacity"))??;
+        ensure!(
+            broker.commits() == 1
+                && broker.committed().len() == remaining
+                && other.fixture.recorded(EVENT).await?,
+            "the second partition did not commit all {remaining} records before the first delivery"
+        );
+
+        broker.deliveries().release();
+        Ok(())
     }
 }
 
@@ -130,42 +178,46 @@ fn a_cancelled_batch_releases_capacity_before_checkout() -> Result<()> {
     TEST_RUNTIME.block_on(async {
         let client = Client::new(NonZeroU16::MIN.saturating_add(1))?;
         let broker = &client.broker;
-        broker.deliveries().arm(1);
-        let mut setup = client.setup(0, 1);
-        setup.key = "first".to_owned();
-        let mut first = Dispatch::start(setup).await?;
-        timeout(GUARD, broker.deliveries().entered()).await?;
-
         let remaining = REQUIRED.records - 1;
-        first.writer.sends = remaining;
-        let (waiting, _) = first.other("test-key-1", EVENT + 1, None).await?;
-        first.placed(2).await?;
-        let mut other = Dispatch::start(client.setup(1, remaining)).await?;
-        ensure!(timeout(GUARD, client.transactions.waited(1)).await?);
-        ensure!(
-            broker.begins() == 1,
-            "batch B acquired a producer before A finished"
-        );
+        let (mut first, waiting) = client.waiting(remaining).await?;
+        client.cancel(waiting, remaining).await?;
 
-        waiting.abort();
-        ensure!(
-            timeout(GUARD, waiting)
-                .await?
-                .is_err_and(|error| error.is_cancelled())
-        );
-        timeout(GUARD, &mut other.handle)
-            .await
-            .map_err(|_| eyre!("the second partition never acquired the cancelled capacity"))??;
-        ensure!(
-            broker.commits() == 1
-                && broker.committed().len() == remaining
-                && other.fixture.recorded(EVENT).await?,
-            "the second partition did not commit all {remaining} records before A finished"
-        );
-
-        broker.deliveries().release();
         first.finished().await?;
         ensure!(broker.begins() == 2 && broker.commits() == 2);
+        ensure!(timeout(GUARD, client.transactions.idle()).await?);
+        Ok(())
+    })
+}
+
+/// The first member of a batch leaves before checkout. The second member
+/// keeps its own slot and publishes once after the first delivery.
+#[test]
+fn a_cancelled_first_member_releases_capacity_before_checkout() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let client = Client::new(NonZeroU16::MIN.saturating_add(1))?;
+        let (mut first, waiting) = client.waiting(TRANSACTION.records - 1).await?;
+        first.writer.sends = 1;
+        let (survivor, calls) = first.other("survivor", EVENT + 2, None).await?;
+        first.placed(3).await?;
+        client.cancel(waiting, REQUIRED.records - 2).await?;
+
+        first.finished().await?;
+        timeout(GUARD, survivor).await??;
+        ensure!(*calls.borrow() == 1);
+        ensure!(first.fixture.recorded(EVENT + 2).await?);
+        ensure!(!first.fixture.recorded(EVENT + 1).await?);
+        let records = client.broker.visible();
+        let keys = records
+            .iter()
+            .skip(REQUIRED.records - 2)
+            .map(|record| record.1.as_ref());
+        ensure!(
+            keys.eq(["first", "survivor"]),
+            "the wrong records committed on partition 0"
+        );
+        ensure!(client.broker.begins() == 3 && client.broker.commits() == 3);
+        ensure!(client.transactions.reservations() == 4);
         ensure!(timeout(GUARD, client.transactions.idle()).await?);
         Ok(())
     })
