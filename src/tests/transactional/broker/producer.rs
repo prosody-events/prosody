@@ -53,9 +53,10 @@ impl Producer {
         partition: Partition,
         offset: Offset,
     ) -> impl Future<Output = Result<(Partition, Offset), SendError>> + Send + use<> {
-        let delay = self.broker.log.delay;
+        let log = self.broker.log.clone();
         async move {
-            sleep(delay).await;
+            sleep(log.delay).await;
+            log.deliveries.park().await;
             Ok((partition, offset))
         }
     }
@@ -106,6 +107,9 @@ impl Member for Producer {
     > {
         if self.broker.dead() {
             return Err(EnqueueError::Failed(KafkaError::Canceled.into()));
+        }
+        if let Some(error) = self.broker.log.failing_send.lock().take() {
+            return Err(EnqueueError::Failed(error.into()));
         }
         let broker = &self.broker;
         let mut first = broker.log.first.lock();

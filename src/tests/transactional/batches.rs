@@ -10,7 +10,7 @@
 
 use super::broker::{Broker, Seen};
 use super::dispatch::{Dispatch, EVENT, KEY, Setup, TAG, TOPIC};
-use super::fixture::{GUARD, LEDGER};
+use super::fixture::{GUARD, INDEX, LEDGER};
 use super::handler::Keys;
 use super::oracle::{Call, Op, expect};
 use crate::Key;
@@ -144,8 +144,9 @@ fn a_failed_member_releases_the_others() -> Result<()> {
 }
 
 /// Batch A fails its Kafka commit while batch B of another key waits for
-/// it. B sends, but it makes no decision, and its transaction never commits.
-/// The row keeps the decision of A for recovery, and neither event settles.
+/// it. B sends, but it makes no decision, and its transaction aborts. B
+/// restores its staged cells. The row keeps the decision of A for recovery,
+/// and neither event settles.
 #[test]
 fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
     init_test_logging();
@@ -180,6 +181,18 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
             !dispatch.fixture.recorded(event(1)?).await?,
             "the event of batch B recorded its dedup id"
         );
+        ensure!(
+            broker.aborts() == 1,
+            "batch B made {} aborts after batch A failed, not 1",
+            broker.aborts()
+        );
+        for name in [LEDGER, INDEX] {
+            let staged = dispatch.fixture.provisional(&key(1), name).await?;
+            ensure!(
+                staged == 0,
+                "batch B kept {staged} staged cells of {name} after its abort"
+            );
+        }
         Ok(())
     })
 }

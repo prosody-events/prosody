@@ -9,12 +9,15 @@
 use super::broker::{Broker, Owner};
 use super::dispatch::{Dispatch, EVENT, KEY, Setup, sent};
 use super::fixture::{GUARD, INDEX, LEDGER};
-use super::oracle::{State, expect};
+use super::oracle::{Op, State, expect};
 use crate::decision::store::Pending;
 use crate::error::ErrorCategory;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use serde_json::json;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -333,6 +336,84 @@ fn an_event_of_recovery_never_runs_again() -> Result<()> {
         );
         Ok(())
     })
+}
+
+/// A member that another member's failure released after the send joins a
+/// later batch. When that join fails, only a `Transient` failure retries:
+/// member A then publishes with no second handler call. A `Terminal` or a
+/// `Permanent` failure abandons the event, and no record of A is visible.
+///
+/// Member B of another key fails at its stage after the first batch sent, so
+/// member A rejoins at its decide. The next enqueue, which is the send of
+/// the rejoin, fails once with the error of each category.
+#[test]
+fn a_rejoin_retries_only_a_transient_failure() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let failures = [
+            (ErrorCategory::Transient, RDKafkaErrorCode::QueueFull),
+            (ErrorCategory::Terminal, RDKafkaErrorCode::Fatal),
+            (
+                ErrorCategory::Permanent,
+                RDKafkaErrorCode::MessageSizeTooLarge,
+            ),
+        ];
+        for (category, code) in failures {
+            rejoined(category, code)
+                .await
+                .map_err(|error| eyre!("{category:?}: {error:#}"))?;
+        }
+        Ok(())
+    })
+}
+
+/// Fails the rejoin of member A once with `code`, of `category`.
+async fn rejoined(category: ErrorCategory, code: RDKafkaErrorCode) -> Result<()> {
+    let name = format!("tx_failure_rejoin_{category:?}");
+    let broker = Broker::default();
+    let begins = broker.hold_begins().await;
+    let mut setup = Setup::new(&name, broker.clone());
+    // Member A has a clean stage, so the stage gate parks only member B.
+    setup.ops = Vec::new();
+    let mut dispatch = Dispatch::start(setup).await?;
+    let holds = dispatch.fixture.holds.clone();
+    holds.stage().arm(1);
+    dispatch.placed(1).await?;
+    let ops = Arc::from([Op::Index("event".to_owned(), json!(1_i32))]);
+    let (member, _) = dispatch.member("test-key-1", ops, EVENT + 1, None).await?;
+    dispatch.placed(2).await?;
+    drop(begins);
+    timeout(GUARD, dispatch.seen.prepared())
+        .await
+        .map_err(|_| eyre!("the first batch never sent"))?;
+    timeout(GUARD, holds.stage().entered())
+        .await
+        .map_err(|_| eyre!("member B never staged"))?;
+
+    broker.fail_next_send(KafkaError::MessageProduction(code));
+    dispatch.fixture.reject_stages(INDEX)?;
+    holds.stage().release();
+    dispatch.finished().await?;
+    timeout(GUARD, member)
+        .await
+        .map_err(|_| eyre!("member B never finished"))??;
+
+    let calls = *dispatch.calls.borrow();
+    ensure!(calls == 1, "member A ran its handler {calls} times");
+    let published = broker.visible() == [sent()];
+    let transient = category == ErrorCategory::Transient;
+    ensure!(
+        published == transient,
+        "the failed rejoin of member A published is {published}, not {transient}"
+    );
+    // The first batch, the failed rejoin and, after a retry, the next one.
+    let batches = if transient { 3 } else { 2 };
+    ensure!(
+        broker.begins() == batches,
+        "{} transactions began, not {batches}",
+        broker.begins()
+    );
+    Ok(())
 }
 
 /// Checks that the partition of `dispatch` stopped: the next event begins

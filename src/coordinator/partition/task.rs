@@ -233,7 +233,8 @@ where
     }
 
     /// Commits the Kafka transaction of a decided batch after every member
-    /// promoted its stage. Returns whether Kafka committed.
+    /// promoted its stage. Returns whether Kafka committed. Only a complete
+    /// send returns `lease`, so no record publishes before every delivery.
     async fn publish(&self, batch: &Batch, members: &Members, lease: Lease<F>) -> bool {
         if !batch.gather(members, Step::Promoted).await {
             return false;
