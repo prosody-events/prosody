@@ -21,6 +21,10 @@ const TOPIC: &str = "out";
 /// counts into an index, and far above it.
 const POOLS: [u16; 5] = [3, 63, 64, 65, 300];
 
+/// How rarely an op ends a call or its layer. Three op values in each
+/// spread do.
+const SPREADS: [u16; 2] = [40, 400];
+
 /// The pool sizes of the topics. They sit at both sides of the destinations
 /// of one transaction.
 const TOPICS: [u8; 4] = [1, 2, DESTINATIONS as u8, DESTINATIONS as u8 + 8];
@@ -64,7 +68,10 @@ impl Arbitrary for Trace {
         let pool = *g.choose(&POOLS).unwrap_or(&3);
         let topics = *g.choose(&TOPICS).unwrap_or(&1);
         let length = usize::arbitrary(g) % 400;
-        let op = |g: &mut Gen| match u8::arbitrary(g) % 40 {
+        // A wide spread gives long calls, which reach the destinations of
+        // one transaction.
+        let spread = *g.choose(&SPREADS).unwrap_or(&40);
+        let op = |g: &mut Gen| match u16::arbitrary(g) % spread {
             0 => Op::Commit,
             1 => Op::Discard,
             2 => Op::Next,
