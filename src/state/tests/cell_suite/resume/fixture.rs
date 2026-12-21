@@ -9,7 +9,8 @@ use crate::state::session::sealed::MessageMarker;
 /// The committed cells of one collection, by `(section, coordinate)`.
 type Model = BTreeMap<(u8, u8), Bytes>;
 
-/// One decided stage of a message run over two collections of one key.
+/// One decided stage of a message run or a checkpoint, over two collections
+/// of one key.
 ///
 /// The first collection stages cells and can clear sections. The second
 /// clears one or more sections and stages no cell. Seeding leaves both
@@ -41,7 +42,14 @@ impl DecidedFixture {
             .map(|name| (StateType::Application, name))
             .collect();
         let dedup_id = Uuid::new_v4();
-        let event = EventRef::Message { dedup_id };
+        let input = EventRef::Message { dedup_id };
+        let evidence = evidence(touched.clone(), (!case.checkpoint).then_some(dedup_id));
+        // A checkpoint stages under the event of its own stage id.
+        let event = if case.checkpoint {
+            evidence.stage.event()
+        } else {
+            input
+        };
 
         let mut base = [Model::new(), Model::new()];
         for ((cells, model), collection) in case.base.iter().zip(&mut base).zip(&refs) {
@@ -53,13 +61,12 @@ impl DecidedFixture {
                 })
                 .collect();
             if case.old_commit {
-                commit_earlier(store, collection, event, &resolved, &touched).await?;
+                commit_earlier(store, collection, input, &resolved, &touched).await?;
             } else {
                 store.write_resolved(collection, &resolved, &[]).await?;
             }
         }
 
-        let evidence = evidence(touched.clone(), Some(dedup_id));
         let staged = [case.writes.as_slice(), &[]];
         let mut model = base.clone();
         let mut markers = Vec::with_capacity(2);
@@ -99,7 +106,11 @@ impl DecidedFixture {
 
         let run = Run {
             key: state_key.key.clone(),
-            source: Source::Messages(vec![MessageMarker::new(dedup_id)]),
+            source: Source::Messages(if case.checkpoint {
+                Vec::new()
+            } else {
+                vec![MessageMarker::new(dedup_id)]
+            }),
             stage: Stage::Staged {
                 id: evidence.stage,
                 collections: touched,
@@ -158,8 +169,9 @@ impl DecidedFixture {
         Ok(())
     }
 
-    /// Seeds `fault` into a collection whose promote has not started.
-    /// Returns the collection name and the stop that recovery must report.
+    /// Seeds `fault` into the collection that it targets. Returns the
+    /// collection name and the stop that recovery must report when the
+    /// promote of that collection has not started.
     pub(crate) async fn seed_fault<S: CellStore>(
         &self,
         store: &S,
