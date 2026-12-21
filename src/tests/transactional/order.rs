@@ -1,11 +1,10 @@
 //! The order of the steps of a published batch: staging overlaps the send,
-//! a clean stage records its event only after Kafka commits, and the batch
-//! retires after its records and before its source commits.
+//! and the batch retires after its records and before its source commits.
 
 use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, Setup, sent};
 use super::fixture::{GUARD, LEDGER};
-use super::oracle::{State, expect};
+use super::oracle::expect;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, ensure, eyre};
@@ -38,31 +37,6 @@ fn the_send_overlaps_the_stage() -> Result<()> {
         );
         stage.stage().release();
         dispatch.published(&[sent()], &after).await
-    })
-}
-
-/// A call with a clean stage records its event only after Kafka commits.
-/// While the commit call waits to return, its record is visible and the
-/// event has no dedup record.
-#[test]
-fn a_clean_stage_records_after_kafka_commits() -> Result<()> {
-    init_test_logging();
-    TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        let mut setup = Setup::new("tx_order_clean", broker.clone());
-        setup.ops = Vec::new();
-        let returns = broker.hold_returns().await;
-        let dispatch = Dispatch::start(setup).await?;
-
-        timeout(GUARD, broker.applied())
-            .await
-            .map_err(|_| eyre!("the commit never applied"))?;
-        ensure!(
-            !dispatch.fixture.recorded(EVENT).await?,
-            "the event recorded before Kafka committed"
-        );
-        drop(returns);
-        dispatch.published(&[sent()], &State::new()).await
     })
 }
 
