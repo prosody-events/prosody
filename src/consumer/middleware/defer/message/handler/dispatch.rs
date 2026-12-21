@@ -268,7 +268,7 @@ where
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(MessageDeferOutput::Reloaded(output, completion)) => {
-                self.complete(&context, completion).await;
+                completion.finish(self, &context).await;
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(MessageDeferOutput::Deferred(error)) => {

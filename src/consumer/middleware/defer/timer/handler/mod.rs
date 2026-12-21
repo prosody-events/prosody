@@ -209,7 +209,7 @@ where
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(TimerDeferOutput::Reloaded(output, completion)) => {
-                self.complete(&context, completion).await;
+                completion.finish(self, &context).await;
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(TimerDeferOutput::Deferred(inner_err)) => {

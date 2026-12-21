@@ -1,6 +1,7 @@
 use tokio::join;
 use tracing::{Instrument, debug, error, info, warn};
 
+use super::completion::dequeue;
 use super::{Completion, MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
@@ -26,6 +27,22 @@ where
     L: MessageLoader + 'static,
     D: DeferralDecider,
 {
+    /// Removes the message from the queue after a permanent failure or a
+    /// corrupted entry. The timer write covers the next message before the
+    /// queue advances.
+    pub(super) async fn complete_and_advance<C>(
+        &self,
+        context: &C,
+        message_key: &Key,
+        offset: Offset,
+    ) -> DeferResult<(), M::Error, T::Error, L::Error>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        self.schedule_retry_timer(context, 0).await?;
+        dequeue(self, context, message_key, offset).await
+    }
+
     /// Returns `now + backoff(retry_count)`; used for scheduling timers.
     pub(super) fn next_retry_time(
         &self,

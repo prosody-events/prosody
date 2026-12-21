@@ -5,6 +5,7 @@ use tracing::{Instrument, debug, error, info};
 use super::super::context::TimerDeferContext;
 use super::super::replacement::Replacement;
 use super::super::store::TimerDeferStore;
+use super::completion::dequeue;
 use super::{Completion, TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
 use crate::consumer::DemandType;
@@ -26,6 +27,21 @@ where
     S: TimerDeferStore,
     D: DeferralDecider,
 {
+    /// Removes the timer from the queue after a permanent failure or a
+    /// corrupted entry. The timer write covers the next entry before the
+    /// queue advances.
+    pub(super) async fn complete_and_advance<C>(
+        &self,
+        context: &C,
+        trigger: &Trigger,
+    ) -> Result<(), DeferError<S::Error, T::Error>>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        self.schedule_retry_timer(context, 0).await?;
+        dequeue(self, context, &trigger.key, trigger.time).await
+    }
+
     /// Handles an `Application` timer, deferring on transient failure if
     /// enabled.
     ///
