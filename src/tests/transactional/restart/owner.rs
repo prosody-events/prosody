@@ -2,15 +2,15 @@
 //! producer and timer store, and the recovery it runs.
 
 use super::super::broker::{Broker, Owner};
-use super::super::dispatch::{Dispatch, TOPIC, WINDOW};
+use super::super::dispatch::{Dispatch, WINDOW};
 use super::super::fixture::GUARD;
 use super::super::probes::{Decisions, Lost};
 use super::decided;
 use crate::consumer::partition::ShutdownPhase;
 use crate::coordinator::{Destinations, Settings, Transactional};
+use crate::decision::SegmentKey;
 use crate::decision::limits::{Budget, Limits};
 use crate::decision::store::{DecisionStore, Stored};
-use crate::decision::SegmentKey;
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::recovery::{Recovering, Sending};
 use crate::state::manager::Recover;

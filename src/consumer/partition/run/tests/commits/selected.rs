@@ -112,7 +112,6 @@ pub(super) async fn owner<D: DeduplicationStore>(
         Owner::default(),
         decisions,
         row(),
-        SENDS,
         WINDOW,
         Limits::DEFAULT,
     )
