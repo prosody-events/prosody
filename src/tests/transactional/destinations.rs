@@ -24,11 +24,11 @@ fn a_destination_check_gates_the_first_send_only() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let broker = Broker::default();
-        broker.fail_checks(true);
+        broker.checker().fail(true);
         let setup = Setup::new("tx_destination_check", broker.clone());
         let mut dispatch = Dispatch::start(setup).await?;
 
-        let mut checks = broker.checks();
+        let mut checks = broker.checker().checks();
         timeout(GUARD, checks.wait_for(|checks| *checks >= 2))
             .await
             .map_err(|_| eyre!("retry never checked the destination again"))??;
@@ -38,7 +38,7 @@ fn a_destination_check_gates_the_first_send_only() -> Result<()> {
             broker.begins()
         );
 
-        broker.fail_checks(false);
+        broker.checker().fail(false);
         dispatch.finished().await?;
         let passed = *checks.borrow();
         let again = dispatch.again(EVENT + 1).await?;
