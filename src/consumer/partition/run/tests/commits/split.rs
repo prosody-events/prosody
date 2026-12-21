@@ -7,7 +7,7 @@
 //! reserves nothing. A rejected stage splits a run too.
 
 use std::collections::HashSet;
-use std::iter::{once, repeat};
+use std::iter::{once, repeat_n};
 use std::sync::Arc;
 
 use color_eyre::eyre::{Result, ensure};
@@ -120,7 +120,7 @@ impl Shape {
         let small = small();
         let (count, padding) = self.extras(attempt);
         let first = once(small).filter(move |_| self != Self::Zero);
-        first.chain(repeat(small + padding).take(count))
+        first.chain(repeat_n(small + padding, count))
     }
 
     /// Adds the call in `attempt` to `open`, the records and bytes of the
@@ -171,7 +171,7 @@ impl Shape {
         let (count, padding) = self.extras(attempt);
         let padded = format!("{KEY}{}", "0".repeat(padding));
         let first = (self != Self::Zero).then_some((KEY, index));
-        let extras = repeat((padded.as_str(), usize::from(EXTRA))).take(count);
+        let extras = repeat_n((padded.as_str(), usize::from(EXTRA)), count);
         for (key, tag) in first.into_iter().chain(extras) {
             if let Err(error) = context.send(Topic::from(SENDS), key, json!({ "tag": tag })) {
                 refused.lock().push((index, error.to_string()));
