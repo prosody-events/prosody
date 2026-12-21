@@ -6,7 +6,6 @@ use super::bounds::{
     MAX_FETCH_MAX_BYTES, MAX_PARTITION_PREFETCH, MAX_UNCOMMITTED, MIN_FETCH_MAX_BYTES,
     MIN_PARTITION_PREFETCH, validate_fetch_wait, validate_interval, validate_slab_size,
 };
-use super::startup::MaxUncommitted;
 use super::transactional::{
     BYTES_PER_CALL, MIN_SENDS_PER_CALL, TransactionalLimitError, TransactionalSendLimits,
     decision_limits, validate_transactional,
@@ -490,10 +489,6 @@ impl ConsumerConfiguration {
     pub fn transactional_send_limits(
         &self,
     ) -> Result<TransactionalSendLimits, TransactionalLimitError> {
-        let limits = decision_limits(self)?;
-        // A derived `max_uncommitted` is at least 64, so it never lowers the
-        // ready runs.
-        let max_uncommitted = MaxUncommitted::without_scheduler(self);
-        Ok(TransactionalSendLimits::new(limits, max_uncommitted))
+        decision_limits(self).map(TransactionalSendLimits::new)
     }
 }

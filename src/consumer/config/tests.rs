@@ -1,6 +1,5 @@
 //! Unit tests for consumer-build configuration cross-checks.
 
-use super::startup::MaxUncommitted;
 use super::{
     CallLimitError, ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalLimitError,
     TransactionalSendLimits, decision_limits,
@@ -396,8 +395,7 @@ fn the_call_ceilings_agree_with_admission() -> Result<()> {
         records: 16_384,
         bytes: 16 << 20_u32,
     })?;
-    let preflight =
-        TransactionalSendLimits::new(candidate, MaxUncommitted::without_scheduler(&config));
+    let preflight = TransactionalSendLimits::new(candidate);
     assert_eq!(
         preflight.call_decision_bytes,
         65_536 + 32 * 15_360,

@@ -15,6 +15,7 @@ mod fixture;
 mod handler;
 mod large;
 mod limit;
+mod mixed;
 mod oracle;
 mod order;
 pub(crate) mod probes;

@@ -7,7 +7,7 @@
 
 use super::{CallLimitError, check_call};
 use crate::Topic;
-use crate::decision::limits::{Budget, DECISION_BYTES, Limits, RUNS, TRANSACTION};
+use crate::decision::limits::{Budget, DECISION_BYTES, Limits, TRANSACTION};
 use smallvec::SmallVec;
 
 /// The checked size of held sends: their records and bytes, the bytes that
@@ -114,14 +114,16 @@ impl Size {
     }
 
     /// Whether the size is within every grouping target of one batch.
-    fn targeted(&self) -> bool {
-        self.check(TRANSACTION).is_ok() && self.decision <= DECISION_BYTES && self.runs <= RUNS
+    fn targeted(&self, limits: Limits) -> bool {
+        self.runs <= limits.ready_runs()
+            && self.check(TRANSACTION).is_ok()
+            && self.decision <= DECISION_BYTES
     }
 }
 
 /// Admits `run` into an open batch of size `batch`, under the call limit of
 /// `limits` and the grouping targets: [`TRANSACTION`], [`DECISION_BYTES`],
-/// and [`RUNS`]. An empty `batch` starts a new batch.
+/// and [`Limits::ready_runs`]. An empty `batch` starts a new batch.
 ///
 /// **Precondition:** a run of two or more calls is within the targets. Only
 /// a run of one call can exceed one. Admission checks the whole run against
@@ -133,11 +135,11 @@ pub(crate) fn admit(limits: Limits, batch: &Size, run: Size) -> Admission {
     if let Err(error) = run.check(limits.call()) {
         return Admission::Reject(error);
     }
-    if !run.targeted() {
+    if !run.targeted(limits) {
         return Admission::Alone(Admitted(run));
     }
     match batch.join(&run) {
-        Some(joined) if joined.targeted() => Admission::Join(Admitted(run)),
+        Some(joined) if joined.targeted(limits) => Admission::Join(Admitted(run)),
         _ => Admission::Queue(Admitted(run)),
     }
 }
