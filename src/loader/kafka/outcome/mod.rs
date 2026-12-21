@@ -22,6 +22,7 @@
 
 use super::{LoaderConfiguration, client_config};
 use crate::decision::limits::Limits;
+use crate::recovery::Prove;
 use crate::{Partition, Topic};
 use pass::record_bytes;
 use rdkafka::config::ClientConfig;
@@ -152,7 +153,9 @@ impl OutcomeReader {
             max_bytes: limits.call().bytes,
         })
     }
+}
 
+impl Prove for OutcomeReader {
     /// Proves the outcome of the transaction of `targets`. The proof waits
     /// for a permit, and then reads for up to `wait`. It returns
     /// [`Outcome::Unresolved`] only after `wait` passes with no complete
@@ -167,11 +170,7 @@ impl OutcomeReader {
     /// Returns [`OutcomeError::Stopped`] for evidence that no transaction can
     /// give, [`OutcomeError::Oversized`] for records over the byte limit, and
     /// a Kafka error when a broker request fails.
-    pub(crate) async fn prove(
-        &self,
-        targets: &Arc<Targets>,
-        wait: Duration,
-    ) -> Result<Outcome, OutcomeError> {
+    async fn prove(&self, targets: &Arc<Targets>, wait: Duration) -> Result<Outcome, OutcomeError> {
         let permit = Arc::clone(&self.proofs)
             .acquire_owned()
             .await

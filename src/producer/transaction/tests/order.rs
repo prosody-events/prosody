@@ -1,5 +1,5 @@
-//! A send returns the coordinates of each record in call order, whatever the
-//! order of the deliveries.
+//! A send places each record in call order, whatever the order of the
+//! deliveries.
 
 use super::{Owner, Script, in_call_order, pool, record};
 use crate::Topic;
@@ -12,7 +12,7 @@ use tokio::runtime::Builder;
 /// Each slot holds the coordinates of its own record. The partition of a
 /// record follows its key, and its offset is the count of earlier records of
 /// that partition in call order. Deliveries complete in the order of random
-/// delays, so a send that returns them in another order, or enqueues out of
+/// delays, so a send that places them in another order, or enqueues out of
 /// call order, fails.
 ///
 /// Falsify: wait for the deliveries in reverse, or enqueue the records in
