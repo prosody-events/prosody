@@ -1,14 +1,18 @@
 //! The admission rule at each boundary, at equality and one unit over.
 
-use super::{Admission, Admitted, Size, admit};
+use super::DESTINATIONS;
+use super::runs::{Admission, Admitted, Size, admit};
 use crate::Topic;
-use crate::decision::limits::{Budget, DESTINATIONS, Limits, TRANSACTION};
+use crate::decision::limits::{self, Budget, DECISION_BYTES, Limits, RUNS, TRANSACTION};
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::collections::BTreeSet;
 
 /// The grouping target.
 const TARGET: Budget = TRANSACTION;
+
+/// The call check and the decision use one count of destinations.
+const _: () = assert!(DESTINATIONS == limits::DESTINATIONS);
 
 /// The call limit of the boundary cases: 10,000 records, the release
 /// requirement, and twice the target bytes.
@@ -27,9 +31,13 @@ enum Outcome {
 }
 
 /// A batch and a run whose counts sit near the limits, and the call limit.
+/// `decision` holds the decision bytes of the batch and of the run, and
+/// `runs` the runs of the batch.
 #[derive(Clone, Debug)]
 struct Case {
     call: Budget,
+    decision: (usize, usize),
+    runs: usize,
     /// The records, bytes, and topics of the batch. Its topics are `b0`,
     /// `b1`, and so on.
     batch: (usize, usize, usize),
@@ -64,8 +72,14 @@ impl Arbitrary for Case {
             near(g, topics),
         );
         let shared = usize::arbitrary(g) % (1 + run.2.min(batch.2));
+        let decision = (
+            near(g, [DECISION_BYTES, DECISION_BYTES / 2]),
+            near(g, [DECISION_BYTES, DECISION_BYTES / 2]),
+        );
         Self {
             call,
+            decision,
+            runs: near(g, [RUNS, RUNS - 1]),
             batch,
             run,
             shared,
@@ -91,11 +105,15 @@ impl Case {
         let alone = (self.run.0, self.run.1);
         let union: BTreeSet<_> = batch.iter().chain(&run).collect();
         let joined = (self.batch.0 + self.run.0, self.batch.1 + self.run.1);
+        let decision = self.decision.0 + self.decision.1;
         if !within(alone, self.run.2, self.call) {
             Outcome::Reject
-        } else if !within(alone, self.run.2, TARGET) {
+        } else if !within(alone, self.run.2, TARGET) || self.decision.1 > DECISION_BYTES {
             Outcome::Alone
-        } else if !within(joined, union.len(), TARGET) {
+        } else if !within(joined, union.len(), TARGET)
+            || decision > DECISION_BYTES
+            || self.runs + 1 > RUNS
+        {
             Outcome::Queue
         } else {
             Outcome::Join
@@ -106,7 +124,9 @@ impl Case {
 /// Admission follows the table of the design for every count near a limit:
 /// it rejects a run over the call limit or over the destinations, runs a run
 /// over a target alone, queues a run whose combination exceeds a target, and
-/// joins every other run. Admitted work keeps the exact size of its run.
+/// joins every other run. The targets are the records and bytes of one
+/// transaction, the decision bytes, and the runs of one batch. Admitted work
+/// keeps the exact size of its run.
 #[test]
 fn prop_admission_follows_the_limits() {
     QuickCheck::new().quickcheck((|case| check(&case)) as fn(Case) -> TestResult);
@@ -116,8 +136,15 @@ fn check(case: &Case) -> TestResult {
     let result = (|| {
         let limits = Limits::new(case.call)?;
         let (batch, run) = case.topics();
-        let batch = size(case.batch.0, case.batch.1, batch);
-        let run = size(case.run.0, case.run.1, run);
+        let batch = Size {
+            decision: case.decision.0,
+            runs: case.runs,
+            ..size(case.batch.0, case.batch.1, batch)
+        };
+        let run = Size {
+            decision: case.decision.1,
+            ..size(case.run.0, case.run.1, run)
+        };
         let admitted = admit(limits, &batch, run.clone());
         let expected = case.expected();
         ensure!(
@@ -143,7 +170,10 @@ fn check(case: &Case) -> TestResult {
 #[test]
 fn each_limit_admits_equality_and_refuses_one_unit_over() -> Result<()> {
     let limits = Limits::new(CALL)?;
-    let empty = size(0, 0, Vec::new());
+    let empty = Size {
+        runs: 0,
+        ..size(0, 0, Vec::new())
+    };
     let one = |count: usize, prefix| (0..count).map(move |at| topic(prefix, at)).collect();
     let cases = [
         // The call limit, alone.
@@ -178,6 +208,8 @@ fn each_limit_admits_equality_and_refuses_one_unit_over() -> Result<()> {
             size(1, TARGET.bytes + 1, one(1, "r")),
             Outcome::Alone,
         ),
+        (&empty, decision(DECISION_BYTES), Outcome::Join),
+        (&empty, decision(DECISION_BYTES + 1), Outcome::Alone),
     ];
     for (batch, run, expected) in cases {
         let admitted = admit(limits, batch, run.clone());
@@ -207,24 +239,59 @@ fn each_limit_admits_equality_and_refuses_one_unit_over() -> Result<()> {
             "{run:?} after {batch:?} gave {admitted:?}, not {expected:?}"
         );
     }
+
+    // The decision bytes and the runs, in combination. The batch leaves one
+    // byte and one run.
+    let batch = Size {
+        decision: DECISION_BYTES - 1,
+        runs: RUNS - 1,
+        ..size(1, 1, one(1, "b"))
+    };
+    let full = Size {
+        runs: RUNS,
+        ..batch.clone()
+    };
+    let combined = [
+        (&batch, decision(1), Outcome::Join),
+        (&batch, decision(2), Outcome::Queue),
+        (&full, decision(0), Outcome::Queue),
+    ];
+    for (batch, run, expected) in combined {
+        let admitted = admit(limits, batch, run.clone());
+        ensure!(
+            outcome(&admitted) == expected,
+            "{run:?} after {batch:?} gave {admitted:?}, not {expected:?}"
+        );
+    }
     Ok(())
 }
 
 /// The name of `admission`.
 fn outcome(admission: &Admission) -> Outcome {
     match admission {
-        Admission::Reject => Outcome::Reject,
+        Admission::Reject(_) => Outcome::Reject,
         Admission::Alone(_) => Outcome::Alone,
         Admission::Queue => Outcome::Queue,
         Admission::Join(_) => Outcome::Join,
     }
 }
 
-/// The size of `records` records of `bytes` bytes in all, to `topics`.
+/// The size of one run of `records` records of `bytes` bytes in all, to
+/// `topics`. It adds no decision bytes.
 fn size(records: usize, bytes: usize, topics: Vec<Topic>) -> Size {
     Size {
         budget: Budget { records, bytes },
+        decision: 0,
+        runs: 1,
         topics: topics.into_iter().collect(),
+    }
+}
+
+/// The size of one run of one record that adds `bytes` to a decision.
+fn decision(bytes: usize) -> Size {
+    Size {
+        decision: bytes,
+        ..size(1, 1, vec![topic("d", 0)])
     }
 }
 

@@ -370,7 +370,7 @@ async fn dispatch(
 
 /// A coordinator over `broker` for the partition of `owner`, whose decisions
 /// go to the idle row `segment` of `decisions`.
-async fn coordinator(
+pub(super) async fn coordinator(
     broker: &Broker,
     owner: Owner,
     decisions: &Decisions,

@@ -2,7 +2,7 @@
 //! end of their transaction.
 
 use super::SendError;
-use crate::batch::Record;
+use crate::batch::{Record, check_call};
 use crate::decision::limits::Budget;
 use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
@@ -137,9 +137,10 @@ fn weight(records: &[Record], source_system: &str) -> Budget {
     }
 }
 
-/// Whether both counts of `budget` are at most those of `limit`.
+/// Whether both counts of `budget` are at most those of `limit`. A
+/// reservation counts no destinations.
 fn fits(budget: Budget, limit: Budget) -> bool {
-    budget.records <= limit.records && budget.bytes <= limit.bytes
+    check_call(limit.into(), budget.records, budget.bytes, 0).is_ok()
 }
 
 /// A failed reservation.

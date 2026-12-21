@@ -1,7 +1,10 @@
 //! The sends of the running handler call: the position of each send, and the
 //! records and bytes that the call holds.
 
+use super::Record;
+use super::admission::{CallLimitError, check_call};
 use crate::Topic;
+use crate::error::{RetryAlert, log_at};
 use crate::record::Sender;
 use ahash::{HashMap, RandomState};
 use smallvec::SmallVec;
@@ -12,6 +15,14 @@ use xxhash_rust::xxh3::Xxh3Default;
 /// The most distinct hashes of a topic and key that a call counts in a list.
 /// A call with more moves its counts into an index.
 const LISTED: usize = 64;
+
+/// The distinct hashes that a call counts without a heap allocation. Most
+/// calls send to a few keys.
+const INLINE: usize = 8;
+
+/// The one alert of a refused call. The limit is a setting of the process,
+/// so the first refusal of the process logs at error, and later ones at warn.
+static ALERT: RetryAlert = RetryAlert::new();
 
 /// A count of records and of their bytes. The bytes of a record are those of
 /// [`Outbox::bytes`](super::Outbox::bytes).
@@ -32,20 +43,22 @@ pub struct Weight {
 /// derived identity.
 ///
 /// A call of a partition that sends transactionally also counts what it
-/// holds, across its commits. **Invariant:** `held` never exceeds the limit
-/// of its call. The first record over the limit refuses the call, and the
-/// call then holds no more records.
+/// holds. A commit cannot flush its sends, so the count covers every record
+/// of the call. **Invariant:** the count always passes [`check_call`]. The
+/// first record that fails it refuses the call, and the call then holds no
+/// more records.
 #[derive(Default)]
 pub(super) struct CallSends {
     /// The send source of the call's event. See
     /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
     source: Uuid,
     pub(super) counts: Counts,
-    /// The records and bytes that the call held, also the ones that a commit
-    /// of the call flushed.
+    /// The records and bytes that the call holds.
     pub(super) held: Weight,
-    /// Whether a record of the call broke the limit of the call.
-    pub(super) refused: bool,
+    /// The distinct topics of the held records.
+    topics: SmallVec<[Topic; 4]>,
+    /// The limit that a record of the call broke.
+    pub(super) refused: Option<CallLimitError>,
 }
 
 /// The count of records for each hash of a topic and key in one call. Two
@@ -55,25 +68,11 @@ pub(super) struct CallSends {
 ///
 /// A call sends to few keys, so a scan of a short list finds most counts. A
 /// call with more than [`LISTED`] keys moves the list into an index, so each
-/// send costs the same time. The index lives only as long as its call.
+/// send costs the same time. The index lives only as long as its call. Its
+/// first insert allocates it, and it grows as a hash map grows.
 pub(super) enum Counts {
-    Listed(SmallVec<[(u64, u32); 1]>),
+    Listed(SmallVec<[(u64, u32); INLINE]>),
     Indexed(HashMap<u64, u32>),
-}
-
-impl Weight {
-    /// This weight with one more record of `bytes`, or `None` on overflow.
-    fn add(self, bytes: usize) -> Option<Self> {
-        Some(Self {
-            records: self.records.checked_add(1)?,
-            bytes: self.bytes.checked_add(bytes)?,
-        })
-    }
-
-    /// Whether both counts are at most those of `limit`.
-    pub(crate) fn fits(self, limit: Self) -> bool {
-        self.records <= limit.records && self.bytes <= limit.bytes
-    }
 }
 
 impl CallSends {
@@ -98,19 +97,52 @@ impl CallSends {
         }
     }
 
-    /// Counts one more record of `bytes` against `limit`. Returns `false`,
-    /// and counts nothing, when the call is refused or the record does not
-    /// fit. The call is then refused.
-    pub(super) fn admit(&mut self, bytes: usize, limit: Weight) -> bool {
-        match self
-            .held
-            .add(bytes)
-            .filter(|held| !self.refused && held.fits(limit))
-        {
-            Some(held) => self.held = held,
-            None => self.refused = true,
+    /// Counts one more record, `record` of `bytes`, against `limit`.
+    ///
+    /// # Errors
+    ///
+    /// The limit that the call broke, with this record or an earlier one.
+    /// The call then counts nothing more.
+    pub(super) fn admit(
+        &mut self,
+        record: &Record,
+        bytes: usize,
+        limit: Weight,
+    ) -> Result<(), CallLimitError> {
+        if let Some(error) = self.refused {
+            return Err(error);
         }
-        !self.refused
+
+        let held = Weight {
+            records: self.held.records.saturating_add(1),
+            bytes: self.held.bytes.saturating_add(bytes),
+        };
+        let new = !self.topics.contains(&record.topic);
+        let destinations = self.topics.len() + usize::from(new);
+        if let Err(error) = check_call(limit, held.records, held.bytes, destinations) {
+            log_at!(
+                ALERT.once(),
+                topic = %record.topic,
+                key = %record.key,
+                error = %error,
+                "A handler call exceeded a transactional limit. Prosody retries the event until \
+                 the call fits."
+            );
+            self.refused = Some(error);
+            return Err(error);
+        }
+
+        self.held = held;
+        if new {
+            self.topics.push(record.topic);
+        }
+        Ok(())
+    }
+
+    /// Counts no held record.
+    pub(super) fn clear(&mut self) {
+        self.held = Weight::default();
+        self.topics.clear();
     }
 }
 

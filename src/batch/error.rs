@@ -1,6 +1,7 @@
 //! The errors of a batch definition, of batch access, of a mid-handler
 //! commit, and of the end of an attempt.
 
+use super::CallLimitError;
 use super::set::{MAX_DEFINITIONS, MAX_GROUP_CAPACITY};
 use crate::error::{ClassifyError, ErrorCategory};
 use humantime::format_duration;
@@ -93,8 +94,8 @@ pub enum MissingMethod {
     Size,
 }
 
-/// A batch access that Prosody refused. Every variant except `CallLimit` is
-/// `Transient`, so a setup mistake cannot drop a message.
+/// A batch access that Prosody refused. Every variant is `Transient`, so a
+/// setup mistake cannot drop a message.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum BatchAccessError {
     /// The handler call that owns the context has already returned.
@@ -124,12 +125,10 @@ pub enum BatchAccessError {
 
     /// The sends of the handler call exceed the limit of one call of an
     /// input that sends transactionally. The call holds no more records, and
-    /// its attempt fails `Permanent` even when the handler ignores the error.
-    #[error(
-        "the sends of this handler call exceed the transactional limit of one call. Send fewer or \
-         smaller records in one call."
-    )]
-    CallLimit,
+    /// its attempt fails even when the handler ignores the error. The event
+    /// retries until an operator raises the limit.
+    #[error(transparent)]
+    CallLimit(#[from] CallLimitError),
 }
 
 /// A failed [`send`](crate::consumer::event_context::EventContext::send).
@@ -271,10 +270,7 @@ pub enum Cause<H, T> {
 
 impl ClassifyError for BatchAccessError {
     fn classify_error(&self) -> ErrorCategory {
-        match self {
-            Self::Terminated | Self::Unregistered | Self::Reentered => ErrorCategory::Transient,
-            Self::CallLimit => ErrorCategory::Permanent,
-        }
+        ErrorCategory::Transient
     }
 }
 

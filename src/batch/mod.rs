@@ -147,12 +147,17 @@ pub(crate) use gate::{
     Access, AttemptGate, AttemptView, CallScope, EarlierCalls, Emptied, HandleScope, RunView,
     phase_start, with_run_view,
 };
+pub use held::CallLimitError;
+#[cfg(test)]
+pub(crate) use held::check_call;
 pub(crate) use held::{Answer, EnqueueError, Outbox, Record, Sends, Unsent, Weight, hold_answer};
 use limit::{Limit, MemberSize};
 pub(crate) use merge::Mergers;
 pub use set::DefinitionSet;
 pub(crate) use set::{BatchSettings, MAX_GROUP_CAPACITY, register};
 pub use signal::CancelSignal;
+#[cfg(test)]
+pub(crate) use signal::Canceller;
 use table::Table;
 pub(crate) use tables::Tables;
 
