@@ -94,8 +94,10 @@ pub(super) struct Link {
     index: usize,
 }
 
-/// Why a member did not decide in its batch.
-pub(super) enum Unsettled {
+/// How the decision of a batch ended for one member.
+pub(super) enum Outcome {
+    /// The decision of the batch holds the run of the member.
+    Decided,
     /// Another member failed. The member joins a later batch with its run.
     Again(Run),
     /// The batch made no durable decision.
@@ -231,11 +233,7 @@ impl Link {
     }
 
     /// Reports the run of the member, and waits until the batch decided.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Unsettled`] when the batch made no decision for the member.
-    pub(super) async fn decided(&self, run: Run) -> Result<(), Unsettled> {
+    pub(super) async fn decided(&self, run: Run) -> Outcome {
         self.report(|entry| {
             entry.run = Some(run);
             entry.step = Step::Decided;
@@ -245,12 +243,12 @@ impl Link {
         match (progress, self.end()) {
             (_, Some(End::Again)) => {
                 let run = (self.batch).with(|entries| entries.get_mut(self.index)?.run.take());
-                Err(run.map_or(Unsettled::Undecided(Undecided::Aborted), Unsettled::Again))
+                run.map_or(Outcome::Undecided(Undecided::Aborted), Outcome::Again)
             }
-            (_, Some(End::Undecided(undecided))) => Err(Unsettled::Undecided(undecided)),
-            (_, Some(End::Failed(_))) => Err(Unsettled::Undecided(Undecided::Aborted)),
-            (Some(_), None) => Ok(()),
-            (None, None) => Err(Unsettled::Undecided(Undecided::Lost)),
+            (_, Some(End::Undecided(undecided))) => Outcome::Undecided(undecided),
+            (_, Some(End::Failed(_))) => Outcome::Undecided(Undecided::Aborted),
+            (Some(_), None) => Outcome::Decided,
+            (None, None) => Outcome::Undecided(Undecided::Lost),
         }
     }
 

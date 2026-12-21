@@ -21,7 +21,7 @@ use crate::producer::transaction::{Factory, Ownership, Requester, TransactionErr
 use crate::state::retry::DURABILITY_RETRY_DELAY;
 use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
 use crate::timers::duration::CompactDuration;
-use batch::{Link, Unsettled};
+use batch::{Link, Outcome};
 use futures::future::try_join_all;
 use join::Open;
 use smallvec::SmallVec;
@@ -216,7 +216,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 transactions,
                 requester,
                 owner,
-                open: Default::default(),
+                open: parking_lot::Mutex::new(None),
                 batches: AtomicUsize::new(0),
                 writer: Arc::new(Mutex::new(Some(Idle {
                     writer,
@@ -230,9 +230,54 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
             }),
         }
     }
+
+    /// Joins batches with `sends`, whose run takes `planned` bytes before
+    /// its outputs, until a batch delivers them.
+    async fn join_until_sent(
+        &self,
+        sends: &Arc<Sends>,
+        planned: usize,
+    ) -> Result<Link, PartitionError> {
+        loop {
+            if let Some(link) = self.inner.join(sends, planned).await? {
+                return Ok(link);
+            }
+        }
+    }
+
+    /// Joins a later batch after another member's failure released this
+    /// member before its decision. The handler of the member does not run
+    /// again. A `Transient` failure retries after a delay. Any other failure
+    /// means that the client lost the partition or closed, so the member
+    /// gives up its decision.
+    async fn rejoin(&self, sends: &Arc<Sends>, planned: usize) -> Result<Link, Undecided> {
+        loop {
+            let error = match self.join_until_sent(sends, planned).await {
+                Ok(link) => return Ok(link),
+                Err(error) => error,
+            };
+            if error.classify_error() != ErrorCategory::Transient {
+                debug!(
+                    segment = ?self.inner.segment,
+                    %error,
+                    "A transactional send cannot join a new batch after another send of its \
+                     batch failed. Prosody restores its keyed state. The event runs again after \
+                     the partition is assigned again."
+                );
+                return Err(Undecided::Aborted);
+            }
+            warn!(
+                segment = ?self.inner.segment,
+                %error,
+                "A transactional send cannot join a new batch after another send of its batch \
+                 failed. Prosody retries every second."
+            );
+            sleep(DURABILITY_RETRY_DELAY).await;
+        }
+    }
 }
 
-impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
+impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
     /// Whether the client lost the partition.
     fn revoked(&self) -> bool {
         !self.owner.owned()
@@ -400,9 +445,9 @@ where
         }
         loop {
             match link.decided(run).await {
-                Ok(()) => return Ok(Decided { link }),
-                Err(Unsettled::Undecided(undecided)) => return Err(undecided),
-                Err(Unsettled::Again(again)) => run = again,
+                Outcome::Decided => return Ok(Decided { link }),
+                Outcome::Undecided(undecided) => return Err(undecided),
+                Outcome::Again(again) => run = again,
             }
             link = self.rejoin(&sends, planned).await?;
         }
@@ -415,58 +460,6 @@ where
 
     async fn retire(&self, committed: Retiring, _recorded: &Recorded) {
         committed.link.retired().await;
-    }
-}
-
-impl<F, O, S> Coordinator<F, O, S>
-where
-    F: Factory,
-    O: Ownership + Clone + 'static,
-    S: DecisionStore,
-{
-    /// Joins batches with `sends`, whose run takes `planned` bytes before
-    /// its outputs, until a batch delivers them.
-    async fn join_until_sent(
-        &self,
-        sends: &Arc<Sends>,
-        planned: usize,
-    ) -> Result<Link, PartitionError> {
-        loop {
-            if let Some(link) = self.inner.join(sends, planned).await? {
-                return Ok(link);
-            }
-        }
-    }
-
-    /// Joins a later batch after another member's failure released this
-    /// member before its decision. The handler of the member does not run
-    /// again. A `Transient` failure retries after a delay. Any other failure
-    /// means that the client lost the partition or closed, so the member
-    /// gives up its decision.
-    async fn rejoin(&self, sends: &Arc<Sends>, planned: usize) -> Result<Link, Undecided> {
-        loop {
-            let error = match self.join_until_sent(sends, planned).await {
-                Ok(link) => return Ok(link),
-                Err(error) => error,
-            };
-            if error.classify_error() != ErrorCategory::Transient {
-                debug!(
-                    segment = ?self.inner.segment,
-                    %error,
-                    "A transactional send cannot join a new batch after another send of its \
-                     batch failed. Prosody restores its keyed state. The event runs again after \
-                     the partition is assigned again."
-                );
-                return Err(Undecided::Aborted);
-            }
-            warn!(
-                segment = ?self.inner.segment,
-                %error,
-                "A transactional send cannot join a new batch after another send of its batch \
-                 failed. Prosody retries every second."
-            );
-            sleep(DURABILITY_RETRY_DELAY).await;
-        }
     }
 }
 

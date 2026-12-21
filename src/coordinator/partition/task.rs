@@ -36,7 +36,7 @@ struct Records<'a> {
 impl<F, O, S> Inner<F, O, S>
 where
     F: Factory,
-    O: Ownership + 'static,
+    O: Ownership,
     S: DecisionStore,
 {
     /// Runs `batch` to its end. Its first member reserved `reservation`.
@@ -132,7 +132,7 @@ where
     /// leave, and the reservations of the members after the first.
     fn freeze(&self, batch: &Batch) -> (Members, SmallVec<[Reservation; INLINE]>) {
         let mut open = self.open.lock();
-        if (open.as_ref()).is_some_and(|open| ptr::eq(&*open.batch, batch)) {
+        if (open.as_ref()).is_some_and(|open| ptr::eq(Arc::as_ptr(&open.batch), batch)) {
             *open = None;
         }
         batch.with(|entries| {
