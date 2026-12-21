@@ -76,15 +76,6 @@ impl Reader {
         })
     }
 
-    /// Reads the next `count` records, in offset order.
-    pub(super) async fn take(&self, count: usize) -> Result<Vec<Seen>> {
-        let mut read = Vec::with_capacity(count);
-        while read.len() < count {
-            read.push(self.next().await?);
-        }
-        Ok(read)
-    }
-
     /// Reads up to and including the first record with key `last`. Returns
     /// each record that it read, in offset order.
     pub(super) async fn until(&self, last: &str, capacity: usize) -> Result<Vec<Seen>> {

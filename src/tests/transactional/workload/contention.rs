@@ -12,7 +12,7 @@ use super::Case;
 use super::counted::Counted;
 use super::dispatch::{Writer, coordinator, finished, pool, start};
 use super::member::{Probe, Transaction};
-use super::reader::{Ordinary, Reader, Seen, WARM, joined};
+use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, joined};
 use crate::decision::SegmentKey;
 use crate::decision::limits::{Budget, Limits};
 use crate::decision::store::{DecisionStore, MemoryDecisionStore};
@@ -73,10 +73,11 @@ async fn lanes_on(
     let topic = Topic::from(destination);
     let fixture = Fixture::new(&format!("tx_lanes_{}", Uuid::new_v4().simple()))?;
     let reader = Reader::open(destination)?;
-    Ordinary::new()?.send(destination, WARM).await?;
+    let ordinary = Ordinary::new()?;
+    ordinary.send(destination, WARM).await?;
     reader.until(WARM, 1).await?;
-    let total = lanes.iter().sum();
-    let read = spawn(async move { reader.take(total).await });
+    let total = lanes.iter().sum::<usize>();
+    let read = spawn(async move { reader.until(ORDINARY, total + 1).await });
 
     let limits = Limits::new(call)?;
     let probe = Arc::new(Probe::default());
@@ -116,7 +117,11 @@ async fn lanes_on(
         starts.push(begun);
         sources.push(tracker.shutdown().await);
     }
-    let read = joined(read).await?;
+    // The ordinary record follows every transaction, so the reader stops at
+    // it even when no transaction committed.
+    ordinary.send(destination, ORDINARY).await?;
+    let mut read = joined(read).await?;
+    read.retain(|seen| seen.key != ORDINARY);
 
     let visible = starts
         .iter()
