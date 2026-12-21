@@ -146,7 +146,10 @@ impl Reservation {
     pub(crate) fn for_checkout(&self) -> Self {
         Self {
             _permits: SmallVec::new(),
-            unused: Budget { records: 0, bytes: 0 },
+            unused: Budget {
+                records: 0,
+                bytes: 0,
+            },
             source_system: self.source_system.clone(),
         }
     }
