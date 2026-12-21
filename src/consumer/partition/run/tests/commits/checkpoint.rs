@@ -26,9 +26,10 @@ use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use super::super::crash::{owner, redeliver};
+use super::super::crash::owner;
 use super::super::leaf::{Script, Step};
 use super::super::{Adapter, drain, events, tracker};
+use super::resume::resume;
 use super::selected::{self, Decisions, Stall, check_log};
 use super::{Commit, Expect, GUARD, Leave, Plan, Publisher, Tally, filter};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
@@ -197,6 +198,12 @@ impl Arbitrary for Case {
 ///   never publishes twice and recovery resends only what Kafka aborted.
 /// - Every copy of a message's record has the identity that its dedup id
 ///   derives.
+/// - Only the end of a run commits the source offsets of its messages. The
+///   first owner commits every offset when it does not crash. After a crash, it
+///   has committed no offset, so the next owner gets every message. The next
+///   owner then commits no offset before it dispatches, and each offset after
+///   the dedup record of its message and of every earlier message. At the end,
+///   it is at the last message, as the run without a crash is.
 ///
 /// Each crash point notifies the tally. The timeout only stops a hang.
 #[test]
@@ -278,10 +285,10 @@ async fn commit_in_run(case: Case) -> Result<()> {
             let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
             timeout(GUARD, next.recover(&shared.timers)).await??;
             check_recovered(&case, &tally, &ids)?;
-            redeliver(&script, None, &handler, shared.services(&next)).await?;
+            resume(&script, &ids, &dedup, &handler, shared.services(&next)).await?;
         } else {
             let next = owner(&raw, dedup.clone(), segment)?;
-            redeliver(&script, None, &handler, shared.services(&next)).await?;
+            resume(&script, &ids, &dedup, &handler, shared.services(&next)).await?;
         }
         let retired = |index| plan.commit == Commit::Whole && index < plan.at;
         let again = &tally.calls.lock()[interrupted..];
@@ -295,12 +302,14 @@ async fn commit_in_run(case: Case) -> Result<()> {
     if selected {
         check_log(&tally.decisions, &tally.broker)?;
     }
-    if !plan.crash {
-        ensure!(
-            first.shutdown().await == Some(i64::try_from(length)? - 1),
-            "an offset never committed"
-        );
-    }
+    // Only the end of a run settles its sources, so a crash commits no offset
+    // of the first owner. The next owner then gets every message.
+    let progress = timeout(GUARD, first.shutdown()).await?;
+    let settled = (!plan.crash).then_some(i64::try_from(length)? - 1);
+    ensure!(
+        progress == settled,
+        "the first owner committed the offsets up to {progress:?}, expected {settled:?}"
+    );
     shutdown.send_replace(ShutdownPhase::Cancelling);
     check_case(&case, &tally, &ids, &decisions).await
 }
