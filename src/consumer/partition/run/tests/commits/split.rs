@@ -7,8 +7,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::leaf::{Script, Step};
-use super::super::{COUNT, drain, events, registry, tracker};
-use super::selected::{Decisions, WINDOW, row};
+use super::super::{drain, events, registry, tracker};
+use super::selected::{self, Decisions, WINDOW, row};
 use super::{Commit, Plan, Publisher, SENDS, Tally, filter};
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::middleware::tests::test_support::faults::retry;
@@ -17,12 +17,9 @@ use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::decision::limits::Limits;
-use crate::error::ErrorCategory;
 use crate::loader::MemoryLoader;
-use crate::state::StateName;
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::tests::transactional::broker::{Owner, coordinator};
 use crate::tests::transactional::probes::Watched;
 use crate::timers::test_support::setup_timer_manager;
@@ -40,10 +37,7 @@ fn a_split_run_awaits_the_abort_of_its_transaction() -> Result<()> {
 }
 
 async fn split_run() -> Result<()> {
-    let raw = MemoryCellStore::new(MemoryCells::new());
-    let cell = FailingCellStore::with_handle(raw.clone(), Arc::default());
-    let rejected = Poison::WriteProvisional(StateName::try_new(COUNT)?, ErrorCategory::Permanent);
-    cell.set_poison(Some(Poison::Limited(Box::new(rejected), 1)));
+    let cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), true)?;
     let dedup = MemoryDeduplicationStore::new();
     let segment = Uuid::new_v4();
     let script = Arc::new(Script::one_key(&[Step::Count; LENGTH], LENGTH));
@@ -64,7 +58,7 @@ async fn split_run() -> Result<()> {
         dedup: dedup.clone(),
         tally: tally.clone(),
     };
-    let decisions = Decisions::new(&raw, segment, tally.decisions.clone()).await?;
+    let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
     let owner = Owner::default();
     let coordinator = coordinator(
         &tally.broker,
@@ -79,7 +73,7 @@ async fn split_run() -> Result<()> {
     let seen = coordinator.seen();
     let loader = MemoryLoader::<Value>::new();
     let manager = transactional_test_manager(
-        cell,
+        cells,
         dedup.clone(),
         registry()?,
         segment,
