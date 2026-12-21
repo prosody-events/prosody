@@ -49,6 +49,7 @@ use crate::state::descriptor::{Registered, value_state};
 use crate::tests::transactional::broker::Broker;
 use crate::timers::{TimerManager, TimerType, Trigger};
 use selected::{Log, check_commit_run};
+use split::Shape;
 
 mod checkpoint;
 mod deferred;
@@ -150,14 +151,14 @@ struct Tally {
     crashed: Arc<Notify>,
     /// Set when the committing call runs more often than any plan allows.
     runaway: Arc<AtomicBool>,
-    /// The error of each send that the call limit refused after a commit.
-    refused: Arc<Mutex<Vec<String>>>,
+    /// The event and the error of each send that the call limit refused.
+    refused: Arc<Mutex<Vec<(usize, String)>>>,
 }
 
 /// The leaf of the fixtures. Each call writes the count collection, if
-/// `writes`, and sends one record whose tag is the event index. The call of
-/// the event at `plan.at` then commits. A timer call first schedules a
-/// replacement at its own time.
+/// `writes`, and sends the records of its shape. Its first record has the
+/// event index as its tag. The call of the event at `plan.at` then commits. A
+/// timer call first schedules a replacement at its own time.
 #[derive(Clone)]
 struct Publisher {
     plan: Plan,
@@ -166,6 +167,9 @@ struct Publisher {
     writes: bool,
     /// The dedup id of each event, by index.
     ids: Arc<[Uuid]>,
+    /// The sends of the call of each event, by index. The call of an event
+    /// past the end sends one record, and fails when its send fails.
+    shapes: Arc<[Shape]>,
     dedup: MemoryDeduplicationStore,
     tally: Tally,
 }
@@ -323,10 +327,11 @@ impl Publisher {
         if self.writes {
             count.set(json!(index)).await.map_err(terminal)?;
         }
-        let tag = json!({ "tag": index });
-        context
-            .send(Topic::from(SENDS), KEY, tag)
-            .map_err(terminal)?;
+        match self.shapes.get(index) {
+            Some(shape) => shape.send(&context, index, attempt, &self.tally.refused),
+            None => (context.send(Topic::from(SENDS), KEY, json!({ "tag": index })))
+                .map_err(terminal)?,
+        }
         if index != self.plan.at {
             return Ok(index);
         }
@@ -399,7 +404,7 @@ impl Publisher {
     {
         for _ in 0..TRANSACTION.records {
             if let Err(error) = context.send(Topic::from(SENDS), KEY, json!({ "tag": index })) {
-                self.tally.refused.lock().push(error.to_string());
+                self.tally.refused.lock().push((index, error.to_string()));
             }
         }
     }

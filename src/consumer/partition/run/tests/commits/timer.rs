@@ -220,7 +220,7 @@ async fn timer_commit(
         reload: deferred.then(Uuid::new_v4),
     };
     timers.schedule_trigger(trigger).await?;
-    let pending = stream.next().await.ok_or_eyre("the timer never fired")?;
+    let event = UncommittedEvent::Timer(stream.next().await.ok_or_eyre("the timer never fired")?);
 
     let dedup = MemoryDeduplicationStore::new();
     let tally = Tally::default();
@@ -234,6 +234,7 @@ async fn timer_commit(
         },
         writes: true,
         ids: Arc::from_iter(fired.reload),
+        shapes: Arc::from([]),
         dedup: dedup.clone(),
         tally: tally.clone(),
     };
@@ -243,7 +244,6 @@ async fn timer_commit(
         inner: filter(publisher, dedup.clone()),
         reload: fired.reload,
     })?;
-    let event = UncommittedEvent::Timer(pending);
     let segment = fired.segment;
     if selected {
         let cells = selected::cells(&raw, false)?;
