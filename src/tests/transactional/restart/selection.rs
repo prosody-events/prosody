@@ -52,7 +52,14 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
                 ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
             };
             let alert = RetryAlert::default();
-            DecisionWriter::initialize(store.inner.clone(), segment, Limits::DEFAULT, &alert, || false).await?;
+            DecisionWriter::initialize(
+                store.inner.clone(),
+                segment,
+                Limits::DEFAULT,
+                &alert,
+                || false,
+            )
+            .await?;
             let case = format!("{name}_idle_{mode:?}").to_lowercase();
             settles(&dispatch, &owner, &store, &case).await?;
         }

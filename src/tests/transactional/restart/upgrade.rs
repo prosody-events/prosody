@@ -87,7 +87,14 @@ async fn upgrade(
         Row::Missing => {}
         Row::Idle => {
             let alert = RetryAlert::default();
-            DecisionWriter::initialize(store.inner.clone(), segment, Limits::DEFAULT, &alert, || false).await?;
+            DecisionWriter::initialize(
+                store.inner.clone(),
+                segment,
+                Limits::DEFAULT,
+                &alert,
+                || false,
+            )
+            .await?;
         }
         Row::Decided => store.inner.write(segment, saved.clone()).await?,
     }

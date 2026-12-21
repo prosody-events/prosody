@@ -137,12 +137,53 @@ fn a_restart_resends_a_batch_that_fills_the_capacity() -> Result<()> {
     ))
 }
 
-/// Runs the first owner until `crash`, with a call that sends `sends`
-/// records. With `interrupt`, the next owner crashes in its recovery there.
-/// The last owner then recovers the batch.
-///
-/// A call of more than one record gives each record its own key, under a
-/// call limit of exactly `sends` records.
+impl Load {
+    /// Sets the records, keys and limits of the first call.
+    fn apply(self, setup: &mut Setup) -> Result<()> {
+        match self {
+            Self::One => {}
+            Self::Large(sends) => {
+                setup.sends = sends;
+                setup.limits = Limits::new(Budget {
+                    records: sends.max(TRANSACTION.records),
+                    bytes: TRANSACTION.bytes,
+                })?;
+            }
+            Self::Exact => setup.sends = TRANSACTION.records,
+        }
+        if setup.sends > 1 {
+            setup.keys = Keys::Index;
+        }
+        Ok(())
+    }
+}
+
+/// Checks that a reader sees each of the `sends` original records once, in
+/// the order that the first owner sent them before any resend.
+fn visible_once(broker: &Broker, sends: usize) -> Result<()> {
+    let sent = broker.sent();
+    let Some(originals) = sent.get(..sends) else {
+        bail!("the first owner sent {} records, not {sends}", sent.len());
+    };
+    let committed = broker.committed();
+    if committed != originals {
+        let first = committed
+            .iter()
+            .zip(originals)
+            .position(|(seen, sent)| seen != sent);
+        bail!(
+            "a reader sees {} records, not the {sends} original records; the first difference is \
+             at {first:?}: {:?}",
+            committed.len(),
+            first.and_then(|index| committed.get(index)),
+        );
+    }
+    Ok(())
+}
+
+/// Runs the first owner until `crash`, with the call of `load`. With
+/// `interrupt`, the next owner crashes in its recovery there. The last
+/// owner then recovers the batch.
 async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Result<()> {
     let name = format!("tx_restart_{crash:?}_{interrupt:?}_{load:?}").to_lowercase();
     let broker = Broker::default();
@@ -159,20 +200,7 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Resu
         gated,
         ..Setup::new(&name, broker.clone())
     };
-    match load {
-        Load::One => {}
-        Load::Large(sends) => {
-            setup.sends = sends;
-            setup.limits = Limits::new(Budget {
-                records: sends.max(TRANSACTION.records),
-                bytes: TRANSACTION.bytes,
-            })?;
-        }
-        Load::Exact => setup.sends = TRANSACTION.records,
-    }
-    if setup.sends > 1 {
-        setup.keys = Keys::Index;
-    }
+    load.apply(&mut setup)?;
     let sends = setup.sends;
     let limits = setup.limits;
     let call = setup.call();
@@ -231,24 +259,7 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Resu
         committed == state,
         "the committed state is {committed:?}, not {state:?}"
     );
-    // The first owner sent the original records before any resend.
-    let sent = broker.sent();
-    let Some(originals) = sent.get(..sends) else {
-        bail!("the first owner sent {} records, not {sends}", sent.len());
-    };
-    let committed = broker.committed();
-    if committed != originals {
-        let first = committed
-            .iter()
-            .zip(originals)
-            .position(|(seen, sent)| seen != sent);
-        bail!(
-            "a reader sees {} records, not the {sends} original records; the first difference is \
-             at {first:?}: {:?}",
-            committed.len(),
-            first.and_then(|index| committed.get(index)),
-        );
-    }
+    visible_once(&broker, sends)?;
     ensure!(
         dispatch.fixture.recorded(EVENT).await?,
         "the event has no dedup record"

@@ -35,12 +35,12 @@ mod kafka;
 mod memory;
 mod tiered;
 
-#[cfg(test)]
-pub(crate) use kafka::{Outcome, OutcomeError, RawRecord, Reason, Replay, Targets};
 pub use kafka::{
     KafkaLoader, KafkaLoaderConfigError, KafkaLoaderConfiguration, KafkaLoaderError,
     LoaderConfiguration,
 };
+#[cfg(test)]
+pub(crate) use kafka::{Outcome, OutcomeError, RawRecord, Reason, Replay, Targets};
 pub use memory::{MemoryLoader, MemoryLoaderError};
 
 #[derive(Clone, Copy)]
