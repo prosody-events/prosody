@@ -1,10 +1,10 @@
 //! The attempt gate records which attempt of a session can use batch objects
 //! and hold work. A `commit()` asks that attempt to flush through tickets.
 
-use super::FlushError;
 use super::held::{HeldWork, Unflushed};
 use super::table::{BatchRegistration, Row, Used};
 use super::tables::Tables;
+use super::{FlushError, PhaseFailure};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::DispatchProof;
 use crate::state::descriptor::Registered;
@@ -199,6 +199,11 @@ impl AttemptGate {
             gate: self,
             call: state.epoch,
         }
+    }
+
+    /// The failure of the running call when its held work refused it.
+    pub(in crate::batch) fn refusal<F>(&self) -> Option<PhaseFailure<F>> {
+        self.state.lock().held.refusal()
     }
 
     /// Drops the held work of the failed call: the work that it held since

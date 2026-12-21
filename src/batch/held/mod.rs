@@ -35,7 +35,7 @@ use crate::state::session::sealed::StateLifecycle;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 use answer::{Answers, deliver_all};
-use call::CallSends;
+use call::{CallSends, Held, Mark};
 use futures::future::{OptionFuture, join3};
 use std::future::ready;
 use std::mem::take;
@@ -62,18 +62,25 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(crate) struct HeldWork {
     unflushed: Unflushed,
+    /// The count of the sends of `unflushed`, which one transaction
+    /// publishes together. A call of a run can add sends to the sends of the
+    /// earlier calls. Only a partition that sends transactionally counts
+    /// them.
+    open: Held,
     attempt_timers: TimerChange,
     call: CallSends,
     layer: CallLayer,
 }
 
 /// The work of the running handler call that a discard drops: the records
-/// and the answers of `unflushed` from these positions, and the call's own
-/// timer calls. `timers` is `None` when the call made no timer call.
+/// and the answers of `unflushed` from these positions, the count of `open`
+/// before them, and the call's own timer calls. `timers` is `None` when the
+/// call made no timer call.
 #[derive(Default)]
 struct CallLayer {
     sends: usize,
     answers: usize,
+    open: Mark,
     timers: Option<TimerChange>,
 }
 
@@ -121,27 +128,42 @@ impl HeldWork {
 
     /// Holds `record` after the others. A call of a partition that sends
     /// transactionally passes `limit`: the limit of the call, and the bytes
-    /// of the record.
+    /// of the record. The record must then fit in the limit of the call, and
+    /// with the earlier sends of the open transaction in the same limit.
     ///
     /// # Errors
     ///
-    /// [`BatchAccessError::CallLimit`] when the record does not fit in the
-    /// limit of the call, or an earlier record of the call did not. The call
-    /// then drops its records since the layer started, and holds no more.
+    /// [`BatchAccessError::CallLimit`] when the record does not fit, or an
+    /// earlier record of the call did not. The call then drops its records
+    /// since the layer started, and holds no more.
     pub(crate) fn push(
         &mut self,
         record: Record,
         limit: Option<(Weight, usize)>,
     ) -> Result<(), BatchAccessError> {
-        if let Some((limit, bytes)) = limit
-            && let Err(error) = self.call.admit(&record, bytes, limit)
-        {
-            self.unflushed.sends.truncate(self.layer.sends);
-            self.call.clear();
-            return Err(BatchAccessError::CallLimit(error));
+        if let Some((limit, bytes)) = limit {
+            let admitted = self.call.admit(&record, bytes, limit).and_then(|()| {
+                (self.open.add(record.topic, bytes, limit)).map_err(|_| CallLimitError::Run)
+            });
+            if let Err(error) = admitted {
+                self.unflushed.sends.truncate(self.layer.sends);
+                self.open.restore(self.layer.open);
+                self.call.clear();
+                self.call.refused = Some(error);
+                return Err(BatchAccessError::CallLimit(error));
+            }
         }
         self.unflushed.sends.push(record);
         Ok(())
+    }
+
+    /// The failure of the running call when it was refused. A call of a run
+    /// fails with it, also when its handler ignored the refusal.
+    pub(crate) fn refusal<F>(&self) -> Option<PhaseFailure<F>> {
+        self.call.refused.map(|error| PhaseFailure::HeldWork {
+            batch: SEND,
+            category: BatchAccessError::from(error).classify_error(),
+        })
     }
 
     /// Holds the answer of a call after the others.
@@ -197,6 +219,7 @@ impl HeldWork {
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
         self.close_call();
         self.layer = CallLayer::default();
+        self.open.restore(Mark::default());
         take(&mut self.unflushed)
     }
 
@@ -206,10 +229,12 @@ impl HeldWork {
         let CallLayer {
             sends,
             answers,
+            open,
             timers,
         } = &mut self.layer;
         self.unflushed.sends.truncate(*sends);
         self.unflushed.answers.truncate(*answers);
+        self.open.restore(*open);
         *timers = None;
         self.call.clear();
         self.call.refused = None;
@@ -226,6 +251,7 @@ impl HeldWork {
         }
         self.layer.sends = self.unflushed.sends.len();
         self.layer.answers = self.unflushed.answers.len();
+        self.layer.open = self.open.mark();
         self.unflushed.refused = self.unflushed.refused.or(self.call.refused);
     }
 }
