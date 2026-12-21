@@ -9,6 +9,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
+#[cfg(test)]
+use tokio::sync::watch;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 /// The reservations that one reservation holds without a heap allocation.
@@ -32,6 +34,10 @@ pub(super) struct Capacity {
     /// that a refusal comes before any reservation.
     #[cfg(test)]
     pub(super) reservations: AtomicUsize,
+    /// The count of the reservations that found too little free capacity
+    /// and waited. Tests wait for it to see a reservation wait.
+    #[cfg(test)]
+    pub(super) waits: watch::Sender<usize>,
 }
 
 /// The capacity that the runs of one transaction hold, and the part of it
@@ -63,6 +69,8 @@ impl Capacity {
             source_system,
             #[cfg(test)]
             reservations: AtomicUsize::new(0),
+            #[cfg(test)]
+            waits: watch::Sender::new(0),
         }
     }
 
@@ -85,6 +93,12 @@ impl Capacity {
         let weight = weight(records, &self.source_system);
         if !fits(weight, self.limit) {
             return Err(CapacityError::Exceeded);
+        }
+        #[cfg(test)]
+        if self.records.available_permits() < weight.records
+            || self.bytes.available_permits() < weight.bytes
+        {
+            self.waits.send_modify(|waits| *waits += 1);
         }
         let permits = |count: usize| u32::try_from(count).map_err(|_| CapacityError::Exceeded);
         let records = self

@@ -162,7 +162,7 @@ impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
 impl<F: Factory, O, S> Coordinator<F, O, S> {
     /// The transactional producers of the client, for tests.
     #[cfg(test)]
-    pub(crate) fn transactions(&self) -> &Transactions<F> {
+    pub(crate) fn transactions(&self) -> &Arc<Transactions<F>> {
         &self.inner.transactions
     }
 

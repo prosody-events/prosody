@@ -169,6 +169,15 @@ impl<F: Factory> Transactions<F> {
         self.capacity.reservations.load(Ordering::SeqCst)
     }
 
+    /// Waits until `count` reservations found too little free capacity and
+    /// waited for it, for tests.
+    #[cfg(test)]
+    pub(crate) async fn waited(&self, count: usize) {
+        let mut waits = self.capacity.waits.subscribe();
+        // The sender lives as long as `self`, so the wait cannot fail.
+        let _ = waits.wait_for(|waits| *waits >= count).await;
+    }
+
     /// Checks through the factory that `topic` keeps each record for at
     /// least `window`. See [`Factory::verify`].
     ///

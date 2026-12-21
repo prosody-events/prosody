@@ -1,8 +1,8 @@
 //! Probes around the coordinator: a decision store that counts its writes,
 //! can lose the acknowledgment of a decision, and can park the clear of a
 //! decision, and a transactional wrapper that counts prepares, signals each
-//! finished prepare and each awaited abort, and samples a dedup record when
-//! each Kafka commit returns.
+//! finished prepare, each commit request and each awaited abort, and samples
+//! a dedup record when each Kafka commit returns.
 
 use super::broker::Owner;
 use crate::SegmentId;
@@ -58,6 +58,8 @@ pub(crate) struct Seen {
     prepared: Notify,
     /// Notified when a caller awaits an abort.
     aborting: Notify,
+    /// Notified when a caller requests the commit of a promoted member.
+    committing: Notify,
     /// The awaited aborts that ended.
     aborts: AtomicUsize,
     /// The dedup store and the dedup id that each returned commit samples.
@@ -160,6 +162,11 @@ impl Seen {
         self.prepared.notified().await;
     }
 
+    /// Completes when a caller requests the commit of a promoted member.
+    pub(super) async fn committing(&self) {
+        self.committing.notified().await;
+    }
+
     /// Completes when a caller awaits an abort.
     pub(super) async fn aborting(&self) {
         self.aborting.notified().await;
@@ -253,6 +260,7 @@ impl<T: Transactional> Transactional for Watched<T> {
         &self,
         publishable: Publishable<T::Decided>,
     ) -> impl Future<Output = Option<T::Committed>> + Send + '_ {
+        self.seen.committing.notify_one();
         let commit = self.inner.commit(publishable);
         async move {
             let committed = commit.await;

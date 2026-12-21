@@ -26,7 +26,7 @@ mod verify;
 
 pub(crate) use producer::Producer;
 
-pub(crate) use coordinator::coordinator;
+pub(crate) use coordinator::{client, coordinator};
 
 use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
