@@ -136,7 +136,7 @@ impl Outbox<Value> for Model {
         Ok(Record::new(topic, key, None, id))
     }
 
-    fn source_system(&self) -> &str {
+    fn source_system(&self) -> &'static str {
         ""
     }
 

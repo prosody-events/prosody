@@ -180,7 +180,7 @@ impl Factory for Scripts {
         ready(Ok(()))
     }
 
-    fn source_system(&self) -> &str {
+    fn source_system(&self) -> &'static str {
         SOURCE
     }
 }

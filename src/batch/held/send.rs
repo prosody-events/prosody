@@ -289,7 +289,7 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
     }
 
     /// No record reaches it, because each hold fails.
-    fn source_system(&self) -> &str {
+    fn source_system(&self) -> &'static str {
         ""
     }
 
