@@ -2,29 +2,33 @@
 //! client.
 //!
 //! Each lane is one source partition with its own coordinator, segment row
-//! and source key. Every lane starts one call at once, and all calls publish
+//! and source key. Each lane starts one call. All calls publish
 //! to one destination partition. The pool lends at most `leases` producers,
 //! and the client queue holds the outputs of the client limits. A lane
 //! waits for a producer or for queue room before its transaction begins.
 
-use super::super::fixture::Fixture;
-use super::Case;
+use super::super::fixture::{Fixture, GUARD};
 use super::counted::Counted;
 use super::dispatch::{Pool, Started, Writer, coordinator, finished, pool, start};
 use super::member::{Probe, Transaction};
 use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, joined};
+use super::{Case, REQUIRED};
+use crate::batch::Record;
 use crate::decision::SegmentKey;
-use crate::decision::limits::{Budget, Limits};
+use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::{DecisionStore, MemoryDecisionStore};
+use crate::record::RecordId;
 use crate::test_util::kafka::{create_topic, delete_topic};
 use crate::{Offset, Topic};
 use bytes::Bytes;
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Report, Result, ensure};
+use futures::FutureExt;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::spawn;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 /// The transaction timeout of the producers.
@@ -43,14 +47,20 @@ pub(super) struct Lanes {
     topic: Topic,
     /// The batch limits of every lane.
     limits: Limits,
-    /// The call limit of every lane.
-    call: Budget,
     /// The decision rows of every lane.
     store: MemoryDecisionStore,
     /// The group of the segment of each lane.
     group: String,
     /// The handler calls of every lane.
     calls: Arc<AtomicUsize>,
+}
+
+/// Each lane sends one call. In the saturated run, the first two lanes
+/// keep their commits open until the third lane waits for queue space.
+#[derive(Clone, Copy)]
+pub(super) enum Workload {
+    Contention,
+    Saturated,
 }
 
 impl Lanes {
@@ -65,7 +75,6 @@ impl Lanes {
             probe,
             topic: Topic::from(destination),
             limits,
-            call,
             store: MemoryDecisionStore::default(),
             group: Uuid::new_v4().to_string(),
             calls: Arc::new(AtomicUsize::new(0)),
@@ -85,7 +94,7 @@ impl Lanes {
                 records,
                 pad: 0,
                 rest: 0,
-                call: self.call,
+                call: self.limits.call(),
             },
             lane,
             calls: self.calls.clone(),
@@ -98,6 +107,17 @@ impl Lanes {
     /// The handler calls of every lane.
     pub(super) fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Workload {
+    /// The report name, call limit and number of records per lane.
+    pub(super) fn settings(self) -> (&'static str, Budget, &'static [usize]) {
+        match self {
+            // All 100 lanes fit in the queue. Only the lease count limits them.
+            Self::Contention => ("contention", TRANSACTION, &[64; 100]),
+            Self::Saturated => ("saturated", REQUIRED, &[5_000, 5_000, REQUIRED.records]),
+        }
     }
 }
 
@@ -119,28 +139,18 @@ pub(super) struct Contended {
     pub(super) sources: Vec<Option<Offset>>,
 }
 
-/// Runs one call of `lanes[n]` records in each lane `n` at once, under the
-/// call limit `call` and a pool of `leases` producers. It deletes its topic
-/// on every path.
-pub(super) async fn contend(
-    leases: NonZeroU16,
-    call: Budget,
-    lanes: &[usize],
-) -> Result<Contended> {
+/// Run the workload on a fresh topic. Delete the topic on every path.
+pub(super) async fn contend(leases: NonZeroU16, workload: Workload) -> Result<Contended> {
     let destination = format!("tx-workload-lanes-{}", Uuid::new_v4());
     create_topic(&destination, 1).await?;
-    let contended = Box::pin(lanes_on(leases, call, lanes, &destination)).await;
+    let contended = Box::pin(lanes_on(leases, workload, &destination)).await;
     delete_topic(&destination).await?;
     contended
 }
 
 /// The run of [`contend`] on its destination topic.
-async fn lanes_on(
-    leases: NonZeroU16,
-    call: Budget,
-    lanes: &[usize],
-    destination: &str,
-) -> Result<Contended> {
+async fn lanes_on(leases: NonZeroU16, workload: Workload, destination: &str) -> Result<Contended> {
+    let (_, call, lanes) = workload.settings();
     let reader = Reader::open(destination)?;
     let ordinary = Ordinary::new()?;
     ordinary.send(destination, WARM).await?;
@@ -151,12 +161,46 @@ async fn lanes_on(
     let run = Lanes::new(leases, call, destination)?;
     let started = Instant::now();
     let mut running = Vec::with_capacity(lanes.len());
-    for (lane, &records) in lanes.iter().enumerate() {
+    let mut launch = async |lane, records| {
         let begun = Instant::now();
         let Started {
             handle, tracker, ..
         } = run.start(lane, records).await?;
         running.push((begun, handle, tracker));
+        Ok::<_, Report>(())
+    };
+    match workload {
+        Workload::Contention => {
+            for (lane, &records) in lanes.iter().enumerate() {
+                launch(lane, records).await?;
+            }
+        }
+        Workload::Saturated => {
+            let first = run.probe.hold_commit();
+            launch(0, lanes[0]).await?;
+            timeout(GUARD, run.probe.committing()).await?;
+            let second = run.probe.hold_commit();
+            launch(1, lanes[1]).await?;
+            timeout(GUARD, run.probe.committing()).await?;
+
+            // The probe must wait even before the large reservation starts.
+            let probe = [Record::new(run.topic, "probe", None, RecordId::fresh())];
+            ensure!(
+                run.pool
+                    .reserve(&probe)
+                    .now_or_never()
+                    .transpose()?
+                    .is_none(),
+                "the held calls left room for another record"
+            );
+            launch(2, lanes[2]).await?;
+            ensure!(
+                timeout(GUARD, run.pool.waited(2)).await?,
+                "the probe and the large call must both wait"
+            );
+            first.send(())?;
+            second.send(())?;
+        }
     }
 
     let mut starts = Vec::with_capacity(running.len());

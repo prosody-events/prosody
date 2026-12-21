@@ -16,11 +16,11 @@ use super::member::{Probe, Timed, Transaction};
 use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, delay, joined};
 use crate::codec::JsonCodec;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue};
 use crate::consumer::middleware::deduplication::DeduplicationHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
-    MockEventContext, TestError, create_test_message,
+    MockEventContext, TestError, create_test_message_from,
 };
 use crate::consumer::middleware::{FallibleHandler, LeafHandler};
 use crate::consumer::partition::offsets::OffsetTracker;
@@ -348,17 +348,23 @@ pub(super) async fn start<S: DecisionStore + Clone>(
     key: &str,
     event: u128,
 ) -> Result<Started> {
+    let input = ConsumerMessageValue {
+        partition: i32::try_from(writer.lane)?,
+        key: key.into(),
+        ..ConsumerMessageValue::default()
+    };
     let inner = LeafHandler::with_tables(writer, (), outbox()?, FlushBudget::DEFAULT);
     let store = fixture.dedup();
     let handler = retry(DeduplicationHandler { inner, store })?;
     let tracker = OffsetTracker::new(
-        "test-topic".into(),
-        0,
+        input.topic,
+        input.partition,
         10,
         Duration::from_mins(1),
         Arc::new(CachePadded::new(AtomicUsize::new(0))),
     );
-    let message = create_test_message()?.into_uncommitted(tracker.take(0).await?);
+    let offset = tracker.take(input.offset).await?;
+    let message = create_test_message_from(input)?.into_uncommitted(offset);
     let cancel = MockEventContext::new();
     let context = cancel
         .clone()

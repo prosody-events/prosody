@@ -4,27 +4,17 @@
 //! for a producer and queue room, the transaction time, and the visibility of
 //! each lane. The numbers of a local run are rehearsal data only.
 
-use super::contention::{Contended, contend, quantile};
+use super::contention::{Contended, Workload, contend, quantile};
+use super::dispatch::output_key;
+use super::emit;
 use super::member::End;
-use super::{REQUIRED, emit};
-use crate::decision::limits::{Budget, TRANSACTION};
+use crate::decision::limits::Budget;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, ensure};
 use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 use std::time::Duration;
-
-/// The source partitions of the lease comparison. With 100 lanes, the
-/// nearest-rank p99 is the second largest value, not the maximum.
-const LANES: usize = 100;
-
-/// The outputs of each call of the lease comparison. All lanes together fit
-/// in the client queue, so a lane waits only for a producer.
-const RECORDS: usize = 64;
-
-/// The lanes of the saturated run that fill the queue with full calls.
-const FILLERS: usize = 8;
 
 /// A hundred source partitions share one, two, and then four producers. Every
 /// call publishes once in its own transaction, and every source commits.
@@ -36,36 +26,41 @@ fn many_partitions_share_one_two_and_four_leases() -> Result<()> {
     TEST_RUNTIME.block_on(async {
         for leases in [1_u16, 2, 4] {
             let leases = NonZeroU16::new(leases).unwrap_or(NonZeroU16::MIN);
-            let lanes = [RECORDS; LANES];
-            let contended = Box::pin(contend(leases, TRANSACTION, &lanes)).await?;
-            report("contention", leases, TRANSACTION, &lanes, &contended)?;
-            progressed(&lanes, &contended)?;
+            Box::pin(check(leases, Workload::Contention)).await?;
         }
         Ok(())
     })
 }
 
-/// Eight partitions fill the client queue with full calls while a call of
-/// 10,000 records waits for room. The large call then publishes in one
-/// transaction, and every other call progresses.
-///
-/// Falsify: never release the queue room of a committed transaction.
+/// Two partitions fill the queue. A third waits for all 10,000 slots
+/// and then publishes its complete call in one transaction.
 #[test]
 fn a_large_call_admits_after_other_partitions_fill_the_queue() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let leases = NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN);
-        let mut lanes = vec![TRANSACTION.records; FILLERS];
-        lanes.push(REQUIRED.records);
-        let contended = Box::pin(contend(leases, REQUIRED, &lanes)).await?;
-        report("saturated", leases, REQUIRED, &lanes, &contended)?;
-        progressed(&lanes, &contended)
+        Box::pin(check(leases, Workload::Saturated)).await
     })
 }
 
-/// Checks that each lane of `lanes` published its call once, in one
-/// committed transaction, and committed its source.
-fn progressed(lanes: &[usize], contended: &Contended) -> Result<()> {
+/// Check each lease limit and every output key and source commit.
+async fn check(leases: NonZeroU16, workload: Workload) -> Result<()> {
+    let (outcome, call, lanes) = workload.settings();
+    let contended = Box::pin(contend(leases, workload)).await?;
+    report(outcome, leases, call, lanes, &contended)?;
+    for started in &contended.transactions {
+        let open = contended
+            .transactions
+            .iter()
+            .filter(|other| {
+                other.begun <= started.begun && started.begun < other.begun + other.duration
+            })
+            .count();
+        ensure!(
+            open <= usize::from(leases.get()),
+            "{open} transactions overlap on {leases} leases"
+        );
+    }
     ensure!(
         contended.calls == lanes.len(),
         "the handlers ran {} times for {} lanes",
@@ -96,6 +91,12 @@ fn progressed(lanes: &[usize], contended: &Contended) -> Result<()> {
         contended.read.len(),
         keys.len()
     );
+    for (lane, &records) in lanes.iter().enumerate() {
+        for n in 0..records {
+            let key = output_key(lane, n);
+            ensure!(keys.contains(key.as_str()), "the reader missed {key}");
+        }
+    }
     ensure!(
         contended.sources.iter().all(|source| *source == Some(0)),
         "a source did not commit: {:?}",
