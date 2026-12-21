@@ -364,10 +364,10 @@ fn a_commit_keeps_the_count_of_its_call() -> Result<()> {
         matches!(over, Err(BatchAccessError::CallLimit(error)) if error == expected),
         "the send after the commit gave {over:?}, not {expected:?}"
     );
-    let held = held.unflushed.sends.len();
+    let kept = held.unflushed.sends.len();
     ensure!(
-        held == 0,
-        "the refused call still holds {held} records since the commit"
+        kept == 0,
+        "the refused call still holds {kept} records since the commit"
     );
     Ok(())
 }
