@@ -12,7 +12,7 @@
 use crate::Topic;
 use crate::decision::limits::Limits;
 use crate::decision::store::{
-    DecisionStore, DecisionWriter, OpenError, Pending, Unresolved, Update,
+    DecisionStore, DecisionWriter, OpenError, Pending, Stored, Unresolved, Update,
 };
 use crate::decision::tests::malformed::Malformed;
 use crate::decision::{Decision, DecodeError, SegmentKey};
@@ -44,7 +44,8 @@ pub(super) enum Fault {
 /// One operation of an owner.
 #[derive(Clone, Debug)]
 pub(super) enum Op {
-    /// Writes the idle row of a segment that starts to send transactionally.
+    /// Opens the row of a segment that starts to send transactionally. It
+    /// writes an idle row only when the row is missing.
     Initialize(usize),
     /// Reads the row as a new owner, with the same store.
     Open(usize),
@@ -94,8 +95,9 @@ enum FaultError<E> {
 }
 
 impl Arbitrary for Trace {
-    /// Writes only through a writer that exists, initializes only a missing
-    /// row, and after an interrupted write often repeats its update. A
+    /// Writes only through a writer that exists, initializes a missing row
+    /// and sometimes an existing row, and after an interrupted write often
+    /// repeats its update. A
     /// damaged row stays damaged, so each later operation on it opens it.
     fn arbitrary(g: &mut Gen) -> Self {
         let mut exists = [false; KEYS];
@@ -108,8 +110,8 @@ impl Arbitrary for Trace {
             let op = if !damaged[key] && below(g, 8) == 0 {
                 (exists[key], damaged[key], owned[key]) = (true, true, false);
                 Op::Damage(key, Malformed::arbitrary(g))
-            } else if !exists[key] && bool::arbitrary(g) {
-                (exists[key], owned[key]) = (true, true);
+            } else if (!exists[key] && bool::arbitrary(g)) || below(g, 8) == 0 {
+                (exists[key], owned[key]) = (true, !damaged[key]);
                 Op::Initialize(key)
             } else if !owned[key] || below(g, 4) == 0 {
                 owned[key] = exists[key] && !damaged[key];
@@ -147,7 +149,7 @@ impl Arbitrary for Trace {
 impl<S: DecisionStore> DecisionStore for Faulty<S> {
     type Error = FaultError<S::Error>;
 
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Self::Error> {
+    async fn read(&self, key: SegmentKey) -> Result<Stored, Self::Error> {
         self.inner.read(key).await.map_err(FaultError::Store)
     }
 
@@ -213,9 +215,17 @@ where
     for (index, op) in trace.0.into_iter().enumerate() {
         match op {
             Op::Initialize(key) => {
-                let writer = DecisionWriter::initialize(store.clone(), keys[key], &alert, || false);
-                writers[key] = Some(writer.await?);
-                model[key] = Some(Row::Valid(Pending::Idle));
+                let model = model[key].get_or_insert(Row::Valid(Pending::Idle));
+                let initialize = DecisionWriter::initialize(
+                    store.clone(),
+                    keys[key],
+                    Limits::DEFAULT,
+                    &alert,
+                    || false,
+                );
+                writers[key] = expect(initialize.await, &store, keys[key], Some(&*model))
+                    .await
+                    .map_err(|error| error.wrap_err(format!("op {index}")))?;
             }
             Op::Open(key) => {
                 writers[key] = open(&store, keys[key], model[key].as_ref())
@@ -283,10 +293,19 @@ async fn open<S: DecisionStore + Clone + Debug>(
     key: SegmentKey,
     expected: Option<&Row>,
 ) -> Result<Option<DecisionWriter<S>>> {
-    match (
-        DecisionWriter::open(store.clone(), key, Limits::DEFAULT).await,
-        expected,
-    ) {
+    let result = DecisionWriter::open(store.clone(), key, Limits::DEFAULT).await;
+    expect(result, store, key, expected).await
+}
+
+/// Checks the `result` of an open of the row at `key` against `expected`.
+/// A damaged row must keep its bytes.
+async fn expect<S: DecisionStore + Clone + Debug>(
+    result: Result<(DecisionWriter<S>, Pending), OpenError<S::Error>>,
+    store: &S,
+    key: SegmentKey,
+    expected: Option<&Row>,
+) -> Result<Option<DecisionWriter<S>>> {
+    match (result, expected) {
         (Err(OpenError::Missing), None) => Ok(None),
         (Ok((writer, pending)), Some(Row::Valid(expected))) => {
             ensure!(
@@ -301,7 +320,10 @@ async fn open<S: DecisionStore + Clone + Debug>(
                 "rejected with {error:?}, not {expected:?}"
             );
             let row = store.read(key).await?;
-            ensure!(row.as_ref() == Some(bytes), "the damaged row changed");
+            ensure!(
+                row == Stored::Value(bytes.clone()),
+                "the damaged row changed"
+            );
             Ok(None)
         }
         (result, expected) => bail!("open returned {result:?}, expected {expected:?}"),

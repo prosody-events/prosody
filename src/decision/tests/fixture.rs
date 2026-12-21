@@ -10,10 +10,8 @@ const FROZEN: &str = concat!(
     "00000001",                         // version length
     "31",                               // version
     "00000002",                         // destination count
-    "00000000000000000000000000007001", // destination 0 topic id
     "00000006",                         // destination 0 name length
     "6f7264657273",                     // destination 0 name
-    "00000000000000000000000000007002", // destination 1 topic id
     "00000005",                         // destination 1 name length
     "6175646974",                       // destination 1 name
     "00000005",                         // run count
@@ -117,11 +115,9 @@ fn decision_format_2_frozen() -> Result<()> {
 fn decision() -> Result<Decision> {
     let orders = Destination {
         name: Topic::from("orders"),
-        id: TopicId::from(Uuid::from_u128(0x7001)),
     };
     let audit = Destination {
         name: Topic::from("audit"),
-        id: TopicId::from(Uuid::from_u128(0x7002)),
     };
     let staged = |id, names: &[&str]| -> Result<Stage> {
         let collections = names
