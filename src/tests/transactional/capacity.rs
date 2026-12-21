@@ -143,8 +143,13 @@ async fn cancelled(point: Point) -> Result<()> {
     // At checkout, member B leaves before the batch takes its producer.
     let begins = match point {
         Point::Checkout => Some(begins),
+        // At decide, member B leaves after every record of the batch
+        // arrived. The stage runs beside the send, so the test waits for both.
         Point::Decide => {
             drop(begins);
+            timeout(GUARD, dispatch.seen.prepared())
+                .await
+                .map_err(|_| eyre!("the batch never sent"))?;
             timeout(GUARD, holds.stage().entered())
                 .await
                 .map_err(|_| eyre!("member B never staged"))?;
