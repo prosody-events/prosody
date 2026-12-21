@@ -12,6 +12,7 @@ use quickcheck_macros::quickcheck;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::runtime::Builder;
 
 /// The topics that a case draws from.
 const TOPICS: [&str; 4] = ["a", "b", "c", "d"];
@@ -37,6 +38,9 @@ fn prop_selection_decides_only_new_sends(
         timeout: Duration::from_secs(10),
         capacity: Limits::DEFAULT.queue(),
     };
+    // The pool starts its idle release task on the current runtime.
+    let runtime = Builder::new_current_thread().enable_time().build()?;
+    let _runtime = runtime.enter();
     let shared = Arc::new(Transactions::new(Broker::default(), config)?);
     let transactions = producer.then_some(&shared);
 
