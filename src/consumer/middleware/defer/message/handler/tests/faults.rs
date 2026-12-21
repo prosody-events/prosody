@@ -160,13 +160,18 @@ pub(super) async fn execute_faulted(
         if committed && let Some(time) = phase.fired() {
             harness.capture().record_clear(&key, time);
         }
+        let head = head.map(|(offset, _)| offset);
+        ensure!(
+            committed
+                || discards
+                || before.is_none_or(|(prior, _)| head.is_some_and(|offset| offset <= prior)),
+            "An aborted source must keep its queue head"
+        );
         passes.push(Pass {
             consumed,
             committed,
             covered_at_settle,
-            before: before.map(|(offset, _)| offset),
-            head: head.map(|(offset, _)| offset),
-            discards,
+            head,
         });
         if committed {
             break;

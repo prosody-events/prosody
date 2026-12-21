@@ -11,7 +11,7 @@ use crate::state::fanout::CollectionBudget;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::resume::{DecidedStage, ResumeError};
 use crate::state::retry::{Step, StepOutcome, retry_step, retry_until_done};
-use crate::state::session::sealed::MessageMarker;
+use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
@@ -120,8 +120,8 @@ where
     ///
     /// A run of messages records each dedup id in offset order, so an
     /// interruption leaves a prefix. A timer run retires the timer only while
-    /// it keeps the tag that fired, and records the dedup id of its reload.
-    /// Each step repeats until it succeeds, and a repeat is safe.
+    /// it keeps the tag that fired, and records the dedup id of a reloaded
+    /// message. Each step repeats until it succeeds, and a repeat is safe.
     ///
     /// # Errors
     ///
@@ -175,8 +175,8 @@ where
                     return false;
                 }
                 match reload {
-                    Some(reload) => record(reload.marker(self.segment, &run.key)).await,
-                    None => true,
+                    Some(Reload::Message(marker)) => record(*marker).await,
+                    Some(Reload::Timer(_)) | None => true,
                 }
             }
         }

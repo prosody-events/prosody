@@ -8,15 +8,14 @@ use ahash::HashMap;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The tag of each deferred timer of a key, by time. A legacy seed reads as
-/// tag 0.
-type Tags = BTreeMap<CompactDateTime, i32>;
+/// The tag of each deferred timer of a key, by time. A legacy seed has no tag.
+type Tags = BTreeMap<CompactDateTime, Option<i32>>;
 
 /// Reference model for timer defer store behavior.
 ///
 /// Uses simple data structures to track expected state:
-/// - `BTreeMap<CompactDateTime, i32>` for timers and their tags (maintains FIFO
-///   ordering by time). A legacy seed reads as tag 0.
+/// - `BTreeMap<CompactDateTime, Option<i32>>` for timers and their tags
+///   (maintains FIFO ordering by time). A legacy seed has no tag.
 /// - `Option<u32>` for `retry_count` (represents Cassandra static column NULL
 ///   state)
 ///
@@ -71,7 +70,7 @@ impl TimerDeferModel {
                     .keys
                     .entry(key)
                     .or_insert_with(|| (BTreeMap::new(), None));
-                entry.0.insert(*time, *tag);
+                entry.0.insert(*time, Some(*tag));
                 entry.1 = Some(0);
             }
             TimerDeferOperation::DeferAdditional {
@@ -86,7 +85,7 @@ impl TimerDeferModel {
                     // handle gracefully
                     (BTreeMap::new(), Some(0))
                 });
-                entry.0.insert(*time, *tag);
+                entry.0.insert(*time, Some(*tag));
             }
             TimerDeferOperation::CompleteRetrySuccess { key_index, time } => {
                 let key = &key_components[*key_index].key;
@@ -130,7 +129,7 @@ impl TimerDeferModel {
                     // When creating a new key, retry_count defaults to None
                     (BTreeMap::new(), None)
                 });
-                entry.0.insert(*time, *tag);
+                entry.0.insert(*time, Some(*tag));
             }
             TimerDeferOperation::Remove { key_index, time } => {
                 let key = &key_components[*key_index].key;
@@ -175,7 +174,7 @@ impl TimerDeferModel {
                     .entry(key)
                     .or_insert_with(|| (BTreeMap::new(), None));
                 for time in clustering_times {
-                    entry.0.insert(*time, 0_i32);
+                    entry.0.insert(*time, None);
                 }
                 entry.1 = *retry_count;
             }
@@ -204,11 +203,11 @@ impl TimerDeferModel {
     }
 
     /// The tag of the next deferred timer of a key. `None` when the key has
-    /// no timers.
+    /// no timers, or when a legacy seed wrote the timer without a tag.
     #[must_use]
     pub fn next_tag(&self, key: &Key) -> Option<i32> {
         let (timers, _) = self.keys.get(key.as_ref())?;
-        timers.values().next().copied()
+        timers.values().next().copied().flatten()
     }
 
     /// Checks if a key is deferred.

@@ -9,7 +9,7 @@ use crate::timers::Trigger;
 use std::error::Error;
 
 /// Checks that the store returned the tag that the model holds for the next
-/// timer of `key`. A legacy row reads as tag 0 at each read.
+/// timer of `key`. A legacy row has no tag, so it takes any tag.
 pub(super) fn verify_tag(
     model: &TimerDeferModel,
     key: &Key,

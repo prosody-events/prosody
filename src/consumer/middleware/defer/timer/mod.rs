@@ -21,7 +21,6 @@
 pub mod context;
 pub mod handler;
 pub mod middleware;
-mod replacement;
 pub mod store;
 
 #[cfg(test)]

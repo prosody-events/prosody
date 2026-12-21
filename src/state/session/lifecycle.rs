@@ -336,20 +336,23 @@ where
     }
 
     fn message_marker(&self) -> Option<MessageMarker> {
-        let StateKey { segment_id, key } = &self.inner.state_key;
         match (self.inner.event, *self.inner.reload.lock()) {
             (EventRef::Message { dedup_id }, _) => Some(MessageMarker::new(dedup_id)),
-            (EventRef::Timer(_), reload) => reload.map(|reload| reload.marker(*segment_id, key)),
+            (EventRef::Timer(_), Some(Reload::Message(marker))) => Some(marker),
+            (EventRef::Timer(_), Some(Reload::Timer(_)) | None) => None,
         }
     }
 
     fn send_source(&self) -> Uuid {
+        let timer = match (self.inner.event, *self.inner.reload.lock()) {
+            (EventRef::Message { dedup_id }, _) => return dedup_id,
+            (EventRef::Timer(_), Some(Reload::Message(marker))) => return marker.into_uuid(),
+            (EventRef::Timer(_), Some(Reload::Timer(timer))) | (EventRef::Timer(timer), None) => {
+                timer
+            }
+        };
         let StateKey { segment_id, key } = &self.inner.state_key;
-        match (self.inner.event, *self.inner.reload.lock()) {
-            (EventRef::Message { dedup_id }, _) => dedup_id,
-            (EventRef::Timer(_), Some(reload)) => reload.marker(*segment_id, key).into_uuid(),
-            (EventRef::Timer(fired), None) => timer_source(*segment_id, key, fired),
-        }
+        timer_source(*segment_id, key, timer)
     }
 }
 

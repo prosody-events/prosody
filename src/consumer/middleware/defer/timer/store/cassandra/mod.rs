@@ -142,7 +142,7 @@ impl CassandraTimerDeferStore {
     /// configured relation IS the dispatch span, and the trigger carries it
     /// live for the handler. `cached` is `true` when served from the
     /// in-memory write-through cache, `false` on a DB read. The trigger keeps
-    /// the stored tag.
+    /// the stored tag, else it takes a new random tag.
     fn reconstruct_trigger(&self, key: &Key, entry: &CachedTimerEntry, cached: bool) -> Trigger {
         let time = entry.time;
         let span = related_span!(
@@ -154,8 +154,11 @@ impl CassandraTimerDeferStore {
             timer.type = ?TimerType::Application,
             cached = cached
         );
-        let application = TimerType::Application;
-        let trigger = Trigger::with_tag(key.clone(), time, application, entry.tag, span.clone());
+        let (key, application) = (key.clone(), TimerType::Application);
+        let trigger = match entry.tag {
+            Some(tag) => Trigger::with_tag(key, time, application, tag, span.clone()),
+            None => Trigger::new(key, time, application, span.clone()),
+        };
         trigger.set_span(span);
         trigger
     }
@@ -306,7 +309,7 @@ impl CassandraTimerDeferStore {
         let context = self.extract_context(&udt.span);
         CachedTimerEntry {
             time: udt.time,
-            tag: udt.tag.unwrap_or(0_i32),
+            tag: udt.tag,
             context,
             retry_count: 0,
         }
@@ -334,7 +337,7 @@ impl CassandraTimerDeferStore {
                 DeferredNextTimer {
                     time: entry.time,
                     span: self.span_map_from_context(&entry.context),
-                    tag: Some(entry.tag),
+                    tag: entry.tag,
                 }
             }
             _ => DeferredNextTimer {

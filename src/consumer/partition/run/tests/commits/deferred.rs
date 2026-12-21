@@ -1,5 +1,4 @@
-//! The queue entry of a deferred message or timer, which a reload removes
-//! only after its event commits.
+//! A deferred message stays in the queue until its event commits.
 //!
 //! The reload runs the real defer handler outside the dedup filter, on a
 //! selected or ordinary partition. A crash before the decision runs the
@@ -37,17 +36,12 @@ use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::message::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
-use crate::consumer::middleware::defer::timer::TimerDeferStore;
-use crate::consumer::middleware::defer::timer::handler::TimerDeferHandler;
-use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
-use crate::record::timer_source;
-use crate::state::TimerEventRef;
 use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::EventSession;
@@ -74,19 +68,17 @@ enum Traffic {
 /// original source ID.
 #[test]
 fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
-    for timer in [false, true] {
-        for writes in [true, false] {
-            for traffic in [
-                Traffic::Ordinary,
-                Traffic::Commit,
-                Traffic::Empty,
-                Traffic::Selected(None),
-                Traffic::Selected(Some(Stall::Deciding)),
-                Traffic::Selected(Some(Stall::Decided)),
-            ] {
-                paused(reload(timer, writes, traffic))
-                    .wrap_err_with(|| format!("timer {timer}, writes {writes}, {traffic:?}"))?;
-            }
+    for writes in [true, false] {
+        for traffic in [
+            Traffic::Ordinary,
+            Traffic::Commit,
+            Traffic::Empty,
+            Traffic::Selected(None),
+            Traffic::Selected(Some(Stall::Deciding)),
+            Traffic::Selected(Some(Stall::Decided)),
+        ] {
+            paused(reload(writes, traffic))
+                .wrap_err_with(|| format!("writes {writes}, {traffic:?}"))?;
         }
     }
     Ok(())
@@ -105,7 +97,7 @@ struct Fixture<S: TriggerStore> {
     tally: Tally,
 }
 
-async fn reload(timer: bool, writes: bool, traffic: Traffic) -> Result<()> {
+async fn reload(writes: bool, traffic: Traffic) -> Result<()> {
     let store = memory_store(test_segment("deferred", 300_u32));
     let past = own_past_slabs(&store).await?;
     let (stream, timers, shutdown) =
@@ -141,62 +133,12 @@ async fn reload(timer: bool, writes: bool, traffic: Traffic) -> Result<()> {
         tally: fixture.tally.clone(),
     };
     let inner = filter(publisher, fixture.dedup.clone());
-    if timer {
-        fixture.reload_timer(inner, stream).await?;
-    } else {
-        fixture.reload_message(inner, stream).await?;
-    }
+    fixture.reload_message(inner, stream).await?;
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
 }
 
 impl<S: TriggerStore> Fixture<S> {
-    /// Check whether the commit hook can still apply the schedule.
-    async fn reload_timer<St>(
-        &self,
-        inner: Filter<MemoryDeduplicationStore>,
-        stream: Pin<&mut St>,
-    ) -> Result<()>
-    where
-        St: Stream<Item = PendingTimer<S>>,
-    {
-        let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
-        let queue = MemoryTimerDeferStore::new(SpanRelation::default());
-        let stored = Trigger::new(
-            self.key.clone(),
-            self.past,
-            TimerType::Application,
-            Span::current(),
-        );
-        queue.defer_first_timer(&stored).await?;
-        let handler = retry(TimerDeferHandler {
-            handler: inner,
-            store: queue.clone(),
-            decider: AlwaysDefer,
-            config: config()?,
-            topic,
-            partition,
-            sender: Telemetry::new().partition_sender(topic, partition),
-            source: Arc::from(IDENTITY.group_id),
-        })?;
-        let event = TimerEventRef::new(stored.timer_type, stored.time, stored.tag);
-        let source = timer_source(self.segment, KEY, event);
-        let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
-        self.run(&handler, TimerType::DeferredTimer, source, stream, queued)
-            .await?;
-
-        let replacement = (self.timers)
-            .current_timer_tag(&self.key, self.past, TimerType::Application)
-            .await?;
-        ensure!(
-            replacement.is_some()
-                != matches!(self.traffic, Traffic::Selected(Some(Stall::Decided))),
-            "after a commit, the timer manager holds {replacement:?} at the reloaded time, so the \
-             hook lost or kept the replacement"
-        );
-        Ok(())
-    }
-
     /// Queues a message and reloads it through the message defer handler
     /// over `inner`.
     async fn reload_message<St>(
@@ -233,26 +175,28 @@ impl<S: TriggerStore> Fixture<S> {
             None,
             0,
         );
-        let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
-        self.run(&handler, TimerType::DeferredMessage, source, stream, queued)
-            .await
+        self.run(&handler, &queue, source, stream).await
     }
 
     /// A crash must preserve the queue entry until the next owner commits it.
     async fn run<H, St>(
         &self,
         handler: &H,
-        retry: TimerType,
+        queue: &MemoryMessageDeferStore,
         source: Uuid,
         mut stream: Pin<&mut St>,
-        queued: impl AsyncFn() -> Result<bool>,
     ) -> Result<()>
     where
         H: EventHandler<Payload = Value>,
         St: Stream<Item = PendingTimer<S>>,
     {
         let Self { tally, dedup, .. } = self;
-        let trigger = Trigger::new(self.key.clone(), self.past, retry, Span::current());
+        let trigger = Trigger::new(
+            self.key.clone(),
+            self.past,
+            TimerType::DeferredMessage,
+            Span::current(),
+        );
         self.timers.schedule_trigger(trigger).await?;
 
         let raw = MemoryCellStore::new(MemoryCells::new());
@@ -276,14 +220,14 @@ impl<S: TriggerStore> Fixture<S> {
             first,
             inputs,
         )?;
-        let event = fired(stream.as_mut(), retry).await?;
+        let event = fired(stream.as_mut()).await?;
         let crashed = self.dispatch(event, handler, &owner).await?;
         ensure!(
             crashed == stall.is_some(),
             "the first owner ended with {crashed:?}, expected a stop at {stall:?}"
         );
         ensure!(
-            stall.is_none() || queued().await?,
+            stall.is_none() || queue.is_deferred(&self.key).await?.is_some(),
             "the queue lost its entry before the event committed"
         );
 
@@ -291,7 +235,7 @@ impl<S: TriggerStore> Fixture<S> {
             let broker = tally.broker.restarted();
             broker.expire();
             let next = selected::owner(&cells, dedup.clone(), self.segment, &broker, decisions)?;
-            let event = fired(stream, retry).await?;
+            let event = fired(stream).await?;
             let ended = self.dispatch(event, handler, &next).await?;
             ensure!(!ended, "the retry stopped before completion");
         }
@@ -318,7 +262,7 @@ impl<S: TriggerStore> Fixture<S> {
             "the reload committed without its dedup record"
         );
         ensure!(
-            !queued().await?,
+            queue.is_deferred(&self.key).await?.is_none(),
             "the queue kept the entry of a committed reload"
         );
         Ok(())
@@ -360,8 +304,8 @@ fn config() -> Result<DeferConfiguration> {
         .build()?)
 }
 
-/// The next timer that `stream` fires, which must have the type `retry`.
-async fn fired<S, St>(mut stream: Pin<&mut St>, retry: TimerType) -> Result<PendingTimer<S>>
+/// The next timer must retry a deferred message.
+async fn fired<S, St>(mut stream: Pin<&mut St>) -> Result<PendingTimer<S>>
 where
     S: TriggerStore,
     St: Stream<Item = PendingTimer<S>>,
@@ -369,7 +313,7 @@ where
     let next = timeout(GUARD, stream.next()).await?;
     let pending = next.ok_or_eyre("the retry timer never fired")?;
     ensure!(
-        pending.timer_type() == retry,
+        pending.timer_type() == TimerType::DeferredMessage,
         "a {:?} timer fired, expected the retry timer",
         pending.timer_type()
     );

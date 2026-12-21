@@ -266,19 +266,13 @@ impl<E: ClassifyError> ClassifyError for FailableStoreError<E> {
 }
 
 /// Records the source decision, the queue head, and coverage at the
-/// settlement boundary. An aborted pass keeps the entry `before` in the
-/// queue, unless the armed outcome discards it.
+/// settlement boundary. An aborted pass must leave `head` unchanged.
 #[derive(Debug)]
 pub struct Pass {
     pub consumed: Option<FaultKind>,
     pub committed: bool,
     pub covered_at_settle: bool,
-    /// The queue head before the dispatch.
-    pub before: Option<i64>,
     pub head: Option<i64>,
-    /// The armed outcome is a permanent failure, which removes the head on
-    /// purpose.
-    pub discards: bool,
 }
 
 /// Checks each settlement and the required redelivery. A permanent timer error
@@ -300,16 +294,6 @@ pub fn verify_passes(passes: &[Pass]) -> color_eyre::Result<()> {
         ensure!(
             pass.committed || passes.get(index + 1).is_some_and(|next| next.committed),
             "An aborted source must commit on redelivery: {passes:?}"
-        );
-        // An append can place an earlier entry before the head, so the head
-        // can move down but never past `before`.
-        ensure!(
-            pass.committed
-                || pass.discards
-                || pass
-                    .before
-                    .is_none_or(|before| pass.head.is_some_and(|head| head <= before)),
-            "An aborted source must keep its queue head: {passes:?}"
         );
     }
     Ok(())

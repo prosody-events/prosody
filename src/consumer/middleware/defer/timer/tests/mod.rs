@@ -43,8 +43,6 @@ mod defer_swallow;
 mod faults;
 mod integration;
 mod properties;
-/// A reload leaves its row to its completion.
-mod reload;
 mod replay;
 mod source;
 mod store;
@@ -54,10 +52,6 @@ use capture::{KeyedMockContext, TimerCapture};
 use faults::{Fault, Pass};
 use store::FailableTimerStore;
 use types::TimerTraceEvent;
-
-/// The timer defer handler of [`TestHarness`].
-type Handler =
-    TimerDeferHandler<OutcomeHandler, FailableTimerStore<MemoryTimerDeferStore>, TraceBasedDecider>;
 
 /// Timer operation recorded by `MockContext`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +323,11 @@ impl FallibleHandler for OutcomeHandler {
 /// Test harness for executing timer defer tests.
 struct TestHarness {
     /// The timer defer handler under test.
-    handler: Handler,
+    handler: TimerDeferHandler<
+        OutcomeHandler,
+        FailableTimerStore<MemoryTimerDeferStore>,
+        TraceBasedDecider,
+    >,
     /// Inner handler for setting outcomes (shared via Arc).
     inner_handler: OutcomeHandler,
     /// Decider for setting defer decisions (shared via Arc).
@@ -421,23 +419,6 @@ impl TestHarness {
     #[must_use]
     fn context(&self) -> &MockContext {
         &self.context
-    }
-
-    /// Dispatches `trigger`, and then runs the commit hook of a successful
-    /// dispatch, as a settle that commits does. The hook removes a completed
-    /// queue entry.
-    async fn dispatch(
-        &self,
-        context: MockContext,
-        trigger: Trigger,
-        demand: DemandType,
-    ) -> Result<(), <Handler as FallibleHandler>::Error> {
-        let output = self
-            .handler
-            .on_timer(context.clone(), trigger, demand)
-            .await?;
-        self.handler.after_commit(context, Ok(output)).await;
-        Ok(())
     }
 
     fn trigger_of_type(key: &str, time_secs: u32, timer_type: TimerType) -> Trigger {
