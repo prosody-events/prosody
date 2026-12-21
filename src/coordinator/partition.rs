@@ -11,8 +11,8 @@ use crate::decision::{
 };
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::producer::transaction::{
-    CapacityError, Factory, Lease, LeaseError, Ownership, Requester, SendError, TransactionError,
-    Transactions,
+    CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, Requester, SendError,
+    TransactionError, Transactions,
 };
 use crate::state::session::sealed::{DecisionRun, MarkerIdentity, Persisted, StateLifecycle};
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
@@ -167,33 +167,29 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
             .ok_or(PartitionError::Unverified(topic))
     }
 
-    /// The outputs of `records`, in call order, before Kafka places them.
+    /// The distinct destinations of `records`, in the order of first use.
     /// Checks each destination and the limits that the records decide. A
     /// call over its limits fails before it reserves capacity.
-    fn outputs(&self, records: &[Record]) -> Result<Vec<Output>, PartitionError> {
+    fn destinations(
+        &self,
+        records: &[Record],
+    ) -> Result<SmallVec<[Destination; 4]>, PartitionError> {
         let limit = self.settings.limits.call().records;
         if records.len() > limit {
             let count = records.len();
             return Err(InvalidDecision::Records { count, limit }.into());
         }
-        let mut destinations = SmallVec::<[Destination; 4]>::new();
-        let mut outputs = Vec::with_capacity(records.len());
+        let mut destinations = SmallVec::new();
         for record in records {
             let destination = self.destination(record.topic)?;
             if !destinations.contains(&destination) {
                 destinations.push(destination);
             }
-            outputs.push(Output {
-                destination,
-                partition: 0,
-                offset: 0,
-                record: RecordFingerprint::from(&record.id),
-            });
         }
         if destinations.len() > DESTINATIONS {
             return Err(InvalidDecision::Destinations(destinations.len()).into());
         }
-        Ok(outputs)
+        Ok(destinations)
     }
 
     /// Reserves capacity for `records`, leases a producer, and sends them.
@@ -209,7 +205,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         if self.stopped() {
             return Err(PartitionError::Stopped);
         }
-        let mut outputs = self.outputs(records)?;
+        let destinations = self.destinations(records)?;
         let lease = async {
             let reservation = self.transactions.reserve(records).await?;
             Ok::<_, PartitionError>(self.requester.begin(reservation).await?)
@@ -230,8 +226,25 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
                     return Err(clock.into());
                 }
             };
-        let (lease, placed) = match lease.send(records).await {
-            Ok(sent) => sent,
+        // Kafka places each record on the topic of the record, in call order.
+        let mut outputs = Vec::with_capacity(records.len());
+        let mut unplaced = records.iter();
+        let place = |placed: Coordinates| {
+            let Some(record) = unplaced.next() else {
+                return;
+            };
+            let destination = destinations.iter().find(|d| d.name == record.topic);
+            if let Some(&destination) = destination {
+                outputs.push(Output {
+                    destination,
+                    partition: placed.partition(),
+                    offset: placed.offset(),
+                    record: RecordFingerprint::from(&record.id),
+                });
+            }
+        };
+        let lease = match lease.send(records, place).await {
+            Ok(lease) => lease,
             Err(mut failed) => {
                 let error = replace(&mut failed.error, SendError::Unreserved);
                 abort(failed.abort()).await;
@@ -242,10 +255,9 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
             abort(lease.abort()).await;
             return Err(PartitionError::Cancelled);
         }
-        // Kafka places each record on the topic of the record.
-        for (output, placed) in outputs.iter_mut().zip(&placed) {
-            output.partition = placed.partition();
-            output.offset = placed.offset();
+        if outputs.len() != records.len() {
+            abort(lease.abort()).await;
+            return Err(PartitionError::Unplaced);
         }
         Ok(Prepared {
             lease,
@@ -413,6 +425,10 @@ pub(crate) enum PartitionError {
     #[error(transparent)]
     Send(SendError),
 
+    /// The lease did not place each record once. This is a defect.
+    #[error("the producer did not place each record of the transaction once")]
+    Unplaced,
+
     /// The cancel signal of the attempt stopped the prepare.
     #[error("the attempt stopped before every record arrived")]
     Cancelled,
@@ -428,6 +444,7 @@ impl ClassifyError for PartitionError {
         match self {
             Self::Unverified(_)
             | Self::Stopped
+            | Self::Unplaced
             | Self::Lease(LeaseError::Revoked)
             | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,
             Self::Capacity(CapacityError::Exceeded) | Self::Send(SendError::Unreserved) => {
