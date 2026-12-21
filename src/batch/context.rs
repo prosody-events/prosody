@@ -85,8 +85,8 @@ impl<C: EventContext, O> HoldingContext<C, O> {
         O: Outbox<C::Payload>,
     {
         let session = self.session().map_err(|_| BatchAccessError::Terminated)?;
-        let limit =
-            (session.transactional().call_limit()).map(|limit| (limit, self.outbox.bytes(&record)));
+        let limit = (session.transactional().call_limit())
+            .map(|limit| (limit, record.bytes(self.outbox.source_system())));
         session
             .attempt_view()
             .held_work(|held| held.push(record, limit))?
@@ -201,13 +201,13 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     }
 
     fn send(&self, topic: Topic, key: &str, payload: C::Payload) -> Result<(), O::SendError> {
-        let sender = self.held(|held| held.next_sender(topic, key))?;
+        let sender = self.held(|held| held.next_sender(topic, key))??;
         let record = self.outbox.hold(topic, key, sender, payload)?;
         Ok(self.push(record)?)
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<(), BatchAccessError> {
-        let sender = self.held(|held| held.next_sender(topic, key))?;
+        let sender = self.held(|held| held.next_sender(topic, key))??;
         let record = self.outbox.excise(topic, key, sender)?;
         self.push(record)
     }

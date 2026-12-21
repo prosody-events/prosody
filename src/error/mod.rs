@@ -124,6 +124,11 @@ impl TryFrom<i32> for ErrorCategory {
 }
 
 impl RetryAlert {
+    /// An alert that no failure raised.
+    pub(crate) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
     /// Returns the level for a failure in `category`.
     pub(crate) fn level(&self, category: ErrorCategory) -> Level {
         if category == ErrorCategory::Transient {

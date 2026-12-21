@@ -220,8 +220,11 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ///
     /// Returns [`BatchAccessError::Unregistered`] when the consumer has no
     /// producer, as in direct mode. Returns [`BatchAccessError::Terminated`]
-    /// when the handler call of the attempt already returned. A payload
-    /// that does not serialize fails `Permanent`.
+    /// when the handler call of the attempt already returned. Returns
+    /// [`BatchAccessError::CallLimit`] when the sends of a call from a
+    /// transactional input exceed the limit of one call. The attempt then
+    /// fails even when the handler ignores the error. A payload that does not
+    /// serialize fails `Permanent`.
     fn send(
         &self,
         _topic: Topic,

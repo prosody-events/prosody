@@ -29,7 +29,7 @@ pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use check::InvalidDecision;
+pub(crate) use check::{InvalidDecision, OverLimit, check_destinations};
 pub(crate) use decode::DecodeError;
 
 /// The key of the segment row of a source partition: the `UUIDv5`

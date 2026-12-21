@@ -42,27 +42,23 @@ fn the_send_overlaps_the_stage() -> Result<()> {
 }
 
 /// A call with a clean stage records its event only after Kafka commits.
-/// While the commit call waits to return, its record is visible and the
-/// event has no dedup record.
+/// When the commit returns, the event has no dedup record. The commit runs on
+/// a blocking thread, so a record that ran beside it would finish first.
 #[test]
 fn a_clean_stage_records_after_kafka_commits() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
-        let broker = Broker::default();
-        let mut setup = Setup::new("tx_order_clean", broker.clone());
+        let mut setup = Setup::new("tx_order_clean", Broker::default());
         setup.ops = Vec::new();
-        let returns = broker.hold_returns().await;
         let dispatch = Dispatch::start(setup).await?;
-
-        timeout(GUARD, broker.applied())
-            .await
-            .map_err(|_| eyre!("the commit never applied"))?;
+        let seen = dispatch.seen.clone();
+        dispatch.published(&[sent()], &State::new()).await?;
+        let recorded = seen.recorded_at_commit();
         ensure!(
-            !dispatch.fixture.recorded(EVENT).await?,
-            "the event recorded before Kafka committed"
+            recorded == [false],
+            "the event recorded before Kafka committed: {recorded:?}"
         );
-        drop(returns);
-        dispatch.published(&[sent()], &State::new()).await
+        Ok(())
     })
 }
 

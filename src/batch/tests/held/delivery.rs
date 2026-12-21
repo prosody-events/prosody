@@ -1,17 +1,21 @@
 //! Tests of the flush of held sends against the model producer: a stop
-//! signal during a delivery, and the failure that a flush returns.
+//! signal during a delivery, the failure that a flush returns, and the flush
+//! of a refused call.
 
 use super::model::{Model, ModelError, Reply, record};
 use super::{Context, KEY, TOPIC};
-use crate::batch::held::Sends;
+use crate::batch::held::{HeldWork, Sends};
 use crate::batch::signal::Canceller;
 use crate::batch::tests::paused;
+use crate::batch::{BatchAccessError, CallLimitError, PhaseFailure, Weight};
 use crate::consumer::middleware::tests::test_support::MockEventContext;
-use crate::error::ClassifyError;
+use crate::coordinator::Plan;
+use crate::error::{ClassifyError, ErrorCategory};
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::{QuickCheck, TestResult};
 use std::pin::pin;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// A delivery that is ready when the signal fires completes, so the broker
 /// confirms its record.
@@ -53,6 +57,62 @@ async fn an_unready_delivery_fails_the_flush() -> Result<()> {
     ensure!(
         model.confirmed().is_empty(),
         "the broker confirmed the record"
+    );
+    Ok(())
+}
+
+/// A handler that ignores [`BatchAccessError::CallLimit`] still fails the
+/// flush of its attempt. The flush sends no record, also none of an earlier
+/// call, so it neither prepares an empty transaction nor drops a record. The
+/// refused call holds none of its own records.
+#[tokio::test]
+async fn an_ignored_call_limit_fails_the_flush() -> Result<()> {
+    let context: Context = MockEventContext::new();
+    let one = Weight {
+        records: 1,
+        bytes: usize::MAX,
+    };
+    let limit = Some((one, 1));
+    let mut held = HeldWork::default();
+    held.start_call(Uuid::from_u128(1));
+    held.push(record(TOPIC.into(), KEY, 0), limit)?;
+    held.close_call();
+    held.start_call(Uuid::from_u128(2));
+    held.push(record(TOPIC.into(), KEY, 1), limit)?;
+    let refused = held.push(record(TOPIC.into(), KEY, 2), limit);
+    let over = CallLimitError::Records {
+        required: 2,
+        available: 1,
+    };
+    ensure!(
+        matches!(refused, Err(BatchAccessError::CallLimit(error)) if error == over),
+        "the push over the limit gave {refused:?}, not CallLimit"
+    );
+
+    let model = Model::new(&[], None);
+    let unflushed = held.take_unflushed();
+    let failure: Option<PhaseFailure<ModelError>> = unflushed
+        .flush(
+            &context,
+            &model,
+            Canceller::default().signal(),
+            Some(Plan::Attempt { later: 0 }),
+        )
+        .await;
+    ensure!(
+        matches!(
+            failure,
+            Some(PhaseFailure::HeldWork {
+                category: ErrorCategory::Transient,
+                ..
+            })
+        ),
+        "the flush after an ignored CallLimit gave {failure:?}"
+    );
+    let flushes = model.flushes();
+    ensure!(
+        flushes.is_empty() && model.confirmed().is_empty(),
+        "the flush after an ignored CallLimit sent {flushes:?}"
     );
     Ok(())
 }
