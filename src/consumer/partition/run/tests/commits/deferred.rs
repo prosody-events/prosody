@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::super::IDENTITY;
 use super::selected::{self, Decisions, Stall, check_log};
-use super::{Commit, GUARD, KEY, Plan, Publisher, Tally, filter};
+use super::{Commit, Filter, GUARD, KEY, Plan, Publisher, Tally, filter};
 use crate::consumer::EventHandler;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{
@@ -120,21 +120,33 @@ async fn reload(timer: bool, stall: Option<Stall>) -> Result<()> {
         tally: fixture.tally.clone(),
     };
     let inner = filter(publisher, fixture.dedup.clone());
-    let topic = Topic::from(IDENTITY.topic);
-    let partition = IDENTITY.partition;
-    let sender = Telemetry::new().partition_sender(topic, partition);
-    let config = DeferConfiguration::builder()
-        .enabled(true)
-        .base(Duration::from_secs(1))
-        .max_delay(Duration::from_hours(1))
-        .failure_threshold(0.9_f64)
-        .build()?;
-
     if timer {
+        fixture.reload_timer(inner, stall, stream).await?;
+    } else {
+        fixture.reload_message(inner, stall, stream).await?;
+    }
+    shutdown.send_replace(ShutdownPhase::Cancelling);
+    Ok(())
+}
+
+impl<S: TriggerStore> Fixture<S> {
+    /// Queues an application timer and reloads it through the timer defer
+    /// handler over `inner`. Then checks that one timer stays at its time,
+    /// unless a crash after the decision lost the replacement.
+    async fn reload_timer<St>(
+        &self,
+        inner: Filter<MemoryDeduplicationStore>,
+        stall: Option<Stall>,
+        stream: Pin<&mut St>,
+    ) -> Result<()>
+    where
+        St: Stream<Item = PendingTimer<S>>,
+    {
+        let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
         let queue = MemoryTimerDeferStore::new(SpanRelation::default());
         let stored = Trigger::new(
-            fixture.key.clone(),
-            past,
+            self.key.clone(),
+            self.past,
             TimerType::Application,
             Span::current(),
         );
@@ -143,49 +155,61 @@ async fn reload(timer: bool, stall: Option<Stall>) -> Result<()> {
             handler: inner,
             store: queue.clone(),
             decider: AlwaysDefer,
-            config,
+            config: config()?,
             topic,
             partition,
-            sender,
+            sender: Telemetry::new().partition_sender(topic, partition),
             source: Arc::from(IDENTITY.group_id),
         })?;
         let event = TimerEventRef::new(stored.timer_type, stored.time, stored.tag);
-        let source = timer_source(fixture.segment, KEY, event);
-        let key = &fixture.key;
-        let queued = async || Ok(queue.is_deferred(key).await?.is_some());
-        fixture
-            .run(
-                &handler,
-                TimerType::DeferredTimer,
-                source,
-                stall,
-                stream,
-                queued,
-            )
-            .await?;
+        let source = timer_source(self.segment, KEY, event);
+        let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
+        self.run(
+            &handler,
+            TimerType::DeferredTimer,
+            source,
+            stall,
+            stream,
+            queued,
+        )
+        .await?;
 
-        let replacement = (fixture.timers)
-            .current_timer_tag(key, past, TimerType::Application)
+        let replacement = (self.timers)
+            .current_timer_tag(&self.key, self.past, TimerType::Application)
             .await?;
         ensure!(
             replacement.is_some() == (stall != Some(Stall::Decided)),
             "after a commit with {stall:?}, the timer manager holds {replacement:?} at the \
              reloaded time, so the hook lost or kept the replacement"
         );
-    } else {
+        Ok(())
+    }
+
+    /// Queues a message and reloads it through the message defer handler
+    /// over `inner`.
+    async fn reload_message<St>(
+        &self,
+        inner: Filter<MemoryDeduplicationStore>,
+        stall: Option<Stall>,
+        stream: Pin<&mut St>,
+    ) -> Result<()>
+    where
+        St: Stream<Item = PendingTimer<S>>,
+    {
+        let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
         let loader = MemoryLoader::<Value>::new();
-        loader.store_message(topic, partition, 0, fixture.key.clone(), json!({}));
+        loader.store_message(topic, partition, 0, self.key.clone(), json!({}));
         let queue = MemoryMessageDeferStore::new();
-        queue.defer_first_message(&fixture.key, 0).await?;
+        queue.defer_first_message(&self.key, 0).await?;
         let handler = retry(MessageDeferHandler {
             handler: inner,
             loader,
             store: queue.clone(),
             decider: AlwaysDefer,
-            config,
+            config: config()?,
             topic,
             partition,
-            sender,
+            sender: Telemetry::new().partition_sender(topic, partition),
             source: Arc::from(IDENTITY.group_id),
             dedup_version: Arc::from(IDENTITY.version),
         })?;
@@ -198,24 +222,18 @@ async fn reload(timer: bool, stall: Option<Stall>) -> Result<()> {
             None,
             0,
         );
-        let key = &fixture.key;
-        let queued = async || Ok(queue.is_deferred(key).await?.is_some());
-        fixture
-            .run(
-                &handler,
-                TimerType::DeferredMessage,
-                source,
-                stall,
-                stream,
-                queued,
-            )
-            .await?;
+        let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
+        self.run(
+            &handler,
+            TimerType::DeferredMessage,
+            source,
+            stall,
+            stream,
+            queued,
+        )
+        .await
     }
-    shutdown.send_replace(ShutdownPhase::Cancelling);
-    Ok(())
-}
 
-impl<S: TriggerStore> Fixture<S> {
     /// Fires the retry timer of type `retry` for the queued entry, and
     /// dispatches it to `handler`. With `stall`, the first owner stops at a
     /// decision write, and the next owner dispatches the next retry. Then
@@ -266,8 +284,8 @@ impl<S: TriggerStore> Fixture<S> {
             ensure!(ended == Some(false), "the retry ended with {ended:?}");
         }
 
-        let handled = if stall == Some(Stall::Deciding) { 2 } else { 1 };
-        tally.check(1, |_| (handled, 1), |_| source)?;
+        let expected = if stall == Some(Stall::Deciding) { 2 } else { 1 };
+        tally.check(1, |_| (expected, 1), |_| source)?;
         check_log(&tally.decisions, &tally.broker)?;
         ensure!(
             dedup.exists(source).await?,
@@ -305,6 +323,16 @@ impl<S: TriggerStore> Fixture<S> {
         };
         timeout(GUARD, crashed).await.ok()
     }
+}
+
+/// The defer configuration of the fixtures.
+fn config() -> Result<DeferConfiguration> {
+    Ok(DeferConfiguration::builder()
+        .enabled(true)
+        .base(Duration::from_secs(1))
+        .max_delay(Duration::from_hours(1))
+        .failure_threshold(0.9_f64)
+        .build()?)
 }
 
 /// The next timer that `stream` fires, which must have the type `retry`.

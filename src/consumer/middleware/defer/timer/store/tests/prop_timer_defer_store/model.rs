@@ -175,7 +175,7 @@ impl TimerDeferModel {
                     .entry(key)
                     .or_insert_with(|| (BTreeMap::new(), None));
                 for time in clustering_times {
-                    entry.0.insert(*time, 0);
+                    entry.0.insert(*time, 0_i32);
                 }
                 entry.1 = *retry_count;
             }

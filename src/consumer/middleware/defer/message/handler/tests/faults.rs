@@ -123,13 +123,7 @@ pub(super) async fn execute_faulted(
         None => {}
     }
 
-    let discards = match event {
-        TraceEvent::Message(e) => matches!(e.outcome, MessageOutcome::Permanent),
-        TraceEvent::Timer(e) => matches!(
-            e.outcome,
-            TimerOutcome::Permanent | TimerOutcome::LoaderPermanent
-        ),
-    };
+    let discards = discards(event);
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
         phase.fire(trigger.as_ref().map(|source| source.time));
@@ -186,6 +180,17 @@ pub(super) async fn execute_faulted(
         bail!("{op:?} left a non-empty queue without a retry timer that fires again");
     }
     Ok(passes)
+}
+
+/// Whether the armed outcome of `event` discards its queue entry on purpose.
+fn discards(event: &TraceEvent) -> bool {
+    match event {
+        TraceEvent::Message(e) => matches!(e.outcome, MessageOutcome::Permanent),
+        TraceEvent::Timer(e) => matches!(
+            e.outcome,
+            TimerOutcome::Permanent | TimerOutcome::LoaderPermanent
+        ),
+    }
 }
 
 /// Attaches a real offset guard to the message source.
