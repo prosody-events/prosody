@@ -156,6 +156,13 @@ impl<F: Factory> Transactions<F> {
         self.capacity.reserve(records).await
     }
 
+    /// Waits until no reservation holds client capacity. Returns `false`
+    /// after the client stops.
+    #[cfg(test)]
+    pub(crate) async fn idle(&self) -> bool {
+        self.capacity.idle().await
+    }
+
     /// The count of the reservations that started, for tests.
     #[cfg(test)]
     pub(crate) fn reservations(&self) -> usize {

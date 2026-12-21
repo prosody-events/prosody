@@ -26,7 +26,7 @@ use super::fixture::{GUARD, INDEX, LEDGER};
 use super::handler::Keys;
 use super::oracle::expect;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
-use crate::decision::store::{DecisionWriter, Pending};
+use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::decision::{Decision, SegmentKey};
 use crate::producer::transaction::Outgoing;
 use crate::test_util::TEST_RUNTIME;
@@ -114,9 +114,10 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
 }
 
 /// A call of 10,000 records, each with its own key, decides one batch. The
-/// first owner crashes before any promotion, and the next owner crashes
-/// after it saved the new offsets. The last owner sends the whole batch
-/// again in one transaction, and a reader sees each original record once.
+/// first owner crashes before any promotion. An owner with the default
+/// limits then stops and changes nothing, and the next owner crashes after
+/// it saved the new offsets. The last owner sends the whole batch again in
+/// one transaction, and a reader sees each original record once.
 #[test]
 fn a_restart_resends_a_large_batch_whole() -> Result<()> {
     init_test_logging();
@@ -227,6 +228,9 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Resu
             bytes,
         };
     }
+    if let Load::Large(_) = load {
+        incompatible(&dispatch, &owner, &store, &name).await?;
+    }
     if let Some(interrupt) = interrupt {
         owner = interrupted(&dispatch, &owner, &store, &name, interrupt).await?;
     }
@@ -324,13 +328,19 @@ async fn interrupted(
         Ok::<_, color_eyre::Report>(held)
     };
     let crashed = recover(dispatch, owner, store, &format!("{name}_1"), VERSION, stop).await?;
-    let Some(held) = crashed else {
+    let Some((held, client)) = crashed else {
         bail!("the recovery finished before the crash");
     };
     // The producers of the interrupted owner die before its waits end.
     let next = owner.restarted();
     owner.checker().fail(false);
     drop(held);
+    // A cancelled recovery keeps no capacity of its client.
+    let idle = timeout(GUARD, client.idle()).await;
+    ensure!(
+        idle.is_ok_and(|idle| idle),
+        "the cancelled recovery kept the capacity of the client"
+    );
     let row = decided(store, dispatch.segment).await?;
     ensure!(
         (row.batch(), row.deadline()) == (saved.batch(), saved.deadline()),
@@ -351,6 +361,45 @@ async fn decided(store: &Gated, segment: SegmentKey) -> Result<Decision> {
         (_, Pending::Decided(decision)) => Ok(decision),
         (_, Pending::Idle) => bail!("the row lost its decision before recovery finished"),
     }
+}
+
+/// Recovers the batch of `dispatch` with the default limits, below the call
+/// limit of the batch. The recovery must stop before any change, and name
+/// the limit to raise.
+async fn incompatible(
+    dispatch: &Dispatch,
+    owner: &Broker,
+    store: &Gated,
+    name: &str,
+) -> Result<()> {
+    let small = Gated::over(store.inner.clone(), Limits::DEFAULT);
+    let segment = dispatch.segment;
+    let before = small.inner.read(segment).await?;
+    let begins = owner.begins();
+    let never = pending::<Result<()>>();
+    let case = format!("{name}_small");
+    let Err(error) = recover(dispatch, owner, &small, &case, VERSION, never).await else {
+        bail!("an owner below the call limit of the batch did not stop");
+    };
+    ensure!(
+        format!("{error:#}").contains("Raise max_transactional_sends_per_call"),
+        "an owner below the call limit of the batch stopped with {error:#}"
+    );
+    let writes = small.writes.load(Ordering::SeqCst);
+    ensure!(
+        writes == 0,
+        "an owner below the call limit wrote {writes} times"
+    );
+    ensure!(
+        small.inner.read(segment).await? == before,
+        "an owner below the call limit changed the row"
+    );
+    let began = owner.begins() - begins;
+    ensure!(
+        began == 0,
+        "an owner below the call limit began {began} transactions"
+    );
+    Ok(())
 }
 
 /// Waits until the first owner reaches `crash`.
