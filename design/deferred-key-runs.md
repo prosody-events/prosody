@@ -139,9 +139,9 @@ flush. An excise counts as a send.
    coordinates to the attempt so that it can finish and write the
    replacement timer. Never wait for publication inside that preparation.
 3. Require a successful replacement write and final success from every
-   batch member before the coordinator writes `pending`. If either fails
-   before that write starts, abort the transaction and restore provisional
-   state. Keep the queue reachable. Preserve earlier context commits.
+   batch member before the coordinator saves the decision. If either
+   fails before that write starts, abort the transaction and restore
+   provisional state. Keep the queue reachable. Preserve earlier context commits.
 4. Resolve an uncertain decision before any retry. Once the decision
    exists, finish the batch. Never split it, retry the handler or fall
    back to single dispatch to reconstruct its sends.
@@ -151,7 +151,11 @@ flush. An excise counts as a send.
 6. Return to the common commit hook. Keep the replacement until the
    store confirms an empty queue.
 
-After a crash, resolve `pending` before admission or another fire.
+Apply the same [call limits](transactional-sends.md#batch-limits) to
+deferred work. Finish the earlier prefix before a large call runs alone.
+Keep the remaining entries reachable. Never split the outputs of a call.
+
+After a crash, resolve the decision before admission or another fire.
 Follow [batch recovery](transactional-sends.md#recovery-before-dispatch).
 A committed transaction needs no resend. After an abort, recover state and
 resend the entire decided batch. An unresolved outcome stops dispatch.
@@ -335,6 +339,19 @@ Kafka commit and before removal. Check the original tag, replacement,
 IDs and progress of 42. Repeat with a context commit inside call 19.
 Check a failed replacement, an empty flush and an unselected input.
 Run the same cases on both stores.
+
+## Feature composition
+
+For the [independent review](../DELIVERY.md#feature-composition), follow
+one fire from the queue head through a cross-key flush and settlement.
+Trace a drain during a later read and a crash during timer replacement.
+Can a call start after drain? Can a retained message prevent the next
+load? Check that only the settled prefix can disappear and that a trigger
+can still reach the first unfinished entry.
+
+The second feature to integrate includes the [combined trace](#verification-boundaries)
+in its review. Share that evidence across both features. Keep the first
+feature independent until both implementations coexist.
 
 ## Compatibility and release
 
