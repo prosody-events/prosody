@@ -19,3 +19,4 @@ pub(crate) mod probes;
 mod publish;
 mod restart;
 mod visibility;
+mod workload;
