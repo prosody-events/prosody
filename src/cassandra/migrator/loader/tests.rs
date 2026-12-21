@@ -77,7 +77,7 @@ fn checksums_match_baseline() -> Result<()> {
         ),
         (
             "20261221_add_deferred_successors.cql",
-            "b142b51d572efa41c30604feaef41515385e2960b4d8f41932a28d8dc5ab302f",
+            "70c9efbb8338ee1b396fc67dd3eb446d320955fdb28547f89458daab69813eac",
         ),
     ]
     .into();

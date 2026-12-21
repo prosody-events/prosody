@@ -4,6 +4,7 @@ use super::store::{Next, Successor, TimerDeferStore, TimerRetryCompletionResult,
 use crate::Key;
 use crate::consumer::config::startup::TRANSACTION_TIMEOUT;
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::recovery_owns;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::TimerEventRef;
 use crate::state::access::StateAccessError;
@@ -212,6 +213,15 @@ impl Replacement {
         *self.state.lock() = State::Applied(next);
         Ok(())
     }
+}
+
+/// A publish can stop before recovery records the original ID. Even a
+/// hook that only reads the queue can undo a committed timer change.
+pub(super) fn check_access<E>(context: &impl EventContext) -> Result<(), ReplacementError<E>> {
+    if recovery_owns(context) {
+        return Err(ReplacementError::Uncertain);
+    }
+    Ok(())
 }
 
 /// A different event can reach the key before a deferred timer retries.

@@ -349,6 +349,21 @@ impl FallibleHandler for Reject {
         );
     }
 
+    async fn after_abort<C: EventContext<Payload = Value>>(
+        &self,
+        context: C,
+        _: Result<(), TestError>,
+    ) {
+        assert!(
+            context.scheduled(APPLICATION).await.is_err(),
+            "the hook read the queue before recovery"
+        );
+        assert!(
+            context.clear_scheduled(APPLICATION).await.is_err(),
+            "the hook cleared the queue before recovery"
+        );
+    }
+
     async fn shutdown(self) {}
 }
 

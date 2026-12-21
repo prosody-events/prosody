@@ -100,11 +100,11 @@ impl<'a> Queue<'a> {
         Ok(())
     }
 
-    /// Only a time at or before the last possible request needs a probe.
+    /// Avoid a probe for a time without a waiting request.
     fn may_wait(&self, time: CompactDateTime) -> bool {
         self.head()
             .and_then(|head| head.waiting)
-            .is_some_and(|(_, latest)| time <= latest)
+            .is_some_and(|(_, single)| single.is_none_or(|waiting| time == waiting))
     }
 
     pub(super) async fn insert(
@@ -337,16 +337,16 @@ impl<'a> Queue<'a> {
     }
 }
 
-/// Both bounds must cover all waiting rows, even when their times and
-/// expiry dates differ. A TTL of zero never expires.
+/// Cover all waiting rows, even when their expiry dates differ.
+/// A TTL of zero never expires.
 fn waiting_hint(previous: Option<WaitingHint>, ttl: i32, time: CompactDateTime) -> WaitingHint {
-    let Some((old, latest)) = previous else {
-        return (ttl, time);
+    let Some((old, single)) = previous else {
+        return (ttl, Some(time));
     };
     let limit = if old == 0_i32 || ttl == 0_i32 {
         0_i32
     } else {
         bind_ttl(Some(old.max(ttl).into()))
     };
-    (limit, latest.max(time))
+    (limit, single.filter(|&waiting| waiting == time))
 }

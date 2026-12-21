@@ -13,6 +13,7 @@ use crate::consumer::middleware::defer::timer::store::{Next, Window};
 use crate::consumer::middleware::tests::test_support::faults::FaultKind;
 use crate::state::session::sealed::StateLifecycle;
 use color_eyre::eyre::bail;
+use std::mem::discriminant;
 
 /// The owner stopped after the timer write. The next call makes no timer calls.
 /// A miss can undo the tentative change only within both retention windows.
@@ -325,5 +326,52 @@ async fn a_rejection_before_the_lookup_keeps_the_waiting_delivery() -> Result<()
         "an early rejection changed the waiting delivery"
     );
     scope.end().await;
+    Ok(())
+}
+
+/// The publish stopped before it recorded the original ID. An abort hook
+/// cannot interpret that missing record as evidence of a failed delivery.
+#[tokio::test]
+async fn the_abort_hook_leaves_timer_changes_to_recovery() -> Result<()> {
+    let key = Key::from("stopped");
+    let time = CompactDateTime::from(9_u32);
+    let active = Trigger::with_tag(key.clone(), time, APPLICATION, 1, Span::none());
+    for make in [
+        Successor::Adding as fn(Next, Window) -> Successor,
+        Successor::Waiting,
+        Successor::Cancelling,
+    ] {
+        let store = MemoryTimerDeferStore::default();
+        store.defer_first_timer(&active).await?;
+        let next = Next {
+            tag: 2,
+            context: Context::new(),
+        };
+        let window = Window {
+            assignment: store.assignment(),
+            written: CompactDateTime::now()?,
+            ttl: CompactDuration::new(60),
+        };
+        let request = make(next, window);
+        store
+            .set_successor(&key, time, active.tag, &request)
+            .await?;
+        let inner = Reject {
+            store: store.clone(),
+        };
+        let handler = defer_handler(inner, store.clone(), "reload".into(), 0)?;
+        let (scope, _) = dispatch(&key, Uuid::new_v4(), time);
+        let context = MockEventContext::new().with_session(scope.handle());
+        scope.handle().give_to_recovery();
+        handler
+            .after_abort(context, Ok(TimerDeferOutput::Inner(())))
+            .await;
+        let (tag, successor) = row(&store, &key).await?;
+        ensure!(
+            tag == active.tag && discriminant(&request) == discriminant(&successor),
+            "the hook changed the queue before recovery"
+        );
+        scope.end().await;
+    }
     Ok(())
 }

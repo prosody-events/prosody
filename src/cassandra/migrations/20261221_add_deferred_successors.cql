@@ -9,8 +9,8 @@ CREATE TYPE IF NOT EXISTS {{KEYSPACE}}.deferred_successor (
 
 -- The owner resolves the previous tentative change before the next
 -- call. Keep its time here even if an earlier timer takes the head.
--- The waiting hint stores the longest TTL and the latest original time
--- of requests from explicit commits. Later times need no duplicate check.
+-- The waiting hint stores the longest TTL and the original time of a
+-- request from an explicit commit. Null time covers multiple requests.
 ALTER TABLE {{KEYSPACE}}.{{TABLE_DEFERRED_TIMERS}} ADD IF NOT EXISTS (
     successor frozen<deferred_successor>,
     pending_change int static,

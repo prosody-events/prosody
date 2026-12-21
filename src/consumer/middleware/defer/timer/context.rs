@@ -8,7 +8,7 @@ use crate::consumer::event_context::{EventContext, StateAccessError, Termination
 use crate::consumer::middleware::DispatchProof;
 use crate::consumer::middleware::deduplication::TimerMiss;
 use crate::consumer::middleware::defer::timer::replacement::{
-    Replacement, ReplacementError, resolve_other,
+    Replacement, ReplacementError, check_access, resolve_other,
 };
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::otel::{context_with_parent, mark_failed};
@@ -63,8 +63,7 @@ where
             .filter(|replacement| replacement.time == time)
     }
 
-    /// A clear moves the other timers to the manager. Keep only the
-    /// original time in the queue, so a retry cannot fire a future timer early.
+    /// Move other timers to the manager so a retry cannot fire them early.
     async fn clear_reload(
         &self,
         change: &TimerChange,
@@ -99,6 +98,7 @@ where
     }
 
     async fn deferred(&self) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
+        check_access(&self.inner).map_err(TimerDeferContextError::Replacement)?;
         if self.replacement.is_some() {
             return Ok(true);
         }
@@ -110,12 +110,10 @@ where
         else {
             return Ok(false);
         };
-        Ok(
-            resolve_other(&self.inner, &self.store, &self.key, count, pending)
-                .await
-                .map_err(TimerDeferContextError::Replacement)?
-                .is_some(),
-        )
+        resolve_other(&self.inner, &self.store, &self.key, count, pending)
+            .await
+            .map(|count| count.is_some())
+            .map_err(TimerDeferContextError::Replacement)
     }
 
     /// The queue can retry immediately. Only the manager waits for a future
@@ -263,15 +261,11 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        if timer_type != TimerType::Application || self.inner.should_cancel() {
-            return self
-                .inner
-                .schedule(time, timer_type)
-                .await
-                .map_err(TimerDeferContextError::Context);
-        }
-
-        if self.deferred().await? && self.queue_at(time)? {
+        if timer_type == TimerType::Application
+            && !self.inner.should_cancel()
+            && self.deferred().await?
+            && self.queue_at(time)?
+        {
             self.append(time, Span::current().context(), Flush::Commit)
                 .await
         } else {
@@ -469,6 +463,7 @@ where
                     .map_err(TimerDeferContextError::Context);
             }
 
+            check_access(&inner).map_err(TimerDeferContextError::Replacement)?;
             let (mut active, (mut deferred, pending)) = tokio::try_join!(
                 inner
                     .scheduled(timer_type)
