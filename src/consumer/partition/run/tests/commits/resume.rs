@@ -84,10 +84,10 @@ async fn lost_writer() -> Result<()> {
         stop: &stop,
     };
     timeout(GUARD, drain(queue, None, &handler, services)).await?;
-    let handled = tally.calls.lock().clone();
+    let called = tally.calls.lock().clone();
     ensure!(
-        handled == [0],
-        "the first owner made the calls {handled:?}, so a later message ran before the abandoned \
+        called == [0],
+        "the first owner made the calls {called:?}, so a later message ran before the abandoned \
          one"
     );
     ensure!(stop.is_set(), "the lost writer did not stop the partition");
@@ -113,8 +113,8 @@ async fn lost_writer() -> Result<()> {
         stop: &stop,
     };
     resume(&script, &ids, &dedup, &handler, services).await?;
-    let handled = tally.calls.lock().clone();
-    ensure!(handled == [0, 1, 2], "the handler calls are {handled:?}");
+    let called = tally.calls.lock().clone();
+    ensure!(called == [0, 1, 2], "the handler calls are {called:?}");
     tally.check(LENGTH, |_| (1, 1), |index| ids[index])?;
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
