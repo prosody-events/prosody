@@ -51,6 +51,8 @@ use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerManager, TimerType, Trigger};
 
+mod retirement;
+
 /// A layer outside the dedup filter. With `reload`, a timer call points its
 /// dedup id at that message before the inner layers run, as the reload of a
 /// deferred message does.
@@ -181,109 +183,6 @@ fn a_retried_timer_keeps_its_first_tag() -> Result<()> {
         paused(timer_commit(2, false, selected, None))?;
     }
     Ok(())
-}
-
-/// A final flush publishes the only send of an application timer.
-/// After the store clears the decision, a new owner must find no delivery
-/// to repeat. The call writes no state and schedules no replacement.
-#[test]
-fn a_cleared_decision_cannot_publish_a_timer_twice() -> Result<()> {
-    let store = memory_store(test_segment("retirement", 300_u32));
-    let segment = store.segment_id();
-    let cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?;
-    let dedup = MemoryDeduplicationStore::new();
-    let tally = Tally::default();
-    let publisher = Publisher {
-        plan: Plan {
-            at: 1,
-            commit: Commit::Whole,
-            heals: 1,
-            crash: false,
-            overflows: false,
-        },
-        writes: false,
-        reschedule: false,
-        ids: Arc::from([]),
-        shapes: Arc::from([]),
-        dedup: dedup.clone(),
-        tally: tally.clone(),
-    };
-    let handler = retry(filter(publisher, dedup.clone()))?;
-    let key = Key::from(KEY);
-    let kind = TimerType::Application;
-
-    // Drop the runtime at the crash so no task can finish the delivery.
-    let (decisions, original) = paused(async {
-        let time = own_past_slabs(&store).await?;
-        let (stream, timers, shutdown) = setup_timer_manager_with_store(
-            store.clone(),
-            ShutdownPhase::default(),
-            &Telemetry::new(),
-        )
-        .await?;
-        let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
-        let first = decisions.stalling(Stall::Cleared, tally.crashed.clone());
-        let owner = selected::owner(&cells, dedup.clone(), segment, &tally.broker, first)?;
-        timers
-            .schedule_trigger(Trigger::new(key.clone(), time, kind, Span::current()))
-            .await?;
-        let pending = timeout(GUARD, pin!(stream).next())
-            .await?
-            .ok_or_eyre("the timer never fired")?;
-        let original = TimerEventRef::new(kind, time, pending.trigger().tag);
-        let event = UncommittedEvent::Timer(pending);
-        let rx = shutdown.subscribe();
-        let crashed = dispatch(event, &handler, &timers, &owner, &rx, &tally).await;
-        ensure!(crashed == Some(true), "the first owner missed the clear");
-        ensure!(
-            decisions.saved().await?.is_none(),
-            "the decision survived the clear"
-        );
-        ensure!(
-            tally.broker.commits() == 1,
-            "Kafka did not commit once before the clear"
-        );
-        shutdown.send_replace(ShutdownPhase::Cancelling);
-        Ok((decisions, original))
-    })?;
-
-    paused(async {
-        let broker = tally.broker.restarted();
-        let owner = selected::owner(&cells, dedup, segment, &broker, decisions)?;
-        let (stream, timers, shutdown) = setup_timer_manager_with_store(
-            store.clone(),
-            ShutdownPhase::default(),
-            &Telemetry::new(),
-        )
-        .await?;
-        timeout(GUARD, owner.recover(&timers)).await??;
-
-        // Only a slab row can deliver a timer. Check the key row separately.
-        let tag = timers.current_timer_tag(&key, original.time, kind).await?;
-        let slab = original.time.epoch_seconds() / store.slab_size().seconds();
-        let row = pin!(store.get_slab_triggers_all_types(slab))
-            .next()
-            .await
-            .transpose()?;
-        if row.is_some() {
-            let pending = timeout(GUARD, pin!(stream).next())
-                .await?
-                .ok_or_eyre("the stored timer never fired")?;
-            ensure!(
-                pending.trigger().tag == original.tag,
-                "the timer changed tags"
-            );
-            let event = UncommittedEvent::Timer(pending);
-            let rx = shutdown.subscribe();
-            let ended = dispatch(event, &handler, &timers, &owner, &rx, &tally).await;
-            ensure!(ended == Some(false), "the second delivery did not finish");
-        }
-        shutdown.send_replace(ShutdownPhase::Cancelling);
-        tally.check(1, |_| (1, 1), |_| timer_source(segment, &key, original))?;
-        ensure!(row.is_none(), "the cleared decision left a slab row");
-        ensure!(tag.is_none(), "the cleared decision left timer tag {tag:?}");
-        Ok(())
-    })
 }
 
 /// The timer that fires in a fixture, on the partition of `segment`, and

@@ -355,7 +355,7 @@ impl Broker {
 
     /// Stops each commit after it applies, until the guard drops. The caller
     /// of the commit then waits, though the records are visible.
-    pub(super) async fn hold_returns(&self) -> OwnedRwLockWriteGuard<()> {
+    pub(crate) async fn hold_returns(&self) -> OwnedRwLockWriteGuard<()> {
         self.log.hold_returns.clone().write_owned().await
     }
 
@@ -375,7 +375,7 @@ impl Broker {
     }
 
     /// Completes when a commit applied.
-    pub(super) async fn applied(&self) {
+    pub(crate) async fn applied(&self) {
         self.log.committed.notified().await;
     }
 
