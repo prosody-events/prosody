@@ -28,25 +28,22 @@ use super::super::memory::{MemoryCellStore, MemoryCells};
 use super::super::order_codec::{I64KeyCodec, OrderedKeyCodec};
 use super::super::registry::{CollectionDef, CollectionDefRegistry};
 use super::super::session::sealed::StateLifecycle;
-use super::super::session::{KeyedStateSession, SessionParts, TerminationWatch};
 use super::super::store::{CELL_BATCH, CellStore};
 use super::super::{
-    CollectionId, CollectionRef, MemoryBackend, StateAccessError, StateKey, StateName, StateType,
-    StoreOutcome,
+    CollectionId, CollectionRef, StateAccessError, StateKey, StateName, StateType, StoreOutcome,
 };
 use super::cell_suite::{MemoryDeduplicationStore, value_cell};
 use super::collection_suite::stage_and_promote;
-use super::support::{CountingCellStore, HoldingCellStore, Holds, probe};
+use super::support::{
+    CountingCellStore, HoldingCellStore, Holds, SessionOver, probe, session_over,
+};
 use crate::codec::{JsonCodec, JsonCodecError};
 use crate::consumer::middleware::DispatchProof;
-use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
 use crate::state::cell::Values;
-use crate::state::publisher::TopicRoutes;
 use crate::state::store::CellRead;
 
 use super::super::fjall::test_db;
-use crate::timers::duration::CompactDuration;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, eyre};
 use futures::StreamExt;
@@ -56,7 +53,6 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::watch;
 use tokio::task::yield_now;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -82,9 +78,6 @@ async fn let_task_park() {
 
 /// The gate suite's lower store: holds beneath counters beneath memory.
 type GateStore = HoldingCellStore<CountingCellStore<MemoryCellStore>>;
-
-/// The per-partition backend the gate-suite sessions run over.
-type GateBackend = MemoryBackend<MemoryDeduplicationStore, Cached<GateStore>>;
 
 /// One test's fixture: the composed cache, its seams, and session minting.
 struct GateFixture {
@@ -133,9 +126,8 @@ impl GateFixture {
         })
     }
 
-    /// Mints a session for dedup id `n`. Dropped senders are fine —
-    /// `watch::Receiver::borrow` keeps returning the last value.
-    fn session(&self, n: u128) -> KeyedStateSession<GateBackend, MemoryLoader<Value>> {
+    /// Mints a session for dedup id `n`.
+    fn session(&self, n: u128) -> SessionOver<Cached<GateStore>> {
         self.session_with_dirty(n, Arc::default())
     }
 
@@ -145,22 +137,16 @@ impl GateFixture {
         &self,
         n: u128,
         dirty: Arc<DirtyStore>,
-    ) -> KeyedStateSession<GateBackend, MemoryLoader<Value>> {
-        let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        KeyedStateSession::new(SessionParts::<GateBackend, _> {
-            cell: self.cached.clone(),
+    ) -> SessionOver<Cached<GateStore>> {
+        session_over(
+            self.cached.clone(),
+            self.dedup.clone(),
+            MemoryLoader::new(),
+            &self.registry,
+            self.state_key.clone(),
+            probe(n),
             dirty,
-            dedup: self.dedup.clone(),
-            loader: MemoryLoader::new(),
-            registry: self.registry.clone(),
-            state_key: self.state_key.clone(),
-            event: probe(n),
-            dedup_ttl: CompactDuration::new(30),
-            checks: (),
-            routes: TopicRoutes::Unpublished,
-            termination: TerminationWatch::new(shutdown_rx, cancel_rx),
-        })
+        )
     }
 
     /// The [`CollectionId`] of the registered collection `name`.

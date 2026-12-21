@@ -20,7 +20,6 @@ use crate::state::order_codec::{I64KeyCodec, Utf8KeyCodec};
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry, RegisterStateError};
 use crate::state::session::{KeyedStateSession, SessionParts, TerminationWatch};
-use crate::state::store::CellStore;
 use crate::state::{CommitMode, EventRef, MemoryBackend, StateKey, StateName, StateType};
 use crate::test_util::{ArbJson, TEST_RUNTIME, captured_spans, named};
 use crate::timers::duration::CompactDuration;
@@ -171,38 +170,6 @@ pub(crate) fn session_with_dirty(
     let (parts, _cells) = session_parts(loader, registry, state_key, false);
     let dirty = parts.dirty.clone();
     (KeyedStateSession::new(parts), dirty)
-}
-
-/// A test session over an arbitrary cell store `C` — the twin of
-/// [`TestSession`], whose store is pinned to the plain memory one.
-pub(crate) type SessionOver<C> =
-    KeyedStateSession<MemoryBackend<MemoryDeduplicationStore, C>, MemoryLoader<Value>>;
-
-/// A session over an arbitrary cell store — the fixture for I/O-budget tests,
-/// which put a counting store under the committed cache.
-pub(crate) fn session_over<C: CellStore>(
-    loader: MemoryLoader<Value>,
-    registry: CollectionDefRegistry,
-    state_key: StateKey,
-    cell: C,
-) -> SessionOver<C> {
-    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    KeyedStateSession::new(SessionParts {
-        cell,
-        dirty: Arc::new(DirtyStore::new()),
-        dedup: MemoryDeduplicationStore::new(),
-        loader,
-        registry: Arc::new(registry),
-        state_key,
-        event: EventRef::Message {
-            dedup_id: Uuid::new_v4(),
-        },
-        dedup_ttl: CompactDuration::new(30),
-        checks: (),
-        routes: TopicRoutes::Unpublished,
-        termination: TerminationWatch::new(shutdown_rx, cancel_rx),
-    })
 }
 
 mod scope;

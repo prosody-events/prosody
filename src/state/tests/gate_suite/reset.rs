@@ -98,7 +98,7 @@ pub(super) async fn seed_committed_v(fx: &GateFixture, value: &Value) -> Result<
 /// `expected` — the zero-store-effect verification every fence pin ends with.
 pub(super) async fn settle_and_verify(
     fx: &GateFixture,
-    session: &KeyedStateSession<GateBackend, MemoryLoader<Value>>,
+    session: &SessionOver<Cached<GateStore>>,
     expected: Option<Value>,
     msg: &str,
 ) -> Result<()> {
