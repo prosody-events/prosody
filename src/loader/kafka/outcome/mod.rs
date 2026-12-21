@@ -25,11 +25,13 @@ use super::{LoaderConfiguration, client_config};
 use crate::decision::TopicId;
 use crate::decision::limits::Limits;
 use crate::{Partition, Topic};
+use pass::record_bytes;
 use rdkafka::config::ClientConfig;
 use rdkafka::error::KafkaError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::error;
 use whoami::hostname;
 
 mod error;
@@ -48,16 +50,28 @@ pub(crate) use targets::Targets;
 const PROOFS: usize = 8;
 
 /// The result of one proof.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Outcome {
     /// Kafka committed the transaction. Every output is visible.
     Committed,
-    /// Kafka aborted the transaction. It holds the record of each output, in
-    /// the order of the outputs in the decision.
-    Aborted(Vec<RawRecord>),
+    /// Kafka aborted the transaction. The replay holds the record of each
+    /// output.
+    Aborted(Replay),
     /// The evidence is not complete. The transaction can still be open, or a
     /// read did not finish in time.
     Unresolved,
+}
+
+/// The records of an aborted batch, in the order of the outputs in the
+/// decision.
+///
+/// A replay holds one of the [`PROOFS`] permits of its reader until it
+/// drops. Keep it until the last resend of its records ends. The copies of
+/// one reader then stay within [`PROOFS`] batches of the call byte limit.
+#[derive(Debug)]
+pub(crate) struct Replay {
+    records: Vec<RawRecord>,
+    _permit: OwnedSemaphorePermit,
 }
 
 /// One header of a record: its key, and its value or `None` for a null
@@ -77,6 +91,25 @@ pub(crate) struct RawRecord {
     pub(crate) payload: Option<Box<[u8]>>,
     /// Each header in order.
     pub(crate) headers: Vec<Header>,
+}
+
+impl Replay {
+    /// The records, in the order of the outputs in the decision.
+    pub(crate) fn records(&self) -> &[RawRecord] {
+        &self.records
+    }
+}
+
+impl RawRecord {
+    /// The bytes of the record, as [`Budget`](crate::decision::limits::Budget)
+    /// counts them. Returns `None` when the sum overflows.
+    pub(crate) fn bytes(&self) -> Option<usize> {
+        let headers = self
+            .headers
+            .iter()
+            .map(|(name, value)| (&**name, value.as_deref()));
+        record_bytes(self.key.as_deref(), self.payload.as_deref(), headers)
+    }
 }
 
 /// The current Kafka id of each topic.
@@ -135,8 +168,8 @@ impl OutcomeReader {
     /// # Errors
     ///
     /// Returns [`OutcomeError::Stopped`] for evidence that no transaction can
-    /// give or for records over the byte limit, and a Kafka error when a
-    /// broker request fails.
+    /// give, [`OutcomeError::Oversized`] for records over the byte limit, and
+    /// a Kafka error when a broker request fails.
     pub(crate) async fn prove<I: TopicIds>(
         &self,
         targets: &Arc<Targets>,
@@ -150,8 +183,17 @@ impl OutcomeReader {
             .map_err(|_| OutcomeError::Closed)?;
         let deadline = Instant::now() + wait;
         targets.check(ids).await?;
-        let outcome =
-            read::outcome(&self.client, targets, self.max_bytes, permit, deadline).await?;
+        let outcome = read::outcome(&self.client, targets, self.max_bytes, permit, deadline)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, OutcomeError::Oversized { .. }) {
+                    error!(
+                        %error,
+                        "Raise max_transactional_bytes_per_call, or move the partition to a \
+                         client with a higher limit."
+                    );
+                }
+            })?;
         targets.check(ids).await?;
         Ok(outcome)
     }

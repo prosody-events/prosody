@@ -6,9 +6,11 @@
 //! `read_uncommitted` read observe, interleaves the partitions, and can cut
 //! either read short, as a timeout does. The byte limit of the proof is the
 //! size of the batch, one byte less, or unbounded. The proof must equal the
-//! model, or be [`Outcome::Unresolved`] when a read was cut.
+//! model, or be [`Proof::Unresolved`] when a read was cut. The copies never
+//! pass the byte limit, so the pass must count each record before it copies
+//! the record.
 
-use super::super::pass::{Pass, Received, conclude, record_bytes};
+use super::super::pass::{Pass, Proof, Received, conclude};
 use super::super::targets::PartitionTargets;
 use super::*;
 use crate::test_util::ModelProperty;
@@ -21,6 +23,11 @@ const PARTITIONS: usize = 3;
 
 /// The most entries of one partition log.
 const ENTRIES: usize = 8;
+
+thread_local! {
+    /// The bytes that the copies of the current proof hold.
+    static COPIED: Cell<usize> = const { Cell::new(0) };
+}
 
 /// One entry of a model log.
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +58,15 @@ struct Case {
     /// Whether the byte limit is the size of the batch, one byte less, or
     /// unbounded.
     budget: u8,
+}
+
+/// Why the model expects a proof to stop.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    /// The evidence stops the proof for this reason.
+    Stopped(Reason),
+    /// The records pass the byte limit.
+    Oversized,
 }
 
 /// One observation of a read.
@@ -101,20 +117,31 @@ fn matches_model(case: Case) -> Result<bool> {
     let targets = targets(outputs, CompactDateTime::MAX)?;
 
     let cut = Cell::new(false);
+    COPIED.set(0);
     let proof = prove(&targets, &logs, &cut);
     let expected = logs.expected();
-    Ok(match (&proof, expected) {
-        (Ok(Outcome::Unresolved), _) => cut.get(),
-        (Ok(outcome), Ok(expected)) => *outcome == expected,
-        (Err(_), Err(expected)) => reason(&proof) == Some(expected),
+    let matches = match (&proof, expected) {
+        (Ok(Proof::Unresolved), _) => cut.get(),
+        (Ok(proof), Ok(expected)) => *proof == expected,
+        (Err(error), Err(expected)) => stop(error) == Some(expected),
         _ => false,
-    })
+    };
+    Ok(matches && COPIED.get() <= logs.max_bytes)
+}
+
+/// Why `error` stopped a proof, or `None` for another error.
+fn stop(error: &OutcomeError) -> Option<Stop> {
+    match error {
+        OutcomeError::Stopped { reason, .. } => Some(Stop::Stopped(*reason)),
+        OutcomeError::Oversized { .. } => Some(Stop::Oversized),
+        _ => None,
+    }
 }
 
 /// Proves the outcome from the reads of the model logs, as
 /// [`read::outcome`](super::super::read) does after its offset checks. Sets
 /// `cut` when a read stops at its cut.
-fn prove(targets: &Arc<Targets>, logs: &Logs, cut: &Cell<bool>) -> Result<Outcome, OutcomeError> {
+fn prove(targets: &Arc<Targets>, logs: &Logs, cut: &Cell<bool>) -> Result<Proof, OutcomeError> {
     conclude(
         targets,
         logs.max_bytes,
@@ -238,7 +265,7 @@ impl Logs {
     }
 
     /// The outcome that the full reads prove.
-    fn expected(&self) -> Result<Outcome, Reason> {
+    fn expected(&self) -> Result<Proof, Stop> {
         let entries: Vec<_> = self
             .slots
             .iter()
@@ -254,10 +281,10 @@ impl Logs {
             )
         };
         if entries.iter().all(visible) {
-            return Ok(Outcome::Committed);
+            return Ok(Proof::Committed);
         }
         if entries.iter().any(visible) {
-            return Err(Reason::Mixed);
+            return Err(Stop::Stopped(Reason::Mixed));
         }
         if entries.iter().any(|entry| {
             matches!(
@@ -268,12 +295,12 @@ impl Logs {
                 }
             )
         }) {
-            return Err(Reason::Missing);
+            return Err(Stop::Stopped(Reason::Missing));
         }
         if self.size > self.max_bytes {
-            return Err(Reason::Oversized);
+            return Err(Stop::Oversized);
         }
-        Ok(Outcome::Aborted(
+        Ok(Proof::Aborted(
             self.slots
                 .iter()
                 .map(|&(partition, offset)| seen(partition, offset, ours(partition, offset)).raw)
@@ -351,15 +378,12 @@ impl Received for Seen {
     }
 
     fn bytes(&self) -> Option<usize> {
-        let raw = &self.raw;
-        let headers = raw
-            .headers
-            .iter()
-            .map(|(name, value)| (&**name, value.as_deref()));
-        record_bytes(raw.key.as_deref(), raw.payload.as_deref(), headers)
+        self.raw.bytes()
     }
 
+    /// Adds the bytes of each copy to [`COPIED`].
     fn raw(&self) -> RawRecord {
+        COPIED.set(COPIED.get() + size(&self.raw));
         self.raw.clone()
     }
 }

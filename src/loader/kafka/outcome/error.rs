@@ -21,8 +21,8 @@ pub(crate) struct At {
     pub(crate) offset: Offset,
 }
 
-/// Why a proof stopped. No transaction can give this evidence, or recovery
-/// cannot hold it. Recovery must stop and keep the decision.
+/// Why a proof stopped. No transaction can give this evidence, so recovery
+/// must stop and keep the decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
     /// Some outputs committed and others did not.
@@ -38,8 +38,6 @@ pub(crate) enum Reason {
     Truncated,
     /// The recovery deadline of the decision passed.
     Expired,
-    /// The raw records of the batch exceed the byte limit of the reader.
-    Oversized,
 }
 
 /// The error of an outcome proof.
@@ -60,6 +58,24 @@ pub(crate) enum OutcomeError {
         reason: Reason,
         /// The output where the proof stopped.
         at: At,
+    },
+
+    /// The aborted records of the batch exceed the call byte limit of the
+    /// client. The decision stays. A client with a higher limit can recover
+    /// the batch.
+    #[error(
+        "the aborted records of transactional batch {batch:?} of segment {segment:?} exceed the \
+         call byte limit of {max_bytes} bytes at {at}. Prosody keeps the decision and tries again"
+    )]
+    Oversized {
+        /// The segment of the decision.
+        segment: SegmentKey,
+        /// The batch of the decision.
+        batch: BatchId,
+        /// The output whose record passed the limit.
+        at: At,
+        /// The call byte limit of the client.
+        max_bytes: usize,
     },
 
     /// A Kafka request failed.
@@ -98,7 +114,6 @@ impl Display for Reason {
             Self::TopicChanged => "the topic has another Kafka id or no longer exists",
             Self::Truncated => "the log no longer holds the saved offset",
             Self::Expired => "the recovery deadline passed",
-            Self::Oversized => "the records of the batch exceed the byte limit of recovery",
         })
     }
 }
@@ -109,7 +124,7 @@ impl ClassifyError for OutcomeError {
             Self::Stopped { .. } => ErrorCategory::Permanent,
             Self::Kafka(error) => error.classify_error(),
             Self::Clock(error) => error.classify_error(),
-            Self::Thread(_) | Self::Closed => ErrorCategory::Transient,
+            Self::Oversized { .. } | Self::Thread(_) | Self::Closed => ErrorCategory::Transient,
             Self::Hostname(_) => ErrorCategory::Terminal,
         }
     }

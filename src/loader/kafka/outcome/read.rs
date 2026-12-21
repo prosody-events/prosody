@@ -8,10 +8,10 @@
 //! caller stops waiting.
 
 use super::super::request::{assign_partition, unassign_partition};
-use super::pass::{Pass, Received, conclude, record_bytes};
+use super::pass::{Pass, Proof, Received, conclude, record_bytes};
 use super::targets::{PartitionTargets, Targets};
-use super::{Outcome, OutcomeError, RawRecord, Reason};
-use crate::kafka::{LogContext, is_connection_failure, log_error};
+use super::{Outcome, OutcomeError, RawRecord, Reason, Replay};
+use crate::kafka::{LogContext, is_connection_failure};
 use crate::record::RECORD_ID_HEADER;
 use crate::{Offset, Topic};
 use rdkafka::config::ClientConfig;
@@ -26,6 +26,7 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::oneshot::{self, Sender};
+use tracing::warn;
 
 /// The longest wait of one poll. The read checks its deadline and its
 /// positions after each poll.
@@ -52,8 +53,9 @@ struct Window<'a> {
 
 /// Proves the outcome of `targets` by the deadline, on a thread of its own.
 /// Returns [`Outcome::Unresolved`] only when the deadline passes first. The
-/// thread holds `permit` until it closes its consumers. The proof copies at
-/// most `max_bytes` of raw records.
+/// thread holds `permit` until it closes its consumers, and an
+/// [`Outcome::Aborted`] replay holds it after that. The proof copies at most
+/// `max_bytes` of raw records.
 pub(super) async fn outcome(
     client: &ClientConfig,
     targets: &Arc<Targets>,
@@ -67,7 +69,7 @@ pub(super) async fn outcome(
     thread::Builder::new()
         .name("prosody-outcome".to_owned())
         .spawn(move || {
-            let outcome = prove(
+            let proof = prove(
                 &client,
                 &targets,
                 max_bytes,
@@ -76,8 +78,15 @@ pub(super) async fn outcome(
                     answer: &answer,
                 },
             );
-            let _ = answer.send(outcome);
-            drop(permit);
+            // A replay keeps the permit. Any other result releases it here.
+            let _ = answer.send(proof.map(|proof| match proof {
+                Proof::Committed => Outcome::Committed,
+                Proof::Aborted(records) => Outcome::Aborted(Replay {
+                    records,
+                    _permit: permit,
+                }),
+                Proof::Unresolved => Outcome::Unresolved,
+            }));
         })
         .map_err(|error| OutcomeError::Thread(Arc::new(error)))?;
     result.await.map_err(|_| OutcomeError::Closed)?
@@ -90,16 +99,16 @@ fn prove(
     targets: &Arc<Targets>,
     max_bytes: usize,
     window: &Window,
-) -> Result<Outcome, OutcomeError> {
+) -> Result<Proof, OutcomeError> {
     let log = reader(client, "read_uncommitted")?;
     let visible = reader(client, "read_committed")?;
 
     // The full log must still hold every saved offset.
     let Some(starts) = offsets(&log, targets, KafkaOffset::Beginning, window)? else {
-        return Ok(Outcome::Unresolved);
+        return Ok(Proof::Unresolved);
     };
     let Some(ends) = offsets(&log, targets, KafkaOffset::End, window)? else {
-        return Ok(Outcome::Unresolved);
+        return Ok(Proof::Unresolved);
     };
     for ((partition, start), end) in targets.partitions().iter().zip(starts).zip(ends) {
         if start > partition.first.offset {
@@ -111,7 +120,7 @@ fn prove(
     }
 
     if !committed_end_passes(&visible, targets, window)? {
-        return Ok(Outcome::Unresolved);
+        return Ok(Proof::Unresolved);
     }
     conclude(
         targets,
@@ -182,7 +191,7 @@ fn offsets(
         };
         match reader.offsets_for_times(query.clone(), left.min(REQUEST)) {
             Err(error) if retried(&error) => {
-                log_error(&error, "an outcome read asks Kafka for its offsets again");
+                warn!(%error, "An outcome read asks Kafka for its offsets again.");
             }
             answer => return Ok(Some(answered(targets, &answer?)?)),
         }
@@ -282,7 +291,7 @@ fn poll(
                 }
             }
             Some(Err(error)) if retried(&error) => {
-                log_error(&error, "an outcome read polls Kafka again");
+                warn!(%error, "An outcome read polls Kafka again.");
             }
             // A failed fetch can hide a record, so no later evidence counts.
             Some(Err(error)) => return Err(error.into()),

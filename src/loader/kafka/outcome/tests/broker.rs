@@ -1,6 +1,7 @@
 //! The whole proof against a real broker, with the transactions of a test
 //! producer.
 
+use super::super::pass::Proof;
 use super::fixture::{LONG_TIMEOUT, SHORT_TIMEOUT, TestTransaction, Written, raw};
 use super::*;
 use crate::kafka::base_config;
@@ -8,7 +9,7 @@ use crate::otel::SpanRelation;
 use crate::test_util::kafka::{BOOTSTRAP, admin, create_topic, delete_topic, with_topic};
 use crate::test_util::{ModelProperty, TEST_RUNTIME, integration_test_count};
 use color_eyre::Result;
-use color_eyre::eyre::{bail, eyre};
+use color_eyre::eyre::{OptionExt, bail, eyre};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use std::sync::OnceLock;
@@ -79,27 +80,18 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
             let Some(&Written { offset, .. }) = aborted.first() else {
                 bail!("the fixture returned no record");
             };
-            // The coordinator writes the abort marker after the abort
-            // returns, so the end can still exclude it.
-            let end = timeout(WAIT, async {
-                loop {
-                    let (_, end) = log_end(topic, 0).await?;
-                    if end > offset + 1 {
-                        return Ok::<_, color_eyre::Report>(end);
-                    }
-                }
-            })
-            .await
-            .map_err(|_| eyre!("the abort marker never reached the partition"))??;
+            assert_eq!(
+                proof(reader.prove(&batch(&aborted)?, &ids(), WAIT).await?),
+                Proof::Aborted(records(&aborted)),
+                "an aborted tail proves aborted"
+            );
+            // The proof waited for the committed end, so the abort marker is
+            // in the log.
+            let (_, end) = log_end(topic, 0).await?;
             assert_eq!(
                 end,
                 offset + 2,
                 "the record and its marker end the partition"
-            );
-            assert_eq!(
-                reader.prove(&batch(&aborted)?, &ids(), WAIT).await?,
-                Outcome::Aborted(records(&aborted)),
-                "an aborted tail proves aborted"
             );
 
             // The producer dies after its commit.
@@ -109,8 +101,8 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
                 .await?;
             committed.commit().await?;
             assert_eq!(
-                reader.prove(&batch(&written)?, &ids(), WAIT).await?,
-                Outcome::Committed,
+                proof(reader.prove(&batch(&written)?, &ids(), WAIT).await?),
+                Proof::Committed,
                 "a commit before the producer dies proves committed"
             );
 
@@ -135,8 +127,8 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
             .await
             .map_err(|_| eyre!("the broker never aborted the transaction"))??;
             assert_eq!(
-                resolved,
-                Outcome::Aborted(records(&written)),
+                proof(resolved),
+                Proof::Aborted(records(&written)),
                 "the broker aborts the transaction of a dead producer"
             );
             Ok(())
@@ -163,15 +155,15 @@ async fn an_open_transaction_is_unresolved() -> Result<()> {
 
         for _ in 0..3_u8 {
             assert_eq!(
-                reader.prove(&targets, &ids(), SHORT_WAIT).await?,
-                Outcome::Unresolved,
+                proof(reader.prove(&targets, &ids(), SHORT_WAIT).await?),
+                Proof::Unresolved,
                 "a timeout proves no outcome"
             );
         }
         open.commit().await?;
         assert_eq!(
-            reader.prove(&targets, &ids(), WAIT).await?,
-            Outcome::Committed,
+            proof(reader.prove(&targets, &ids(), WAIT).await?),
+            Proof::Committed,
             "the commit proves committed"
         );
         Ok(())
@@ -208,7 +200,8 @@ async fn a_dropped_proof_stops_its_reads() -> Result<()> {
 
 /// Mixed evidence, another identity in either log, no identity in the full
 /// log, a missing record, a truncated log, a changed topic, and an expired
-/// deadline each stop the proof.
+/// deadline each stop the proof. Aborted records over the byte limit stop
+/// it too.
 #[tokio::test]
 async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
     with_topic(
@@ -281,10 +274,35 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
                 .await?;
             let result = reader.prove(&batch(&deleted)?, &ids(), WAIT).await;
             assert_eq!(reason(&result), Some(Reason::Truncated), "{result:?}");
+
+            // The aborted record fits a limit of its own size, and passes a
+            // limit one byte lower.
+            let size = b.record.bytes().ok_or_eyre("the record size overflows")?;
+            let mut tight = OutcomeReader {
+                max_bytes: size,
+                ..reader.clone()
+            };
+            let fits = proof(tight.prove(&batch(&aborted)?, &ids(), WAIT).await?);
+            assert_eq!(fits, Proof::Aborted(records(&aborted)), "at the limit");
+            tight.max_bytes = size - 1;
+            let result = tight.prove(&batch(&aborted)?, &ids(), WAIT).await;
+            assert!(
+                matches!(result, Err(OutcomeError::Oversized { .. })),
+                "one byte over the limit: {result:?}"
+            );
             Ok(())
         },
     )
     .await
+}
+
+/// The proof that `outcome` shows, with the records of a replay.
+fn proof(outcome: Outcome) -> Proof {
+    match outcome {
+        Outcome::Committed => Proof::Committed,
+        Outcome::Aborted(replay) => Proof::Aborted(replay.records().to_vec()),
+        Outcome::Unresolved => Proof::Unresolved,
+    }
 }
 
 /// Writes `batch` in one transaction, ends it, and checks the proof.
@@ -309,12 +327,12 @@ fn proves_batch(case: Batch) -> Result<bool> {
         let written = transaction.send(sent).await?;
         let expected = if case.commit {
             transaction.commit().await?;
-            Outcome::Committed
+            Proof::Committed
         } else {
             transaction.abort().await?;
-            Outcome::Aborted(records(&written))
+            Proof::Aborted(records(&written))
         };
-        Ok(reader()?.prove(&batch(&written)?, &ids(), WAIT).await? == expected)
+        Ok(proof(reader()?.prove(&batch(&written)?, &ids(), WAIT).await?) == expected)
     })
 }
 

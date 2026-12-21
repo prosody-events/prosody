@@ -136,6 +136,16 @@ impl Targets {
         }
     }
 
+    /// The error for records that pass `max_bytes` at `at`.
+    pub(super) fn oversized(&self, at: At, max_bytes: usize) -> OutcomeError {
+        OutcomeError::Oversized {
+            segment: self.segment,
+            batch: self.batch,
+            at,
+            max_bytes,
+        }
+    }
+
     /// Checks that the recovery deadline has not passed and that each
     /// destination keeps its Kafka id.
     ///

@@ -4,11 +4,11 @@
 //! observation into evidence for the outputs that it reaches. A pass holds a
 //! cursor for each partition: the outputs below the cursor have evidence, and
 //! the outputs at and above it have none yet. [`conclude`] turns the passes
-//! into an [`Outcome`]. This code does no I/O, so a test can drive it with any
+//! into a [`Proof`]. This code does no I/O, so a test can drive it with any
 //! sequence of observations.
 
 use super::targets::{Target, Targets};
-use super::{Outcome, OutcomeError, RawRecord, Reason};
+use super::{OutcomeError, RawRecord, Reason};
 use crate::Offset;
 use crate::decision::RecordFingerprint;
 use crate::record::RecordId;
@@ -61,6 +61,18 @@ enum Verdict {
     Found,
     /// The read passed each offset with no visible record there.
     Skipped,
+}
+
+/// What the reads of one proof show, before the proof releases its permit.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Proof {
+    /// Every output is visible.
+    Committed,
+    /// Every output aborted. It holds the record of each output, in slot
+    /// order.
+    Aborted(Vec<RawRecord>),
+    /// The evidence is not complete.
+    Unresolved,
 }
 
 /// The `read_committed` pass. A record at a saved offset proves the output
@@ -175,7 +187,7 @@ impl Pass for Uncommitted {
                 .and_then(|bytes| self.copied.checked_add(bytes));
             self.copied = match copied {
                 Some(copied) if copied <= self.max_bytes => copied,
-                _ => return Err(self.cursors.stop(Reason::Oversized, &target)),
+                _ => return Err(self.cursors.oversized(&target, self.max_bytes)),
             };
             if let Some(slot) = self.records.get_mut(target.slot) {
                 *slot = Some(record.raw());
@@ -222,6 +234,11 @@ impl Cursors {
     fn stop(&self, reason: Reason, target: &Target) -> OutcomeError {
         self.targets.stop(reason, target.at)
     }
+
+    /// The error for records that pass `max_bytes` at `target`.
+    fn oversized(&self, target: &Target, max_bytes: usize) -> OutcomeError {
+        self.targets.oversized(target.at, max_bytes)
+    }
 }
 
 /// Concludes the outcome of `targets` from its reads. `committed` reads the
@@ -239,14 +256,14 @@ pub(super) fn conclude(
     max_bytes: usize,
     committed: impl FnOnce(Committed) -> Result<Option<Committed>, OutcomeError>,
     uncommitted: impl FnOnce(Uncommitted) -> Result<Option<Uncommitted>, OutcomeError>,
-) -> Result<Outcome, OutcomeError> {
+) -> Result<Proof, OutcomeError> {
     let verdict = committed(Committed::new(Arc::clone(targets)))?.and_then(|pass| pass.verdict);
     Ok(match verdict {
-        Some(Verdict::Found) => Outcome::Committed,
+        Some(Verdict::Found) => Proof::Committed,
         Some(Verdict::Skipped) => uncommitted(Uncommitted::new(Arc::clone(targets), max_bytes))?
             .and_then(|pass| pass.records.into_iter().collect())
-            .map_or(Outcome::Unresolved, Outcome::Aborted),
-        None => Outcome::Unresolved,
+            .map_or(Proof::Unresolved, Proof::Aborted),
+        None => Proof::Unresolved,
     })
 }
 
