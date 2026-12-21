@@ -1,16 +1,9 @@
-//! The queue entry of a deferred message or timer, which a reload removes
-//! only after its event commits.
-//!
-//! The reload runs the real defer handler outside the dedup filter, on a
-//! selected or ordinary partition. A crash before the decision runs the
-//! reload again. A crash after the decision lets recovery record the dedup id
-//! of the reload, so the next retry skips the handler. In each case the event
-//! publishes each held record once. The commit hook empties the queue.
-//!
-//! A handler that writes keyed state leaves a stage whose evidence also
-//! names the dedup id, and admission records it. A handler that writes no
-//! keyed state leaves only the decision, so only recovery records the id.
+//! A deferred delivery stays eligible until commit. After a crash, the
+//! next owner recovers transactional sends before it retries the queue.
+//! The original source ID suppresses a second call. A timer that the
+//! handler requested at the same time has its own ID and remains eligible.
 
+use std::cell::Cell;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +32,7 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
 use crate::consumer::middleware::defer::timer::TimerDeferStore;
 use crate::consumer::middleware::defer::timer::handler::TimerDeferHandler;
+use crate::consumer::middleware::defer::timer::store::Successor;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
@@ -83,6 +77,7 @@ fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
                 Traffic::Selected(None),
                 Traffic::Selected(Some(Stall::Deciding)),
                 Traffic::Selected(Some(Stall::Decided)),
+                Traffic::Selected(Some(Stall::Cleared)),
             ] {
                 paused(reload(timer, writes, traffic))
                     .wrap_err_with(|| format!("timer {timer}, writes {writes}, {traffic:?}"))?;
@@ -150,7 +145,8 @@ async fn reload(timer: bool, writes: bool, traffic: Traffic) -> Result<()> {
 }
 
 impl<S: TriggerStore> Fixture<S> {
-    /// Check whether the commit hook can still apply the schedule.
+    /// The commit replaces the original delivery in place. A second
+    /// completion of the old tag must leave the successor intact.
     async fn reload_timer<St>(
         &self,
         inner: Filter<MemoryDeduplicationStore>,
@@ -180,18 +176,66 @@ impl<S: TriggerStore> Fixture<S> {
         })?;
         let event = TimerEventRef::new(stored.timer_type, stored.time, stored.tag);
         let source = timer_source(self.segment, KEY, event);
-        let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
-        self.run(&handler, TimerType::DeferredTimer, source, stream, queued)
+        let prepared = Cell::new(None);
+        let original = async || {
+            let (current, _, successor) = queue
+                .get_next_deferred_timer(&self.key)
+                .await?
+                .ok_or_eyre("the deferred timer vanished")?;
+            if current.tag != stored.tag {
+                return Ok(false);
+            }
+            let next = successor
+                .replacement()
+                .ok_or_eyre("the decision has no stored successor")?;
+            ensure!(next.tag != current.tag, "a successor reused the source tag");
+            if let Some(tag) = prepared.replace(Some(next.tag)) {
+                ensure!(tag == next.tag, "recovery changed the successor tag");
+            }
+            Ok(true)
+        };
+        self.run(&handler, TimerType::DeferredTimer, source, stream, original)
             .await?;
 
-        let replacement = (self.timers)
-            .current_timer_tag(&self.key, self.past, TimerType::Application)
+        let successor = async || {
+            let (current, retries, next) = queue
+                .get_next_deferred_timer(&self.key)
+                .await?
+                .ok_or_eyre("the committed timer lost its successor")?;
+            ensure!(
+                current.time == self.past
+                    && current.tag != stored.tag
+                    && retries == 0
+                    && matches!(next, Successor::Empty),
+                "the successor has the wrong identity, retry count or pending request"
+            );
+            Ok::<_, color_eyre::Report>(current.tag)
+        };
+        let tag = successor().await?;
+        if matches!(
+            self.traffic,
+            Traffic::Selected(Some(Stall::Decided | Stall::Cleared))
+        ) {
+            ensure!(
+                Some(tag) == prepared.get(),
+                "the owner replaced the decided successor"
+            );
+        }
+        queue
+            .complete_retry_success(&self.key, self.past, stored.tag)
             .await?;
         ensure!(
-            replacement.is_some()
-                != matches!(self.traffic, Traffic::Selected(Some(Stall::Decided))),
-            "after a commit, the timer manager holds {replacement:?} at the reloaded time, so the \
-             hook lost or kept the replacement"
+            successor().await? == tag,
+            "a stale completion changed the successor"
+        );
+        ensure!(
+            queue.deferred_times(&self.key).await? == [self.past]
+                && self
+                    .timers
+                    .current_timer_tag(&self.key, self.past, TimerType::Application)
+                    .await?
+                    .is_none(),
+            "the queue and timer manager must hold one delivery between them"
         );
         Ok(())
     }
@@ -237,7 +281,8 @@ impl<S: TriggerStore> Fixture<S> {
             .await
     }
 
-    /// A crash must preserve the queue entry until the next owner commits it.
+    /// Check that a crash leaves the original queue entry until
+    /// completion. A second crash interrupts recovery at its final write.
     async fn run<H, St>(
         &self,
         handler: &H,
@@ -288,6 +333,31 @@ impl<S: TriggerStore> Fixture<S> {
 
         if stall.is_some() {
             let broker = tally.broker.restarted();
+            broker.expire();
+            if matches!(stall, Some(Stall::Decided | Stall::Cleared)) {
+                let partial = selected::owner(
+                    &cells,
+                    dedup.clone(),
+                    self.segment,
+                    &broker,
+                    decisions.stalling(Stall::Cleared, tally.crashed.clone()),
+                )?;
+                let interrupted = async {
+                    select! {
+                        () = tally.crashed.notified() => true,
+                        _ = partial.recover(&self.timers) => false,
+                    }
+                };
+                ensure!(
+                    timeout(GUARD, interrupted).await?,
+                    "recovery missed its crash point"
+                );
+                ensure!(
+                    queued().await?,
+                    "the queue retired the entry during recovery"
+                );
+            }
+            let broker = broker.restarted();
             broker.expire();
             let next = selected::owner(&cells, dedup.clone(), self.segment, &broker, decisions)?;
             let event = fired(stream, retry).await?;
