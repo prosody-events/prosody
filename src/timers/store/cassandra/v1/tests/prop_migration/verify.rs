@@ -17,7 +17,7 @@ use strum::VariantArray;
 /// Verifies that segment metadata is correct after migration, and returns the
 /// slab watermark.
 ///
-/// Expected: version V5, the target slab size, the model slab watermark, and
+/// Expected: the model version, the target slab size, the model slab watermark, and
 /// the initial name (not for V1).
 pub(super) fn verify_segment_metadata(
     segment: Option<StoredSegment>,

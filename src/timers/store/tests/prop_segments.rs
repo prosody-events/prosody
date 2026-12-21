@@ -10,12 +10,14 @@
 //! retrieves, and deletes its own segment, its version, and its slab
 //! watermark.
 
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
 use quickcheck::{Arbitrary, Gen};
+use quickcheck_macros::quickcheck;
 use std::error::Error;
 use std::fmt::Debug;
 
@@ -296,4 +298,19 @@ where
     }
 
     Ok(())
+}
+
+/// A segment version reads back as the discriminant it writes, and this
+/// release refuses every value outside 1 to 6 as `Terminal`. A release that
+/// knows only 1 to 5 refuses 6 the same way, so an old owner never acquires a
+/// V6 segment.
+///
+/// Falsify: accept 7, or read 6 as V5.
+#[quickcheck]
+fn prop_segment_versions_round_trip(value: i8) -> bool {
+    let known = (1..=6).contains(&value);
+    match SegmentVersion::try_from(value) {
+        Ok(version) => known && i8::from(version) == value,
+        Err(error) => !known && error.classify_error() == ErrorCategory::Terminal,
+    }
 }
