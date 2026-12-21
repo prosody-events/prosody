@@ -228,9 +228,9 @@ where
         let emptied = (self.attempt_view())
             .flush(access, &permit, CommitKind::Whole)
             .await?;
-        // The serve of this flush leaves the open transaction of its sends in
-        // the slot. The permit keeps it there until the take.
-        let prepared = self.inner.prepared.lock().take();
+        // A dropped dispatch can terminate the event after the flush,
+        // even while this commit holds the session permit.
+        let prepared = self.inner.prepared.lock().take()?;
         let (completed, batch) = match prepared {
             Some(prepared) => {
                 let (completed, batch) = publish(self, prepared, emptied).await?;
@@ -270,6 +270,8 @@ where
 
     fn terminate(&self) {
         self.inner.attempt_gate.end();
+        // A retained handle must not keep the batch open after cancellation.
+        *self.inner.prepared.lock() = Publish::Terminated;
     }
 
     async fn ended(&self) {

@@ -43,6 +43,9 @@ pub(super) enum Publish<P> {
     /// A whole commit took the transaction. Its publish has not yet saved its
     /// decision, failed the attempt, or given the event to recovery.
     Taken,
+    /// The event ended. A detached commit must not treat a cancelled
+    /// transaction as a flush without sends.
+    Terminated,
 }
 
 /// The collections that a checkpoint commits.
@@ -56,15 +59,17 @@ pub(super) enum Extent {
 }
 
 impl<P> Publish<P> {
-    /// Takes the prepared transaction for the publish of a whole commit. The
-    /// slot is then `Taken` until [`Self::end`].
-    pub(super) fn take(&mut self) -> Option<P> {
-        match replace(self, Self::Taken) {
-            Self::Prepared(prepared) => Some(prepared),
-            other => {
-                *self = other;
-                None
+    /// Takes the prepared transaction for a whole commit. Only an idle slot
+    /// permits a commit without sends. A terminated slot refuses the commit.
+    pub(super) fn take(&mut self) -> Result<Option<P>, StateAccessError> {
+        match self {
+            Self::Idle => Ok(None),
+            Self::Prepared(_) => {
+                let prepared = self.end();
+                *self = Self::Taken;
+                Ok(prepared)
             }
+            Self::Taken | Self::Terminated => Err(StateAccessError::Terminated),
         }
     }
 
@@ -73,12 +78,16 @@ impl<P> Publish<P> {
         match replace(self, Self::Idle) {
             Self::Prepared(prepared) => Some(prepared),
             Self::Taken | Self::Idle => None,
+            Self::Terminated => {
+                *self = Self::Terminated;
+                None
+            }
         }
     }
 
     /// Whether a call that returns now fails its attempt.
     pub(super) fn open(&self) -> bool {
-        !matches!(self, Self::Idle)
+        matches!(self, Self::Prepared(_) | Self::Taken)
     }
 }
 

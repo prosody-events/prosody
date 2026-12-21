@@ -11,6 +11,7 @@ use super::workload::REQUIRED;
 use crate::decision::limits::Limits;
 use crate::decision::store::Pending;
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
+use crate::state::session::sealed::StateLifecycle;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, ensure, eyre};
@@ -271,6 +272,50 @@ async fn cancelled(point: Point) -> Result<()> {
     ensure!(
         dispatch.pending().await? == Pending::Idle,
         "the batch did not clear the row"
+    );
+    Ok(())
+}
+
+/// A state handle can outlive the cancelled dispatch. It must release
+/// the prepared transaction even when the stage never finishes.
+#[tokio::test]
+async fn a_retained_session_releases_the_cancelled_transaction() -> Result<()> {
+    init_test_logging();
+    let broker = Broker::default();
+    let mut setup = Setup::new("tx_capacity_retained", broker.clone());
+    setup.parked_stages = 1;
+    let dispatch = Dispatch::start(setup).await?;
+    timeout(GUARD, dispatch.fixture.holds.stage().entered()).await?;
+    dispatch.prepared(1).await?;
+    ensure!(
+        dispatch.session.publishing(),
+        "the session never took the transaction"
+    );
+
+    dispatch.handle.abort();
+    ensure!(
+        dispatch
+            .handle
+            .await
+            .is_err_and(|error| error.is_cancelled()),
+        "the dispatch ended before cancellation"
+    );
+    ensure!(
+        !dispatch.session.publishing(),
+        "the retained session kept the prepared transaction"
+    );
+    let client = dispatch.coordinator.inner().transactions();
+    ensure!(
+        timeout(GUARD, client.idle()).await?,
+        "the reservation remains"
+    );
+    ensure!(
+        broker.aborts() == 1 && broker.commits() == 0,
+        "the batch did not abort once"
+    );
+    ensure!(
+        !dispatch.fixture.recorded(EVENT).await?,
+        "the cancelled event recorded its ID"
     );
     Ok(())
 }

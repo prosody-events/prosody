@@ -6,7 +6,7 @@
 //! source offset. It shares no step with the coordinator.
 
 use super::broker::{Broker, Owner, Seen, client, coordinator};
-use super::fixture::{Fixture, GUARD};
+use super::fixture::{Fixture, GUARD, Store};
 use super::handler::{Input, Keys, Writer};
 use super::oracle::{Call, Op, State};
 use super::probes::{Decisions, Seen as Observed, Watched};
@@ -25,13 +25,15 @@ use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::error::ErrorCategory;
+use crate::loader::MemoryLoader;
 use crate::producer::transaction::Transactions;
 use crate::state::StateName;
-use crate::state::tests::support::Hold;
+use crate::state::manager::EventStateScope;
+use crate::state::tests::support::{Hold, MemoryDeduplicationStore, SessionOver};
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use crossbeam_utils::CachePadded;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -59,6 +61,8 @@ pub(super) const WINDOW: u32 = 600;
 
 /// The coordinator of the dispatch.
 pub(super) type Tx = Watched<Coordinator<Broker, Owner, Decisions>>;
+
+type Session = SessionOver<Store, MemoryDeduplicationStore, MemoryLoader<Value>, Tx>;
 
 /// What one dispatch does.
 pub(super) struct Setup<'a> {
@@ -122,6 +126,8 @@ pub(super) struct Dispatch {
     /// The owner of the partition, which a test can revoke.
     pub(super) owner: Owner,
     pub(super) handle: JoinHandle<()>,
+    /// A clone of the session that outlives the dispatch.
+    pub(super) session: Session,
 }
 
 impl<'a> Setup<'a> {
@@ -225,7 +231,7 @@ impl Dispatch {
         );
         let failures = setup.timer.map(|category| (1, category));
         let outbox = Model::default();
-        let handle = dispatch(
+        let (handle, session) = dispatch(
             &fixture,
             &coordinator,
             &tracker,
@@ -249,6 +255,7 @@ impl Dispatch {
             coordinator,
             owner,
             handle,
+            session,
         })
     }
 
@@ -266,6 +273,7 @@ impl Dispatch {
             None,
         )
         .await
+        .map(|(handle, _)| handle)
     }
 
     /// Dispatches event `event` of another key, `key`, over the same
@@ -300,7 +308,7 @@ impl Dispatch {
             ..self.writer.clone()
         };
         let failures = failure.map(|category| (1, category));
-        let handle = dispatch(
+        let (handle, _) = dispatch(
             &self.fixture,
             &self.coordinator,
             &self.tracker,
@@ -455,29 +463,32 @@ async fn dispatch(
     outbox: &Model,
     event: u128,
     failures: Option<(usize, ErrorCategory)>,
-) -> Result<JoinHandle<()>> {
+) -> Result<(JoinHandle<()>, Session)> {
     let session = fixture.session(&writer.key, event, coordinator.clone());
+    let scope = EventStateScope::new(session.clone());
     let input = writer.input;
     let (count, category) = failures.unwrap_or((0, ErrorCategory::Transient));
-    let context = MockEventContext::new()
-        .with_timer_failures(count, category)
-        .with_session(session);
+    let context = MockEventContext::new().with_timer_failures(count, category);
     let leaf = LeafHandler::with_tables(writer, (), outbox.clone(), FlushBudget::DEFAULT);
     let handler = retry(leaf)?;
     let offset = i64::try_from(event.saturating_sub(EVENT))?;
     let uncommitted = tracker.take(offset).await?;
-    if input == Input::Excise {
+    let handle = if input == Input::Excise {
         let value = ConsumerMessageValue {
             payload: (),
             ..ConsumerMessageValue::default()
         };
         let message = create_test_message_from(value)?.into_uncommitted(uncommitted);
-        return Ok(spawn(async move {
+        spawn(scope.run(move |session| async move {
+            let context = context.with_session(session);
             EventHandler::on_excise(&handler, context, message, DemandType::Normal).await;
-        }));
-    }
-    let message = create_test_message()?.into_uncommitted(uncommitted);
-    Ok(spawn(async move {
-        EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
-    }))
+        }))
+    } else {
+        let message = create_test_message()?.into_uncommitted(uncommitted);
+        spawn(scope.run(move |session| async move {
+            let context = context.with_session(session);
+            EventHandler::on_message(&handler, context, message, DemandType::Normal).await;
+        }))
+    };
+    Ok((handle, session))
 }
