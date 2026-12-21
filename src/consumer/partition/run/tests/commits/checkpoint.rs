@@ -16,6 +16,7 @@
 
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
@@ -231,6 +232,11 @@ async fn commit_in_run(case: Case) -> Result<()> {
         let process = drain(queue, runs, &handler, shared.services(&manager));
         until_crash(process, &tally).await
     };
+    ensure!(
+        !tally.runaway.load(Ordering::SeqCst),
+        "the committing call ran more than {} times, so a commit failed each attempt",
+        plan.heals.max(2)
+    );
     ensure!(
         crashed.as_ref().ok() == Some(&plan.crash),
         "the first owner ended with {crashed:?}, expected Ok({}). An error is a hang",

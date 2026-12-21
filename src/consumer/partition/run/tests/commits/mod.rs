@@ -15,6 +15,7 @@
 use std::future::{pending, ready};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use color_eyre::eyre::{Result, bail, ensure};
 use parking_lot::Mutex;
@@ -133,6 +134,8 @@ struct Tally {
     seen: Arc<Mutex<Vec<Seen>>>,
     /// Notified at the crash point of the committing call.
     crashed: Arc<Notify>,
+    /// Set when the committing call runs more often than any plan allows.
+    runaway: Arc<AtomicBool>,
 }
 
 /// The leaf of the fixtures. Each call writes the count collection and sends
@@ -285,6 +288,12 @@ impl Publisher {
             .map_err(terminal)?;
         if index != self.plan.at {
             return Ok(index);
+        }
+        // A commit that fails every attempt stalls the key. The call stops,
+        // so the hang guard of the test fires at once.
+        if attempt > self.plan.heals.max(2) {
+            self.tally.runaway.store(true, Ordering::SeqCst);
+            pending::<()>().await;
         }
 
         let logged = self.tally.decisions.lock().len();
