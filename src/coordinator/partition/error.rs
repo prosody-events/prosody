@@ -67,6 +67,21 @@ pub(crate) enum PartitionError {
     Shared(Arc<PartitionError>),
 }
 
+impl PartitionError {
+    /// Whether the error reports that the partition stopped, that the client
+    /// lost it, or that the client closed. Another failure or a shutdown
+    /// caused it.
+    pub(super) fn reports_stop(&self) -> bool {
+        match self {
+            Self::Stopped
+            | Self::Lease(LeaseError::Revoked)
+            | Self::Capacity(CapacityError::Closed(_)) => true,
+            Self::Shared(error) => error.reports_stop(),
+            _ => false,
+        }
+    }
+}
+
 impl ClassifyError for PartitionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {

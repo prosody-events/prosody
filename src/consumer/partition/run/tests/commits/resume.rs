@@ -60,6 +60,7 @@ async fn lost_writer() -> Result<()> {
             crash: false,
             overflows: false,
         },
+        writes: true,
         ids: ids.clone(),
         dedup: dedup.clone(),
         tally: tally.clone(),

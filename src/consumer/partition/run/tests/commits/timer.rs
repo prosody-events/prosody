@@ -232,6 +232,7 @@ async fn timer_commit(
             crash: false,
             overflows: false,
         },
+        writes: true,
         ids: Arc::from_iter(fired.reload),
         dedup: dedup.clone(),
         tally: tally.clone(),
