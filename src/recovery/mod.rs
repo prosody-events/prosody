@@ -40,7 +40,6 @@ use crate::state::store::CellStore;
 use crate::timers::store::{SegmentVersion, TriggerStore};
 use std::error::Error;
 use std::future::Future;
-use std::mem::replace;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -286,9 +285,9 @@ where
             let mut coordinates = Vec::with_capacity(records.len());
             match lease.send(records, |placed| coordinates.push(placed)).await {
                 Ok(lease) => Ok((lease, coordinates)),
-                Err(mut failed) => {
-                    let error = replace(&mut failed.error, SendError::Unreserved);
-                    if let Err(abort) = failed.abort().await {
+                Err(failed) => {
+                    let (error, aborted) = failed.abort().await;
+                    if let Err(abort) = aborted {
                         warn!(%abort, "Kafka did not confirm the abort of a resend.");
                     }
                     Err(ResendError::Send(error))

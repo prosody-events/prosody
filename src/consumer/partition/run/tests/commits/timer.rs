@@ -31,8 +31,8 @@ use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::middleware::{
     FallibleEventHandler, FallibleHandler, Settlement, SettlementHandler,
 };
-use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::{Services, process_event};
+use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::loader::MemoryLoader;
 use crate::otel::SpanRelation;
 use crate::record::timer_source;
@@ -200,6 +200,7 @@ async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()
             shutdown_rx: &shutdown_rx,
             timer_manager: &timers,
             state_manager: &manager,
+            stop: &Stop::new("test-topic".into(), 0),
         };
         process_event(event, &handler, services, IDENTITY, relation).await;
     } else {
@@ -209,6 +210,7 @@ async fn timer_commit(heals: usize, deferred: bool, selected: bool) -> Result<()
             shutdown_rx: &shutdown_rx,
             timer_manager: &timers,
             state_manager: &manager,
+            stop: &Stop::new("test-topic".into(), 0),
         };
         process_event(event, &handler, services, IDENTITY, relation).await;
     }

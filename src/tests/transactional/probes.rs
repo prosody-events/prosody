@@ -1,14 +1,16 @@
-//! Probes around the coordinator: a decision store that counts its writes and
-//! can lose the acknowledgment of a decision, and a transactional wrapper that
-//! counts prepares and signals each awaited abort.
+//! Probes around the coordinator: a decision store that counts its writes,
+//! can lose the acknowledgment of a decision, and can park the clear of a
+//! decision, and a transactional wrapper that counts prepares and signals each
+//! finished prepare and each awaited abort.
 
 use super::broker::Owner;
 use crate::batch::{CancelSignal, Sends, Weight};
-use crate::coordinator::{Completes, SessionStage, Transactional, Undecided};
+use crate::coordinator::{Completes, Plan, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
+use crate::state::tests::support::Hold;
 use bytes::Bytes;
 use std::future::Future;
 use std::sync::Arc;
@@ -24,21 +26,25 @@ pub(super) struct Decisions {
     /// While set, a decision lands but its acknowledgment is lost, and the
     /// owner loses the partition.
     losing: Arc<AtomicBool>,
+    /// Parks each clear of the segment row before it reaches the store.
+    clearing: Arc<Hold>,
     owner: Owner,
 }
 
 /// A wrapper that observes the calls into a coordinator. Clones share the
 /// observations.
 #[derive(Clone)]
-pub(super) struct Watched<T> {
+pub(crate) struct Watched<T> {
     inner: T,
     seen: Arc<Seen>,
 }
 
 /// The observations of a [`Watched`] coordinator.
 #[derive(Default)]
-pub(super) struct Seen {
+pub(crate) struct Seen {
     prepares: AtomicUsize,
+    /// Notified when a prepare succeeds.
+    prepared: Notify,
     /// Notified when a caller awaits an abort.
     aborting: Notify,
     /// The awaited aborts that ended.
@@ -69,6 +75,12 @@ impl Decisions {
     pub(super) fn lose_decisions(&self) {
         self.losing.store(true, Ordering::SeqCst);
     }
+
+    /// The gate of each clear of the segment row, such as the retire of a
+    /// batch.
+    pub(super) fn clearing(&self) -> &Hold {
+        &self.clearing
+    }
 }
 
 impl DecisionStore for Decisions {
@@ -81,6 +93,9 @@ impl DecisionStore for Decisions {
     async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Lost> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         let decides = !pending.is_empty();
+        if !decides {
+            self.clearing.park().await;
+        }
         self.inner
             .write(key, pending)
             .await
@@ -101,7 +116,7 @@ impl ClassifyError for Lost {
 
 impl<T> Watched<T> {
     /// Observes `inner`.
-    pub(super) fn new(inner: T) -> Self {
+    pub(crate) fn new(inner: T) -> Self {
         Self {
             inner,
             seen: Arc::default(),
@@ -114,7 +129,7 @@ impl<T> Watched<T> {
     }
 
     /// The observations, which every clone shares.
-    pub(super) fn seen(&self) -> Arc<Seen> {
+    pub(crate) fn seen(&self) -> Arc<Seen> {
         self.seen.clone()
     }
 }
@@ -125,13 +140,18 @@ impl Seen {
         self.prepares.load(Ordering::SeqCst)
     }
 
+    /// Completes when a prepare succeeds.
+    pub(super) async fn prepared(&self) {
+        self.prepared.notified().await;
+    }
+
     /// Completes when a caller awaits an abort.
     pub(super) async fn aborting(&self) {
         self.aborting.notified().await;
     }
 
     /// The count of the awaited aborts that ended.
-    pub(super) fn aborts(&self) -> usize {
+    pub(crate) fn aborts(&self) -> usize {
         self.aborts.load(Ordering::SeqCst)
     }
 }
@@ -146,13 +166,22 @@ impl<T: Transactional> Transactional for Watched<T> {
         self.inner.call_limit()
     }
 
-    fn prepare<'a>(
+    fn prepare<'a, L: StateLifecycle>(
         &'a self,
         sends: Sends,
+        session: &'a L,
+        plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<T::Prepared, T::Error>> + Send + 'a, Sends> {
         self.seen.prepares.fetch_add(1, Ordering::SeqCst);
-        self.inner.prepare(sends, cancel)
+        let prepare = self.inner.prepare(sends, session, plan, cancel)?;
+        Ok(async move {
+            let prepared = prepare.await;
+            if prepared.is_ok() {
+                self.seen.prepared.notify_one();
+            }
+            prepared
+        })
     }
 
     async fn abort(&self, prepared: T::Prepared) {

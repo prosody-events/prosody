@@ -29,7 +29,7 @@ use crate::state::session::{EventSession, MessageMarker};
 use crate::tests::transactional::broker::{Broker, Owner, coordinator};
 
 /// The recovery window of the coordinator, in seconds.
-const WINDOW: u32 = 600;
+pub(super) const WINDOW: u32 = 600;
 
 /// A decision that the coordinator saved.
 #[derive(Debug)]
@@ -178,6 +178,6 @@ pub(super) fn check_commit_run(
 }
 
 /// The segment row of the partition.
-fn row() -> SegmentKey {
+pub(super) fn row() -> SegmentKey {
     SegmentKey::new(SENDS.into(), 0, "commits")
 }

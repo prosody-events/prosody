@@ -41,6 +41,7 @@ use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDedup
 use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::run::process_run;
@@ -128,6 +129,7 @@ async fn crash(
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &first,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let alert = RetryAlert::default();
     let process = Box::pin(process_run(run, &handler, services, IDENTITY, &alert));
@@ -163,6 +165,7 @@ async fn crash(
         shutdown_rx: &next_rx,
         timer_manager: &timers,
         state_manager: &next,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let limit = Runs::new(length).filter(|_| runs);
     let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
@@ -239,6 +242,7 @@ async fn crash_checkpoint(
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &first,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let alert = RetryAlert::default();
     let process = async {
@@ -301,6 +305,7 @@ async fn crash_checkpoint(
         shutdown_rx: &next_rx,
         timer_manager: &timers,
         state_manager: &next,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let counting = Arc::new(Script::one_key(&vec![Step::Count; length], length));
     let limit = Runs::new(length).filter(|_| runs);

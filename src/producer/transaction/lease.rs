@@ -203,13 +203,15 @@ impl<F: Factory> Lease<F> {
 }
 
 impl<F: Factory> Failed<F> {
-    /// Aborts the transaction, as [`Lease::abort`] does.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransactionError::Unresolved`] when the outcome is unknown.
-    pub(crate) fn abort(self) -> impl Future<Output = Result<(), TransactionError>> + Send {
-        self.lease.abort()
+    /// Aborts the transaction, as [`Lease::abort`] does. Returns the failure
+    /// of the send with the result of the abort, which is
+    /// [`TransactionError::Unresolved`] when the outcome is unknown.
+    pub(crate) fn abort(
+        self,
+    ) -> impl Future<Output = (SendError, Result<(), TransactionError>)> + Send {
+        let Self { error, lease } = self;
+        let abort = lease.abort();
+        async move { (error, abort.await) }
     }
 }
 
