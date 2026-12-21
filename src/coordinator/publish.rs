@@ -21,7 +21,6 @@ pub(crate) enum Unpublished {
     Stopped,
 }
 
-#[cfg(test)]
 impl<D> Publishable<D> {
     /// The decided batch, for the commit of the coordinator.
     pub(super) fn into_decided(self) -> D {

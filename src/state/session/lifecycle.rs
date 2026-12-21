@@ -22,7 +22,6 @@ use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
 use futures::future::join;
-#[cfg(test)]
 use smallvec::SmallVec;
 use std::future::Future;
 use std::iter::once;
