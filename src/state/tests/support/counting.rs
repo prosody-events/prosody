@@ -30,6 +30,8 @@ pub(crate) struct OpCounts {
     presence_scans: AtomicUsize,
     provisional_cell_at: AtomicUsize,
     provisional_many: AtomicUsize,
+    /// The cells that the provisional reads asked for.
+    provisional_cells: AtomicUsize,
     batch_widths: Mutex<Vec<usize>>,
     scan_hint: AtomicUsize,
     scan_rows: AtomicUsize,
@@ -163,6 +165,11 @@ impl<S> CountingCellStore<S> {
         self.counts.provisional_many.load(Ordering::Relaxed)
     }
 
+    /// The cells that the provisional point and batch reads asked for.
+    pub(crate) fn provisional_cells(&self) -> usize {
+        self.counts.provisional_cells.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn batch_widths(&self) -> Vec<usize> {
         self.counts.batch_widths.lock().clone()
     }
@@ -192,6 +199,7 @@ impl<S> CountingCellStore<S> {
         self.counts.presence_scans.store(0, Ordering::Relaxed);
         self.counts.provisional_cell_at.store(0, Ordering::Relaxed);
         self.counts.provisional_many.store(0, Ordering::Relaxed);
+        self.counts.provisional_cells.store(0, Ordering::Relaxed);
         self.counts.batch_widths.lock().clear();
         self.counts.scan_hint.store(0, Ordering::Relaxed);
         self.counts.scan_rows.store(0, Ordering::Relaxed);
@@ -252,6 +260,9 @@ impl<S: CellStore> CellStore for CountingCellStore<S> {
         self.counts
             .provisional_cell_at
             .fetch_add(1, Ordering::Relaxed);
+        self.counts
+            .provisional_cells
+            .fetch_add(1, Ordering::Relaxed);
         self.inner.provisional_cell_at(collection, cell).await
     }
 
@@ -264,6 +275,9 @@ impl<S: CellStore> CellStore for CountingCellStore<S> {
     + Send
     + use<'a, S> {
         self.counts.provisional_many.fetch_add(1, Ordering::Relaxed);
+        self.counts
+            .provisional_cells
+            .fetch_add(batch.len(), Ordering::Relaxed);
         self.inner.provisional_many(collection, section, batch)
     }
 

@@ -22,8 +22,8 @@ use crate::state::session::sealed::Staged;
 use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::tests::cell_suite::{FailingCellStore, Poison, PoisonHandle, value_cell};
 use crate::state::tests::support::{
-    HoldingCellStore, Holds, MemoryDeduplicationStore, SessionOver, probe, promote_fully,
-    stage_one_attempt,
+    CountingCellStore, HoldingCellStore, Holds, MemoryDeduplicationStore, SessionOver, probe,
+    promote_fully, stage_one_attempt,
 };
 use crate::state::{
     CollectionId, MemoryBackend, STATE_FANOUT_CONCURRENCY, StateKey, StateName, StateType,
@@ -54,8 +54,9 @@ pub(super) type Store = Cached<HoldingCellStore<FailingCellStore<MemoryCellStore
 /// The keyed state of the next owner of the segment of a [`Fixture`]. It
 /// shares the durable memory cells and the dedup store, as after a crash.
 pub(super) struct Restarted<'a> {
-    /// A cell store with a cold cache over the same cells.
-    pub(super) cell: Cached<MemoryCellStore>,
+    /// A cell store with a cold cache over the same cells. It counts each
+    /// durable call of every restarted owner.
+    pub(super) cell: Cached<CountingCellStore<MemoryCellStore>>,
     /// The collections of the fixture.
     pub(super) registry: Arc<CollectionDefRegistry>,
     /// The segment of the fixture.
@@ -76,6 +77,8 @@ pub(super) struct Fixture {
     dedup: MemoryDeduplicationStore,
     /// The cells under the store, which a reader outside the owner reads.
     cells: MemoryCells,
+    /// The cells as each restarted owner sees them. Clones share the counts.
+    restarts: CountingCellStore<MemoryCellStore>,
     segment: Uuid,
 }
 
@@ -100,6 +103,7 @@ impl Fixture {
             poison,
             registry: Arc::new(registry),
             dedup: MemoryDeduplicationStore::default(),
+            restarts: CountingCellStore::new(MemoryCellStore::new(cells.clone())),
             cells,
             segment: Uuid::new_v4(),
         })
@@ -230,14 +234,18 @@ impl Fixture {
     /// keyspace `name`.
     pub(super) fn restarted(&self, name: &str) -> Result<Restarted<'_>> {
         Ok(Restarted {
-            cell: Cached::new(
-                test_db::cache(name)?,
-                MemoryCellStore::new(self.cells.clone()),
-            ),
+            cell: Cached::new(test_db::cache(name)?, self.restarts.clone()),
             registry: self.registry.clone(),
             segment: self.segment,
             dedup: &self.dedup,
         })
+    }
+
+    /// What every restarted owner did to the cells so far: the listed cells
+    /// that it read, and its durable writes.
+    pub(super) fn restart_cost(&self) -> (usize, usize) {
+        let restarts = &self.restarts;
+        (restarts.provisional_cells(), restarts.durable_writes())
     }
 
     /// The state key of `key` in the segment of the fixture.

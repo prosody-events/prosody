@@ -63,7 +63,10 @@ impl Producer {
 
 impl Member for Producer {
     fn begin(&self) -> KafkaResult<()> {
-        self.broker.log.begins.fetch_add(1, Ordering::SeqCst);
+        let log = &self.broker.log;
+        log.begins.fetch_add(1, Ordering::SeqCst);
+        log.beginning.notify_one();
+        drop(log.hold_begins.blocking_read());
         Ok(())
     }
 

@@ -60,6 +60,11 @@ pub(super) struct Gated {
     pub(super) capacity: Budget,
     /// The timer store of the partition. It holds the segment version.
     pub(super) triggers: Triggers,
+    /// The ownership of the partition. A test revokes it.
+    pub(super) owner: Owner,
+    /// The transactional producers of the client, when the client also
+    /// sends for other partitions. Otherwise each recovery has its own.
+    pub(super) client: Option<Arc<Transactions<Broker>>>,
     pub(super) reads: Arc<AtomicUsize>,
     pub(super) writes: Arc<AtomicUsize>,
     pub(super) hold: Arc<RwLock<()>>,
@@ -75,11 +80,28 @@ impl Gated {
             mode: Mode::Selected,
             triggers: triggers(SegmentVersion::V5),
             capacity: limits.queue(),
+            owner: Owner::default(),
+            client: None,
             reads: Arc::default(),
             writes: Arc::default(),
             hold: Arc::default(),
             writing: Arc::default(),
         }
+    }
+
+    /// The transactional producers of a client over `broker`, with the
+    /// capacity of this store and at most `producers` at once.
+    pub(super) fn producers(
+        &self,
+        broker: &Broker,
+        producers: NonZeroU16,
+    ) -> Result<Arc<Transactions<Broker>>> {
+        let config = TransactionConfiguration {
+            max_concurrent_transactions: producers,
+            timeout: Duration::from_secs(10),
+            capacity: self.capacity,
+        };
+        Ok(Arc::new(Transactions::new(broker.clone(), config)?))
     }
 }
 
@@ -105,7 +127,8 @@ impl DecisionStore for Gated {
 /// its decision and then lets Kafka abort the transaction.
 ///
 /// The owner derives dedup ids with `version`, and has the producer of the
-/// mode of `store`. When `stop` completes first, the recovery stops as at a
+/// mode of `store`. It owns the partition until a test revokes the owner of
+/// `store`. When `stop` completes first, the recovery stops as at a
 /// crash. The function then returns what `stop` returned, and the client of
 /// the stopped recovery. Otherwise the recovery must succeed, and the
 /// function returns `None`.
@@ -129,18 +152,16 @@ pub(super) async fn recover<H>(
     )
     .await?;
     let limits = store.limits;
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: Duration::from_secs(10),
-        capacity: store.capacity,
-    };
     let settings = Settings {
         destinations: Destinations::new(),
         version: Arc::from(version),
         window: CompactDuration::new(WINDOW),
         limits,
     };
-    let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
+    let transactions = match &store.client {
+        Some(client) => client.clone(),
+        None => store.producers(broker, NonZeroU16::MIN)?,
+    };
     let sending = match store.mode {
         Mode::NoProducer => Sending::NoProducer,
         Mode::Unselected => Sending::Unselected(transactions.clone()),
@@ -148,7 +169,7 @@ pub(super) async fn recover<H>(
     };
     let recovering = Recovering::new(
         sending,
-        Owner::default(),
+        store.owner.clone(),
         broker.clone(),
         store.clone(),
         dispatch.segment,

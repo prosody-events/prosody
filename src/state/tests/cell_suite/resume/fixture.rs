@@ -22,6 +22,8 @@ pub(crate) struct DecidedFixture {
     markers: [EventMarker; 2],
     writes: [Vec<(CellKey, ProvisionalWrite)>; 2],
     model: [Model; 2],
+    /// One past the highest coordinate of any cell of the case.
+    width: u8,
     registry: CollectionDefRegistry,
 }
 
@@ -106,6 +108,9 @@ impl DecidedFixture {
             },
             outputs: Vec::new(),
         };
+        let width = (case.writes.iter())
+            .map(|&((_, coordinate), _)| coordinate + 1)
+            .fold(RESUME_CELLS, u8::max);
         Ok(Self {
             refs,
             run,
@@ -113,6 +118,7 @@ impl DecidedFixture {
             markers: pair(markers)?,
             writes: pair(writes)?,
             model,
+            width,
             registry: CollectionDefRegistry::default(),
         })
     }
@@ -236,7 +242,7 @@ impl DecidedFixture {
                 "the Committed row does not name the decided stage"
             );
             for section in 0..SECTIONS.len() as u8 {
-                for coordinate in 0..RESUME_CELLS {
+                for coordinate in 0..self.width {
                     let read =
                         CellRead::<Values>::read(store, id, cell_in(section, coordinate).as_ref())
                             .await?;
@@ -263,6 +269,12 @@ impl DecidedFixture {
     /// The two collections of the stage.
     pub(crate) fn refs(&self) -> &[CollectionRef; 2] {
         &self.refs
+    }
+
+    /// The count of the cells that the Staged row of collection `index`
+    /// lists.
+    pub(crate) fn listed(&self, index: usize) -> usize {
+        self.writes[index].len()
     }
 }
 
