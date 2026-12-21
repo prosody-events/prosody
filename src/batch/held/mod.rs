@@ -5,7 +5,6 @@
 
 // The coordinator of transactional batches will call this module. Until
 // then, only its tests compile it.
-#[cfg(test)]
 mod admission;
 mod answer;
 mod call;
@@ -13,9 +12,11 @@ mod send;
 #[cfg(test)]
 mod tests;
 
+pub use admission::CallLimitError;
+#[cfg(test)]
+pub(crate) use admission::check_call;
 pub use answer::Answer;
 pub(crate) use answer::{Unsent, hold_answer};
-pub use call::Excess;
 pub(crate) use call::Weight;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
@@ -68,14 +69,12 @@ pub(crate) struct HeldWork {
 
 /// The work of the running handler call that a discard drops: the records
 /// and the answers of `unflushed` from these positions, and the call's own
-/// timer calls. `timers` is `None` when the call made no timer call. `held`
-/// is what the call held when the layer started, which a discard restores.
+/// timer calls. `timers` is `None` when the call made no timer call.
 #[derive(Default)]
 struct CallLayer {
     sends: usize,
     answers: usize,
     timers: Option<TimerChange>,
-    held: Weight,
 }
 
 /// The name of the held sends in spans, logs, and failures.
@@ -83,8 +82,8 @@ const SEND: &str = "prosody::send";
 
 /// The work that one flush applies: the records, the timer calls, and the
 /// answers since the last commit. `timers` is `None` when the handler made no
-/// timer call. `refused` is the excess of a call that refused a record over
-/// its limit, which fails the flush before any send.
+/// timer call. `refused` is the limit that a call broke, which fails the
+/// flush before any send.
 ///
 /// Do not put the work of a failed flush back: the attempt fails, and a
 /// retry holds the work again.
@@ -93,20 +92,31 @@ pub(crate) struct Unflushed {
     sends: Sends,
     timers: Option<TimerChange>,
     answers: Answers,
-    refused: Option<Excess>,
+    refused: Option<CallLimitError>,
 }
 
 impl HeldWork {
     /// Starts the call of the event `source`.
     pub(crate) fn start_call(&mut self, source: Uuid) {
         self.call = CallSends::new(source);
-        self.layer.held = Weight::default();
     }
 
     /// The [`Sender`] of the next send of the call to `topic` and `key`. Each
     /// send of the call takes one, also a send whose payload has an event id.
-    pub(crate) fn next_sender(&mut self, topic: Topic, key: &str) -> Sender {
-        self.call.sender(topic, key)
+    ///
+    /// # Errors
+    ///
+    /// [`BatchAccessError::CallLimit`] when the call is refused. It then
+    /// counts no more sends.
+    pub(crate) fn next_sender(
+        &mut self,
+        topic: Topic,
+        key: &str,
+    ) -> Result<Sender, BatchAccessError> {
+        match self.call.refused {
+            Some(error) => Err(BatchAccessError::CallLimit(error)),
+            None => Ok(self.call.sender(topic, key)),
+        }
     }
 
     /// Holds `record` after the others. A call of a partition that sends
@@ -118,18 +128,17 @@ impl HeldWork {
     /// [`BatchAccessError::CallLimit`] when the record does not fit in the
     /// limit of the call, or an earlier record of the call did not. The call
     /// then drops its records since the layer started, and holds no more.
-    /// The records that a commit of the call flushed still count.
     pub(crate) fn push(
         &mut self,
         record: Record,
         limit: Option<(Weight, usize)>,
     ) -> Result<(), BatchAccessError> {
         if let Some((limit, bytes)) = limit
-            && let Err(excess) = self.call.admit(bytes, limit)
+            && let Err(error) = self.call.admit(&record, bytes, limit)
         {
             self.unflushed.sends.truncate(self.layer.sends);
-            self.call.held = self.layer.held;
-            return Err(BatchAccessError::CallLimit(excess));
+            self.call.clear();
+            return Err(BatchAccessError::CallLimit(error));
         }
         self.unflushed.sends.push(record);
         Ok(())
@@ -187,27 +196,22 @@ impl HeldWork {
     /// running call so far.
     pub(crate) fn take_unflushed(&mut self) -> Unflushed {
         self.close_call();
-        self.layer = CallLayer {
-            held: self.call.held,
-            ..CallLayer::default()
-        };
+        self.layer = CallLayer::default();
         take(&mut self.unflushed)
     }
 
     /// Drops the work that the running call held since it started or since
-    /// the last flush, and restores what the call held then. The work of the
-    /// earlier calls stays.
+    /// the last flush, and its count. The work of the earlier calls stays.
     pub(crate) fn discard_call(&mut self) {
         let CallLayer {
             sends,
             answers,
             timers,
-            held,
         } = &mut self.layer;
         self.unflushed.sends.truncate(*sends);
         self.unflushed.answers.truncate(*answers);
         *timers = None;
-        self.call.held = *held;
+        self.call.clear();
         self.call.refused = None;
     }
 
@@ -222,7 +226,6 @@ impl HeldWork {
         }
         self.layer.sends = self.unflushed.sends.len();
         self.layer.answers = self.unflushed.answers.len();
-        self.layer.held = self.call.held;
         self.unflushed.refused = self.unflushed.refused.or(self.call.refused);
     }
 }
@@ -249,7 +252,7 @@ async fn send<C, O, F>(
     context: &C,
     outbox: &O,
     sends: Sends,
-    refused: Option<Excess>,
+    refused: Option<CallLimitError>,
     cancel: CancelSignal<'_>,
     publish: Option<Plan>,
 ) -> Option<PhaseFailure<F>>
@@ -257,9 +260,8 @@ where
     C: EventContext,
     O: Outbox<C::Payload>,
 {
-    if let Some(excess) = refused {
-        let refused = ready(Err(BatchAccessError::CallLimit(excess)));
-        return flush_held(SEND, cancel, refused).await;
+    if let Some(error) = refused {
+        return flush_held(SEND, cancel, ready(Err(BatchAccessError::CallLimit(error)))).await;
     }
     let Ok(lifecycle) = context.state(Registered::new(LifecycleAccess)) else {
         return flush_held(SEND, cancel, sends.flush(outbox, cancel)).await;

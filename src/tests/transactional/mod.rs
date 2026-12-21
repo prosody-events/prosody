@@ -11,6 +11,7 @@ mod failures;
 mod fixture;
 mod handler;
 mod large;
+mod limit;
 mod oracle;
 mod order;
 pub(crate) mod probes;
