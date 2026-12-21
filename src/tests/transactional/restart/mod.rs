@@ -15,9 +15,12 @@
 //! committed state of the call, exactly one visible copy of the original
 //! record, the dedup id of the event, an idle row, and one handler call.
 
+mod owner;
 mod selection;
 mod stop;
+mod upgrade;
 
+use owner::{Gated, Mode, recover, triggers};
 use super::broker::{Broker, Owner};
 use super::dispatch::{Dispatch, EVENT, Setup, TOPIC, WINDOW};
 use super::fixture::{GUARD, INDEX, LEDGER};
@@ -26,6 +29,7 @@ use super::oracle::expect;
 use super::probes::{Decisions, Lost};
 use crate::coordinator::Settings;
 use crate::coordinator::Transactional;
+use crate::producer::transaction::Outgoing;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::decision::{Decision, Destination, SegmentKey};
@@ -34,7 +38,12 @@ use crate::recovery::{Recovering, Sending};
 use crate::state::manager::Recover;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
-use crate::timers::test_support::setup_timer_manager;
+use crate::consumer::partition::ShutdownPhase;
+use crate::telemetry::Telemetry;
+use crate::timers::store::adapter::TableAdapter;
+use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
+use crate::timers::store::{Segment, SegmentVersion};
+use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -67,15 +76,17 @@ enum Crash {
     Committed,
 }
 
-/// The producer of a recovering client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    /// The client has no producer.
-    NoProducer,
-    /// The handlers of the partition send through the ordinary producer.
-    Unselected,
-    /// The handlers of the partition send transactionally.
-    Selected,
+/// The handler call of the first owner.
+#[derive(Clone, Copy, Debug)]
+enum Load {
+    /// One record, under the default limits.
+    One,
+    /// This many records, each with its own key, under a call limit of
+    /// exactly that many records.
+    Large(usize),
+    /// The most records that the default limits allow, each with its own
+    /// key. The capacity of each later client equals the bytes of the batch.
+    Exact,
 }
 
 /// Where a recovery that resends crashes.
@@ -85,52 +96,6 @@ enum Interrupt {
     BeforeUpdate,
     /// After the update of the offsets, while the commit waits.
     AfterUpdate,
-}
-
-/// The decision store of a recovering owner. It counts the writes that
-/// reach the store, and a test can hold each write.
-#[derive(Clone)]
-struct Gated {
-    inner: Decisions,
-    /// The limits of the client that owns the row.
-    limits: Limits,
-    /// The producer of the client that owns the row.
-    mode: Mode,
-    reads: Arc<AtomicUsize>,
-    writes: Arc<AtomicUsize>,
-    hold: Arc<RwLock<()>>,
-    writing: Arc<Notify>,
-}
-
-impl Gated {
-    /// A store over `inner`, for a selected client with `limits`.
-    fn over(inner: Decisions, limits: Limits) -> Self {
-        Self {
-            inner,
-            limits,
-            mode: Mode::Selected,
-            reads: Arc::default(),
-            writes: Arc::default(),
-            hold: Arc::default(),
-            writing: Arc::default(),
-        }
-    }
-}
-
-impl DecisionStore for Gated {
-    type Error = Lost;
-
-    async fn read(&self, key: SegmentKey) -> Result<Option<Bytes>, Lost> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.read(key).await
-    }
-
-    async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Lost> {
-        self.writing.notify_one();
-        let _held = self.hold.read().await;
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.write(key, pending).await
-    }
 }
 
 /// A crash after the decision, at each point of the publish, leaves a batch
@@ -156,7 +121,7 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
             .flat_map(|crash| interrupts.map(move |interrupt| (crash, interrupt)))
             .chain([(Crash::Committed, None)]);
         for (crash, interrupt) in cases {
-            restart(crash, interrupt, 1)
+            restart(crash, interrupt, Load::One)
                 .await
                 .map_err(|error| eyre!("crash {crash:?}, interrupt {interrupt:?}: {error:#}"))?;
         }
@@ -171,7 +136,17 @@ fn a_restart_finishes_a_decided_batch() -> Result<()> {
 #[test]
 fn a_restart_resends_a_large_batch_whole() -> Result<()> {
     init_test_logging();
-    TEST_RUNTIME.block_on(restart(Crash::Decided, Some(Interrupt::AfterUpdate), LARGE))
+    TEST_RUNTIME.block_on(restart(Crash::Decided, Some(Interrupt::AfterUpdate), Load::Large(LARGE)))
+}
+
+/// A batch of the most records that the default limits allow aborts. Each
+/// later client has a capacity of exactly the records and bytes of the
+/// batch, so its resend fills the capacity. Recovery sends the batch again
+/// whole, and a reader sees each original record once.
+#[test]
+fn a_restart_resends_a_batch_that_fills_the_capacity() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(restart(Crash::Decided, Some(Interrupt::AfterUpdate), Load::Exact))
 }
 
 /// Runs the first owner until `crash`, with a call that sends `sends`
@@ -180,8 +155,8 @@ fn a_restart_resends_a_large_batch_whole() -> Result<()> {
 ///
 /// A call of more than one record gives each record its own key, under a
 /// call limit of exactly `sends` records.
-async fn restart(crash: Crash, interrupt: Option<Interrupt>, sends: usize) -> Result<()> {
-    let name = format!("tx_restart_{crash:?}_{interrupt:?}_{sends}").to_lowercase();
+async fn restart(crash: Crash, interrupt: Option<Interrupt>, load: Load) -> Result<()> {
+    let name = format!("tx_restart_{crash:?}_{interrupt:?}_{load:?}").to_lowercase();
     let broker = Broker::default();
     let gated: &[&str] = match crash {
         Crash::Decided | Crash::OnePromoted => &[LEDGER, INDEX],
@@ -196,14 +171,21 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, sends: usize) -> Re
         gated,
         ..Setup::new(&name, broker.clone())
     };
-    if sends > 1 {
-        setup.sends = sends;
-        setup.keys = Keys::Index;
-        setup.limits = Limits::new(Budget {
-            records: sends.max(TRANSACTION.records),
-            bytes: TRANSACTION.bytes,
-        })?;
+    match load {
+        Load::One => {}
+        Load::Large(sends) => {
+            setup.sends = sends;
+            setup.limits = Limits::new(Budget {
+                records: sends.max(TRANSACTION.records),
+                bytes: TRANSACTION.bytes,
+            })?;
+        }
+        Load::Exact => setup.sends = TRANSACTION.records,
     }
+    if setup.sends > 1 {
+        setup.keys = Keys::Index;
+    }
+    let sends = setup.sends;
     let limits = setup.limits;
     let call = setup.call();
     let mut dispatch = Dispatch::start(setup).await?;
@@ -215,7 +197,13 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, sends: usize) -> Re
     drop((&mut dispatch.handle).await);
     drop(commits);
 
-    let store = Gated::over(dispatch.decisions.clone(), limits);
+    let mut store = Gated::over(dispatch.decisions.clone(), limits);
+    if let Load::Exact = load {
+        let sent = broker.sent();
+        let batch = sent.get(..sends).unwrap_or_default();
+        let bytes = batch.iter().map(|raw| raw.size("")).sum();
+        store.capacity = Budget { records: sends, bytes };
+    }
     if let Some(interrupt) = interrupt {
         owner = interrupted(&dispatch, &owner, &store, &name, interrupt).await?;
     }
@@ -278,6 +266,8 @@ async fn restart(crash: Crash, interrupt: Option<Interrupt>, sends: usize) -> Re
     ensure!(pending == Pending::Idle, "the batch did not retire");
     let calls = *dispatch.calls.borrow();
     ensure!(calls == 1, "the handler ran {calls} times");
+    let replays = owner.replays();
+    ensure!(replays == 0, "a finished recovery holds {replays} proof permits");
     Ok(())
 }
 
@@ -305,6 +295,9 @@ async fn interrupted(
                 held
             }
         };
+        // The resend still holds the proof permit of its replay.
+        let replays = owner.replays();
+        ensure!(replays == 1, "the resend holds {replays} proof permits, not 1");
         Ok::<_, color_eyre::Report>(held)
     };
     let crashed = recover(dispatch, owner, store, &format!("{name}_1"), VERSION, stop).await?;
@@ -326,111 +319,6 @@ async fn interrupted(
         if moved { "saved" } else { "did not save" }
     );
     Ok(next)
-}
-
-/// Recovers the batch of `dispatch` as the owner that sees `broker`, with
-/// the cache of its cell store in the fjall keyspace `name`. When the open
-/// transaction gives an unresolved proof, the test checks that the row keeps
-/// its decision and then lets Kafka abort the transaction.
-///
-/// The owner derives dedup ids with `version`, and has the producer of the
-/// mode of `store`. When `stop` completes first, the recovery stops as at a
-/// crash, and the function returns what `stop` returned. Otherwise the
-/// recovery must succeed, and the function returns `None`.
-///
-/// After a success, the function calls the hook once more, as before the
-/// next dispatch. That call must read no row, write no row and begin no
-/// transaction. Only a selected client then sends transactionally.
-async fn recover<H>(
-    dispatch: &Dispatch,
-    broker: &Broker,
-    store: &Gated,
-    name: &str,
-    version: &str,
-    stop: impl Future<Output = Result<H>>,
-) -> Result<Option<H>> {
-    let restarted = dispatch.fixture.restarted(name)?;
-    let (_timers, timers, _shutdown) = setup_timer_manager().await?;
-    let limits = store.limits;
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: Duration::from_secs(10),
-        capacity: limits.queue(),
-    };
-    let settings = Settings {
-        destinations: Arc::from([Destination {
-            name: TOPIC.into(),
-            }]),
-        version: Arc::from(version),
-        window: CompactDuration::new(WINDOW),
-        limits,
-    };
-    let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
-    let sending = match store.mode {
-        Mode::NoProducer => Sending::NoProducer,
-        Mode::Unselected => Sending::Unselected(transactions),
-        Mode::Selected => Sending::Selected(transactions),
-    };
-    let recovering = Recovering::new(
-        sending,
-        Owner::default(),
-        broker.clone(),
-        store.clone(),
-        dispatch.segment,
-        settings,
-        restarted.registry.clone(),
-    );
-
-    // Completes only with an error. A committed batch never gives an
-    // unresolved proof, so then it waits until the recovery ends.
-    let mut proofs = broker.proofs();
-    let expiry = async {
-        proofs
-            .wait_for(|proofs| proofs.unresolved > 0)
-            .await
-            .map_err(|_| eyre!("the broker stopped"))?;
-        decided(store, dispatch.segment).await?;
-        broker.expire();
-        pending::<()>().await;
-        Ok::<(), color_eyre::Report>(())
-    };
-    let recover = async {
-        let recovered =
-            recovering.recover(&restarted.cell, restarted.segment, restarted.dedup, &timers);
-        match select(pin!(recovered), pin!(expiry)).await {
-            Either::Left((recovered, _)) => recovered.map(drop).map_err(|error| eyre!("{error}")),
-            Either::Right((expired, _)) => expired,
-        }
-    };
-    match timeout(GUARD, select(pin!(recover), pin!(stop))).await {
-        Err(_) => bail!("the recovery never finished"),
-        Ok(Either::Left((recovered, _))) => recovered?,
-        Ok(Either::Right((stopped, _))) => return stopped.map(Some),
-    }
-
-    let cost = || {
-        let (reads, writes) = (&store.reads, &store.writes);
-        let count = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
-        (count(reads), count(writes), broker.begins())
-    };
-    let before = cost();
-    let again = recovering.recover(&restarted.cell, restarted.segment, restarted.dedup, &timers);
-    again
-        .await
-        .map_err(|error| eyre!("the next dispatch did not recover: {error}"))?;
-    ensure!(
-        cost() == before,
-        "the hook before the next dispatch changed the reads, writes and begins from {before:?} \
-         to {:?}",
-        cost()
-    );
-    let selected = recovering.call_limit().is_some();
-    ensure!(
-        selected == (store.mode == Mode::Selected),
-        "a {:?} client has a call limit: {selected}",
-        store.mode
-    );
-    Ok(None)
 }
 
 /// The decision in the row of `segment`.

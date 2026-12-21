@@ -6,7 +6,8 @@ use super::super::dispatch::{Dispatch, EVENT, Setup};
 use super::super::fixture::{INDEX, LEDGER};
 use super::super::oracle::expect;
 use super::super::probes::Decisions;
-use super::{Crash, Gated, VERSION, recover, stop_at};
+use super::{Crash, Gated, VERSION, recover, stop_at, triggers};
+use crate::timers::store::SegmentVersion;
 use crate::decision::Decision;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::DecisionStore;
@@ -111,7 +112,11 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
         ),
     ];
     for (case, row, version, reason) in rows {
-        let store = Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT);
+        // On V6 a missing row is lost evidence, never a new segment.
+        let store = Gated {
+            triggers: triggers(SegmentVersion::V6),
+            ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
+        };
         if let Some(row) = &row {
             store.inner.write(segment, row.clone()).await?;
         }

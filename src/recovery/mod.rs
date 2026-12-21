@@ -35,9 +35,9 @@ use crate::producer::transaction::{
     CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, SendError, Transactions,
 };
 use crate::state::resume::ResumeError;
-use crate::state::retry::{Step, StepOutcome, retry_step};
+use crate::state::retry::{Step, StepOutcome, retry_step, retry_until_done};
 use crate::state::store::CellStore;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use std::error::Error;
 use std::future::Future;
 use std::mem::replace;
@@ -56,6 +56,13 @@ pub(crate) use partition::{Recovering, Sending};
 /// The longest read of one proof. A proof without complete evidence then
 /// returns, and recovery proves again.
 const WAIT: Duration = Duration::from_secs(5);
+
+const RAISE: Step<'static> = Step {
+    action: "raise the timer segment version of a partition to version 6",
+    key: None,
+    collection: None,
+    on_rejection: "Prosody tries again.",
+};
 
 const OPEN: Step<'static> = Step {
     action: "read the pending batch of a partition",
@@ -117,6 +124,9 @@ pub(crate) struct Recovery<'a, F: Factory, O, P, C, D, T: TriggerStore> {
     /// names dedup ids that the consumer does not derive, and a decision over
     /// the limits cannot be read.
     pub(crate) settings: &'a Settings,
+    /// The segment version: the one that the assignment read, or V6 after
+    /// an earlier recovery of the assignment raised it.
+    pub(crate) version: SegmentVersion,
     /// The keyed state of the partition.
     pub(crate) keyed: Keyed<'a, C, D, T>,
 }
@@ -136,6 +146,11 @@ where
     /// Reads the row of `segment` from `store`, and finishes its decided
     /// batch. Returns the writer of the idle row, so the partition can decide
     /// its next batch.
+    ///
+    /// The read is also the upgrade to V6. Before V6, a missing row is new:
+    /// recovery writes it idle, and keeps any row that exists. It then raises
+    /// the segment to V6, and repeats until the write succeeds. On V6, a
+    /// missing row stops recovery.
     ///
     /// # Errors
     ///
@@ -159,11 +174,26 @@ where
                 opened => Ok(opened),
             }
         };
+        // A segment before V6 has never decided a batch. Its missing row is
+        // new, so recovery writes it idle. Any row that exists stays.
+        let upgrade = self.version < SegmentVersion::V6;
         let (mut writer, pending) = match retry_step(&alert, lost, OPEN, open).await {
+            StepOutcome::Done(Err(OpenError::Missing)) if upgrade => {
+                let writer = DecisionWriter::initialize(store.clone(), segment, &alert, lost);
+                (writer.await?, Pending::Idle)
+            }
             StepOutcome::Done(opened) => opened.map_err(RecoveryError::Open)?,
             StepOutcome::Skip(error) => return Err(RecoveryError::Open(OpenError::Store(error))),
             StepOutcome::Abandon => return Err(RecoveryError::Revoked),
         };
+        // The row exists now, so the segment can name V6. A V6 segment
+        // whose row is missing stopped above.
+        if upgrade {
+            let raise = || self.keyed.timers.raise_version(SegmentVersion::V6);
+            if !retry_until_done(&alert, lost, RAISE, raise).await {
+                return Err(RecoveryError::Revoked);
+            }
+        }
         let Pending::Decided(mut decision) = pending else {
             return Ok(writer);
         };

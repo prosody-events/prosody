@@ -16,7 +16,7 @@ use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::{MarkerIdentity, Persisted, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, ready};
@@ -144,6 +144,10 @@ where
             owner: parts.owner.clone(),
             prover: &parts.prover,
             settings: &parts.settings,
+            version: match parts.recovered.get() {
+                None => timers.version(),
+                Some(_) => SegmentVersion::V6,
+            },
             keyed: Keyed {
                 cell,
                 registry: &parts.registry,
