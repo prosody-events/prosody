@@ -6,7 +6,12 @@
 //! leaves, so a fixture compares the real run with it.
 
 pub(crate) mod broker;
+mod dispatch;
+mod failures;
 mod fixture;
+mod handler;
+mod large;
 mod oracle;
+mod probes;
 mod publish;
 mod visibility;

@@ -24,7 +24,10 @@
 //! order of first use. The encoder never writes empty bytes, because empty
 //! bytes mean an idle segment.
 
-use super::check::{InvalidDecision, check, check_bytes, check_destinations, check_records};
+use super::check::{
+    InvalidDecision, check, check_bytes, check_destinations, check_records, check_runs,
+};
+use super::limits::Limits;
 use super::{
     BatchId, Decision, Destination, Output, RecordFingerprint, Run, Source, Stage, TopicId,
 };
@@ -50,8 +53,9 @@ const ID: usize = 16;
 const LEN: usize = 4;
 /// The width of a timer identity.
 const TIMER: usize = 1 + 4 + 4;
-/// The width of an output.
-const OUTPUT: usize = LEN + 4 + 8 + ID;
+/// The width of an output: a pointer to one record. Its offset has a fixed
+/// width, so a new offset never changes the size.
+pub(super) const OUTPUT: usize = LEN + 4 + 8 + ID;
 /// The width of the fixed fields of a decision: the format, batch, deadline,
 /// version length, destination count, and run count.
 const HEADER: usize = 1 + ID + 4 + LEN + LEN + LEN;
@@ -62,17 +66,19 @@ pub(crate) type Destinations = SmallVec<[Destination; 4]>;
 impl Decision {
     /// A decision of `runs`, which batch `batch` publishes. `version` is the
     /// dedup version of the dedup ids of the runs, and `deadline` is the
-    /// recovery deadline of the first decision of the batch.
+    /// recovery deadline of the first decision of the batch. `limits` are the
+    /// limits of the client.
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidDecision`] when the decision exceeds a batch limit or
+    /// Returns [`InvalidDecision`] when the decision exceeds a limit or
     /// breaks an invariant.
     pub(crate) fn new(
         batch: BatchId,
         version: Arc<str>,
         deadline: CompactDateTime,
         runs: Vec<Run>,
+        limits: Limits,
     ) -> Result<Self, InvalidDecision> {
         let decision = Self {
             batch,
@@ -80,7 +86,7 @@ impl Decision {
             deadline,
             runs,
         };
-        check(&decision)?;
+        check(&decision, limits)?;
         Ok(decision)
     }
 
@@ -141,20 +147,25 @@ impl Decision {
         buf.freeze()
     }
 
-    /// Decodes a decision. It accepts only the current format, in the exact
-    /// bytes that [`Self::encode`] writes. It checks each limit before it
-    /// allocates, and then the invariants of [`Decision::new`].
+    /// Decodes a decision under `limits`, the limits of the client. It accepts
+    /// only the current format, in the exact bytes that [`Self::encode`]
+    /// writes. It checks each limit before it allocates, and then the
+    /// invariants of [`Decision::new`]. A decision that a client with larger
+    /// limits wrote can exceed `limits`, and then it does not decode.
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::Unsupported`] for another format, and another
+    /// Returns [`DecodeError::Unsupported`] for a later format, and another
     /// [`DecodeError`] for corrupt bytes.
-    pub(crate) fn decode(mut bytes: Bytes) -> Result<Self, DecodeError> {
-        check_bytes(bytes.len())?;
+    pub(crate) fn decode(mut bytes: Bytes, limits: Limits) -> Result<Self, DecodeError> {
+        check_bytes(bytes.len(), limits)?;
         let buf = &mut bytes;
         let format = buf.try_get_u8()?;
-        if format != FORMAT {
+        if format > FORMAT {
             return Err(DecodeError::Unsupported(format));
+        }
+        if format < FORMAT {
+            return Err(DecodeError::Unknown(format));
         }
 
         let batch = BatchId(take_uuid(buf)?);
@@ -171,8 +182,9 @@ impl Decision {
         }
 
         // The smallest run has an empty key, an empty list of completed
-        // calls, a clean stage, and no outputs.
-        let count = take_count(buf, LEN + 1 + LEN + 1 + LEN)?;
+        // calls, a clean stage, and one output.
+        let count = take_count(buf, LEN + 1 + LEN + 1 + LEN + OUTPUT)?;
+        check_runs(count)?;
         let mut runs = Vec::with_capacity(count);
         let mut records = 0;
         for _ in 0..count {
@@ -181,7 +193,7 @@ impl Decision {
             let stage = take_stage(buf)?;
             let count = take_count(buf, OUTPUT)?;
             records += count;
-            check_records(records)?;
+            check_records(records, limits)?;
             let mut outputs = Vec::with_capacity(count);
             for _ in 0..count {
                 let index = buf.try_get_u32()?;
@@ -215,7 +227,7 @@ impl Decision {
         if decision.destinations() != destinations {
             return Err(DecodeError::DestinationList);
         }
-        check(&decision)?;
+        check(&decision, limits)?;
         Ok(decision)
     }
 
@@ -228,13 +240,6 @@ impl Decision {
             }
         }
         destinations
-    }
-
-    /// The exact size of the encoding, in bytes. Batch formation compares it
-    /// with [`DECISION_BYTES`](super::limits::DECISION_BYTES) before it adds a
-    /// run.
-    pub(crate) fn encoded_len(&self) -> usize {
-        self.size(&self.destinations())
     }
 
     /// The exact size of the encoding with `destinations`.
@@ -409,9 +414,8 @@ fn take_text(buf: &mut Bytes) -> Result<Arc<str>, DecodeError> {
         .map_err(|_| DecodeError::Text)
 }
 
-/// Reads a count of items that take at least `width` bytes each. A count that
-/// the remaining bytes cannot hold is truncated, so a corrupt count never
-/// sizes an allocation.
+/// Reads a count of items that take at least `width` bytes each. The bytes
+/// must hold that many items, so a corrupt count never sizes an allocation.
 fn take_count(buf: &mut Bytes, width: usize) -> Result<usize, DecodeError> {
     let count = buf.try_get_u32()? as usize;
     if count.saturating_mul(width) > buf.remaining() {
@@ -435,8 +439,12 @@ pub(crate) enum DecodeError {
     /// cannot read.
     #[error("the batch decision has format {0}, which this release cannot read")]
     Unsupported(u8),
+    /// The format is earlier than the current format, and no release wrote
+    /// it, so the bytes are corrupt.
+    #[error("the batch decision has format {0}, which no release writes")]
+    Unknown(u8),
     /// The bytes end inside a field.
-    #[error("the batch decision is truncated")]
+    #[error("the batch decision ends inside a field")]
     Truncated,
     /// Bytes remain after the last field.
     #[error("the batch decision has {0} bytes after its last field")]
@@ -463,13 +471,14 @@ pub(crate) enum DecodeError {
 }
 
 impl ClassifyError for DecodeError {
-    /// Corrupt bytes are permanent. An unsupported format is terminal: this
-    /// release must not own the segment, and an owner of a later release can
-    /// recover it.
+    /// Corrupt bytes are permanent. A later format is terminal: this release
+    /// must not own the segment, and an owner of a later release can recover
+    /// it.
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Unsupported(_) => ErrorCategory::Terminal,
-            Self::Truncated
+            Self::Unknown(_)
+            | Self::Truncated
             | Self::Trailing(_)
             | Self::Tag(..)
             | Self::Destination(_)

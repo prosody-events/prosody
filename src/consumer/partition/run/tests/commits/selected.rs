@@ -17,6 +17,7 @@ use super::super::registry;
 use super::{KEY, SENDS};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::coordinator::Coordinator;
+use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore};
 use crate::decision::{Decision, Run, SegmentKey, Source, Stage};
 use crate::loader::{MemoryLoader, MessageLoader};
@@ -74,7 +75,7 @@ impl Decisions {
     pub(super) async fn saved(&self) -> Result<Option<Decision>> {
         let bytes = self.inner.read(row()).await?.unwrap_or_default();
         Ok((!bytes.is_empty())
-            .then(|| Decision::decode(bytes))
+            .then(|| Decision::decode(bytes, Limits::DEFAULT))
             .transpose()?)
     }
 }
@@ -92,7 +93,7 @@ impl DecisionStore for Decisions {
             if let Some(last) = self.log.lock().last_mut() {
                 last.cleared.get_or_insert(promotions);
             }
-        } else if let Ok(decision) = Decision::decode(pending.clone()) {
+        } else if let Ok(decision) = Decision::decode(pending.clone(), Limits::DEFAULT) {
             self.log.lock().push(Logged {
                 decision,
                 written: promotions,
@@ -121,8 +122,16 @@ pub(super) async fn owner<D: DeduplicationStore>(
     decisions: Decisions,
 ) -> Result<impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>>
 {
-    let coordinator: Coordinator<Broker, Owner, Decisions> =
-        coordinator(broker, decisions, row(), SENDS, WINDOW).await?;
+    let coordinator: Coordinator<Broker, Owner, Decisions> = coordinator(
+        broker,
+        Owner::default(),
+        decisions,
+        row(),
+        SENDS,
+        WINDOW,
+        Limits::DEFAULT,
+    )
+    .await?;
     Ok(transactional_test_manager(
         cells.clone(),
         dedup,

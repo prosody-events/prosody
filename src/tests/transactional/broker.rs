@@ -4,31 +4,32 @@
 //! them visible to a `read_committed` reader, and an abort drops them. The
 //! model counts each commit request, so a test sees a commit that comes too
 //! early even before a reader could see its records. A test can hold each
-//! abort. [`coordinator`] builds the coordinator of one source partition over
-//! the broker.
+//! abort, fail each commit, and revoke the source partition. [`coordinator`]
+//! builds the coordinator of one source partition over the broker.
 
 use crate::batch::{EnqueueError, Record};
-use crate::coordinator::Coordinator;
-use crate::decision::limits::CLIENT;
+use crate::coordinator::{Coordinator, Settings};
+use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
 use crate::decision::{Destination, SegmentKey, TopicId};
 use crate::producer::transaction::{
     Factory, Failure, Member, Ownership, SendError, TransactionConfiguration, Transactions,
 };
 use crate::record::RecordId;
+use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::{Key, Offset, Partition, Topic};
 use color_eyre::eyre::{Result, ensure};
 use parking_lot::Mutex;
-use rdkafka::error::KafkaResult;
-use std::future::{Future, pending};
+use rdkafka::error::{KafkaError, KafkaResult};
+use std::future::Future;
 use std::mem::take;
 use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::futures::Notified;
-use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, watch};
 use tokio::time::sleep;
 use tracing::Span;
 use uuid::Uuid;
@@ -46,15 +47,23 @@ struct Log {
     source_system: Box<str>,
     /// The time from the enqueue of a record to its delivery.
     delay: Duration,
+    /// The transactions that began.
+    begins: AtomicUsize,
     /// The commit requests that reached the broker.
     commits: AtomicUsize,
+    /// While set, each commit request counts as early.
+    forbidden: AtomicBool,
+    /// The commit requests that arrived while commits were forbidden.
+    early: AtomicUsize,
+    /// While set, each commit fails with an unknown outcome.
+    failing: AtomicBool,
+    /// The clock at the first enqueue.
+    first: Mutex<Option<CompactDateTime>>,
     /// The aborts that ended.
     aborts: AtomicUsize,
     /// Each abort waits to read it. A test holds its write lock to stop
     /// them.
     hold: Arc<RwLock<()>>,
-    /// Notified when an abort starts.
-    aborting: Notify,
     /// Notified when a producer enqueues a record.
     enqueued: Notify,
     /// The records that a `read_committed` reader sees, with their
@@ -70,9 +79,10 @@ pub(crate) struct Producer {
     open: Mutex<Vec<(Seen, RecordId)>>,
 }
 
-/// The owner of the source partition. It never loses the partition.
-#[derive(Clone, Copy)]
-pub(crate) struct Owner;
+/// The owner of the source partition. Clones share it. It holds the
+/// partition until a test revokes it.
+#[derive(Clone, Default)]
+pub(crate) struct Owner(Arc<watch::Sender<bool>>);
 
 impl Broker {
     /// A broker that delivers each record `delay` after its enqueue.
@@ -83,9 +93,41 @@ impl Broker {
         }))
     }
 
+    /// The count of the transactions that began.
+    pub(super) fn begins(&self) -> usize {
+        self.0.begins.load(Ordering::SeqCst)
+    }
+
     /// The count of the commit requests so far.
     pub(crate) fn commits(&self) -> usize {
         self.0.commits.load(Ordering::SeqCst)
+    }
+
+    /// Counts each later commit request as early, until
+    /// [`Self::allow_commits`].
+    pub(super) fn forbid_commits(&self) {
+        self.0.forbidden.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends [`Self::forbid_commits`].
+    pub(super) fn allow_commits(&self) {
+        self.0.forbidden.store(false, Ordering::SeqCst);
+    }
+
+    /// The count of the commit requests that arrived while commits were
+    /// forbidden.
+    pub(super) fn early_commits(&self) -> usize {
+        self.0.early.load(Ordering::SeqCst)
+    }
+
+    /// Fails each later commit with an unknown outcome.
+    pub(super) fn fail_commits(&self) {
+        self.0.failing.store(true, Ordering::SeqCst);
+    }
+
+    /// The clock at the first enqueue, if any record arrived.
+    pub(super) fn first_enqueue(&self) -> Option<CompactDateTime> {
+        *self.0.first.lock()
     }
 
     /// The records that a `read_committed` reader sees.
@@ -103,6 +145,11 @@ impl Broker {
             .collect()
     }
 
+    /// Completes when a producer enqueues a record after the first poll.
+    pub(crate) fn enqueued(&self) -> Notified<'_> {
+        self.0.enqueued.notified()
+    }
+
     /// The count of the aborts that ended.
     pub(super) fn aborts(&self) -> usize {
         self.0.aborts.load(Ordering::SeqCst)
@@ -111,16 +158,6 @@ impl Broker {
     /// Stops each abort until the guard drops.
     pub(super) async fn hold_aborts(&self) -> OwnedRwLockWriteGuard<()> {
         self.0.hold.clone().write_owned().await
-    }
-
-    /// Completes when a producer enqueues a record after the first poll.
-    pub(crate) fn enqueued(&self) -> Notified<'_> {
-        self.0.enqueued.notified()
-    }
-
-    /// Completes when an abort starts.
-    pub(super) async fn aborting(&self) {
-        self.0.aborting.notified().await;
     }
 }
 
@@ -141,19 +178,25 @@ impl Factory for Broker {
 
 impl Member for Producer {
     fn begin(&self) -> KafkaResult<()> {
+        self.broker.0.begins.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     fn commit(&self) -> Result<(), Failure> {
         let log = &self.broker.0;
         log.commits.fetch_add(1, Ordering::SeqCst);
+        if log.forbidden.load(Ordering::SeqCst) {
+            log.early.fetch_add(1, Ordering::SeqCst);
+        }
+        if log.failing.load(Ordering::SeqCst) {
+            return Err(Failure::Unknown(KafkaError::Canceled));
+        }
         log.visible.lock().extend(take(&mut *self.open.lock()));
         Ok(())
     }
 
     fn abort(&self) -> Result<(), Failure> {
         let log = &self.broker.0;
-        log.aborting.notify_one();
         drop(log.hold.blocking_read());
         self.open.lock().clear();
         log.aborts.fetch_add(1, Ordering::SeqCst);
@@ -170,13 +213,20 @@ impl Member for Producer {
     > {
         let seen = (record.topic, record.key.clone(), record.payload.clone());
         self.open.lock().push((seen, record.id.clone()));
+        self.broker.0.enqueued.notify_waiters();
+        let mut first = self.broker.0.first.lock();
+        if first.is_none()
+            && let Ok(now) = CompactDateTime::now()
+        {
+            *first = Some(now);
+        }
+        drop(first);
         let offset = {
             let mut next = self.broker.0.next.lock();
             *next += 1;
             *next - 1
         };
         let delay = self.broker.0.delay;
-        self.broker.0.enqueued.notify_waiters();
         Ok(async move {
             sleep(delay).await;
             Ok((0_i32, offset))
@@ -184,46 +234,63 @@ impl Member for Producer {
     }
 }
 
-impl Ownership for Owner {
-    fn owned(&self) -> bool {
-        true
-    }
-
-    fn revoked(&self) -> impl Future<Output = ()> + Send {
-        pending()
+impl Owner {
+    /// Revokes the partition.
+    pub(super) fn revoke(&self) {
+        self.0.send_replace(true);
     }
 }
 
-/// The coordinator of the source partition of `segment` over `broker`. It
-/// sends only to `topic`, saves its decisions in `decisions`, and gives
-/// recovery `window` seconds from the first send. The segment row must be
-/// idle.
+impl Ownership for Owner {
+    fn owned(&self) -> bool {
+        !*self.0.borrow()
+    }
+
+    fn revoked(&self) -> impl Future<Output = ()> + Send {
+        let mut revoked = self.0.subscribe();
+        async move {
+            // The wait also ends when every owner dropped.
+            let _ = revoked.wait_for(|revoked| *revoked).await;
+        }
+    }
+}
+
+/// The coordinator of the source partition of `segment` over `broker`, with
+/// the client `limits`. It sends only to `topic`, saves its decisions in
+/// `decisions`, and gives recovery `window` seconds from the first send. The
+/// segment row must be idle.
 pub(crate) async fn coordinator<S: DecisionStore>(
     broker: &Broker,
+    owner: Owner,
     decisions: S,
     segment: SegmentKey,
     topic: &str,
     window: u32,
+    limits: Limits,
 ) -> Result<Coordinator<Broker, Owner, S>> {
     let config = TransactionConfiguration {
         max_concurrent_transactions: NonZeroU16::MIN,
         timeout: Duration::from_secs(10),
-        capacity: CLIENT,
+        capacity: limits.queue(),
     };
     let transactions = Arc::new(Transactions::new(broker.clone(), config)?);
     let destination = Destination {
         name: topic.into(),
         id: TopicId::from(Uuid::new_v4()),
     };
-    let (writer, pending) = DecisionWriter::open(decisions, segment).await?;
+    let (writer, pending) = DecisionWriter::open(decisions, segment, limits).await?;
     ensure!(pending == Pending::Idle, "the segment row is not idle");
+    let settings = Settings {
+        destinations: Arc::from([destination]),
+        version: Arc::from("v1"),
+        window: CompactDuration::new(window),
+        limits,
+    };
     Ok(Coordinator::new(
         transactions,
-        Owner,
+        owner,
         writer,
         segment,
-        Arc::from([destination]),
-        Arc::from("v1"),
-        CompactDuration::new(window),
+        settings,
     ))
 }

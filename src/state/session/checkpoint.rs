@@ -1,11 +1,11 @@
 //! Checkpoints: the stage and the promote of keyed state inside a handler
 //! call.
 
-use super::sealed::{Clean, Persisted, StageResult, StateLifecycle, restore};
+use super::sealed::{Clean, Persisted, StageResult, StateLifecycle};
 use super::stage::{new_evidence, stage};
 use super::{KeyedStateSession, SessionInner};
 use crate::batch::{self, EarlierCalls, Emptied, FlushError, holds_object};
-use crate::coordinator::{Completes, Transactional};
+use crate::coordinator::{Completes, Transactional, Unpublished, decide_and_promote};
 use crate::error::{ErrorCategory, RetryAlert};
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
@@ -134,34 +134,28 @@ where
         StageResult::Rejected(rejection) => {
             let restore = rejection.restore(&alert, shutdown);
             join(transactional.abort(prepared), restore).await;
-            return Err(unpublished(session, ErrorCategory::Permanent));
+            return Err(fail_attempt(session, ErrorCategory::Permanent));
         }
         StageResult::Abandoned => {
             transactional.abort(prepared).await;
-            return Err(unpublished(session, ErrorCategory::Terminal));
+            return Err(fail_attempt(session, ErrorCategory::Terminal));
         }
     };
 
     let completes = Completes::Commit(returned.as_ref());
-    let (decided, staged) = match transactional
-        .decide(prepared, session, staged, completes)
-        .await
-    {
+    let decided = decide_and_promote(
+        transactional,
+        session,
+        prepared,
+        staged,
+        completes,
+        &alert,
+        shutdown,
+    );
+    let (decided, persisted) = match decided.await {
         Ok(decided) => decided,
-        Err(Some(staged)) => {
-            // An incomplete restore leaves the residue to admission.
-            let _ = restore(Some(staged), &alert, shutdown).await;
-            return Err(unpublished(session, ErrorCategory::Transient));
-        }
-        Err(None) => return Err(to_recovery(session)),
-    };
-    let persisted = match staged {
-        StageResult::Staged(staged) => staged.promote(&alert, shutdown).await,
-        StageResult::Clean(clean) => Some(Persisted::Clean(clean)),
-        StageResult::Rejected(_) | StageResult::Abandoned => None,
-    };
-    let Some(persisted) = persisted else {
-        return Err(to_recovery(session));
+        Err(Unpublished::Restored) => return Err(fail_attempt(session, ErrorCategory::Transient)),
+        Err(Unpublished::Stopped) => return Err(to_recovery(session)),
     };
     let Some(committed) = transactional.commit(decided, &persisted).await else {
         return Err(to_recovery(session));
@@ -204,7 +198,10 @@ fn drain<B: StateBackend, L>(inner: &SessionInner<B, L>, names: TouchedCollectio
 /// transaction before the decision, for a cause of `category`. The abort and
 /// the restore ran first. Returns the error for the handler. A handler that
 /// ignores it still fails its attempt, so no call settles without its sends.
-fn unpublished<B, L>(session: &KeyedStateSession<B, L>, category: ErrorCategory) -> StateAccessError
+fn fail_attempt<B, L>(
+    session: &KeyedStateSession<B, L>,
+    category: ErrorCategory,
+) -> StateAccessError
 where
     B: StateBackend,
     L: Clone + Send + Sync + 'static,
