@@ -31,7 +31,7 @@ use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
-use crate::decision::limits::{Limits, TRANSACTION};
+use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::loader::MemoryLoader;
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
@@ -41,6 +41,11 @@ use crate::timers::test_support::setup_timer_manager;
 
 /// The tag of each record of a call after its first record.
 const EXTRA: u8 = u8::MAX;
+
+pub(super) const RAISED: Budget = Budget {
+    records: 10_000,
+    ..TRANSACTION
+};
 
 /// The shapes that the generator picks from. The common shapes repeat.
 const SHAPES: [Shape; 9] = [
@@ -72,6 +77,8 @@ pub(super) enum Shape {
     /// A call that fits in one transaction alone, but not after one small
     /// record. Only its records or only its bytes exceed the transaction.
     Large(Excess),
+    /// A permitted call above the target, between small calls.
+    Fanout(usize),
     /// A call one unit over the limit of one call in its first attempt. Each
     /// later attempt sends one record.
     Over(Excess),
@@ -81,6 +88,7 @@ pub(super) enum Shape {
 #[derive(Clone, Debug)]
 struct Case {
     shapes: Vec<Shape>,
+    limit: Budget,
     /// Whether the store rejects the first stage. Only a first run whose
     /// calls all fit can reject.
     rejects: bool,
@@ -106,6 +114,7 @@ impl Shape {
         let small = small();
         match self {
             Self::Zero | Self::Small => (0, 0),
+            Self::Fanout(count) => (count - 1, 0),
             Self::Over(_) if attempt > 1 => (0, 0),
             Self::Large(Excess::Records) => (TRANSACTION.records - 1, 0),
             Self::Over(Excess::Records) => (TRANSACTION.records, 0),
@@ -131,23 +140,30 @@ impl Shape {
     /// # Errors
     ///
     /// The first limit that a record of the call breaks.
-    fn admit(self, open: &mut (usize, usize), attempt: usize) -> Result<(), CallLimitError> {
+    fn admit(
+        self,
+        open: &mut (usize, usize),
+        attempt: usize,
+        limit: Budget,
+    ) -> Result<(), CallLimitError> {
         let mut call = (0, 0);
         for bytes in self.records(attempt) {
             call = (call.0 + 1, call.1 + bytes);
-            if call.0 > TRANSACTION.records {
+            if call.0 > limit.records {
                 return Err(CallLimitError::Records {
                     required: call.0,
-                    available: TRANSACTION.records,
+                    available: limit.records,
                 });
             }
-            if call.1 > TRANSACTION.bytes {
+            if call.1 > limit.bytes {
                 return Err(CallLimitError::Bytes {
                     required: call.1,
-                    available: TRANSACTION.bytes,
+                    available: limit.bytes,
                 });
             }
-            if open.0 + call.0 > TRANSACTION.records || open.1 + call.1 > TRANSACTION.bytes {
+            if open.0 > 0
+                && (open.0 + call.0 > TRANSACTION.records || open.1 + call.1 > TRANSACTION.bytes)
+            {
                 return Err(CallLimitError::Run);
             }
         }
@@ -184,14 +200,26 @@ impl Shape {
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
         let length = usize::from(u8::arbitrary(g) % 4 + 2);
+        if u8::arbitrary(g).is_multiple_of(5) {
+            let mut shapes = vec![Shape::Small; length + 1];
+            let at = 1 + usize::arbitrary(g) % (length - 1);
+            shapes[at] = Shape::Fanout(TRANSACTION.records + 1 + usize::from(u8::arbitrary(g)));
+            return Self {
+                shapes,
+                limit: RAISED,
+                rejects: false,
+            };
+        }
         let shapes: Vec<Shape> = (0..length)
             .map(|_| *g.choose(&SHAPES).unwrap_or(&Shape::Small))
             .collect();
-        let fits = Expected::new(length).run(&shapes, 0).1.is_none();
-        Self {
-            rejects: fits && bool::arbitrary(g),
+        let mut case = Self {
             shapes,
-        }
+            limit: TRANSACTION,
+            rejects: false,
+        };
+        case.rejects = bool::arbitrary(g) && Expected::new(length).run(&case, 0).1.is_none();
+        case
     }
 }
 
@@ -213,14 +241,14 @@ impl Expected {
         let mut start = 0;
         while start < shapes.len() {
             if shapes.len() - start == 1 {
-                expected.alone(shapes, start);
+                expected.alone(case, start);
                 break;
             }
-            let (records, failed) = expected.run(shapes, start);
+            let (records, failed) = expected.run(case, start);
             start = match failed {
                 Some(at) if at > start => {
                     expected.decide(records);
-                    expected.alone(shapes, at);
+                    expected.alone(case, at);
                     at + 1
                 }
                 None if !(case.rejects && start == 0) => {
@@ -230,7 +258,7 @@ impl Expected {
                 _ => {
                     expected.aborts = usize::from(failed.is_none() && records > 0);
                     for at in start..shapes.len() {
-                        expected.alone(shapes, at);
+                        expected.alone(case, at);
                     }
                     shapes.len()
                 }
@@ -241,11 +269,11 @@ impl Expected {
 
     /// Calls the events of a run from `start` until a call fails. Returns
     /// the records that the calls before it hold, and the failed call.
-    fn run(&mut self, shapes: &[Shape], start: usize) -> (usize, Option<usize>) {
+    fn run(&mut self, case: &Case, start: usize) -> (usize, Option<usize>) {
         let mut open = (0, 0);
-        for (at, shape) in shapes.iter().enumerate().skip(start) {
+        for (at, shape) in case.shapes.iter().enumerate().skip(start) {
             self.calls[at] += 1;
-            if let Err(error) = shape.admit(&mut open, self.calls[at]) {
+            if let Err(error) = shape.admit(&mut open, self.calls[at], case.limit) {
                 self.refused.push((at, error.to_string()));
                 return (open.0, Some(at));
             }
@@ -254,11 +282,11 @@ impl Expected {
     }
 
     /// Calls the event at `at` alone until its call fits.
-    fn alone(&mut self, shapes: &[Shape], at: usize) {
+    fn alone(&mut self, case: &Case, at: usize) {
         loop {
             self.calls[at] += 1;
             let mut open = (0, 0);
-            match shapes[at].admit(&mut open, self.calls[at]) {
+            match case.shapes[at].admit(&mut open, self.calls[at], case.limit) {
                 Ok(()) => {
                     self.decide(open.0);
                     return;
@@ -277,24 +305,9 @@ impl Expected {
     }
 }
 
-/// A run of one message for each shape follows the rule of runs, on a
-/// partition that sends transactionally with the default limits.
-///
-/// - No call overtakes an earlier one: the broker shows the records of each
-///   call together, in event order.
-/// - The refused calls and their errors equal the model. A large call fails
-///   after one small record, by its records alone or by its bytes alone. A call
-///   over the limit of one call fails at that limit when no earlier record of
-///   its run is open. A refused call fails although its handler returns `Ok`.
-/// - Each event has the calls of the model, and its first record has one
-///   visible copy, unless its last call sends nothing.
-/// - Each decision holds the records of the model: the earlier calls first,
-///   then the large call alone. A refused call has no decision. Each Kafka
-///   commit has its decision, and each Kafka transaction holds a record.
-/// - The client reserves once for each decision and for each aborted
-///   transaction, so a call with no sends reserves nothing.
-/// - A rejected stage of a run that holds a send aborts one transaction.
-/// - Every later record of a call is visible once, and every offset commits.
+/// Compare calls, refusals, decisions and aborts with the model.
+/// Each accepted record publishes once in event order. Each transaction
+/// reserves once. A call without sends needs no reservation.
 #[test]
 fn prop_a_run_splits_at_the_limits_of_one_transaction() {
     QuickCheck::new().quickcheck((|case| paused(split_run(case))) as fn(Case) -> Result<()>);
@@ -307,6 +320,7 @@ fn prop_a_run_splits_at_the_limits_of_one_transaction() {
 fn a_split_run_awaits_the_abort_of_its_transaction() -> Result<()> {
     paused(split_run(Case {
         shapes: vec![Shape::Small; 2],
+        limit: TRANSACTION,
         rejects: true,
     }))
 }
@@ -338,14 +352,15 @@ async fn split_run(case: Case) -> Result<()> {
         tally: tally.clone(),
     };
     let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
-    let transactions = client(&tally.broker, Limits::DEFAULT)?;
+    let limits = Limits::new(case.limit)?;
+    let transactions = client(&tally.broker, limits)?;
     let coordinator = coordinator(
         transactions.clone(),
         Owner::default(),
         decisions,
         row(),
         WINDOW,
-        Limits::DEFAULT,
+        limits,
     );
     let coordinator = Watched::new(coordinator.await?);
     let seen = coordinator.seen();

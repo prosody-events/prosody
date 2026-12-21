@@ -63,8 +63,7 @@ pub(crate) const DESTINATIONS: usize = 32;
 pub(crate) const DECISION_BYTES: usize = 64 * 1024;
 
 impl Limits {
-    /// The limits of a client with the default call limit.
-    #[cfg(test)]
+    /// The grouping targets also serve as the default call limits.
     pub(crate) const DEFAULT: Self = Self {
         call: TRANSACTION,
         decision: DECISION_BYTES,

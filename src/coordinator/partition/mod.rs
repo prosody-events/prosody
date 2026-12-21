@@ -24,7 +24,7 @@ use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle}
 use crate::timers::duration::CompactDuration;
 use batch::{Link, Outcome};
 use futures::future::try_join_all;
-use join::Open;
+use join::{Open, Planned};
 use smallvec::SmallVec;
 use std::future::Future;
 use std::sync::Arc;
@@ -130,7 +130,7 @@ pub(crate) struct Prepared {
     sends: Arc<Sends>,
     /// The size of the run of the decision without its outputs, as the
     /// prepare checked it.
-    planned: usize,
+    planned: Planned,
 }
 
 /// A member of a batch whose decision is durable.
@@ -196,14 +196,13 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         self.inner.stopped()
     }
 
-    /// Joins batches with `sends`, whose run takes `planned` bytes before
-    /// its outputs, until a batch delivers them. In a prepare, a member that
+    /// Joins batches with `sends` until a batch delivers them. A member that
     /// another member's failure releases before it reads the send joins again
     /// here. A failure then fails the prepare, and the partition does not stop.
     async fn join_until_sent(
         &self,
         sends: &Arc<Sends>,
-        planned: usize,
+        planned: Planned,
     ) -> Result<Link, PartitionError> {
         loop {
             if let Some(link) = self.inner.join(sends, planned).await? {
@@ -217,7 +216,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
     /// again. A `Transient` failure retries after a delay. Any other failure
     /// makes the member give up its decision, which stops the partition, and
     /// settle abandons the event.
-    async fn rejoin(&self, sends: &Arc<Sends>, planned: usize) -> Result<Link, Undecided> {
+    async fn rejoin(&self, sends: &Arc<Sends>, planned: Planned) -> Result<Link, Undecided> {
         loop {
             let error = match self.join_until_sent(sends, planned).await {
                 Ok(link) => return Ok(link),
@@ -282,7 +281,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         };
         // The prepare checked a run of this size, so the batch fits its
         // limits. A run of another size is a defect.
-        if run.encoded_len() != planned {
+        if run.encoded_len() != planned.bytes() {
             drop(sends);
             link.abort().await;
             error!(
@@ -324,18 +323,13 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
         Ok(())
     }
 
-    /// The distinct destinations of `records`, in the order of first use.
-    /// Checks the limits of the decision of the records with a run of `run`
-    /// bytes before its outputs, then each destination. A decision over a
-    /// limit or an unsafe destination fails before any capacity is reserved.
-    ///
-    /// The held work refuses each send over the call limit of records or of
-    /// topics, so a prepare over either is a defect. Only the key, the dedup
-    /// ids and the collection names can make a valid call exceed a limit.
+    /// Checks the decision before any reservation. Returns the verified
+    /// destinations in order of first use. The held work already checked
+    /// the records and topics of each call.
     async fn destinations(
         &self,
         records: &[Record],
-        run: usize,
+        run: Planned,
     ) -> Result<SmallVec<[Destination; 4]>, PartitionError> {
         let mut destinations: SmallVec<[Destination; 4]> = SmallVec::new();
         for record in records {
@@ -362,18 +356,21 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
             );
             return Err(PartitionError::Unchecked(invalid));
         }
-        Decision::check_planned(version, &destinations, run, records.len(), *limits)
-            .inspect_err(|over| {
-                error!(
-                    segment = ?self.segment,
-                    %over,
-                    "The batch decision of a transactional send is larger than the call limit \
-                     of the client allows. Prosody refuses the send before any record goes to \
-                     Kafka, and retries the event. Send fewer records or change fewer \
-                     collections in one call or run."
-                );
-            })
-            .map_err(InvalidDecision::from)?;
+        let check =
+            |limit| Decision::check_planned(version, &destinations, run.bytes(), needed, limit);
+        match run {
+            Planned::Combined(_) => check(Limits::DEFAULT).map_err(InvalidDecision::from)?,
+            Planned::Single(_) => check(*limits)
+                .inspect_err(|over| {
+                    error!(
+                        segment = ?self.segment,
+                        %over,
+                        "The decision exceeds the call limit. Prosody retries the event before \
+                         any send. Send fewer records or change fewer collections in one call."
+                    );
+                })
+                .map_err(InvalidDecision::from)?,
+        }
 
         // A verified topic costs no I/O, and the checks of the others run
         // together.
@@ -402,11 +399,7 @@ where
     }
 
     fn call_limit(&self) -> Option<Weight> {
-        let call = self.inner.settings.limits.call();
-        Some(Weight {
-            records: call.records,
-            bytes: call.bytes,
-        })
+        Some(self.inner.settings.limits.call().into())
     }
 
     fn prepare<'a, L: StateLifecycle>(
@@ -416,7 +409,7 @@ where
         plan: Plan,
         cancel: CancelSignal<'a>,
     ) -> Result<impl Future<Output = Result<Prepared, PartitionError>> + Send + 'a, Sends> {
-        let planned = session.planned_len(plan);
+        let planned = Planned::new(plan, session.planned_len(plan));
         Ok(async move {
             let sends = Arc::new(sends);
             // `cancel` stops the wait of the member. A batch whose member left

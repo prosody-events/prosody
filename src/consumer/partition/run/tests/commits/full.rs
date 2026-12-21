@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::super::{Event, drain, registry, tracker};
 use super::selected::{self, Decisions, WINDOW, row};
+use super::split::RAISED;
 use super::{KEY, SENDS, Tally, terminal};
 use crate::batch::{CallLimitError, Record};
 use crate::consumer::DemandType;
@@ -39,7 +40,7 @@ use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::decision::limits::{DECISION_BYTES, Limits, TRANSACTION};
 use crate::decision::{Decision, Destination, Run, Source, Stage};
-use crate::error::ErrorCategory;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::{MemoryLoader, RawRecord};
 use crate::producer::transaction::Transactions;
 use crate::record::{RECORD_ID_HEADER, RecordId};
@@ -52,12 +53,10 @@ use crate::timers::Trigger;
 use crate::timers::test_support::setup_timer_manager;
 use crate::{SOURCE_SYSTEM_HEADER, Topic};
 
-/// The dedup version of the test coordinator. The decision of each run
-/// holds it.
+/// The dedup version of the test coordinator.
 const VERSION: &str = "v1";
 
-/// The records of each call of a full run: more than half of the call limit,
-/// so two calls do not fit in one transaction.
+/// Two such calls exceed the target by two records.
 const HALF: usize = TRANSACTION.records / 2 + 1;
 
 /// The least key of a small call whose excess is in bytes. The large call
@@ -69,33 +68,27 @@ const PADDED: usize = 4_096;
 /// of an empty `tracestate`, which the model broker never writes.
 const TRACE: usize = "traceparent".len() + 55 + "tracestate".len();
 
-/// A run of three messages whose calls each send [`HALF`] records. Each call
-/// fits alone, but call 2 does not fit in the transaction of call 1. Its
-/// handler ignores the refusal, and the call still fails. The fold discards
-/// it, so call 1 settles in the first attempt. Message 2 then runs alone, and
-/// message 3 starts a new run. No prepare fails and no transaction aborts.
-/// Each record publishes once.
+/// Two calls exceed the target together. The first settles before the
+/// second runs alone, even if the handler ignores the refusal.
 #[test]
 fn a_full_transaction_settles_the_earlier_calls_first() -> Result<()> {
+    split([Shape::records(HALF); 3])
+}
+
+fn split(shapes: [Shape; 3]) -> Result<()> {
     paused(async {
-        const LENGTH: usize = 3;
-        let outcome = dispatch(KEY, &[Shape::records(HALF); LENGTH]).await?;
+        let outcome = dispatch(KEY, &shapes, None).await?;
         let refused = outcome.flood.refused.lock().clone();
-        let run = CallLimitError::Run.to_string();
         ensure!(
-            refused == [(1, run)],
-            "the calls were refused {refused:?}, expected one refusal of call 2 for the run"
+            refused == [(1, CallLimitError::Run.to_string())],
+            "the calls {shapes:?} were refused {refused:?}, expected one refusal of call 2"
         );
-        (outcome.check(|index| if index == 1 { 2 } else { 1 })).await
+        outcome.check(|index| if index == 1 { 2 } else { 1 }).await
     })
 }
 
-/// A run of three messages whose call 2 is larger than call 1 and call 3. Call
-/// 2 fits alone, but not in the transaction of call 1: once by its records
-/// alone, and once by its bytes alone. Its handler ignores the refusal, and the
-/// call still fails. Call 1 settles first. Message 2 then publishes alone, in
-/// one transaction with one decision, and message 3 follows. No call overtakes
-/// an earlier one.
+/// A large call between small calls publishes alone. The combined sends
+/// exceed the record target or the byte target independently.
 #[test]
 fn a_large_call_between_small_calls_waits_for_the_earlier_call() -> Result<()> {
     let small = Shape {
@@ -110,71 +103,76 @@ fn a_large_call_between_small_calls_waits_for_the_earlier_call() -> Result<()> {
     };
     let records = Shape::records(TRANSACTION.records);
     for shapes in [
+        [Shape::records(1), Shape::records(1_025), Shape::records(1)],
         [Shape::records(1), records, Shape::records(1)],
         [small, large, small],
     ] {
+        split(shapes)?;
+    }
+    Ok(())
+}
+
+/// An attempt names both calls. A commit in the second names only the first.
+/// In both cases, a decision one byte above the target splits the run.
+#[test]
+fn a_run_over_its_metadata_splits_into_single_messages() -> Result<()> {
+    metadata(None, 2)
+}
+
+#[test]
+fn a_commit_over_its_metadata_splits_before_checkout() -> Result<()> {
+    metadata(Some(1), 1)
+}
+
+fn metadata(commit: Option<usize>, messages: usize) -> Result<()> {
+    let key = "k".repeat(longest(messages) + 1);
+    paused(async {
+        let sends = [Shape::records(1); 2];
+        let exact = dispatch(&key[1..], &sends, commit).await?;
+        if !exact.decisions_match([2]) {
+            bail!("the run split at exactly 64 KiB");
+        }
+        let outcome = dispatch(&key, &sends, commit).await?;
+        ensure!(
+            outcome.flood.refused.lock().is_empty(),
+            "the held work refused a send"
+        );
+        outcome.check(|_| 2).await
+    })
+}
+
+/// A call above the target must publish before the next call starts.
+/// A commit in the first call names no messages.
+#[test]
+fn a_large_first_call_publishes_alone() -> Result<()> {
+    for commit in [None, Some(0)] {
         paused(async {
-            let outcome = dispatch(KEY, &shapes).await?;
-            let refused = outcome.flood.refused.lock().clone();
-            let run = CallLimitError::Run.to_string();
+            let outcome =
+                dispatch(KEY, &[Shape::records(1_025), Shape::records(1)], commit).await?;
             ensure!(
-                refused == [(1, run)],
-                "the calls {shapes:?} were refused {refused:?}, expected one refusal of call 2"
+                outcome.flood.started.lock().get(1) == Some(&(1, 1)),
+                "the next call started before publication"
             );
-            let decided: Vec<usize> = (outcome.flood.tally.decisions.lock().iter())
-                .map(|logged| outputs(&logged.decision))
-                .collect();
-            ensure!(
-                decided == shapes.map(|shape| shape.records),
-                "the calls {shapes:?} published in decisions of {decided:?} records"
-            );
-            (outcome.check(|index| if index == 1 { 2 } else { 1 })).await
+            outcome.check(|_| 1).await
         })?;
     }
     Ok(())
 }
 
-/// A run whose decision exceeds its limit only by its metadata: a long key,
-/// and the dedup id and the output of each message. The records fit, so the
-/// held work refuses no call. The prepare at the end of the run fails
-/// `Transient` before any send, so the run splits. Each message then settles
-/// alone, where its decision fits. No attempt retries at the size of the run.
-#[test]
-fn a_run_over_its_metadata_splits_into_single_messages() -> Result<()> {
-    paused(async {
-        const LENGTH: usize = 8;
-        let alone = longest(1)?;
-        let run = longest(LENGTH)?;
-        ensure!(
-            run < alone,
-            "a run of {LENGTH} fits a key as long as one message"
-        );
-        let key = "k".repeat(run + (alone - run).div_ceil(2));
-
-        let outcome = dispatch(&key, &[Shape::records(1); LENGTH]).await?;
-        let refused = outcome.flood.refused.lock().clone();
-        ensure!(refused.is_empty(), "the held work refused {refused:?}");
-        outcome.check(|_| 2).await
-    })
-}
-
-/// The sends of one call: `records` records, each with a key of at least
-/// `key` bytes.
+/// One call sends `records` records. Each key has at least `key` bytes.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
     records: usize,
     key: usize,
 }
 
-/// The leaf of the fixtures. The call of the event at each index sends the
-/// records of its [`Shape`], whose tag is the index. A refused send ends the
-/// call's sends, and the call returns `Ok`, as a handler that ignores the
-/// error does.
+/// The handler sends the records of each [`Shape`] and ignores refusals.
 #[derive(Clone)]
 struct Flood {
     shapes: Arc<[Shape]>,
     /// Shares the buffer permit of the first message across its run.
     first: ConsumerMessage<Value>,
+    commit: Option<usize>,
     tally: Tally,
     /// The event index and the error of each refused call.
     refused: Arc<Mutex<Vec<(usize, String)>>>,
@@ -193,11 +191,18 @@ struct Outcome {
 }
 
 impl Outcome {
-    /// Checks that the event at `index` had `calls(index)` calls, that each
-    /// event published the records of its shape once, in event order, and
-    /// that every offset committed. No transaction aborted, and each decision
-    /// holds at most the records of one call. The reservation of each record
-    /// counted the bytes that the broker holds. Each run reserved once.
+    fn decisions_match(&self, sizes: impl IntoIterator<Item = usize>) -> bool {
+        self.flood
+            .tally
+            .decisions
+            .lock()
+            .iter()
+            .map(|entry| outputs(&entry.decision))
+            .eq(sizes)
+    }
+
+    /// Each event publishes once in order. Each call gets one decision.
+    /// Each reservation matches the bytes that the broker holds.
     async fn check(self, calls: impl Fn(usize) -> usize) -> Result<()> {
         let published = self.flood.tally.published();
         let mut tags: Vec<u8> = published.iter().map(|(tag, _)| *tag).collect();
@@ -252,11 +257,11 @@ impl Outcome {
         }
 
         ensure!(self.aborts == 0, "{} transactions aborted", self.aborts);
-        let limit = TRANSACTION.records;
-        for logged in self.flood.tally.decisions.lock().iter() {
-            let held = outputs(&logged.decision);
-            ensure!(held <= limit, "a decision holds {held} of {limit} records");
-        }
+        let sizes = self.flood.shapes.iter().map(|shape| shape.records);
+        ensure!(
+            self.decisions_match(sizes),
+            "the decision sizes differ from the calls"
+        );
         let last = i64::try_from(self.flood.shapes.len())? - 1;
         ensure!(
             self.tracker.shutdown().await == Some(last),
@@ -309,16 +314,23 @@ impl FallibleHandler for Flood {
     type Output = usize;
     type Payload = Value;
 
-    fn on_message<C>(
+    async fn on_message<C>(
         &self,
         context: C,
         message: ConsumerMessage<Value>,
         _demand_type: DemandType,
-    ) -> impl Future<Output = Result<usize, TestError>> + Send
+    ) -> Result<usize, TestError>
     where
         C: EventContext<Payload = Value>,
     {
-        ready(self.call(&context, &message))
+        let index = self.call(&context, &message)?;
+        if self.commit == Some(index) {
+            context
+                .commit()
+                .await
+                .map_err(|error| TestError(error.classify_error()))?;
+        }
+        Ok(index)
     }
 
     /// The fixtures send no excise.
@@ -351,9 +363,9 @@ impl FallibleHandler for Flood {
 }
 
 /// Drains one message of `key` for each of `shapes`, in runs of up to all of
-/// them, through [`Flood`], on a partition that sends transactionally with the
-/// default limits.
-async fn dispatch(key: &str, shapes: &[Shape]) -> Result<Outcome> {
+/// them, through [`Flood`] with a raised call limit.
+async fn dispatch(key: &str, shapes: &[Shape], commit: Option<usize>) -> Result<Outcome> {
+    let limits = Limits::new(RAISED)?;
     let length = shapes.len();
     let cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?;
     let dedup = MemoryDeduplicationStore::new();
@@ -366,11 +378,12 @@ async fn dispatch(key: &str, shapes: &[Shape]) -> Result<Outcome> {
     };
     let tally = Tally::default();
     let flood = Flood {
+        commit,
         shapes: Arc::from(shapes),
         first: first.message().clone(),
         tally: tally.clone(),
         refused: Arc::default(),
-        transactions: client(&tally.broker, Limits::DEFAULT)?,
+        transactions: client(&tally.broker, limits)?,
         started: Arc::default(),
     };
     let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
@@ -380,7 +393,7 @@ async fn dispatch(key: &str, shapes: &[Shape]) -> Result<Outcome> {
         decisions,
         row(),
         WINDOW,
-        Limits::DEFAULT,
+        limits,
     );
     let coordinator = Watched::new(coordinator.await?);
     let seen = coordinator.seen();
@@ -471,29 +484,15 @@ fn header<'a>(raw: &'a RawRecord, name: &str) -> Result<&'a str> {
     Ok(from_utf8(value)?)
 }
 
-/// The longest key whose run of `messages` messages, with one record each
-/// and no staged collection, has a decision within the default limits.
-fn longest(messages: usize) -> Result<usize> {
+/// A key of this length makes a decision of exactly 64 KiB for two sends.
+fn longest(messages: usize) -> usize {
     let destinations = [Destination {
         name: Topic::from(SENDS),
     }];
-    let fits = |length: usize| {
-        let key = Arc::from("k".repeat(length));
-        let run = Run::planned_len(&key, Source::messages_len(messages), Stage::staged_len([]));
-        Decision::check_planned(VERSION, &destinations, run, messages, Limits::DEFAULT).is_ok()
-    };
-    let (mut low, mut high) = (0, DECISION_BYTES);
-    if !fits(low) || fits(high) {
-        bail!("no key length bounds a run of {messages} messages");
-    }
-    // `low` fits and `high` does not.
-    while high - low > 1 {
-        let middle = low + (high - low) / 2;
-        if fits(middle) {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    Ok(low)
+    let run = Run::planned_len(
+        &Arc::from(""),
+        Source::messages_len(messages),
+        Stage::staged_len([]),
+    );
+    DECISION_BYTES - Decision::planned_len(VERSION, &destinations, run, 2)
 }
