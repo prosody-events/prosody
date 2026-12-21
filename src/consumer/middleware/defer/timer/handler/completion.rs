@@ -35,9 +35,7 @@ impl Completion {
     pub(super) fn new(key: Key, replacement: Arc<Replacement>) -> Self {
         Self { key, replacement }
     }
-}
 
-impl Completion {
     /// Removes the timer from the queue after its source committed, and then
     /// schedules its replacement. Each step makes one attempt. After a failed
     /// removal, the retry timer fires again, and the dedup filter skips the

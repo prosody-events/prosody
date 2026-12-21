@@ -32,9 +32,7 @@ impl Completion {
     pub(super) fn new(key: Key, offset: Offset) -> Self {
         Self { key, offset }
     }
-}
 
-impl Completion {
     /// Removes the message from the queue after its source committed. It
     /// makes one attempt. After a failure, the retry timer fires again, and
     /// the dedup filter skips the message.
