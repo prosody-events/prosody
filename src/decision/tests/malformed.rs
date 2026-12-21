@@ -49,8 +49,6 @@ enum Invariant {
     Partition(Partition),
     /// The first output of the last run has this negative offset.
     Offset(Offset),
-    /// The second output has the topic name of the first and another id.
-    TopicIds,
 }
 
 /// A corrupt field of the last run.
@@ -97,23 +95,22 @@ pub(in crate::decision) enum Damage {
 
 impl Arbitrary for Malformed {
     fn arbitrary(g: &mut Gen) -> Self {
-        let defect = match below(g, 15) {
+        let defect = match below(g, 14) {
             0 => Defect::Value(Invariant::Empty),
             1 => Defect::Value(Invariant::Collections),
             2 => Defect::Value(Invariant::Partition(
                 Partition::arbitrary(g) | Partition::MIN,
             )),
             3 => Defect::Value(Invariant::Offset(Offset::arbitrary(g) | Offset::MIN)),
-            4 => Defect::Value(Invariant::TopicIds),
-            5 => Defect::Bytes(Field::Source(tag(g, 2))),
-            6 => Defect::Bytes(Field::TimerType(invalid(g, 4))),
-            7 => Defect::Bytes(Field::Reload(tag(g, 3))),
-            8 => Defect::Bytes(Field::Stage(tag(g, 2))),
-            9 => Defect::Bytes(Field::StateType(invalid(g, 2))),
-            10 => Defect::Bytes(Field::Name),
-            11 => Defect::Bytes(Field::Text),
-            12 => Defect::Bytes(Field::Destination(u32::arbitrary(g))),
-            13 => Defect::Bytes(Field::DestinationList),
+            4 => Defect::Bytes(Field::Source(tag(g, 2))),
+            5 => Defect::Bytes(Field::TimerType(invalid(g, 4))),
+            6 => Defect::Bytes(Field::Reload(tag(g, 3))),
+            7 => Defect::Bytes(Field::Stage(tag(g, 2))),
+            8 => Defect::Bytes(Field::StateType(invalid(g, 2))),
+            9 => Defect::Bytes(Field::Name),
+            10 => Defect::Bytes(Field::Text),
+            11 => Defect::Bytes(Field::Destination(u32::arbitrary(g))),
+            12 => Defect::Bytes(Field::DestinationList),
             _ => Defect::Value(Invariant::Outputs),
         };
         Self {
@@ -217,7 +214,7 @@ impl Malformed {
 /// Breaks `invariant` in `last`, and returns the error that it causes.
 /// [`Invariant::Empty`] needs the whole decision, so the caller breaks it.
 fn break_invariant(last: &mut Run, invariant: Invariant) -> InvalidDecision {
-    let [first, second] = &mut last.outputs[..] else {
+    let [first, _] = &mut last.outputs[..] else {
         return InvalidDecision::Empty;
     };
     match invariant {
@@ -247,13 +244,6 @@ fn break_invariant(last: &mut Run, invariant: Invariant) -> InvalidDecision {
                 offset,
             }
         }
-        Invariant::TopicIds => {
-            second.destination = Destination {
-                name: first.destination.name,
-                id: TopicId::from(Uuid::from_u128(!first.destination.id.0.as_u128())),
-            };
-            InvalidDecision::TopicIds(first.destination.name)
-        }
     }
 }
 
@@ -263,7 +253,6 @@ fn last_run(g: &mut Gen) -> Run {
     let output = |name: &str, g: &mut Gen| Output {
         destination: Destination {
             name: Topic::from(name),
-            id: TopicId::from(uuid(g)),
         },
         partition: Partition::arbitrary(g) & Partition::MAX,
         offset: Offset::arbitrary(g) & Offset::MAX,

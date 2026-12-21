@@ -39,8 +39,7 @@ type Schema = (Vec<(String, String, String)>, Option<Options>);
 
 /// Message rows keep their ids and their expiry through the migration, and
 /// the deduplication schema, with its compaction and TTL options, stays the
-/// same. Only the new `pending_sends` table
-/// has a column for recovery data.
+/// same. Only the new `pending_sends` table has a column for recovery data.
 #[tokio::test]
 async fn upgrade_keeps_message_rows() -> Result<()> {
     init_test_logging();
