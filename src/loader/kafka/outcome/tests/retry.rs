@@ -75,13 +75,13 @@ async fn waits_one_poll_interval_before_asking_again() -> Result<()> {
             deadline: Instant::now() + Duration::from_hours(1),
             answer: &answer,
         };
-        let mut asks = 0;
+        let mut asks = 0_u8;
         ask_again(
             &window,
             |_| {
-                asks += 1;
+                asks += 1_u8;
                 let _ = asked.send(Step::Ask);
-                if asks < 3 {
+                if asks < 3_u8 {
                     Err(KafkaError::MetadataFetch(RDKafkaErrorCode::AllBrokersDown))
                 } else {
                     Ok(())
@@ -97,13 +97,13 @@ async fn waits_one_poll_interval_before_asking_again() -> Result<()> {
     });
 
     assert_eq!(next(&mut steps).await?, Step::Ask);
-    for _ in 0..2 {
+    for _ in 0_u8..2_u8 {
         assert_eq!(
             next(&mut steps).await?,
             Step::Wait(POLL),
             "the read asked again before one poll interval passed",
         );
-        advance(POLL - ONE_MS).await;
+        advance(POLL.saturating_sub(ONE_MS)).await;
         assert!(
             steps.try_recv().is_err(),
             "the read asked again before one poll interval passed",
