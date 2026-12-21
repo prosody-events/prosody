@@ -1,7 +1,7 @@
 //! The coordinator of one source partition, over the producer pool of its
 //! client and the segment row of the partition.
 
-use super::{Completes, SessionStage, Transactional, Undecided};
+use super::{Completes, DestinationError, Destinations, SessionStage, Transactional, Undecided};
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::decision::limits::{DESTINATIONS, Limits};
@@ -17,6 +17,7 @@ use crate::producer::transaction::{
 use crate::state::session::sealed::{DecisionRun, MarkerIdentity, Persisted, StateLifecycle};
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
 use crate::timers::duration::CompactDuration;
+use futures::future::try_join_all;
 use smallvec::SmallVec;
 use std::future::Future;
 use std::mem::replace;
@@ -44,9 +45,9 @@ pub(crate) struct Coordinator<F: Factory, O, S> {
 /// The settings of a client that each coordinator of the client shares.
 #[derive(Clone)]
 pub(crate) struct Settings {
-    /// The destinations whose recovery window the client verified. A record
-    /// to another topic fails its prepare.
-    pub(crate) destinations: Arc<[Destination]>,
+    /// The destinations whose recovery window the client verified. A
+    /// prepare checks each other topic before it sends.
+    pub(crate) destinations: Destinations,
     /// The dedup version that derives the dedup ids of the sources.
     pub(crate) version: Arc<str>,
     /// The time from the first send that recovery has to finish the batch.
@@ -168,18 +169,20 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         self.writer.try_lock().is_ok_and(|writer| writer.is_none())
     }
 
-    /// The verified destination of `topic`.
-    fn destination(&self, topic: Topic) -> Result<Destination, PartitionError> {
-        (self.settings.destinations.iter())
-            .find(|destination| destination.name == topic)
-            .copied()
-            .ok_or(PartitionError::Unverified(topic))
+    /// Checks that `topic` keeps its records for the recovery window, and
+    /// records that it passed.
+    async fn destination(&self, topic: Topic) -> Result<(), PartitionError> {
+        let window = self.settings.window.into();
+        self.transactions.verify(topic, window).await?;
+        self.settings.destinations.insert(topic);
+        Ok(())
     }
 
     /// The distinct destinations of `records`, in the order of first use.
-    /// Checks each destination and the limits that the records decide. A
-    /// call over its limits fails before it reserves capacity.
-    fn destinations(
+    /// Checks the limits that the records decide, then each destination. A
+    /// call over its limits or with an unsafe destination fails before it
+    /// reserves capacity.
+    async fn destinations(
         &self,
         records: &[Record],
     ) -> Result<SmallVec<[Destination; 4]>, PartitionError> {
@@ -190,7 +193,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         }
         let mut destinations = SmallVec::new();
         for record in records {
-            let destination = self.destination(record.topic)?;
+            let destination = Destination { name: record.topic };
             if !destinations.contains(&destination) {
                 destinations.push(destination);
             }
@@ -198,6 +201,13 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         if destinations.len() > DESTINATIONS {
             return Err(InvalidDecision::Destinations(destinations.len()).into());
         }
+        // A verified topic costs no I/O, and the checks of the others run
+        // together.
+        let verified = &self.settings.destinations;
+        let checks = (destinations.iter())
+            .filter(|destination| !verified.verified(destination.name))
+            .map(|destination| self.destination(destination.name));
+        try_join_all(checks).await?;
         Ok(destinations)
     }
 
@@ -214,7 +224,7 @@ impl<F: Factory, O: Ownership + 'static, S: DecisionStore> Inner<F, O, S> {
         if self.stopped() {
             return Err(PartitionError::Stopped);
         }
-        let destinations = self.destinations(records)?;
+        let destinations = self.destinations(records).await?;
         let lease = async {
             let reservation = self.transactions.reserve(records).await?;
             Ok::<_, PartitionError>(self.requester.begin(reservation).await?)
@@ -417,9 +427,9 @@ async fn abort(abort: impl Future<Output = Result<(), TransactionError>>) {
 /// A failed prepare.
 #[derive(Debug, Error)]
 pub(crate) enum PartitionError {
-    /// The client did not verify the recovery window of the destination.
-    #[error("the destination {0} has no verified recovery window")]
-    Unverified(Topic),
+    /// A destination can remove a record before recovery reads it.
+    #[error(transparent)]
+    Destination(#[from] DestinationError),
 
     /// The records break a limit of one batch decision.
     #[error(transparent)]
@@ -458,8 +468,8 @@ pub(crate) enum PartitionError {
 impl ClassifyError for PartitionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Unverified(_)
-            | Self::Stopped
+            Self::Destination(error) => error.classify_error(),
+            Self::Stopped
             | Self::Unplaced
             | Self::Lease(LeaseError::Revoked)
             | Self::Capacity(CapacityError::Closed(_)) => ErrorCategory::Terminal,

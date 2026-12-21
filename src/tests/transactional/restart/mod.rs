@@ -24,11 +24,11 @@ use super::fixture::{GUARD, INDEX, LEDGER};
 use super::handler::Keys;
 use super::oracle::expect;
 use super::probes::{Decisions, Lost};
-use crate::coordinator::Settings;
 use crate::coordinator::Transactional;
+use crate::coordinator::{Destinations, Settings};
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
-use crate::decision::{Decision, Destination, SegmentKey, TopicId};
+use crate::decision::{Decision, SegmentKey};
 use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::recovery::{Recovering, Sending};
 use crate::state::manager::Recover;
@@ -47,7 +47,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
 use tokio::time::timeout;
-use uuid::Uuid;
 
 /// The records of the large call: the release requirement for one call.
 const LARGE: usize = 10_000;
@@ -359,10 +358,7 @@ async fn recover<H>(
         capacity: limits.queue(),
     };
     let settings = Settings {
-        destinations: Arc::from([Destination {
-            name: TOPIC.into(),
-            id: TopicId::from(Uuid::new_v4()),
-        }]),
+        destinations: Destinations::new(),
         version: Arc::from(version),
         window: CompactDuration::new(WINDOW),
         limits,

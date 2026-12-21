@@ -32,8 +32,10 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, Pending, pending};
 
+mod destinations;
 mod partition;
 mod publish;
+pub(crate) use destinations::{DestinationError, Destinations, describe};
 pub(crate) use partition::{Coordinator, Settings};
 pub(crate) use publish::{Unpublished, decide_and_promote};
 
