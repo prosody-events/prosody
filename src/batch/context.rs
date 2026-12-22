@@ -6,6 +6,7 @@ use super::held::{HeldWork, Outbox};
 use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
+use crate::state::EventRef;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -131,7 +132,16 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
         timer_type: TimerType,
     ) -> Result<(), C::Error> {
         let context = Span::current().context();
+        let firing = self.session().is_ok_and(|session| {
+            let source = session.attempt_view().gate().publisher.get();
+            matches!(source, Some((_, _, EventRef::Timer(t))) if t.timer_type.is_application())
+        });
         if self.hold(timer_type, |timers| {
+            // A regular clear keeps the firing row until the send commits.
+            if firing {
+                timers.clear();
+                return timers.schedule(time, context.clone());
+            }
             timers.clear_and_schedule(time, context.clone());
         }) {
             return Ok(());

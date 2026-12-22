@@ -18,6 +18,7 @@ mod runs;
 pub(crate) mod signal;
 mod subject;
 mod timers;
+mod transactions;
 
 use super::{
     AsyncHandle, AttemptError, BatchConfigurationError, BatchSettings, Definition, Flushed,
