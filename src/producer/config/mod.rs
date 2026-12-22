@@ -108,8 +108,8 @@ impl ProducerConfiguration {
     }
 }
 
-/// The producer's librdkafka configuration: the base settings, the hostname
-/// as `client.id`, LZ4 compression, and idempotent delivery.
+/// The ordinary producer's librdkafka configuration: the [`common`]
+/// settings and the record expiry of the send timeout.
 ///
 /// With no send timeout, `message.timeout.ms` is 0, so a queued record never
 /// expires. An expiry during a broker stall can drop an earlier record of a
@@ -121,6 +121,37 @@ impl ProducerConfiguration {
 ///
 /// Returns an error if the hostname cannot be retrieved.
 pub(super) fn client_config(config: &ProducerConfiguration) -> Result<ClientConfig, whoami::Error> {
+    let mut client_config = common(config)?;
+    if config.send_timeout.is_none() {
+        client_config.set("message.timeout.ms", "0");
+    }
+    Ok(client_config)
+}
+
+/// The librdkafka configuration of a transactional producer: the [`common`]
+/// settings, `acks=all`, and a transaction timeout of `timeout`.
+///
+/// librdkafka derives the record expiry from the transaction timeout. So a
+/// transactional producer never takes the unlimited expiry of the pipeline.
+///
+/// # Errors
+///
+/// Returns an error if the hostname cannot be retrieved.
+#[cfg(test)]
+pub(super) fn transactional_config(
+    config: &ProducerConfiguration,
+    timeout: Duration,
+) -> Result<ClientConfig, whoami::Error> {
+    let mut client_config = common(config)?;
+    client_config
+        .set("acks", "all")
+        .set("transaction.timeout.ms", timeout.as_millis().to_string());
+    Ok(client_config)
+}
+
+/// The settings of every producer: the base settings, the hostname as
+/// `client.id`, LZ4 compression, and idempotent delivery.
+fn common(config: &ProducerConfiguration) -> Result<ClientConfig, whoami::Error> {
     let bootstrap = if config.mock {
         mock_cluster_bootstrap()
     } else {
@@ -137,8 +168,5 @@ pub(super) fn client_config(config: &ProducerConfiguration) -> Result<ClientConf
         // Setting it here keeps produced messages on the same partition even if a
         // future librdkafka release changes its default partitioner.
         .set("partitioner", "consistent_random");
-    if config.send_timeout.is_none() {
-        client_config.set("message.timeout.ms", "0");
-    }
     Ok(client_config)
 }

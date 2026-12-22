@@ -139,6 +139,9 @@ simd-json = { version = "0.19", features = ["serde_impl"] }
 
 [dev-dependencies]
 color-eyre = "0.6"
+deadpool = { version = "0.13", default-features = false, features = [
+    "managed",
+] }
 derive-quickcheck-arbitrary = "0.1"
 itertools = "0.16"
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
