@@ -328,9 +328,6 @@ where
         let segment = inner.segment_id;
         let db = &inner.dedup;
         let (version, store) = timers.acquired_segment();
-        if version != SegmentVersion::V6 && !inner.selected {
-            return Ok(None);
-        }
         let saved = db.pending(segment, None).await.map_err(failed)?;
         let bytes = if version == SegmentVersion::V6 {
             saved.ok_or_else(|| StateAccessError::Store {

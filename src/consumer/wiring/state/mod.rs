@@ -5,7 +5,8 @@ use crate::cassandra::Ttl;
 use crate::consumer::config::ConsumerConfiguration;
 use crate::consumer::error::{ConsumerError, KeyedStateInitError, RoutingError};
 use crate::consumer::middleware::deduplication::{
-    CassandraDeduplicationStoreProvider, MemoryDeduplicationStoreProvider,
+    CassandraDeduplicationStoreProvider, DeduplicationStoreProvider,
+    MemoryDeduplicationStoreProvider,
 };
 use crate::error::ClassifyError;
 use crate::kafka::{LogContext, base_config};
@@ -32,10 +33,8 @@ use rdkafka::metadata::Metadata;
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
 
-pub(crate) type MemoryStateProvider<P> = StateManagerProvider<
-    MemoryStateBackendFactory<MemoryDeduplicationStoreProvider>,
-    MemoryLoader<P>,
->;
+pub(crate) type MemoryStateProvider<P, D = MemoryDeduplicationStoreProvider> =
+    StateManagerProvider<MemoryStateBackendFactory<D>, MemoryLoader<P>>;
 
 pub(crate) type CassandraStateProvider<C> = StateManagerProvider<
     CassandraStateBackendFactory<CassandraDeduplicationStoreProvider>,
@@ -220,14 +219,14 @@ impl KeyedStateInputs {
 /// provider. The pipeline also hands this loader to message defer. Other arms
 /// take their concrete bundle's loader.
 /// The returned provider supports any trigger backend.
-pub(in crate::consumer) fn memory_state_provider<C: Codec>(
+pub(in crate::consumer) fn memory_state_provider<C: Codec, D: DeduplicationStoreProvider>(
     keyed_state: &KeyedStateInputs,
-    dedup_provider: MemoryDeduplicationStoreProvider,
+    dedup_provider: D,
     cells: MemoryCells,
     identities: MemoryDescriptorIdentityStore,
     loader: MemoryLoader<C::Payload>,
     routes: Routes<MemoryPublicationStore>,
-) -> MemoryStateProvider<C::Payload>
+) -> MemoryStateProvider<C::Payload, D>
 where
     C::Payload: EventType + Clone + EventIdentity + Send + Sync + 'static,
 {

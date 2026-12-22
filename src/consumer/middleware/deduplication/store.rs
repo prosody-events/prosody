@@ -24,7 +24,9 @@ pub trait DeduplicationStore: Clone + Send + Sync + 'static {
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
     /// Read or replace the segment decision. Empty bytes mean idle.
-    /// Return `None` for an absent row or an unsupported write.
+    /// Every assignment requires this row, even if the topic has no
+    /// transactional sends. Return `None` for an absent row or an unsupported
+    /// write.
     fn pending(
         &self,
         _segment: Uuid,

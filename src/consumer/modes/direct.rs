@@ -10,10 +10,12 @@ use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::deduplication::{
-    DEFAULT_IDEMPOTENCE_VERSION, MemoryDeduplicationStoreProvider,
+    DEFAULT_IDEMPOTENCE_VERSION, DeduplicationStoreProvider, MemoryDeduplicationStoreProvider,
 };
 use crate::consumer::partition::Singles;
-use crate::consumer::storage::StoreCreationError;
+use crate::consumer::storage::{
+    ConsumerStorageInputs, StoreCreationError, components::segment_stores,
+};
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::state::{KeyedStateInputs, memory_state_provider};
 use crate::heartbeat::HeartbeatRegistry;
@@ -24,9 +26,9 @@ use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore};
 use crate::state::publisher::Routes;
 use crate::telemetry::Telemetry;
 use crate::timers::store::TriggerStoreProvider;
-use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use validator::Validate;
 
@@ -109,10 +111,11 @@ where
 
         match (consumer_config.mock, trigger_store_config) {
             (true, _) | (false, TriggerStoreConfiguration::InMemory) => {
-                initialize_direct::<T, _, C>(
+                initialize_direct::<T, _, _, C>(
                     consumer_config,
                     handler_provider,
                     InMemoryTriggerStoreProvider::new(),
+                    MemoryDeduplicationStoreProvider::new(),
                     &keyed_state,
                     services,
                 )
@@ -122,12 +125,20 @@ where
                 let store = CassandraStore::new(config)
                     .await
                     .map_err(StoreCreationError::from)?;
-                let trigger =
-                    CassandraTriggerStoreProvider::with_store(store, &config.keyspace).await?;
-                initialize_direct::<T, _, C>(
+                // Direct mode reads the decision row but has no message filter.
+                let (trigger, dedup) = segment_stores(
+                    store,
+                    ConsumerStorageInputs {
+                        dedup_ttl: Ttl::MIN,
+                        dedup_cache_capacity: NonZeroUsize::MIN,
+                    },
+                )
+                .await?;
+                initialize_direct::<T, _, _, C>(
                     consumer_config,
                     handler_provider,
                     trigger,
+                    dedup,
                     &keyed_state,
                     services,
                 )
@@ -137,10 +148,11 @@ where
     }
 }
 
-async fn initialize_direct<T, P, C>(
+async fn initialize_direct<T, P, D, C>(
     consumer: &ConsumerConfiguration,
     handler: T,
     trigger: P,
+    dedup: D,
     keyed_state: &KeyedStateInputs,
     services: StartupServices<'_>,
 ) -> Result<ProsodyConsumer<C>, ConsumerError>
@@ -148,12 +160,13 @@ where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
     P: TriggerStoreProvider,
+    D: DeduplicationStoreProvider,
     C: Codec,
     C::Payload: EventIdentity + EventType + Clone,
 {
-    let state = memory_state_provider::<C>(
+    let state = memory_state_provider::<C, _>(
         keyed_state,
-        MemoryDeduplicationStoreProvider::new(),
+        dedup,
         MemoryCells::new(),
         MemoryDescriptorIdentityStore::new(),
         MemoryLoader::new(),

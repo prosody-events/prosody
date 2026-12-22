@@ -59,8 +59,8 @@ pub mod tests;
 /// Durable layout of the partition stores: timers and keyed-state markers.
 ///
 /// New segments start at V5. Acquisition upgrades earlier versions to V5.
-/// The first assignment with transactional sends upgrades the segment to V6.
-/// Older releases reject unknown versions.
+/// The first owner confirms the pending sends row and upgrades every assigned
+/// segment to V6. Older releases reject unknown versions.
 /// - V1: Legacy schema without `timer_type` field
 /// - V2: Schema with `timer_type` field; `state` MAP may be absent for
 ///   pre-migration keys (ambiguous: 0 timers or clustering-only data)

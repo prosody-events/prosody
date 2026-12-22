@@ -102,7 +102,7 @@ where
 {
     let dedup = MemoryDeduplicationStoreProvider::new();
     let routes = keyed_state.memory_routes(publications)?;
-    let state = memory_state_provider::<C>(
+    let state = memory_state_provider::<C, _>(
         keyed_state,
         dedup.clone(),
         cells,
@@ -144,21 +144,12 @@ where
     );
 
     let store = cells.session.clone();
-    let keyspace = store.keyspace();
-    let session = store.session();
-    let (trigger, dedup_queries, routes, cache) = try_join!(
-        CassandraTriggerStoreProvider::with_store(store.clone(), keyspace).err_into(),
-        DeduplicationQueries::new(session, keyspace).map_err(creation_error),
+    let ((trigger, dedup), routes, cache) = try_join!(
+        segment_stores(store, inputs),
         keyed_state.cassandra_routes(publications),
         keyed_state.open_cache(),
     )?;
 
-    let dedup = CassandraDeduplicationStoreProvider::new(
-        store,
-        Arc::new(dedup_queries),
-        inputs.dedup_ttl,
-        inputs.dedup_cache_capacity,
-    );
     let state = cassandra_state_provider::<C>(
         keyed_state,
         dedup.clone(),
@@ -174,6 +165,32 @@ where
         state,
         loader,
     })
+}
+
+/// A V6 segment and its decision row must survive the same owner changes.
+pub(in crate::consumer) async fn segment_stores(
+    store: CassandraStore,
+    inputs: ConsumerStorageInputs,
+) -> Result<
+    (
+        CassandraTriggerStoreProvider,
+        CassandraDeduplicationStoreProvider,
+    ),
+    ConsumerError,
+> {
+    let keyspace = store.keyspace();
+    let (trigger, queries) = try_join!(
+        CassandraTriggerStoreProvider::with_store(store.clone(), keyspace)
+            .err_into::<ConsumerError>(),
+        DeduplicationQueries::new(store.session(), keyspace).map_err(creation_error),
+    )?;
+    let dedup = CassandraDeduplicationStoreProvider::new(
+        store,
+        Arc::new(queries),
+        inputs.dedup_ttl,
+        inputs.dedup_cache_capacity,
+    );
+    Ok((trigger, dedup))
 }
 
 /// Builds the Cassandra defer store providers over `store`. Both providers

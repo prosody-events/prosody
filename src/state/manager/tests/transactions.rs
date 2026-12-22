@@ -6,7 +6,7 @@ use crate::state::resolve::resolve_event_marker;
 use crate::state::tests::support::stage_one_attempt;
 use color_eyre::eyre::eyre;
 
-/// Only selection upgrades V5. Every V6 assignment requires the row.
+/// All owners require a decision row. Only selected inputs start a worker.
 #[tokio::test]
 async fn transaction_upgrade_survives_deselection() -> Result<()> {
     let store = MemoryCellStore::new(MemoryCells::new());
@@ -19,8 +19,19 @@ async fn transaction_upgrade_survives_deselection() -> Result<()> {
     let (_stream, timers, shutdown) =
         setup_timer_manager_with_store(triggers.clone(), ShutdownPhase::default(), &telemetry)
             .await?;
-    manager.recover(&timers, &shutdown.subscribe()).await?;
-    ensure!(db.pending(segment, None).await?.is_none());
+    ensure!(
+        manager
+            .recover(&timers, &shutdown.subscribe())
+            .await?
+            .is_none()
+    );
+    ensure!(db.pending(segment, None).await? == Some(Vec::new()));
+    shutdown.send_replace(ShutdownPhase::Cancelling);
+
+    let (_selected, timers, shutdown) =
+        setup_timer_manager_with_store(triggers.clone(), ShutdownPhase::default(), &telemetry)
+            .await?;
+    ensure!(timers.acquired_segment().0 == SegmentVersion::V6);
     let mut selected = test_manager(
         store.clone(),
         db.clone(),

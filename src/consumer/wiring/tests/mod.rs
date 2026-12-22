@@ -345,7 +345,7 @@ fn retain_manager(
         watermark_version: Arc::new(CachePadded::new(AtomicUsize::new(0))),
         version: keyed_state.version.clone(),
         trigger_provider: InMemoryTriggerStoreProvider::new(),
-        state_provider: memory_state_provider::<JsonCodec>(
+        state_provider: memory_state_provider::<JsonCodec, _>(
             &keyed_state,
             MemoryDeduplicationStoreProvider::new(),
             MemoryCells::new(),
@@ -432,7 +432,7 @@ async fn start(
         DEFAULT_IDEMPOTENCE_VERSION,
         Ttl::MIN,
     )?;
-    let state = memory_state_provider::<JsonCodec>(
+    let state = memory_state_provider::<JsonCodec, _>(
         &keyed_state,
         MemoryDeduplicationStoreProvider::new(),
         MemoryCells::new(),
