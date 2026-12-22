@@ -844,7 +844,10 @@ reference implementation.
 ## Workflows
 
 Run simple commands directly. Choose the cheapest qualified setting.
-**Set the model and effort explicitly for every Codex and Claude Code subagent.**
+**Choose the model and effort for each subagent based on the current task.**
+Set both explicitly when you launch a Codex or Claude Code subagent.
+Before you reuse a subagent, check that its model, effort and context fit
+the new task. Otherwise, start a new subagent with the required settings.
 Apply the same acceptance criteria to both clients. Verify each delegated result before approval.
 
 | Task | Codex | Claude Code |
