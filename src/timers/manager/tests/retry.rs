@@ -115,7 +115,7 @@ async fn history(tag: i32, offset: u8) -> Result<()> {
         authority: Authority::State(StageId::new()),
         successor: None,
     };
-    manager.keep_retry(&slot, work).await?;
+    manager.keep_retry(&slot, work, slot.expires).await?;
     guard.commit().await;
     assert!(
         manager.retry_slot(&key).await?.is_none(),

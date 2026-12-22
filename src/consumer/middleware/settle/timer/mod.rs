@@ -21,6 +21,9 @@ use crate::timers::store::TriggerStore;
 use futures::future::join;
 use tracing::error;
 
+#[cfg(test)]
+mod tests;
+
 /// The selected delivery and the evidence that its final flush needs.
 pub struct TimerPlan {
     request: FinalTimer,
@@ -83,19 +86,27 @@ impl TimerPlan {
                 return None;
             }
         };
+        let required = match authority {
+            Some(Authority::State(_)) => selected.remaining(),
+            _ => window,
+        };
         let coverage = if change.drains() {
-            slot.expires
+            // V6 can write the retry seconds before the queue row.
+            let Ok(left) = slot.expires.compact_duration_from_now() else {
+                return None;
+            };
+            if matches!(authority, Some(Authority::State(_))) && left < required {
+                expiry
+            } else {
+                slot.expires
+            }
         } else {
             expiry
         };
         let Ok(remaining) = coverage.compact_duration_from_now() else {
             return None;
         };
-        if remaining.is_zero()
-            || remaining < window
-            || !selected.covers(window)
-            || (matches!(authority, Some(Authority::State(_))) && remaining < selected.remaining())
-        {
+        if remaining.is_zero() || remaining < required || !selected.covers(window) {
             error!("The retry or its queue row expires before recovery");
             return None;
         }
@@ -108,7 +119,10 @@ impl TimerPlan {
                 },
             ) = instruction
             {
-                timers.keep_retry(&slot, work).await.map(|()| slot.expires)
+                timers
+                    .keep_retry(&slot, work, coverage)
+                    .await
+                    .map(|()| coverage)
             } else {
                 Ok(slot.expires)
             }

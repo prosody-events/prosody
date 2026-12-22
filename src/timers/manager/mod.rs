@@ -293,21 +293,30 @@ impl<T: TriggerStore> TimerManager<T> {
         &self,
         slot: &RetrySlot,
         completion: Completion,
+        expires: CompactDateTime,
     ) -> Result<(), TimerManagerError<T::Error>> {
-        if !slot.matches(completion.retry)
+        if expires < slot.expires
+            || !slot.matches(completion.retry)
             || !matches!(completion.authority, Authority::State(_))
             || completion.successor.is_some()
             || slot.expires <= CompactDateTime::now()?
         {
             return Err(TimerManagerError::InvalidRetry);
         }
-        let slot = RetrySlot {
+        let retained = RetrySlot {
             trigger: slot.trigger.clone(),
             completion: Some(completion),
-            expires: slot.expires,
+            expires,
         };
+        if expires > slot.expires {
+            // Extend the wakeup before the slot can promise a later deadline.
+            self.store()
+                .write_retry(&retained, RetryWrite::Repair(slot.trigger.time))
+                .await
+                .map_err(TimerManagerError::Store)?;
+        }
         self.store()
-            .write_retry(&slot, RetryWrite::Keep)
+            .write_retry(&retained, RetryWrite::Keep)
             .await
             .map_err(TimerManagerError::Store)
     }
