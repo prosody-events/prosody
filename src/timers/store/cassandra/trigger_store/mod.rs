@@ -36,6 +36,7 @@
 
 use crate::Key;
 use crate::cassandra::errors::CassandraStoreError;
+use crate::consumer::middleware::defer::timer::store::CassandraTimerDeferStore;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::retry::RetrySlot;
 use crate::timers::duration::CompactDuration;
@@ -63,7 +64,7 @@ mod write;
 
 impl TriggerOperations for CassandraTriggerStore {
     type Error = CassandraTriggerStoreError;
-
+    type Queue = CassandraTimerDeferStore;
 
     fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error> {
         retry::expiry(self, time)

@@ -8,7 +8,7 @@ use crate::consumer::config::startup::{MaxUncommitted, Producer, StartupError};
 use crate::consumer::config::{ConsumerConfiguration, check_sends};
 use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
-use crate::consumer::kafka_context::PartitionProviders;
+use crate::consumer::kafka_context::{Handlers, PartitionProviders};
 use crate::consumer::middleware::deduplication::{
     DEFAULT_IDEMPOTENCE_VERSION, MemoryDeduplicationStoreProvider,
 };
@@ -163,7 +163,7 @@ where
     .await?;
     initialize_consumer::<_, _, _, C, _>(
         consumer,
-        handler,
+        Handlers::without_queue(handler),
         PartitionProviders {
             triggers: trigger,
             state,

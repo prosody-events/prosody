@@ -6,7 +6,7 @@ use super::ResponsePolicy;
 use crate::consumer::config::TypedConsumerSetup;
 use crate::consumer::config::startup::MaxUncommitted;
 use crate::consumer::error::ConsumerError;
-use crate::consumer::kafka_context::PartitionProviders;
+use crate::consumer::kafka_context::{Handlers, PartitionProviders};
 use crate::consumer::middleware::log::LogMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware};
 use crate::consumer::partition::Runs;
@@ -66,7 +66,7 @@ where
         };
         initialize_consumer::<_, _, _, C, _>(
             setup.consumer,
-            provider,
+            Handlers::without_queue(provider),
             providers,
             services,
             requests,

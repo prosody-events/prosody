@@ -29,7 +29,7 @@ use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
 use crate::state::production::CassandraStateBackendFactory;
 use crate::state::session::EventSession;
-use crate::timers::store::TriggerStoreProvider;
+use crate::timers::store::{TriggerStore, TriggerStoreProvider};
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use futures::TryFutureExt;
@@ -60,7 +60,9 @@ where
         <Self::Trigger as TriggerStoreProvider>::Store,
     >>::Manager as PartitionStateManager>::Session: EventSession<Loader = Self::EventLoader>,
 {
-    type Trigger: TriggerStoreProvider;
+    type Trigger: TriggerStoreProvider<
+        Store: TriggerStore<Queue = <Self::Timers as TimerDeferStoreProvider>::Store>,
+    >;
     type Messages: MessageDeferStoreProvider;
     type Timers: TimerDeferStoreProvider;
     type Dedup: DeduplicationStoreProvider;

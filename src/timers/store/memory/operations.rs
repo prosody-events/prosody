@@ -2,6 +2,7 @@
 
 use super::{InMemoryTriggerStore, retry};
 use crate::Key;
+use crate::consumer::middleware::defer::timer::store::MemoryTimerDeferStore;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::retry::RetrySlot;
 use crate::timers::slab::{Slab, SlabId};
@@ -18,7 +19,7 @@ use tokio::join;
 
 impl TriggerOperations for InMemoryTriggerStore {
     type Error = Infallible;
-
+    type Queue = MemoryTimerDeferStore;
 
     fn retry_expiry(&self, _: CompactDateTime) -> Result<CompactDateTime, Self::Error> {
         Ok(CompactDateTime::MAX)

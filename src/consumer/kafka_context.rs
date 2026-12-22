@@ -50,7 +50,7 @@ use crate::state::session::EventSession;
 use crate::telemetry::sender::TelemetrySender;
 use crate::timers::TimerSemaphores;
 use crate::timers::duration::{CompactDuration, CompactDurationError};
-use crate::timers::store::TriggerStoreProvider;
+use crate::timers::store::{TriggerStore, TriggerStoreProvider};
 use crate::{Codec, EventIdentity, EventType, Partition, Topic};
 
 /// The shared handles and the limit that a [`Context`] takes beside its
@@ -83,6 +83,22 @@ pub(super) struct PartitionProviders<P, SP, D> {
     pub(super) strategy: D,
 }
 
+/// Only the pipeline has a deferred timer queue. Its handler owns the
+/// queue that recovery and admission must use for this assignment.
+pub(super) struct Handlers<T: HandlerProvider, Q> {
+    pub(super) provider: T,
+    pub(super) queue: fn(&T::Handler) -> Option<&Q>,
+}
+
+impl<T: HandlerProvider, Q> Handlers<T, Q> {
+    pub(super) fn without_queue(provider: T) -> Self {
+        Self {
+            provider,
+            queue: |_| None,
+        }
+    }
+}
+
 /// Builds the partition manager of each newly assigned partition.
 pub(super) trait MakeManager: Send + Sync + 'static {
     /// Builds the manager of `topic`:`partition`, which reads `queue`.
@@ -99,9 +115,8 @@ pub(super) trait MakeManager: Send + Sync + 'static {
 
 /// The [`MakeManager`] of a running consumer. It holds the provider types, so
 /// they never surface on the [`Context`].
-struct ManagerFactory<T, S, SP, C: Codec, D> {
-    /// Builds the handler of each partition.
-    handler_provider: T,
+struct ManagerFactory<T: HandlerProvider, S: TriggerStoreProvider, SP, C: Codec, D> {
+    handlers: Handlers<T, <S::Store as TriggerStore>::Queue>,
 
     /// The configuration every partition manager starts from.
     config: PartitionConfiguration<S, SP, C::Payload, D>,
@@ -129,10 +144,12 @@ where
         queue: PartitionQueue<Ctx>,
     ) -> PartitionManager {
         let handler = self
-            .handler_provider
+            .handlers
+            .provider
             .handler_for_partition(topic, partition);
+        let timers = (self.handlers.queue)(&handler).cloned();
         let records = self.reader.read(queue);
-        PartitionManager::new(self.config.clone(), handler, topic, partition, records)
+        PartitionManager::new(self.config.clone(), handler, timers, topic, partition, records)
     }
 }
 
@@ -201,7 +218,7 @@ pub(super) struct Context<F: MakeManager> {
 /// [`CompactDuration`]'s range.
 pub(super) fn new_context<T, P, SP, C, D>(
     config: &ConsumerConfiguration,
-    handler_provider: T,
+    handlers: Handlers<T, <P::Store as TriggerStore>::Queue>,
     providers: PartitionProviders<P, SP, D>,
     reader: Reader<C>,
     watermark_version: Arc<WatermarkVersion>,
@@ -260,7 +277,7 @@ where
 
     Ok(Context {
         factory: ManagerFactory {
-            handler_provider,
+            handlers,
             config: partition_config,
             reader,
         },

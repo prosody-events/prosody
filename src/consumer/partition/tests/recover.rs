@@ -244,6 +244,7 @@ fn start_gated(
     let manager = PartitionManager::new(
         config,
         handler,
+        None,
         "test-topic".into(),
         0,
         ReceiverStream::new(receiver),

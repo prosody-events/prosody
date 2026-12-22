@@ -5,7 +5,7 @@ use crate::consumer::config::ConsumerConfiguration;
 use crate::consumer::config::startup::{self, MaxUncommitted};
 use crate::consumer::error::ConsumerError;
 use crate::consumer::handler::{EventHandler, HandlerProvider};
-use crate::consumer::kafka_context::{ContextHandles, PartitionProviders, new_context};
+use crate::consumer::kafka_context::{ContextHandles, Handlers, PartitionProviders, new_context};
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::partition::Strategy;
 use crate::consumer::poll::poll;
@@ -21,7 +21,7 @@ use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::session::EventSession;
 use crate::subsystem::SubsystemName;
 use crate::telemetry::Telemetry;
-use crate::timers::store::TriggerStoreProvider;
+use crate::timers::store::{TriggerStore, TriggerStoreProvider};
 use crate::{Codec, EventIdentity, EventType};
 use parking_lot::Mutex;
 use rdkafka::ClientConfig;
@@ -73,7 +73,7 @@ pub(in crate::consumer) struct StartupServices<'a> {
 /// provided configuration, or topic subscription fails.
 pub(in crate::consumer) async fn initialize_consumer<T, P, SP, C, D>(
     consumer_config: &ConsumerConfiguration,
-    handler_provider: T,
+    handlers: Handlers<T, <P::Store as TriggerStore>::Queue>,
     providers: PartitionProviders<P, SP, D>,
     services: StartupServices<'_>,
     responder: Option<SubsystemName>,
@@ -120,7 +120,7 @@ where
     let reader = Reader::<C>::new(max_uncommitted, responder, consumer_config.message_spans);
     let started = start_client(
         consumer_config,
-        handler_provider,
+        handlers,
         providers,
         reader,
         watermark_version.clone(),
@@ -192,7 +192,7 @@ where
 /// fails, or when the blocking task does not join.
 async fn start_client<T, P, SP, C, D>(
     consumer_config: &ConsumerConfiguration,
-    handler_provider: T,
+    handlers: Handlers<T, <P::Store as TriggerStore>::Queue>,
     providers: PartitionProviders<P, SP, D>,
     reader: Reader<C>,
     watermark_version: Arc<WatermarkVersion>,
@@ -214,7 +214,7 @@ where
     spawn_blocking(move || {
         let consumer = new_context(
             &consumer_config,
-            handler_provider,
+            handlers,
             providers,
             reader,
             watermark_version,

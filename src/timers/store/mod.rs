@@ -19,6 +19,7 @@
 //! suitable for testing and development. Production storage backends can
 //! implement the same trait to provide durability.
 
+use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::retry::{RetrySlot, RetryWrite};
@@ -307,6 +308,16 @@ pub trait TriggerStoreProvider: Clone + Send + Sync + 'static {
 pub trait TriggerStore: Clone + Send + Sync + 'static {
     /// Error type for storage operations.
     type Error: ClassifyError + Error + Send + Sync + 'static;
+
+    /// The deferred timer queue for this backend.
+    type Queue: TimerDeferStore;
+
+    /// Share the handler's queue with recovery and admission for one assignment.
+    #[must_use]
+    fn with_queue(self, queue: Self::Queue) -> Self;
+
+    /// Returns the assignment's queue in pipeline mode.
+    fn queue(&self) -> Option<&Self::Queue>;
 
     // ===================================================================
     // Segment Accessors

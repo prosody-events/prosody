@@ -23,7 +23,7 @@ use crate::state::session::EventSession;
 use crate::telemetry::sender::TelemetrySender;
 use crate::timers::TimerSemaphores;
 use crate::timers::duration::CompactDuration;
-use crate::timers::store::TriggerStoreProvider;
+use crate::timers::store::{TriggerStore, TriggerStoreProvider};
 use crate::{EventIdentity, EventType, Offset, Partition, Topic};
 use aho_corasick::AhoCorasick;
 use crossbeam_utils::CachePadded;
@@ -221,6 +221,7 @@ impl PartitionManager {
     pub fn new<T, D, S, SP, P, Q>(
         config: PartitionConfiguration<S, SP, P, D>,
         handler: T,
+        queue: Option<<S::Store as TriggerStore>::Queue>,
         topic: Topic,
         partition: Partition,
         records: Q,
@@ -258,7 +259,7 @@ impl PartitionManager {
             heartbeats: heartbeats.clone(),
             shutdown_rx,
         };
-        let handle = spawn(handle_messages(config, partition_info, handler, context));
+        let handle = spawn(handle_messages(config, partition_info, handler, queue, context));
 
         Self {
             topic,

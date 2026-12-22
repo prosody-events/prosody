@@ -7,6 +7,7 @@
 //! **Not part of the public API.** Use `TriggerStore` instead.
 
 use crate::Key;
+use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::error::ClassifyError;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::retry::RetrySlot;
@@ -42,6 +43,9 @@ use std::ops::RangeInclusive;
 pub trait TriggerOperations: Clone + Send + Sync + 'static {
     /// Error type for storage operations.
     type Error: ClassifyError + Error + Send + Sync + 'static;
+
+    /// The deferred timer queue for this backend.
+    type Queue: TimerDeferStore;
 
     /// The expiry of a new retry at this fire time.
     fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error>;

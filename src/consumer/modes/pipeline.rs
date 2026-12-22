@@ -8,7 +8,7 @@ use crate::consumer::config::{
     TypedConsumerSetup,
 };
 use crate::consumer::error::ConsumerError;
-use crate::consumer::kafka_context::PartitionProviders;
+use crate::consumer::kafka_context::{Handlers, PartitionProviders};
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
 use crate::consumer::middleware::defer::message::store::MessageDeferStoreProvider;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStoreProvider;
@@ -35,7 +35,7 @@ use crate::state::session::EventSession;
 use crate::state_reader::ConsumerReaderBackend;
 use crate::subsystem::SubsystemName;
 use crate::telemetry::Telemetry;
-use crate::timers::store::TriggerStoreProvider;
+use crate::timers::store::{TriggerStore, TriggerStoreProvider};
 use crate::{Codec, EventIdentity, EventType};
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ impl PipelineMiddlewareStack {
         MP: MessageDeferStoreProvider,
         TP: TimerDeferStoreProvider,
         DP: DeduplicationStoreProvider,
-        PP: TriggerStoreProvider,
+        PP: TriggerStoreProvider<Store: TriggerStore<Queue = TP::Store>>,
         SP: PartitionStateProvider<PP::Store>,
         <SP::Manager as PartitionStateManager>::Session:
             EventSession<Loader: MessageLoader<Payload = C::Payload>>,
@@ -125,7 +125,10 @@ impl PipelineMiddlewareStack {
         // could drop a served listener.
         initialize_consumer::<_, _, _, C, _>(
             &self.consumer_config,
-            provider,
+            Handlers {
+                provider,
+                queue: |retry| Some(&retry.handler.handler.store),
+            },
             partition_providers,
             services,
             requests,

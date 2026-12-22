@@ -12,7 +12,7 @@ use crate::consumer::config::{
     ConsumerSetup, LowLatencyMiddlewareConfiguration, TypedConsumerSetup,
 };
 use crate::consumer::error::ConsumerError;
-use crate::consumer::kafka_context::PartitionProviders;
+use crate::consumer::kafka_context::{Handlers, PartitionProviders};
 use crate::consumer::middleware::retry::RetryMiddleware;
 use crate::consumer::middleware::topic::FailureTopicMiddleware;
 use crate::consumer::middleware::{FallibleHandler, HandlerMiddleware, LeafHandler};
@@ -207,7 +207,7 @@ where
         };
         initialize_consumer::<_, _, _, C, _>(
             setup.consumer,
-            provider,
+            Handlers::without_queue(provider),
             providers,
             services,
             requests,

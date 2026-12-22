@@ -186,7 +186,7 @@ pub struct RetryHandler<T> {
     partition: Partition,
     /// The partition's `Terminal` abort alerts. Every clone shares them.
     aborts: Arc<Aborts>,
-    handler: T,
+    pub(in crate::consumer) handler: T,
 }
 
 impl<T> RetryProvider<T> {

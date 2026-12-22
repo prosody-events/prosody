@@ -92,6 +92,7 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
     config: PartitionConfiguration<S, SP, P, D>,
     partition_info: PartitionInfo,
     handler: T,
+    queue: Option<<S::Store as TriggerStore>::Queue>,
     context: PartitionContext<Q>,
 ) where
     Q: Stream<Item = ConsumerRecord<P>> + Send,
@@ -123,7 +124,10 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
         partition_info.partition,
         timer_slab_size,
     );
-    let trigger_store = trigger_provider.create_store(segment);
+    let mut trigger_store = trigger_provider.create_store(segment);
+    if let Some(queue) = queue {
+        trigger_store = trigger_store.with_queue(queue);
+    }
     let mut drain = context.shutdown_rx.clone();
 
     // Acquisition validates descriptor identities before event dispatch.

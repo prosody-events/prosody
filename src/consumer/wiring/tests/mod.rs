@@ -6,7 +6,7 @@ use super::state::{KeyedStateInputs, memory_state_provider};
 use crate::cassandra::Ttl;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Uncommitted};
-use crate::consumer::kafka_context::PartitionProviders;
+use crate::consumer::kafka_context::{Handlers, PartitionProviders};
 use crate::consumer::message::{ConsumerRecord, UncommittedMessage};
 use crate::consumer::middleware::CloneProvider;
 use crate::consumer::middleware::deduplication::{
@@ -367,6 +367,7 @@ async fn retain_manager(
     let manager = PartitionManager::new(
         partition_config,
         SweptHandler { log },
+        None,
         topic,
         RETAINED_PARTITION,
         pending::<ConsumerRecord<Value>>(),
@@ -448,7 +449,7 @@ async fn start(
     .await?;
     Box::pin(initialize_consumer::<_, _, _, JsonCodec, _>(
         config,
-        RecordingProvider::new(log),
+        Handlers::without_queue(RecordingProvider::new(log)),
         PartitionProviders {
             triggers,
             state,

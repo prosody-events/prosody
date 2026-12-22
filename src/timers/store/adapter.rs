@@ -1,8 +1,4 @@
-//! Adapts `TriggerOperations` to implement `TriggerStore`.
-//!
-//! This module provides the `TableAdapter` struct that wraps a type
-//! implementing `TriggerOperations` and provides the public `TriggerStore`
-//! interface with coordinated dual-table operations.
+//! Coordinate the key and slab indexes of a timer store.
 
 use crate::Key;
 use crate::timers::DELETE_CONCURRENCY;
@@ -22,63 +18,59 @@ use std::sync::Arc;
 use tokio::try_join;
 use tracing::{debug, instrument};
 
-/// Adapts `TriggerOperations` to implement `TriggerStore`.
-///
-/// This struct wraps a type implementing `TriggerOperations` and provides the
-/// public `TriggerStore` interface with coordinated dual-table operations.
-///
-/// Uses `Arc` for cheap cloning and best-effort consistency via `try_join!`.
-///
-/// **Visibility**: `pub` but not re-exported from `store/mod.rs`.
-/// Used by factory functions in implementation modules (cassandra/mod.rs,
-/// memory.rs) which return concrete `TableAdapter<T>` types.
+/// A handle to both trigger indexes and the optional deferred timer queue.
 #[derive(Clone)]
-pub struct TableAdapter<T> {
-    operations: Arc<T>,
+pub struct TableAdapter<T: TriggerOperations> {
+    tables: Arc<Tables<T>>,
 }
 
-impl<T> TableAdapter<T> {
-    /// Creates a new `TableAdapter` wrapping the given operations.
+#[derive(Clone)]
+struct Tables<T: TriggerOperations> {
+    operations: T,
+    queue: Option<T::Queue>,
+}
+
+impl<T: TriggerOperations> TableAdapter<T> {
+    /// Creates a store without a deferred timer queue.
     pub fn new(operations: T) -> Self {
         Self {
-            operations: Arc::new(operations),
+            tables: Arc::new(Tables {
+                operations,
+                queue: None,
+            }),
         }
     }
 
-    /// Returns a reference to the underlying operations.
-    ///
-    /// Provides access to low-level `TriggerOperations` methods for cases
-    /// where direct primitive access is needed (e.g., migration, internal
-    /// maintenance operations).
+    /// Returns the primitive operations for each table.
     #[must_use]
     pub fn operations(&self) -> &T {
-        self.operations.as_ref()
+        &self.tables.operations
     }
 }
 
-/// Implements the public `TriggerStore` interface using internal
-/// `TriggerOperations`.
-impl<T> TriggerStore for TableAdapter<T>
-where
-    T: TriggerOperations,
-{
+impl<T: TriggerOperations> TriggerStore for TableAdapter<T> {
     type Error = T::Error;
+    type Queue = T::Queue;
 
-    // ===================================================================
-    // Segment accessors
-    // ===================================================================
+    fn with_queue(mut self, queue: Self::Queue) -> Self {
+        Arc::make_mut(&mut self.tables).queue = Some(queue);
+        self
+    }
 
+    fn queue(&self) -> Option<&Self::Queue> {
+        self.tables.queue.as_ref()
+    }
 
     fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error> {
-        self.operations.retry_expiry(time)
+        self.operations().retry_expiry(time)
     }
 
     async fn retry_slot(&self, key: &Key) -> Result<Option<RetrySlot>, Self::Error> {
-        self.operations.retry_slot(key).await
+        self.operations().retry_slot(key).await
     }
 
     async fn write_retry(&self, slot: &RetrySlot, write: RetryWrite) -> Result<(), Self::Error> {
-        let ops = &self.operations;
+        let ops = self.operations();
         let old = match write {
             RetryWrite::Keep => return ops.write_retry_slot(slot).await,
             RetryWrite::Repair(stale) => Some(stale),
@@ -110,22 +102,22 @@ where
     async fn remove_retry(&self, key: &Key, time: CompactDateTime) -> Result<(), Self::Error> {
         let slab = Slab::from_time(self.slab_size(), time);
         try_join!(
-            self.operations.delete_retry_slot(key),
-            self.operations.delete_slab_trigger(&slab, TimerType::DeferredTimer, key, time),
+            self.operations().delete_retry_slot(key),
+            self.operations().delete_slab_trigger(&slab, TimerType::DeferredTimer, key, time),
         )?;
         Ok(())
     }
 
     fn segment(&self) -> Segment {
-        self.operations.segment().clone()
+        self.operations().segment().clone()
     }
 
     fn segment_id(&self) -> SegmentId {
-        self.operations.segment().id
+        self.operations().segment().id
     }
 
     fn slab_size(&self) -> CompactDuration {
-        self.operations.segment().slab_size
+        self.operations().segment().slab_size
     }
 
     // ===================================================================
@@ -135,25 +127,25 @@ where
     fn get_segment(
         &self,
     ) -> impl Future<Output = Result<Option<StoredSegment>, Self::Error>> + Send {
-        self.operations.get_segment()
+        self.operations().get_segment()
     }
 
     fn insert_segment(&self) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.operations.insert_segment()
+        self.operations().insert_segment()
     }
 
     fn update_segment_version(
         &self,
         version: SegmentVersion,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.operations.update_segment_version(version)
+        self.operations().update_segment_version(version)
     }
 
     fn get_slab_range(
         &self,
         range: RangeInclusive<SlabId>,
     ) -> impl Stream<Item = Result<SlabId, Self::Error>> + Send + use<'_, T> {
-        self.operations.get_slab_range(range)
+        self.operations().get_slab_range(range)
     }
 
     fn get_slab_triggers_all_types(
@@ -161,22 +153,22 @@ where
         slab_id: SlabId,
     ) -> impl Stream<Item = Result<Trigger, Self::Error>> + Send + use<'_, T> {
         let slab = Slab::new(slab_id, self.slab_size());
-        self.operations.get_slab_triggers_all_types(slab)
+        self.operations().get_slab_triggers_all_types(slab)
     }
 
     fn insert_slab(&self, slab: Slab) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.operations.insert_slab(slab)
+        self.operations().insert_slab(slab)
     }
 
     fn delete_slab(&self, slab_id: SlabId) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.operations.delete_slab(slab_id)
+        self.operations().delete_slab(slab_id)
     }
 
     fn set_slab_watermark(
         &self,
         watermark: Option<SlabId>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.operations.set_slab_watermark(watermark)
+        self.operations().set_slab_watermark(watermark)
     }
 
     fn batch_insert_slab_with_watermark(
@@ -184,7 +176,7 @@ where
         slab: Slab,
         watermark: Option<SlabId>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.operations
+        self.operations()
             .batch_insert_slab_with_watermark(slab, watermark)
     }
 
@@ -193,7 +185,7 @@ where
         timer_type: TimerType,
         key: &'a Key,
     ) -> impl Stream<Item = Result<CompactDateTime, Self::Error>> + Send + use<'a, T> {
-        self.operations.get_key_times(timer_type, key)
+        self.operations().get_key_times(timer_type, key)
     }
 
     fn get_key_triggers<'a>(
@@ -201,7 +193,7 @@ where
         timer_type: TimerType,
         key: &'a Key,
     ) -> impl Stream<Item = Result<Trigger, Self::Error>> + Send + use<'a, T> {
-        self.operations.get_key_triggers(timer_type, key)
+        self.operations().get_key_triggers(timer_type, key)
     }
 
     // ===================================================================
@@ -216,14 +208,14 @@ where
         // the scheduler actor (which short-circuits the round-trip when the
         // slab is already known).
         try_join!(
-            self.operations.insert_slab_trigger(slab, trigger.clone()),
-            self.operations.upsert_key_trigger(trigger),
+            self.operations().insert_slab_trigger(slab, trigger.clone()),
+            self.operations().upsert_key_trigger(trigger),
         )?;
         Ok(())
     }
 
     async fn insert_slab_trigger(&self, trigger: Trigger) -> Result<(), Self::Error> {
-        self.operations
+        self.operations()
             .insert_slab_trigger(Slab::from_time(self.slab_size(), trigger.time), trigger)
             .await
     }
@@ -238,9 +230,9 @@ where
         let slab = Slab::from_time(self.slab_size(), time);
         // Coordinate: delete from both tables
         try_join!(
-            self.operations
+            self.operations()
                 .delete_slab_trigger(&slab, timer_type, key, time),
-            self.operations.delete_key_trigger(timer_type, key, time),
+            self.operations().delete_key_trigger(timer_type, key, time),
         )?;
         Ok(())
     }
@@ -251,7 +243,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<Option<Trigger>, Self::Error> {
-        self.operations.current_trigger(key, time, timer_type).await
+        self.operations().current_trigger(key, time, timer_type).await
     }
 
     #[instrument(level = "debug", skip(self, trigger), err(level = "warn"))]
@@ -279,9 +271,9 @@ where
         // UPDATEs the static slot, so singleton→singleton replacement
         // creates zero tombstones.
         let ((), old_times) = try_join!(
-            self.operations
+            self.operations()
                 .insert_slab_trigger(new_slab, trigger.clone()),
-            self.operations.clear_and_schedule_key(trigger),
+            self.operations().clear_and_schedule_key(trigger),
         )?;
 
         debug!(
@@ -300,7 +292,7 @@ where
         stream::iter(old_times.iter().copied())
             .map(|old_time| {
                 let old_slab = Slab::from_time(slab_size, old_time);
-                let ops = &self.operations;
+                let ops = self.operations();
                 let key = &key;
                 async move {
                     debug!(
