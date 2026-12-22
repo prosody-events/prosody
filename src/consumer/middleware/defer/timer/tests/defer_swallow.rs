@@ -227,26 +227,31 @@ fn settlement_classification_table() {
             Settlement::Final,
         ),
         (
-            "Store rescue failure is Bypassed",
+            "A failed store step of a live event is Bypassed",
             Err(DeferError::Store(TestError(ErrorCategory::Transient))),
             Settlement::Bypassed,
         ),
         (
-            "Timer rescue failure is Bypassed",
+            "A failed timer step of a live event is Bypassed",
             Err(DeferError::Timer(Box::new(TestError(
                 ErrorCategory::Transient,
             )))),
             Settlement::Bypassed,
         ),
         (
-            "Loader rescue failure is Bypassed",
+            "A failed loader step of a live event is Bypassed",
             Err(DeferError::Loader(KafkaLoaderError::Closed)),
             Settlement::Bypassed,
         ),
         (
-            "CompactTime (backoff computation, Permanent) is Bypassed",
+            "A failed backoff computation of a live event is Bypassed",
             Err(DeferError::CompactTime(CompactDateTimeError::OutOfRange)),
             Settlement::Bypassed,
+        ),
+        (
+            "A failed step of a fire of the retry timer is Abandoned",
+            Err(DeferError::Store(TestError(ErrorCategory::Transient)).in_fire()),
+            Settlement::Abandoned,
         ),
     ];
     for (label, result, expected) in rows {

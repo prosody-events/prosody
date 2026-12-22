@@ -1,8 +1,9 @@
 //! The mock check: in mock mode, each merger runs the group failure path, so a
 //! `merge` that breaks its contract shows in a test.
 
-use super::{MAX_WAIT, in_groups, joined};
+use super::{Context, MAX_WAIT, in_groups};
 use crate::batch::erased::{BatchMethods, DynBatch, ErasedDefinition};
+use crate::batch::tests;
 use crate::batch::tests::erased::{Fake, Maker};
 use crate::batch::{
     Batch, BatchSettings, CancelSignal, Measure, Merge, batch, erased_handles, erased_set, register,
@@ -104,7 +105,7 @@ async fn flushed_records(drains: bool) -> Result<usize> {
     let (handle, tables, mergers) = register(definition, settings)?;
     let handle = &handle;
     let attempts = (0..2).map(|id| {
-        joined(&tables, move |context| async move {
+        tests::attempt(&tables, Context::new(), move |context| async move {
             EventContext::batch(&context, handle, |object| object.records.get_mut().push(id))
         })
     });
@@ -143,7 +144,7 @@ async fn erased_flushed_records(drains: bool) -> Result<usize> {
     let (handles, tables, mergers) = register(erased_set(vec![definition])?, settings)?;
     let handle = &erased_handles(handles)[0];
     let attempts = (0..2).map(|id| {
-        joined(&tables, move |context| async move {
+        tests::attempt(&tables, Context::new(), move |context| async move {
             let lease = DynEventContext::batch(&context, handle).await?;
             let fake = (lease.object() as &dyn Any).downcast_ref::<Fake<Drain>>();
             let pushed = fake.and_then(|fake| fake.with(|drain| drain.records.get_mut().push(id)));

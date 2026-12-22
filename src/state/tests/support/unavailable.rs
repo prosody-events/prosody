@@ -360,7 +360,10 @@ where
         self.attempt_gate.reset(&permit);
     }
 
-    async fn next_call(&self) {}
+    /// Takes the session gate, as a real session does, and merges nothing.
+    async fn next_call(&self) {
+        drop(self.gate.lock().await);
+    }
 
     async fn discard_call(&self) {}
 

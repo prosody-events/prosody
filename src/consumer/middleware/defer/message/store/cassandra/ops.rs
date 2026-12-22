@@ -10,6 +10,7 @@ use crate::consumer::middleware::defer::message::store::{
     MessageDeferStore, MessageRetryCompletionResult,
 };
 use crate::{Key, Offset};
+use std::num::NonZeroUsize;
 use tracing::{debug, instrument};
 
 impl MessageDeferStore for CassandraMessageDeferStore {
@@ -40,69 +41,79 @@ impl MessageDeferStore for CassandraMessageDeferStore {
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn complete_retry_success(
+    async fn complete_through(
         &self,
         key: &Key,
-        offset: Offset,
+        through: Offset,
+        retry_count: u32,
     ) -> Result<MessageRetryCompletionResult, Self::Error> {
+        // A `None` value means no live offsets. The partition delete still
+        // removes an orphan `retry_count` from a prior `set_retry_count`.
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
-        let ttl = self.store.base_ttl();
-
-        // A `None` value means no live offsets. Still need
-        // to clean up the partition because `retry_count` may hold an orphan
-        // value from a prior `set_retry_count`; leaving it leaks state that
-        // differs from the memory store / model.
-        let Some((cur_next, _cur_rc)) = cached.value else {
+        let successor = match cached.value {
+            Some(_) => self.probe_next(&segment_id, key, through).await?,
+            None => None,
+        };
+        let Some(next_offset) = successor else {
             self.delete_key(key).await?;
             return Ok(MessageRetryCompletionResult::Completed);
         };
 
-        if cur_next == offset {
-            // FIFO hot path: probe for the successor before deleting
-            let found_next = self.probe_next(&segment_id, key, offset).await?;
-            if let Some(next_offset) = found_next {
-                let next = cached.then(Some((next_offset, 0)), ttl.into());
-                let write = self.session().execute_unpaged(
-                    &self.queries.batch_complete_retry,
-                    (
-                        &segment_id,
-                        key.as_ref(),
-                        offset,
-                        ttl,
-                        next_offset,
-                        &segment_id,
-                        key.as_ref(),
-                    ),
-                );
-                self.cache
-                    .write(key, next, write)
-                    .await
-                    .map_err(CassandraStoreError::from)?;
-                Ok(MessageRetryCompletionResult::MoreMessages)
-            } else {
-                self.delete_key(key).await?;
-                Ok(MessageRetryCompletionResult::Completed)
-            }
-        } else {
-            // Non-FIFO path: offset is not the minimum; leave next_offset alone
-            let next = cached.then(Some((cur_next, 0)), ttl.into());
-            let write = self.session().execute_unpaged(
-                &self.queries.batch_complete_retry_no_advance,
-                (
-                    &segment_id,
-                    key.as_ref(),
-                    offset,
-                    ttl,
-                    &segment_id,
-                    key.as_ref(),
-                ),
-            );
-            self.cache
-                .write(key, next, write)
-                .await
-                .map_err(CassandraStoreError::from)?;
-            Ok(MessageRetryCompletionResult::MoreMessages)
+        // Per-key serialization keeps the successor live between the probe
+        // and the batch, so the batch sets `next_offset` to the minimum.
+        let ttl = self.store.base_ttl();
+        let retry_count_i32: i32 = retry_count.try_into().unwrap_or(i32::MAX);
+        let next = cached.then(Some((next_offset, retry_count)), ttl.into());
+        let write = self.session().execute_unpaged(
+            &self.queries.batch_complete_through,
+            (
+                &segment_id,
+                key.as_ref(),
+                through,
+                ttl,
+                next_offset,
+                retry_count_i32,
+                &segment_id,
+                key.as_ref(),
+            ),
+        );
+        self.cache
+            .write(key, next, write)
+            .await
+            .map_err(CassandraStoreError::from)?;
+        Ok(MessageRetryCompletionResult::MoreMessages)
+    }
+
+    /// Reads one slice of clustering rows. It does not use the cache, which
+    /// holds only the head.
+    #[instrument(level = "debug", skip(self, into), err(level = "warn"))]
+    async fn offsets_after(
+        &self,
+        key: &Key,
+        after: Offset,
+        limit: NonZeroUsize,
+        into: &mut (impl Extend<Offset> + Send),
+    ) -> Result<(), Self::Error> {
+        let segment_id = self.segment_id().await?;
+        let limit = i32::try_from(limit.get()).unwrap_or(i32::MAX);
+        let result = self
+            .session()
+            .execute_unpaged(
+                &self.queries.offsets_after,
+                (&segment_id, key.as_ref(), after, limit),
+            )
+            .await
+            .map_err(CassandraStoreError::from)?;
+        let rows = result
+            .into_rows_result()
+            .map_err(CassandraStoreError::from)?;
+        for row in rows
+            .rows::<(Offset,)>()
+            .map_err(CassandraStoreError::from)?
+        {
+            into.extend([row.map_err(CassandraStoreError::from)?.0]);
         }
+        Ok(())
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
@@ -150,53 +161,6 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                     .await
                     .map_err(CassandraStoreError::from)?;
             }
-        }
-
-        Ok(())
-    }
-
-    #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn remove_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {
-        let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
-        let ttl = self.store.base_ttl();
-
-        let cur_next = cached.value.map(|(o, _)| o);
-
-        if cur_next == Some(offset) {
-            let found_next = self.probe_next(&segment_id, key, offset).await?;
-            match found_next {
-                Some(next_offset) => {
-                    let cur_rc = cached.value.map_or(0, |(_, rc)| rc);
-                    let next = cached.then(Some((next_offset, cur_rc)), ttl.into());
-                    let write = self.session().execute_unpaged(
-                        &self.queries.batch_remove_and_repair_next,
-                        (
-                            &segment_id,
-                            key.as_ref(),
-                            offset,
-                            ttl,
-                            next_offset,
-                            &segment_id,
-                            key.as_ref(),
-                        ),
-                    );
-                    self.cache
-                        .write(key, next, write)
-                        .await
-                        .map_err(CassandraStoreError::from)?;
-                }
-                None => {
-                    self.delete_key(key).await?;
-                }
-            }
-        } else {
-            self.session()
-                .execute_unpaged(
-                    &self.queries.remove_deferred_message,
-                    (&segment_id, key.as_ref(), offset),
-                )
-                .await
-                .map_err(CassandraStoreError::from)?;
         }
 
         Ok(())

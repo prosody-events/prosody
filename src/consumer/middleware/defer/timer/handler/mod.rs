@@ -19,10 +19,11 @@
 //!
 //! # Invariants
 //!
-//! 1. **Completion**: A key with a non-empty deferred queue has a scheduled
+//! 1. **Coverage**: A key with a non-empty deferred queue has a scheduled
 //!    retry timer. Every queue write follows the timer write that covers it. A
 //!    failed timer write leaves the queue unchanged, and the redelivery repeats
-//!    the step.
+//!    the step. A failed step of a fire of the retry timer never commits that
+//!    timer: see [`DeferError::Fire`].
 //!
 //! # Apply hooks
 //!
@@ -39,7 +40,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunSource, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::RetryAlert;
@@ -158,10 +159,10 @@ where
             TimerDeferContext::new(context, self.store.clone(), trigger.key.clone());
 
         match trigger.timer_type {
-            TimerType::DeferredTimer => {
-                self.handle_deferred_timer(wrapped_context, trigger, demand_type)
-                    .await
-            }
+            TimerType::DeferredTimer => self
+                .handle_deferred_timer(wrapped_context, trigger, demand_type)
+                .await
+                .map_err(DeferError::in_fire),
             TimerType::Application => {
                 self.handle_application_timer(wrapped_context, trigger, demand_type)
                     .await
@@ -242,13 +243,10 @@ where
     S: TimerDeferStore,
     D: DeferralDecider,
 {
-    async fn on_run<C>(
-        &self,
-        context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+    async fn on_run<C, R>(&self, context: C, run: R) -> RunOutcome<R, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource<Payload = Self::Payload>,
     {
         match self.store.is_deferred(run.key()).await {
             Ok(None) => {
@@ -278,11 +276,14 @@ where
             Ok(TimerDeferOutput::Inner(output)) => T::settlement(Ok(output)),
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error)) => T::settlement(Err(error)),
-            // `Deferred`/`NoInner` — parked for retry / queued behind /
-            // orphan cleanup: the outcome lives in the defer queue, so
-            // nothing here may stage or record. The error rows are the defer
-            // layer's own rescue failing (store/timer/loader/backoff
-            // computation) — a layer failure, never the event's outcome.
+            Err(DeferError::Rejected(_, never)) => match *never {},
+            // A failed step of a fire of the queue's retry timer: the trigger
+            // must fire again, so settle never commits it.
+            Err(DeferError::Fire(_)) => Settlement::Abandoned,
+            // The defer queue holds the outcome of these rows, so nothing
+            // here may stage or record. The error rows are a failed step of
+            // the defer layer on a live event, never the outcome of the
+            // event.
             Ok(TimerDeferOutput::Deferred(_) | TimerDeferOutput::NoInner)
             | Err(
                 DeferError::Store(_)

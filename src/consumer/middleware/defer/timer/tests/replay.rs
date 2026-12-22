@@ -1,5 +1,6 @@
 //! Regression tests for the completion of a deferred timer.
 
+use super::faults::dispatch_faulted;
 use super::types::{
     ApplicationTimerEvent, ApplicationTimerOutcome, DeferredTimerEvent, DeferredTimerOutcome,
     TimerTraceEvent,
@@ -8,7 +9,7 @@ use super::*;
 use crate::batch::AttemptError::Handler as Failed;
 use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::tests::test_support::faults::{FaultKind, TimerOp};
+use crate::consumer::middleware::tests::test_support::faults::{FaultKind, TimerOp, verify_passes};
 use crate::consumer::middleware::tests::test_support::{MockEventContext, recording_session};
 use crate::consumer::{DemandType, Keyed};
 use crate::state::{EventRef, StateKey, TimerEventRef, registry::CollectionDefRegistry};
@@ -17,13 +18,19 @@ use uuid::Uuid;
 
 /// A retry fails to arm the next wake. Redelivery must keep the replacement.
 ///
-/// A terminal error aborts the first pass, which leaves the head in place,
-/// and the redelivery commits. A transient error reaches another attempt
-/// inside the same dispatch, so one pass commits.
+/// A terminal or permanent error aborts the first pass, which leaves the head
+/// in place, and the redelivery commits. A transient error reaches another
+/// attempt inside the same dispatch, so one pass commits. With no retry layer,
+/// a transient error reaches settle, which abandons the fire too.
 #[test]
 fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
     TEST_RUNTIME.block_on(async {
-        for (kind, expected_passes) in [(FaultKind::Terminal, 2), (FaultKind::Transient, 1)] {
+        for (kind, retried, expected_passes) in [
+            (FaultKind::Terminal, true, 2),
+            (FaultKind::Permanent, true, 2),
+            (FaultKind::Transient, true, 1),
+            (FaultKind::Transient, false, 2),
+        ] {
             let mut harness = TestHarness::for_keys(1)?;
             let first = CompactDateTime::from(1000_u32);
             let second = CompactDateTime::from(2000_u32);
@@ -49,21 +56,23 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                 .await?;
 
             harness.handler.handler.schedules.push(first);
-            let passes = harness
-                .execute_faulted(
-                    &TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
-                        key_idx: 0,
-                        expected_time: first,
-                        outcome: DeferredTimerOutcome::Success,
-                    }),
-                    Some(Fault::Timer(TimerOp::ClearAndSchedule, kind)),
-                )
-                .await?;
+            let fire = TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
+                key_idx: 0,
+                expected_time: first,
+                outcome: DeferredTimerOutcome::Success,
+            });
+            let fault = Some(Fault::Timer(TimerOp::ClearAndSchedule, kind));
+            let passes = if retried {
+                harness.execute_faulted(&fire, fault).await?
+            } else {
+                dispatch_faulted(&harness, &harness.handler, &fire, fault).await?
+            };
 
+            verify_passes(&passes)?;
             assert_eq!(passes.len(), expected_passes, "{passes:?}");
             assert_eq!(passes[0].consumed, Some(kind), "{passes:?}");
             assert!(passes[expected_passes - 1].committed, "{passes:?}");
-            if kind == FaultKind::Terminal {
+            if expected_passes == 2 {
                 assert_eq!(
                     passes[0].head,
                     Some(i64::from(i32::from(first))),

@@ -20,11 +20,9 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue, ConsumerRecord};
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::next_call;
-use crate::consumer::middleware::run::RunIds;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
 use crate::record::RecordId;
 use crate::state::descriptor::Registered;
-use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::{MessageMarker, StateLifecycle};
 use crate::state::tests::support::UnavailableState;
@@ -227,7 +225,6 @@ async fn replay(case: Case) -> Result<()> {
                 &(),
                 &broker,
                 Duration::ZERO,
-                false,
                 context,
                 |holding| async move { send_all(&holding, sent) },
             )
@@ -255,10 +252,8 @@ async fn run(
 ) -> Result<usize> {
     let context: Context = MockEventContext::new().with_session(UnavailableState::new());
     let session = context.state(Registered::new(LifecycleAccess))?;
-    session
-        .attempt_view()
-        .run_view()
-        .open_run(&RunIds::of(ids[0], &ids[1..]));
+    let gate = session.attempt_view().run_view();
+    gate.open_run();
 
     let mut completed = 0;
     for (index, sent) in payloads.iter().enumerate() {
@@ -269,7 +264,8 @@ async fn run(
             .filter(|&(at, _)| at == index)
             .map(|(_, before)| usize::from(before).min(sent.len()));
         let fails = case.fails == Some(index);
-        let called = run_call(&(), broker, context.clone(), |holding| async move {
+        let id = ids[index];
+        let called = run_call(&(), broker, context.clone(), id, |holding| async move {
             let (before, after) = sent.split_at(commits.unwrap_or(sent.len()));
             send_all(&holding, before)?;
             if commits.is_some() {
@@ -282,16 +278,7 @@ async fn run(
         .await;
         if called.is_err() {
             if index > 0 && discard_call(&context).await.is_some() {
-                let list = LaterIds::default();
-                let end = end_run::<_, _, _, _, Report>(
-                    &(),
-                    broker,
-                    Duration::ZERO,
-                    false,
-                    context,
-                    list,
-                    (),
-                );
+                let end = end_run::<_, _, _, _, Report>(&(), broker, Duration::ZERO, context, ());
                 return Ok(if end.await.is_ok() { index } else { completed });
             }
             abort_run(&(), &context).await;
@@ -301,9 +288,7 @@ async fn run(
             completed = index;
         }
     }
-    let list = LaterIds::default();
-    let ended =
-        end_run::<_, _, _, _, Report>(&(), broker, Duration::ZERO, false, context, list, ());
+    let ended = end_run::<_, _, _, _, Report>(&(), broker, Duration::ZERO, context, ());
     drop(ended.await);
     Ok(completed)
 }

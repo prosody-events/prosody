@@ -4,7 +4,7 @@ use super::{
     FallibleHandler, Keyed, MESSAGE_SOURCE_KIND, SecondsFormat, Settlement, SettlementHandler,
     Trigger, debug, error, info,
 };
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
+use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunSource};
 use crate::error::RetryAlert;
 use crate::producer::owned_headers;
 use crate::record::{RecordId, Sender};
@@ -316,13 +316,10 @@ where
     Enc: Codec<Payload = T::Payload>,
     T::Payload: Clone + EventIdentity,
 {
-    async fn on_run<C>(
-        &self,
-        context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+    async fn on_run<C, R>(&self, context: C, run: R) -> RunOutcome<R, Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
+        R: RunSource<Payload = Self::Payload>,
     {
         let ran = self.handler.on_run(context, run).await;
         ran.map(FailureTopicOutput::Inner, FailureTopicError::Handler)

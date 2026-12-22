@@ -21,7 +21,9 @@ use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
-use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
+use crate::timers::{
+    FiringTimer, PendingTimer, TimerManager, TimerType, Trigger, UncommittedTimer,
+};
 use crate::{EventIdentity, EventType, Key, ProcessScope};
 
 /// The shutdown signal, the timer manager, and the state manager of one
@@ -35,6 +37,28 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
 }
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
+    /// Admits `key` before a dispatch. Returns `Abandoned` when the partition
+    /// drains, also when the drain starts while admission waits. A drain
+    /// halts dispatch, so the event that waits for admission never starts.
+    pub(super) async fn admit(self, key: Key) -> Admission {
+        if self.draining() {
+            return Admission::Abandoned;
+        }
+        let admission = self
+            .state_manager
+            .admit(key, self.timer_manager, self.shutdown_rx)
+            .await;
+        if self.draining() {
+            return Admission::Abandoned;
+        }
+        admission
+    }
+
+    /// Whether the partition drains.
+    pub(super) fn draining(self) -> bool {
+        *self.shutdown_rx.borrow() >= ShutdownPhase::Draining
+    }
+
     /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
     /// on its context through
     /// [`EventStateScope::run`](crate::state::manager::EventStateScope::run),
@@ -87,11 +111,7 @@ pub(crate) async fn process_event<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let key = event.key().clone();
-    let admission = services
-        .state_manager
-        .admit(key, services.timer_manager, services.shutdown_rx)
-        .await;
+    let admission = services.admit(event.key().clone()).await;
     match event {
         UncommittedEvent::Message(message) => {
             process_record(
@@ -165,26 +185,46 @@ async fn process_timer<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static,
 {
-    if admission == Admission::Abandoned && timer.timer_type() != TimerType::StateRecovery {
-        timer.abandon();
-        return;
+    if let Some(firing) = fire(timer, timer_spans, admission).await {
+        dispatch_fired(firing, handler, services).await;
     }
-    let Some(firing) = timer.fire().await else {
-        return;
-    };
+}
+
+/// Fires `timer` after the admission of its key. Returns `None` when the
+/// admission was abandoned, when admission retired the trigger, or after a
+/// `StateRecovery` timer committed, because nothing dispatches then. An
+/// abandoned timer stays for its next delivery, which admits the key again.
+pub(super) async fn fire<S: TriggerStore>(
+    timer: PendingTimer<S>,
+    timer_spans: SpanRelation,
+    admission: Admission,
+) -> Option<FiringTimer<S>> {
+    if admission == Admission::Abandoned {
+        timer.abandon();
+        return None;
+    }
+    let firing = timer.fire().await?;
     firing.set_dispatch_span(timer_spans);
 
     if firing.timer_type() == TimerType::StateRecovery {
         firing.commit().await;
-        return;
+        return None;
     }
+    Some(firing)
+}
 
-    let trigger = firing.trigger();
-    let event = EventRef::Timer(TimerEventRef::new(
-        trigger.timer_type,
-        trigger.time,
-        trigger.tag,
-    ));
+/// Dispatches `firing` to `on_timer` in a new keyed-state session.
+pub(super) async fn dispatch_fired<T, S, M, P>(
+    firing: FiringTimer<S>,
+    handler: &T,
+    services: Services<'_, S, M>,
+) where
+    T: EventHandler<Payload = P>,
+    S: TriggerStore,
+    M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
+    P: Send + Sync + 'static,
+{
+    let event = timer_event(firing.trigger());
     let _guard = firing.process_scope();
     let dispatch_span = firing.trigger().span();
     services
@@ -194,6 +234,15 @@ async fn process_timer<T, S, M, P>(
                 .instrument(dispatch_span)
         })
         .await;
+}
+
+/// The event of a session on the fired `trigger`.
+pub(super) fn timer_event(trigger: &Trigger) -> EventRef {
+    EventRef::Timer(TimerEventRef::new(
+        trigger.timer_type,
+        trigger.time,
+        trigger.tag,
+    ))
 }
 
 /// Builds a message processing stream with filtering over `records`, which
@@ -361,3 +410,6 @@ async fn filter_event_type<P: Send + Sync + 'static + EventType>(
 
     Some(message)
 }
+
+#[cfg(test)]
+mod tests;

@@ -31,9 +31,10 @@ pub(super) struct Case {
     pub(super) close: Option<Duration>,
     /// The partition that a rebalance revokes, and when.
     pub(super) revoke: Option<(usize, Duration)>,
-    /// Whether the first attempts of the keys join groups. Only a clean
-    /// case with no poison and no failed group sets it. A shrink keeps it,
-    /// because a shrink only removes keys, attempts, events, and calls.
+    /// Whether the first attempts of the keys join groups, whatever their
+    /// demand. Only a clean case with no poison and no failed group sets it.
+    /// A shrink keeps it, because a shrink only removes keys, attempts,
+    /// events, and calls.
     pub(super) joins: bool,
 }
 
@@ -55,7 +56,7 @@ pub(super) struct Attempt {
     /// Whether the handler fails.
     pub(super) fails: bool,
     /// The handler calls: one for a single event, and two or more for a run.
-    /// A run never has failure demand.
+    /// A run with failure demand is a reload of deferred messages.
     pub(super) calls: usize,
     /// The time of each handler call. The calls of a run stay within the run
     /// timeout, so the dedup middleware admits each call.
@@ -64,69 +65,67 @@ pub(super) struct Attempt {
     pub(super) stage: Duration,
     pub(super) status: StageStatus,
     pub(super) route: Route,
+    pub(super) kind: Kind,
     /// When the attempt's future drops, from its start.
     pub(super) drop: Option<Duration>,
 }
 
-/// How an attempt reached its handler.
+/// How an attempt reached its handler. The route sets only the demand that
+/// the leaf handler gets, so it never changes a group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Route {
     /// A first attempt, of a message that found its key free or one that
     /// waited in its key's queue.
     Normal,
-    /// An attempt after a failure.
+    /// An attempt after a failure, or a reload of a deferred key.
     Failure,
 }
 
+/// The event of an attempt. Each call of a run has the kind of the run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Kind {
+    Message,
+    Excise,
+    /// A timer, which is always a single event.
+    Timer,
+}
+
 impl Attempt {
-    /// Whether the attempt succeeds when its key runs alone.
+    /// Whether the attempt succeeds when its key runs alone. A rejected stage
+    /// fails a run of two or more calls, and an attempt whose object
+    /// pre-flushed.
     pub(super) fn model(&self, defs: &[Script; 2]) -> bool {
         if self.fails || (0..2).any(|def| self.uses[def] && self.poison[def]) {
             return false;
         }
+        let pre_flushed = (0..2).any(|def| self.uses[def] && defs[def].pre_flushes);
         match self.status {
             StageStatus::Ready => true,
-            StageStatus::Rejected => (0..2).all(|def| !self.uses[def] || !defs[def].pre_flushes),
+            StageStatus::Rejected => self.calls == 1 && !pre_flushed,
             StageStatus::Abandoned => false,
         }
     }
 
-    /// Whether the objects of the attempt may join a merger.
-    pub(super) fn eligible(&self) -> bool {
-        self.route == Route::Normal
-    }
-
     /// The demand of the attempt.
     pub(super) fn demand(&self) -> DemandType {
-        if self.route == Route::Failure {
-            DemandType::Failure { retry: 1 }
-        } else {
-            DemandType::Normal
+        match self.route {
+            Route::Normal => DemandType::Normal,
+            Route::Failure => DemandType::Failure { retry: 1 },
         }
     }
 
     fn arbitrary(g: &mut Gen, clean: bool, first: bool) -> Self {
         let rare = |g: &mut Gen| !clean && u8::arbitrary(g) % 6 == 0;
-        let routes = [
-            Route::Normal,
-            Route::Normal,
-            Route::Normal,
-            Route::Normal,
-            Route::Normal,
-            Route::Failure,
-        ];
-        let eligible = clean && first;
-        let route = if eligible {
-            Route::Normal
-        } else {
-            *g.choose(&routes).unwrap_or(&Route::Normal)
-        };
-        let calls = match route {
-            Route::Failure => 1,
-            Route::Normal => 1 + usize::from(u8::arbitrary(g)) % CALLS,
+        let joining = clean && first;
+        let kind = *g
+            .choose(&[Kind::Message, Kind::Message, Kind::Excise, Kind::Timer])
+            .unwrap_or(&Kind::Message);
+        let calls = match kind {
+            Kind::Timer => 1,
+            Kind::Message | Kind::Excise => 1 + usize::from(u8::arbitrary(g)) % CALLS,
         };
         Self {
-            uses: if eligible {
+            uses: if joining {
                 [true, true]
             } else {
                 [bool::arbitrary(g), bool::arbitrary(g)]
@@ -134,14 +133,17 @@ impl Attempt {
             poison: [rare(g), rare(g)],
             fails: rare(g),
             calls,
-            work: match (eligible, calls) {
+            work: match (joining, calls) {
                 (true, _) => Duration::ZERO,
                 (false, 1) => millis(g, 750),
                 (false, _) => millis(g, 150),
             },
             stage: millis(g, 300),
             status: if clean { StageStatus::Ready } else { status(g) },
-            route,
+            route: *g
+                .choose(&[Route::Normal, Route::Normal, Route::Failure])
+                .unwrap_or(&Route::Normal),
+            kind,
             drop: rare(g).then(|| millis(g, 1_200)),
         }
     }
@@ -238,6 +240,21 @@ impl Arbitrary for Case {
     }
 }
 
+impl Case {
+    /// The same case, with the route of every attempt changed. Only the
+    /// demand that the leaf handler gets differs.
+    pub(super) fn flipped(&self) -> Self {
+        let mut case = self.clone();
+        for attempt in case.keys.iter_mut().flat_map(|key| &mut key.attempts) {
+            attempt.route = match attempt.route {
+                Route::Normal => Route::Failure,
+                Route::Failure => Route::Normal,
+            };
+        }
+        case
+    }
+}
+
 impl Key {
     fn arbitrary(g: &mut Gen, clean: bool) -> Self {
         let attempts = (0..=usize::from(u8::arbitrary(g) % 3))
@@ -311,6 +328,7 @@ fn a_case_built_apart_needs_no_shared_flush() -> Result<()> {
             stage: Duration::from_millis(work.min(300)),
             status: StageStatus::Ready,
             route: Route::Normal,
+            kind: Kind::Message,
             drop: None,
         }],
     };

@@ -9,7 +9,6 @@ use super::held::{Outbox, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
 use super::tables::{Stage, Tables, phases};
-use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
 use crate::error::ClassifyError;
@@ -74,11 +73,6 @@ impl<T: Tables> Drop for AttemptCleanup<'_, T> {
     }
 }
 
-/// Whether an attempt of `demand` may join groups, per [`JoinFacts`].
-pub(crate) fn may_join(demand: DemandType) -> bool {
-    demand == DemandType::Normal
-}
-
 /// Runs one handler call, then ends its attempt with the two phases of
 /// [`phases`].
 ///
@@ -91,13 +85,11 @@ pub(crate) fn may_join(demand: DemandType) -> bool {
 /// return `Ok`. The attempt then returns the failure with the call's output.
 /// After a failed commit, the attempt still delivers the answers of the
 /// calls that returned `Ok`, within the floor. The phases run with the floor
-/// that [`flush_all`] describes. `join` is whether its objects may join
-/// groups.
+/// that [`flush_all`] describes.
 pub(crate) async fn attempt<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
     floor: Duration,
-    join: bool,
     context: C,
     call: K,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
@@ -125,7 +117,7 @@ where
     let error = match (result, failed) {
         (Ok(output), None) => {
             let list = LaterIds::default();
-            return finish(cleanup, output, join, &context, outbox, floor, list).await;
+            return finish(cleanup, output, &context, outbox, floor, list).await;
         }
         (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
         (Err(error), _) => AttemptError::Handler(error),
@@ -150,7 +142,6 @@ where
 pub(super) async fn finish<T, O, C, Out, E>(
     mut cleanup: AttemptCleanup<'_, T>,
     output: Out,
-    join: bool,
     context: &C,
     outbox: &O,
     floor: Duration,
@@ -163,7 +154,6 @@ where
 {
     let started = Instant::now();
     let (mut held, retired, unflushed, facts) = cleanup.take_attempt().await;
-    let facts = facts.only_if(join);
     let stage = Stage {
         run: !list.is_empty(),
         start: || end_attempt(context, list),

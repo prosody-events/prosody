@@ -342,7 +342,7 @@ pub(super) async fn abort_stages<S: CellStore>(
                     registry.ttl_for(*kind, name),
                 );
                 let step = Step {
-                    action: "restore the collections of a rejected stage",
+                    action: "restore the keyed-state collections of a rejected stage",
                     key: None,
                     collection: Some(name.as_str()),
                     on_rejection: STAGED_CELLS_STAY,
@@ -382,7 +382,7 @@ pub(super) async fn resolve_collections<S: CellStore>(
             let staged = &collections[index];
             cooperative(async move {
                 let step = Step {
-                    action: "commit the staged changes",
+                    action: "commit the staged keyed-state changes",
                     key: None,
                     collection: Some(staged.collection.id().name().as_str()),
                     on_rejection: "The store rejected the changes. The event cannot finish until \
@@ -418,7 +418,7 @@ pub(super) async fn abort_collections<S: CellStore>(
             let staged = &collections[index];
             cooperative(async move {
                 let step = Step {
-                    action: "restore the staged changes",
+                    action: "restore the staged keyed-state changes",
                     key: None,
                     collection: Some(staged.collection.id().name().as_str()),
                     on_rejection: STAGED_CELLS_STAY,

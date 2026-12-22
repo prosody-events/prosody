@@ -204,7 +204,8 @@ where
         &self.trigger
     }
 
-    /// Aborts a queued source when admission stops on shutdown.
+    /// Aborts a queued source when shutdown stops admission or a drain stops
+    /// the dispatch.
     pub(crate) fn abandon(mut self) {
         self.uncommitted.abort();
     }

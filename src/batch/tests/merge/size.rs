@@ -1,6 +1,7 @@
 //! The size rule: when a group closes and flushes.
 
-use super::{FAILED, MAX_WAIT, in_groups, joined};
+use super::{Context, FAILED, MAX_WAIT, in_groups};
+use crate::batch::tests;
 use crate::batch::tests::paused;
 use crate::batch::tests::probe::Probe;
 use crate::batch::tests::probe::{Fault, Log, Make, PLAIN, Script};
@@ -48,7 +49,7 @@ async fn closes(case: Case) -> Result<()> {
     let members = case.sizes.iter().enumerate().map(|(index, size)| {
         let record = 4 * index + size;
         async move {
-            let attempt = joined(tables, |holding| async move {
+            let attempt = tests::attempt(tables, Context::new(), |holding| async move {
                 let hold = |probe: &mut Probe| probe.hold(record, Fault::default());
                 holding.batch(handle, hold).map_err(|_| FAILED)
             });

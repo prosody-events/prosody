@@ -1,10 +1,10 @@
 //! Example tests of narrow merger rules that the merger property cannot reach.
 
-use super::{Context, FAILED, GUARD, MAX_WAIT, in_groups, joined};
-use crate::batch::tests::commit;
+use super::{Context, FAILED, GUARD, MAX_WAIT, in_groups};
 use crate::batch::tests::probe::{
     Call, Fault, HANDLER, Log, Make, Open, PLAIN, Probe, ProbeError, Script, Step,
 };
+use crate::batch::tests::{self, commit};
 use crate::batch::{
     AsyncFactory, AsyncHandle, Batch, BatchConfigurationError, CancelSignal, Factory, Handle,
     Merge, Tables, attempt, batch, batch_async, register,
@@ -284,17 +284,10 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
     let handle = &handle;
     let attempt = |status, waits| {
         let context = Context::new().with_session(UnavailableState::new().with_status(status));
-        attempt(
-            &tables,
-            &(),
-            Duration::ZERO,
-            true,
-            context,
-            move |holding| {
-                let object = holding.batch(handle, |object| object.waits = waits);
-                ready(object.map_err(|_| FAILED))
-            },
-        )
+        attempt(&tables, &(), Duration::ZERO, context, move |holding| {
+            let object = holding.batch(handle, |object| object.waits = waits);
+            ready(object.map_err(|_| FAILED))
+        })
     };
     let ready_member = async {
         let begun = Instant::now();
@@ -322,7 +315,7 @@ async fn a_rejected_member_leaves_before_its_abort() -> Result<()> {
 async fn commit_never_joins_a_merger() -> Result<()> {
     let make = Make::new(0, PLAIN, &Log::default());
     let (handle, tables, mergers) = register(batch(make).max_wait(MAX_WAIT), in_groups(1))?;
-    let result = joined(&tables, |holding| async move {
+    let result = tests::attempt(&tables, Context::new(), |holding| async move {
         holding
             .batch(&handle, |probe| probe.hold(0, Fault::default()))
             .map_err(|_| FAILED)?;
@@ -439,7 +432,7 @@ where
     F: AsyncFactory<Batch = Probe>,
     T: Tables,
 {
-    let attempt = attempt(tables, &(), Duration::ZERO, true, context, |holding| {
+    let attempt = attempt(tables, &(), Duration::ZERO, context, |holding| {
         HANDLER.scope((), async move {
             let hold = async |probe: &mut Probe| probe.hold(id, Fault::default());
             holding.batch_async(handle, hold).await.map_err(|_| FAILED)
@@ -451,9 +444,8 @@ where
 /// Runs one attempt that accesses the object of `handle`. Returns whether
 /// the attempt succeeded.
 pub(super) async fn access<F: Factory, T: Tables>(tables: &T, handle: &Handle<F>) -> bool {
-    let attempt = joined(
-        tables,
-        |holding| async move { holding.batch(handle, |_| ()) },
-    );
+    let attempt = tests::attempt(tables, Context::new(), |holding| async move {
+        holding.batch(handle, |_| ())
+    });
     attempt.await.is_ok()
 }

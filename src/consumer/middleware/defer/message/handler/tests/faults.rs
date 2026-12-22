@@ -2,17 +2,21 @@
 
 use super::handler::OutcomeHandler;
 use super::harness::TestHarness;
-use super::store::StoreOp;
+use super::loader::FailableLoader;
+use super::store::{FailableStore, StoreOp};
 use super::types::{MessageEvent, Trace, TraceEvent};
 use crate::consumer::DemandType;
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedMessage};
+use crate::consumer::middleware::defer::decider::TraceBasedDecider;
+use crate::consumer::middleware::defer::message::handler::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
+use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
+use crate::consumer::middleware::tests::test_support::faults::Fault as StoreFault;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
-use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
 use crate::consumer::middleware::tests::test_support::faults::{retry, verify_passes};
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
-use crate::consumer::middleware::{Settlement, SettlementHandler};
+use crate::consumer::middleware::{FallibleEventHandler, Settlement, SettlementHandler};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::loader::MessageLoader;
 use crate::timers::{TimerType, Trigger};
@@ -39,6 +43,16 @@ impl SettlementHandler for OutcomeHandler {
     fn settlement(_: Result<&Self::Output, &Self::Error>) -> Settlement {
         Settlement::Final
     }
+}
+
+impl FallibleEventHandler
+    for MessageDeferHandler<
+        OutcomeHandler,
+        FailableStore<MemoryMessageDeferStore>,
+        FailableLoader,
+        TraceBasedDecider,
+    >
+{
 }
 
 impl Arbitrary for FaultedTrace {
@@ -69,15 +83,29 @@ impl Arbitrary for FaultedTrace {
     }
 }
 
-/// Runs one event through the real settle boundary with an optional fault.
-/// Redelivers an abandoned source once. Returns one record per dispatch.
-/// Returns no record when a timer event finds no timer for its key.
-/// A redelivery can advance the queue beyond the generator's model.
+/// Runs one event through the real retry handler with an optional fault, as
+/// [`dispatch_faulted`] does.
 pub(super) async fn execute_faulted(
     harness: &TestHarness,
     event: &TraceEvent,
     fault: Option<Fault>,
 ) -> color_eyre::Result<Vec<Pass>> {
+    dispatch_faulted(harness, &retry(harness.handler.clone())?, event, fault).await
+}
+
+/// Runs one event through `handler` and the real settle boundary with an
+/// optional fault. Redelivers an abandoned source once. Returns one record
+/// per dispatch. Returns no record when a timer event finds no timer for its
+/// key. A redelivery can advance the queue beyond the generator's model.
+pub(super) async fn dispatch_faulted<H>(
+    harness: &TestHarness,
+    handler: &H,
+    event: &TraceEvent,
+    fault: Option<Fault>,
+) -> color_eyre::Result<Vec<Pass>>
+where
+    H: EventHandler<Payload = Value>,
+{
     let index = match event {
         TraceEvent::Message(e) => e.key_idx,
         TraceEvent::Timer(e) => e.key_idx,
@@ -85,7 +113,6 @@ pub(super) async fn execute_faulted(
     let key = harness.key(index).clone();
     let phase = harness.capture().next_fault.phase().clone();
     phase.reassign();
-    let handler = retry(harness.handler.clone())?;
     harness.loader.set_next_failure(None);
     harness.failable_store.next_fault.set(None);
     harness.capture().next_fault.set(None);
@@ -131,7 +158,7 @@ pub(super) async fn execute_faulted(
         match event {
             TraceEvent::Message(e) => {
                 let (source, offsets) = message_source(harness, e).await?;
-                EventHandler::on_message(&handler, context.clone(), source, DemandType::Normal)
+                EventHandler::on_message(handler, context.clone(), source, DemandType::Normal)
                     .await;
                 tracker = Some(offsets);
             }
@@ -141,14 +168,12 @@ pub(super) async fn execute_faulted(
                     .clone()
                     .ok_or_else(|| eyre!("The timer source is absent"))?;
                 let (timer, committed, _) = RecordingTimer::new(trigger);
-                EventHandler::on_timer(&handler, context.clone(), timer, DemandType::Normal).await;
+                EventHandler::on_timer(handler, context.clone(), timer, DemandType::Normal).await;
                 timer_commits = Some(committed);
             }
         }
         let consumed = phase.take_consumed();
         let head = harness.store().get_next_deferred_message(&key).await?;
-        let covered_at_settle = harness.store().is_deferred(&key).await?.is_none()
-            || harness.capture().has_active_timer(&key);
         let committed = match tracker {
             Some(offsets) => offsets.shutdown().await.is_some(),
             None => timer_commits.is_some_and(|count| count.load(Ordering::SeqCst) != 0),
@@ -158,7 +183,10 @@ pub(super) async fn execute_faulted(
         if committed && let Some(time) = phase.fired() {
             harness.capture().record_clear(&key, time);
         }
+        let covered_at_settle = harness.store().is_deferred(&key).await?.is_none()
+            || harness.capture().has_active_timer(&key);
         passes.push(Pass {
+            fired: trigger.is_some(),
             consumed,
             committed,
             covered_at_settle,
@@ -202,12 +230,11 @@ async fn message_source(
     Ok((source, offsets))
 }
 
-/// Every settlement preserves coverage. A committed source leaves the key's
-/// queue empty or its timer live, unless the consumed fault was permanent.
-/// Every queue write leaves a retry timer that fires again. A consumed
-/// permanent fault commits. Runs through the real retry handler and the real
-/// settle boundary, under store faults, timer faults, lost timers, and
-/// revocation after the n-th call.
+/// Every settlement preserves coverage, whatever fault it consumed. A
+/// committed source leaves the key's queue empty or its timer live. Every
+/// queue write leaves a retry timer that fires again. Runs through the real
+/// retry handler and the real settle boundary, under store faults, timer
+/// faults, lost timers, and revocation after the n-th call.
 #[quickcheck]
 fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
     let mut skipped = 0;
@@ -215,32 +242,18 @@ fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
     let event_count = trace.trace.events.len();
     let result = paused(async {
         let harness = TestHarness::new(trace.trace.key_count)?;
-        let mut stranded = vec![false; trace.trace.key_count];
         for (event, fault) in trace.trace.events.iter().zip(trace.faults) {
             let passes = harness.execute_faulted(event, fault).await?;
             verify_passes(&passes)
                 .wrap_err_with(|| format!("Event: {event:?}; fault: {fault:?}"))?;
             if passes.is_empty() {
-                // A skipped event leaves the flag unchanged, because nothing
-                // ran on the key.
                 skipped += 1;
-            } else {
-                let index = match event {
-                    TraceEvent::Message(e) => e.key_idx,
-                    TraceEvent::Timer(e) => e.key_idx,
-                };
-                // A permanent timer error exempts the key: the settle boundary
-                // commits the rejection, so the queue keeps its head with no
-                // timer.
-                stranded[index] = passes
-                    .iter()
-                    .any(|pass| pass.consumed == Some(FaultKind::Permanent));
             }
-            for (index, stranded) in stranded.iter().enumerate() {
+            for index in 0..trace.trace.key_count {
                 let key = harness.key(index);
                 let deferred = harness.store().is_deferred(key).await?.is_some();
                 ensure!(
-                    *stranded || !deferred || harness.capture().has_active_timer(key),
+                    !deferred || harness.capture().has_active_timer(key),
                     "Key {index} has a queue without a timer; event: {event:?}; fault: {fault:?}; \
                      passes: {passes:?}; skipped: {skipped}"
                 );

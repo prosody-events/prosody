@@ -199,7 +199,7 @@ fn a_checkpoint_answers_the_calls_that_it_completes() -> Result<()> {
 #[test]
 fn an_excise_joins_a_run() -> Result<()> {
     let steps = [Step::Count, Step::Excise, Step::Count];
-    let records = paused(script_run(&Script::one_key(&steps, 3)))?
+    let records = paused(script_run(&Script::one_key(&steps, 3), 3))?
         .records()
         .len();
     ensure!(records == 3, "the run took {records} records");
@@ -424,7 +424,9 @@ impl Codec for IndexCodec {
 mod crash;
 mod failure;
 mod gates;
+mod generate;
 mod leaf;
 mod model;
 mod queue;
+mod reload;
 mod shutdown;

@@ -59,11 +59,13 @@ pub struct AttemptGate {
 /// Whether the objects of the phases of one attempt may join a group, and the
 /// count of messages of the attempt.
 ///
-/// Only the end of an attempt may join. An attempt with failure demand never
-/// joins, and neither does a commit. A failing key then does not fail each
-/// group. An answer never waits for another key, because it flushes beside
-/// the group wait. Do not exclude a key with a backlog. Under load most keys
-/// have one, and their attempts gain most from a group flush.
+/// Only the end of an attempt may join, and a commit never joins. A failed
+/// group never fails a member, because each member then flushes alone. An
+/// answer never waits for another key, because it flushes beside the group
+/// wait.
+///
+/// Do not exclude a key with a backlog or a retry. Under load most keys have
+/// one, and their attempts gain most from a group flush.
 ///
 /// The default never joins. Only [`AttemptGate::take_attempt`] makes a
 /// `JoinFacts` that may join. A wait for a group then occurs only in the
@@ -164,12 +166,13 @@ impl AttemptGate {
     /// session gate between two calls, so no commit of an earlier call still
     /// waits on a ticket.
     ///
-    /// `event` is the send source of the session's event. The call handles
-    /// that event, or in a run the record of the call.
+    /// `source` is the send source of the call: the dedup id of the record
+    /// that the call handles. In a run, it is also the id of the call, per
+    /// [`RunState`].
     pub(in crate::batch) async fn start_call<T: Tables>(
         &self,
         tables: &T,
-        event: Uuid,
+        source: Uuid,
     ) -> LiveCall<'_> {
         let open = matches!(self.state.lock().status, AttemptStatus::Open(_));
         if !open {
@@ -190,8 +193,10 @@ impl AttemptGate {
         }
         let mut state = self.state.lock();
         state.epoch = state.epoch.next();
-        let source = state.run.as_ref().and_then(RunState::current);
-        state.held.start_call(source.unwrap_or(event));
+        if let Some(run) = &mut state.run {
+            run.start_call(source);
+        }
+        state.held.start_call(source);
         if let Lifecycle::Idle = state.lifecycle {
             state.lifecycle = Lifecycle::InCall(Tickets::default());
         }
@@ -275,7 +280,7 @@ impl AttemptGate {
                     state.status = AttemptStatus::Phases {
                         start: Instant::now(),
                     };
-                    let messages = Some(state.run.as_ref().map_or(1, |run| run.calls));
+                    let messages = Some(state.run.as_ref().map_or(1, RunState::calls));
                     let locks = take(&mut state.locks);
                     (
                         Some((open, locks, unflushed, JoinFacts { messages })),
@@ -303,13 +308,6 @@ impl OpenAttempt {
 }
 
 impl JoinFacts {
-    /// These facts, which join only when `join` also lets them.
-    pub(super) fn only_if(self, join: bool) -> Self {
-        Self {
-            messages: self.messages.filter(|_| join),
-        }
-    }
-
     /// The count of messages of facts that may join a group, or `None`.
     pub(super) fn messages(self) -> Option<usize> {
         self.messages

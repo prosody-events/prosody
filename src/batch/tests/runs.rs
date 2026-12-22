@@ -24,10 +24,8 @@ use crate::batch::tables::Tables;
 use crate::batch::{BatchAccessError, abort_run, clear_run, end_run, run_call};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
-use crate::consumer::middleware::run::RunIds;
 use crate::error::ErrorCategory;
 use crate::state::descriptor::Registered;
-use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::StageStatus;
 use crate::state::session::sealed::StateLifecycle;
@@ -38,6 +36,7 @@ use std::array::from_fn;
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// How a run of calls closes.
 #[derive(Clone, Copy, Debug)]
@@ -137,7 +136,7 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         .state(Registered::new(LifecycleAccess))?
         .attempt_view()
         .run_view()
-        .open_run(&RunIds::for_test());
+        .open_run();
 
     let mut leaked = None;
     for (index, &(used, how)) in script.calls.iter().enumerate() {
@@ -146,7 +145,8 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
         }
         let (earlier, mut stale) = (leaked.take(), None);
         let (handles, kept, during) = (&handles, &mut leaked, &mut stale);
-        let called = run_call(&tables, &(), context.clone(), |holding| async move {
+        let id = Uuid::from_u128(index as u128);
+        let called = run_call(&tables, &(), context.clone(), id, |holding| async move {
             *during = earlier.map(|earlier| S::refusal(&earlier, handles, 0));
             *kept = Some(holding.clone());
             for id in (0..OBJECTS).filter(|&id| used[id]) {
@@ -192,16 +192,8 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
 
     match script.close {
         Close::End => {
-            let flushed = end_run::<_, _, _, (), ProbeError>(
-                &tables,
-                &(),
-                Duration::ZERO,
-                false,
-                context,
-                LaterIds::default(),
-                (),
-            )
-            .await;
+            let flushed =
+                end_run::<_, _, _, (), ProbeError>(&tables, &(), Duration::ZERO, context, ()).await;
             let Ok(flushed) = flushed else {
                 bail!("the end failed");
             };

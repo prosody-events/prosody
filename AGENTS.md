@@ -506,10 +506,11 @@ through the same `settle`/`abandon`). Whether a dispatch settles the event at
 all is a pure function of the stack's final result: the crate-internal
 `Settlement` classification (`SettlementHandler::settlement`, one explicit
 impl per framework wrapper, the leaf handler minted at `into_provider`
-hardcoding `Final`) decides `Final` vs `Bypassed` before the error category is
-consulted; the message commit marker is read from the session's event identity
-(`message_marker()` — the message `EventRef`'s dedup id, or the
-deferred-reload's last-wins identity override), never deposited by middleware.
+hardcoding `Final`) decides `Final`, `Bypassed`, or `Abandoned` before the
+error category is consulted; the message commit marker is read from the
+session's event identity (`message_marker()` — the message `EventRef`'s dedup
+id, or the deferred-reload's last-wins identity override), never deposited by
+middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
@@ -536,7 +537,7 @@ A merger never merges a group past the `max_size` or the `max_messages` of the d
 
 One canceller covers each group of a merger: the factory, the merges, each group step, and the group abort.
 A group failure never fails a member. The member gets its object back and runs its steps alone.
-A member starts phase 2 only after each group of its pre-flushed objects answered. Failure demand and a checkpoint never join a group.
+A member starts phase 2 only after each group of its pre-flushed objects answered. A checkpoint never joins a group.
 "Merger" is an internal name. Public docs, errors, logs, and spans say "group".
 
 **Phase time.** Handler time ends when the handler call returns. The handler timeout cancels only a handler call.
@@ -579,8 +580,10 @@ One `settle` resolves a single event and a run that ended, through the source sh
 **Run storage.** The Staged and Committed rows of a run carry the dedup ids of messages 2 to N in `run_dedup_ids`. Admission records each id.
 A partition that can run writes timer segment version V5. The segment bootstrap never lowers a stored version.
 
-**Run ends.** Each cause of `SplitCause` in `src/consumer/middleware/run/mod.rs` splits a run, and each message then processes again, alone.
+**Run ends.** Each cause of `SplitCause` in `src/consumer/middleware/run/outcome.rs` splits a run, and each message then processes again, alone.
 Each cause of `Cut` in that file cuts a run. The calls before a cut settle. The rest starts as a new run or a single message, and a drain drops it.
+The fold pulls each later message from a `RunSource` after the call before it settled. It cuts the run before a message whose dedup id the store holds (`Cut::DedupCheck`) or that repeats an id of the run (`Cut::Repeated`).
+Each call takes the dedup id of its message. The gate keeps the id only when the call returns, so the stage names only the calls that ran.
 
 A failed call 1 splits the run. For a failed call k of 2 or more, the fold asks the leaf to discard call k.
 The discard drops the held sends, answers, and timer calls of call k since its last commit, and the call layer of its keyed state.
