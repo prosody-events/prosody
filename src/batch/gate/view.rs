@@ -1,9 +1,9 @@
 //! The view of a session's attempt gate from one context clone. Each batch
 //! access, held-work change, and commit of the clone goes through it.
 
+use super::super::BatchAccessError;
 use super::super::held::HeldWork;
 use super::super::table::{BatchRegistration, Row};
-use super::super::{BatchAccessError, FlushError};
 use super::run::RunState;
 use super::scope::Lifecycle;
 use super::serve::unpublished;
@@ -133,14 +133,17 @@ impl<'a> AttemptView<'a> {
         locks.lock().await
     }
 
-    /// Fails the attempt after a whole commit aborted the Kafka transaction
-    /// of its serve before the decision. Each later commit of the attempt then
-    /// fails with `error`, the discard of a call refuses, and the attempt
-    /// fails when the call returns. The first failure of the attempt stays.
-    pub(crate) fn abort_commit(&self, error: FlushError) {
+    /// Keep the first failure of the attempt. A stage rejection is permanent
+    /// only if it precedes the end of the call under this lock. Otherwise the
+    /// handler left an unpublished message that needs a retry.
+    pub(crate) fn abort_commit(&self, category: ErrorCategory) {
         let mut state = self.gate.state.lock();
+        let category = match (&state.lifecycle, category) {
+            (Lifecycle::Idle, ErrorCategory::Permanent) => ErrorCategory::Transient,
+            _ => category,
+        };
         if let AttemptStatus::Open(open) = &mut state.status {
-            open.failed.get_or_insert(error);
+            open.failed.get_or_insert_with(|| unpublished(category));
         }
     }
 

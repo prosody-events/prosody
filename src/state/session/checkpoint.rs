@@ -274,7 +274,7 @@ where
     B: StateBackend,
     L: Clone + Send + Sync + 'static,
 {
-    (session.attempt_view()).abort_commit(batch::unpublished(category));
+    session.attempt_view().abort_commit(category);
     let _ = session.inner.prepared.lock().end();
 }
 
