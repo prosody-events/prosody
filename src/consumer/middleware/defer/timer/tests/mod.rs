@@ -40,6 +40,7 @@ mod capture;
 mod context;
 /// A bypassed deferred timer commits its source without state or dedup.
 mod defer_swallow;
+mod errors;
 mod faults;
 mod integration;
 mod properties;
