@@ -21,7 +21,7 @@ use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::datetime::CompactDateTime;
-use crate::timers::{TimerChange, TimerType, Trigger};
+use crate::timers::{TimerType, Trigger};
 use crate::{Key, Partition, Topic};
 use color_eyre::eyre::eyre;
 use parking_lot::Mutex;
@@ -206,10 +206,11 @@ impl EventContext for MockContext {
 type AmbientPair = (Option<Id>, Option<Id>);
 
 /// Handler that returns predetermined outcomes.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct OutcomeHandler {
     outcome: OutcomeSlot,
-    change: Option<Arc<TimerChange>>,
+    schedules: Vec<CompactDateTime>,
+    commit: bool,
     timer_calls: Arc<Mutex<Vec<(Key, DemandType)>>>,
     /// Pairs observed inside each `on_timer` call — pins that dispatch
     /// entered the trigger's span.
@@ -217,16 +218,6 @@ struct OutcomeHandler {
 }
 
 impl OutcomeHandler {
-    #[must_use]
-    fn new() -> Self {
-        Self {
-            outcome: OutcomeSlot::default(),
-            change: None,
-            timer_calls: Arc::new(Mutex::new(Vec::new())),
-            ambient_pairs: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
     fn set_outcome(&self, outcome: HandlerOutcome) {
         self.outcome.set(outcome);
     }
@@ -254,12 +245,6 @@ impl OutcomeHandler {
 
     fn take_outcome(&self) -> HandlerOutcome {
         self.outcome.take()
-    }
-}
-
-impl Default for OutcomeHandler {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -309,11 +294,15 @@ impl FallibleHandler for OutcomeHandler {
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        if let Some(change) = &self.change {
+        use OutcomeError::Transient;
+        for &time in &self.schedules {
             context
-                .apply_timers(change)
+                .schedule(time, TimerType::Application)
                 .await
-                .map_err(|_| OutcomeError::Transient)?;
+                .map_err(|_| Transient)?;
+        }
+        if self.commit {
+            context.commit().await.map_err(|_| Transient)?;
         }
         self.timer_calls.lock().push((trigger.key.clone(), demand));
         self.ambient_pairs
@@ -376,7 +365,7 @@ impl TestHarness {
         let topic = Topic::from("test-topic");
         let partition = Partition::from(0_i32);
 
-        let inner_handler = OutcomeHandler::new();
+        let inner_handler = OutcomeHandler::default();
         let decider = TraceBasedDecider::new();
         let store = MemoryTimerDeferStore::new(SpanRelation::default());
         let context = MockContext::new();

@@ -151,6 +151,8 @@ where
             marker.set_reload(Reload::Timer(event));
         }
 
+        // A handler commit can replace the queue entry. Arm its retry first.
+        self.schedule_retry_timer(&context, 0).await?;
         context.begin_retry(stored_trigger.time);
         let demand = demand.retried(retry_count.saturating_add(1));
 
@@ -411,7 +413,6 @@ where
         }
     }
 
-    /// Schedule the next retry before the queue advances.
     async fn finish_retry<C>(
         &self,
         context: &TimerDeferContext<C, S>,
@@ -420,7 +421,6 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.schedule_retry_timer(context, 0).await?;
         let result = context.complete(time).await.map_err(DeferError::Store)?;
         if matches!(result, TimerRetryCompletionResult::Completed) {
             context

@@ -1,22 +1,21 @@
 //! Regression tests for the completion of a deferred timer.
 
-use super::faults::Fault;
 use super::types::{
     ApplicationTimerEvent, ApplicationTimerOutcome, DeferredTimerEvent, DeferredTimerOutcome,
     TimerTraceEvent,
 };
-use super::{HandlerOutcome, OutcomeError, TEST_RUNTIME, TestHarness};
-use crate::consumer::middleware::FallibleHandler;
+use super::*;
+use crate::batch::AttemptError::Handler as Failed;
+use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, TimerOp};
+use crate::consumer::middleware::tests::test_support::{MockEventContext, recording_session};
 use crate::consumer::{DemandType, Keyed};
-use crate::timers::TimerChange;
-use crate::timers::datetime::CompactDateTime;
+use crate::state::{EventRef, StateKey, TimerEventRef, registry::CollectionDefRegistry};
 use quickcheck_macros::quickcheck;
+use uuid::Uuid;
 
-/// A key holds two queued timers. The retry timer fires, the handler
-/// succeeds, and the timer write for the next entry fails.
+/// A retry fails to arm the next wake. Redelivery must keep the replacement.
 ///
 /// A terminal error aborts the first pass, which leaves the head in place,
 /// and the redelivery commits. A transient error reaches another attempt
@@ -25,7 +24,7 @@ use quickcheck_macros::quickcheck;
 fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
     TEST_RUNTIME.block_on(async {
         for (kind, expected_passes) in [(FaultKind::Terminal, 2), (FaultKind::Transient, 1)] {
-            let harness = TestHarness::for_keys(1)?;
+            let mut harness = TestHarness::for_keys(1)?;
             let first = CompactDateTime::from(1000_u32);
             let second = CompactDateTime::from(2000_u32);
             harness
@@ -49,6 +48,7 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                 )
                 .await?;
 
+            harness.handler.handler.schedules.push(first);
             let passes = harness
                 .execute_faulted(
                     &TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
@@ -79,7 +79,7 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                     .get_next_deferred_timer(context.key())
                     .await?
                     .map(|(trigger, _)| trigger.time),
-                Some(second)
+                Some(first)
             );
             assert_eq!(harness.store.is_deferred(context.key()).await?, Some(0));
         }
@@ -87,12 +87,12 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
     })
 }
 
-/// Completion keeps every schedule from the retry, including its own time.
 #[quickcheck]
 fn retry_keeps_its_replacement(
     count: u32,
     others: Vec<u32>,
     permanent: bool,
+    commit: bool,
 ) -> color_eyre::Result<()> {
     TEST_RUNTIME.block_on(async {
         let mut harness = TestHarness::new()?;
@@ -105,31 +105,40 @@ fn retry_keeps_its_replacement(
         expected.push(first.time);
         expected.sort_unstable();
         expected.dedup();
-        let mut change = TimerChange::default();
-        for time in &expected {
-            change.schedule(*time, opentelemetry::Context::new());
-        }
-        harness.handler.handler.change = Some(change.into());
+        harness.inner_handler.schedules = expected.clone();
+        harness.inner_handler.commit = commit;
 
         let retry = TestHarness::create_deferred_timer_trigger(context.key(), 2000);
         if permanent {
             harness.inner_handler.set_outcome(HandlerOutcome::Permanent);
+            if !commit {
+                expected.clear();
+            }
         }
-        let result = harness
-            .handler
-            .on_timer(context.clone(), retry, DemandType::Normal)
+        let key = StateKey::new(Uuid::nil(), retry.key.clone());
+        let event = TimerEventRef::new(retry.timer_type, retry.time, retry.tag);
+        let registry = CollectionDefRegistry::default();
+        let (session, ..) = recording_session(registry, key, EventRef::Timer(event));
+        let live = MockEventContext::new().with_session(session);
+        let leaf = LeafHandler::new(harness.inner_handler);
+        let base = harness.handler;
+        let handler = defer_handler(leaf, harness.store.clone(), base.topic, base.partition)?;
+        let result = handler
+            .on_timer(live.clone(), retry, DemandType::Normal)
             .await;
         if permanent {
             assert!(matches!(
                 result,
-                Err(DeferError::Handler(OutcomeError::Permanent))
+                Err(DeferError::Handler(Failed(OutcomeError::Permanent)))
             ));
         } else {
             result?;
         }
         assert_eq!(harness.store.deferred_times(context.key()).await?, expected);
-        assert_eq!(harness.store.is_deferred(context.key()).await?, Some(0));
-        assert_eq!(context.active_deferred_timers().len(), 1);
+        let wakes = live.durable_scheduled(TimerType::DeferredTimer);
+        let count = harness.store.is_deferred(context.key()).await?;
+        assert_eq!(count, (!expected.is_empty()).then_some(0));
+        assert_eq!(wakes.is_empty(), expected.is_empty());
         Ok(())
     })
 }

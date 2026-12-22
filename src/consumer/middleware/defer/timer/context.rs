@@ -243,7 +243,7 @@ where
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
         // Non-Application timers pass through
-        if timer_type != TimerType::Application {
+        if timer_type != TimerType::Application || self.should_cancel() {
             return self
                 .inner
                 .schedule(time, timer_type)
@@ -268,7 +268,7 @@ where
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
         // Non-Application timers pass through
-        if timer_type != TimerType::Application {
+        if timer_type != TimerType::Application || self.should_cancel() {
             return self
                 .inner
                 .clear_and_schedule(time, timer_type)
@@ -302,7 +302,7 @@ where
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
         // Non-Application timers pass through
-        if timer_type != TimerType::Application {
+        if timer_type != TimerType::Application || self.should_cancel() {
             return self
                 .inner
                 .unschedule(time, timer_type)
@@ -332,7 +332,7 @@ where
 
     async fn clear_scheduled(&self, timer_type: TimerType) -> Result<(), Self::Error> {
         // Non-Application timers pass through
-        if timer_type != TimerType::Application {
+        if timer_type != TimerType::Application || self.should_cancel() {
             return self
                 .inner
                 .clear_scheduled(timer_type)
