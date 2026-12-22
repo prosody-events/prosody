@@ -14,6 +14,7 @@ use super::Case;
 use super::counted::{Counted, Log};
 use super::member::{Probe, Timed, Transaction};
 use super::reader::{ORDINARY, Ordinary, Reader, Seen, WARM, delay, joined};
+use crate::KafkaCluster;
 use crate::codec::JsonCodec;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue};
@@ -447,10 +448,10 @@ fn outbox() -> Result<Arc<ProsodyProducer<JsonCodec>>> {
 
 /// The producer settings of the workload client.
 fn producer() -> Result<ProducerConfiguration> {
+    let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
     Ok(ProducerConfiguration::builder()
-        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
         .source_system(SOURCE)
-        .build()?)
+        .build(&kafka)?)
 }
 
 /// The state change of the call of `case`.

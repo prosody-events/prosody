@@ -3,7 +3,6 @@
 //! value of each header.
 
 use super::{SOURCE, record, remote_context, traced};
-use crate::Topic;
 use crate::batch::Record;
 use crate::codec::JsonCodec;
 use crate::producer::header_bytes;
@@ -11,6 +10,7 @@ use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::propagator::new_propagator;
 use crate::record::RecordId;
 use crate::telemetry::Telemetry;
+use crate::{KafkaCluster, Topic};
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
 use opentelemetry::Context;
@@ -24,10 +24,10 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// A producer that builds records for `SOURCE`. It never connects.
 static PRODUCER: LazyLock<Result<ProsodyProducer<JsonCodec>>> = LazyLock::new(|| {
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["localhost:9094".to_owned()])
         .source_system(SOURCE)
-        .build()?;
+        .build(&kafka)?;
     Ok(ProsodyProducer::new(&config, Telemetry::new().sender())?)
 });
 
@@ -38,10 +38,10 @@ fn preflight_counts_the_headers(
     state: Option<u8>,
     values: Vec<String>,
 ) -> Result<()> {
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["localhost:9094".to_owned()])
         .source_system(SOURCE)
-        .build()?;
+        .build(&kafka)?;
 
     let mut values = values.into_iter();
     let event_id = if custom_id { values.next() } else { None };

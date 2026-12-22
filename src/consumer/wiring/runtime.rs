@@ -112,7 +112,7 @@ where
     // the client's network round trips, and no consumer exists yet to release.
     let probe_server = consumer_config
         .probe_port
-        .filter(|_| !consumer_config.mock)
+        .filter(|_| !consumer_config.kafka.is_mock())
         .map(|port| ProbeServer::new(port, managers.clone(), heartbeats.clone()))
         .transpose()?;
 
@@ -260,15 +260,13 @@ async fn release_probe(probe_server: Option<ProbeServer>, error: ConsumerError) 
 pub(super) fn client_config(
     consumer_config: &ConsumerConfiguration,
 ) -> Result<ClientConfig, ConsumerError> {
-    let bootstrap = if consumer_config.mock {
+    if consumer_config.kafka.is_mock() {
         for topic in &consumer_config.subscribed_topics {
             crate::create_mock_topic(topic)
                 .map_err(|message| ConsumerError::MockCluster { message })?;
         }
-        crate::mock_cluster_bootstrap()
-    } else {
-        consumer_config.bootstrap_servers.join(",")
-    };
+    }
+    let bootstrap = consumer_config.kafka.bootstrap_servers().join(",");
 
     let prefetch = consumer_config.partition_prefetch.get();
     let mut config = base_config(bootstrap, consumer_config.connections_max_idle);

@@ -17,6 +17,7 @@
 use crate::cart::{CartHandler, Observation, RECEIPT, cart, last_seen, verify_observations};
 use crate::publication::{assert_routing_row, read_cart_via_standalone_reader};
 use color_eyre::eyre::{Result, eyre};
+use prosody::KafkaCluster;
 use prosody::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
 use prosody::consumer::middleware::defer::DeferConfigurationBuilder;
 use prosody::consumer::middleware::monopolization::MonopolizationConfigurationBuilder;
@@ -94,14 +95,13 @@ impl CartEnv {
 
         let (topic, admin) = common::kafka::create_topic_with_partitions(1).await?;
         let (idle, _) = common::kafka::create_topic_with_partitions(1).await?;
-        let bootstrap = vec!["localhost:9094".to_owned()];
+        let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
         let group_id = Uuid::new_v4().to_string();
         let consumer_config = ConsumerConfiguration::builder()
-            .bootstrap_servers(bootstrap.clone())
             .group_id(group_id.clone())
             .probe_port(None)
             .subscribed_topics(&[topic.to_string(), idle.to_string()])
-            .build()?;
+            .build(&kafka)?;
 
         let (observations_tx, observations) = channel(10);
 
@@ -113,9 +113,9 @@ impl CartEnv {
                 true
             }
         };
-        // `cart`'s token is the only way the handler can bind it. `last_seen` and
-        // `receipt` are reached through the erased seam by name, so their tokens
-        // exist only to register the collections' identities.
+        // `cart`'s token is the only way the handler can bind it. `last_seen`
+        // and `receipt` are reached through the erased seam by name, so their
+        // tokens exist only to register the collections' identities.
         let cart = keyed_state.register(cart().published(published));
         let _last_seen = keyed_state.register(last_seen());
         let _receipt = keyed_state
@@ -132,9 +132,8 @@ impl CartEnv {
         let telemetry = Telemetry::new();
         let producer = ProsodyProducer::<JsonCodec>::new(
             &ProducerConfiguration::builder()
-                .bootstrap_servers(bootstrap)
                 .source_system("test-producer")
-                .build()?,
+                .build(&kafka)?,
             telemetry.sender(),
         )?;
 

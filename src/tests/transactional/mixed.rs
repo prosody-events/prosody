@@ -3,6 +3,7 @@
 use super::broker::{Broker, Seen};
 use super::dispatch::{Dispatch, Setup, TAG, TOPIC, sent};
 use super::fixture::GUARD;
+use crate::KafkaCluster;
 use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
@@ -28,13 +29,14 @@ use tokio::time::timeout;
 #[test]
 fn messages_and_timers_share_the_ready_run_limit() -> Result<()> {
     TEST_RUNTIME.block_on(async {
+        let kafka = KafkaCluster::mock();
         for (limit, transactions) in [(1_usize, 2), (2, 1)] {
             let name = format!("tx_mixed_{limit}");
             let config = consumer()
                 .max_uncommitted(limit)
                 .subscribed_topics(vec![TOPIC.to_owned()])
                 .transactional_sends_from_topics(vec![TOPIC.to_owned()])
-                .build()?;
+                .build(&kafka)?;
             ensure!(config.transactional_send_limits()?.ready_runs == limit);
             let broker = Broker::default();
             let begins = broker.hold_begins().await;
@@ -70,7 +72,7 @@ fn messages_and_timers_share_the_ready_run_limit() -> Result<()> {
             drop(begins);
 
             timeout(GUARD, broker.committing()).await?;
-            let next = consumer().max_uncommitted(1_usize).build()?;
+            let next = consumer().max_uncommitted(1_usize).build(&kafka)?;
             let (_, pending) = DecisionWriter::open(
                 dispatch.decisions.clone(),
                 dispatch.segment,

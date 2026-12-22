@@ -4,6 +4,7 @@ use super::{
     CallLimitError, ConsumerConfigurationBuilder, MAX_UNCOMMITTED, TransactionalLimitError,
     TransactionalSendLimits, decision_limits,
 };
+use crate::KafkaCluster;
 use crate::batch::{Admission, Size, admit};
 use crate::decision::limits::{Budget, Limits};
 use crate::test_util::kafka::{consumer, near_bound};
@@ -33,7 +34,7 @@ type Setter = fn(&mut ConsumerConfigurationBuilder, Duration) -> &mut ConsumerCo
 /// Falsify: require one subscribed topic in [`ConsumerConfiguration`].
 #[test]
 fn consumer_configuration_allows_no_topic_subscription() {
-    let config = consumer().build();
+    let config = consumer().build(&KafkaCluster::mock());
     assert!(matches!(config, Ok(config) if config.subscribed_topics.is_empty()));
 }
 
@@ -54,7 +55,9 @@ fn prop_partition_prefetch_accepts_only_what_librdkafka_carries(
     offset: u32,
 ) -> Result<bool> {
     let prefetch = byte_count(exponent, offset);
-    let config = consumer().partition_prefetch(prefetch).build()?;
+    let config = consumer()
+        .partition_prefetch(prefetch)
+        .build(&KafkaCluster::mock())?;
     let carried = (1 << 10_u32..=1_000_000_000).contains(&prefetch.get());
     Ok(config.validate().is_ok() == carried)
 }
@@ -70,7 +73,9 @@ fn prop_fetch_max_bytes_accepts_only_what_librdkafka_carries(
     offset: u32,
 ) -> Result<bool> {
     let limit = byte_count(exponent, offset);
-    let config = consumer().fetch_max_bytes(limit).build()?;
+    let config = consumer()
+        .fetch_max_bytes(limit)
+        .build(&KafkaCluster::mock())?;
     let carried = (1_000_000..=u64::from(i32::MAX.unsigned_abs()) - 512).contains(&limit.get());
     Ok(config.validate().is_ok() == carried)
 }
@@ -96,7 +101,7 @@ fn prop_millisecond_settings_accept_only_their_range(
     ];
     for (set, max) in settings {
         let value = near_bound(Duration::from_millis(1), max, anchor, below, exponent);
-        let config = set(&mut consumer(), value).build()?;
+        let config = set(&mut consumer(), value).build(&KafkaCluster::mock())?;
         let carried = value.as_millis() >= 1 && value <= max;
         if config.validate().is_ok() != carried {
             return Ok(false);
@@ -112,7 +117,9 @@ fn prop_millisecond_settings_accept_only_their_range(
 fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result<bool> {
     let bound = if upper { MAX_UNCOMMITTED } else { 1 };
     let value = bound.saturating_add_signed(isize::from(delta % 3));
-    let config = consumer().max_uncommitted(value).build()?;
+    let config = consumer()
+        .max_uncommitted(value)
+        .build(&KafkaCluster::mock())?;
     Ok(config.validate().is_ok() == (1..=MAX_UNCOMMITTED).contains(&value))
 }
 
@@ -123,7 +130,7 @@ fn prop_max_uncommitted_accepts_only_its_range(upper: bool, delta: i8) -> Result
 /// Falsify: select a topic by default, or raise a default call limit.
 #[test]
 fn the_defaults_validate() -> Result<()> {
-    let config = consumer().build()?;
+    let config = consumer().build(&KafkaCluster::mock())?;
     assert!(
         config.transactional_sends_from_topics.is_empty(),
         "no selection"
@@ -159,17 +166,16 @@ fn the_defaults_validate() -> Result<()> {
 /// Falsify: read another variable, or change the default.
 #[test]
 fn the_concurrency_default_follows_its_variable() -> Result<()> {
-    let variable = env::var(CONCURRENCY_VAR).ok();
-    let expected = match &variable {
-        None => NonZeroU16::new(2),
-        Some(value) => value.parse::<NonZeroU16>().ok(),
+    let expected = match env::var(CONCURRENCY_VAR) {
+        Err(env::VarError::NotPresent) => "2".to_owned(),
+        Ok(value) => value,
+        Err(error) => return Err(error.into()),
     };
-    let built = consumer().build().ok();
-    let actual = built.map(|config| config.max_concurrent_transactions);
-    ensure!(
-        actual == expected,
-        "{CONCURRENCY_VAR}={variable:?} built {actual:?}, expected {expected:?}"
-    );
+    let built = consumer().build(&KafkaCluster::mock());
+    match expected.parse::<NonZeroU16>() {
+        Ok(limit) => assert_eq!(built?.max_concurrent_transactions, limit),
+        Err(_) => ensure!(built.is_err(), "accepted {CONCURRENCY_VAR}={expected}"),
+    }
     Ok(())
 }
 
@@ -218,7 +224,7 @@ fn prop_transactional_selection_accepts_only_subscribed_topics(
     let config = consumer()
         .subscribed_topics(subscribed)
         .transactional_sends_from_topics(selected)
-        .build()?;
+        .build(&KafkaCluster::mock())?;
     Ok(config.validate().is_ok() == accepted)
 }
 
@@ -242,7 +248,7 @@ fn prop_transactional_limits_match_their_model(
         .max_transactional_sends_per_call(records)
         .max_transactional_bytes_per_call(ByteSize::bytes(bytes))
         .max_uncommitted(uncommitted)
-        .build()?;
+        .build(&KafkaCluster::mock())?;
 
     let supported = (1_024..=10_000).contains(&records) && bytes == 8 << 20_u32;
     ensure!(
@@ -289,7 +295,7 @@ fn prop_call_check_reports_the_first_exceeded_limit(
     let records = 1_024 + usize::from(extra_records) % (10_000 - 1_024 + 1);
     let limits = consumer()
         .max_transactional_sends_per_call(records)
-        .build()?
+        .build(&KafkaCluster::mock())?
         .transactional_send_limits()?;
     let near = |limit: usize, delta: i8| limit.saturating_add_signed(isize::from(delta % 3));
     let call = (
@@ -332,7 +338,7 @@ fn prop_call_check_reports_the_first_exceeded_limit(
 fn large_calls_resolve_the_design_figures() -> Result<()> {
     let mut config = consumer()
         .max_transactional_sends_per_call(10_000_usize)
-        .build()?;
+        .build(&KafkaCluster::mock())?;
     let limits = config.transactional_send_limits()?;
     assert_eq!(limits.call_decision_bytes, 352_768, "10,000 sends");
     assert_eq!(
@@ -384,7 +390,7 @@ fn the_call_ceilings_agree_with_admission() -> Result<()> {
     let config = consumer()
         .max_transactional_sends_per_call(10_000_usize)
         .max_transactional_bytes_per_call("8 MiB".parse::<ByteSize>()?)
-        .build()?;
+        .build(&KafkaCluster::mock())?;
     config.validate()?;
     check_admission(
         config.transactional_send_limits()?,

@@ -25,7 +25,6 @@ use crate::consumer::wiring::{
 };
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::heartbeat::HeartbeatRegistry;
-use crate::high_level::config::TriggerStoreConfiguration;
 use crate::high_level::mode::Mode;
 use crate::loader::MessageLoader;
 use crate::peer::Router;
@@ -213,8 +212,8 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
-        match (setup.consumer.mock, setup.trigger_store) {
-            (true, _) | (false, TriggerStoreConfiguration::InMemory) => {
+        match setup.trigger_store.cassandra(&setup.consumer.kafka)? {
+            None => {
                 let deps = memory_deps(&setup);
                 Self::pipeline_consumer_with_policy(
                     TypedConsumerSetup {
@@ -230,7 +229,7 @@ where
                 )
                 .await
             }
-            (false, TriggerStoreConfiguration::Cassandra(config)) => {
+            Some(config) => {
                 let deps = cassandra_deps(&setup, config, response.request_subsystem()).await?;
                 Self::pipeline_consumer_with_policy(
                     TypedConsumerSetup {

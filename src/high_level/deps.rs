@@ -84,6 +84,6 @@ where
         consumer,
         common,
         deps: deps.clone(),
-        producer: Some(TransactionalProducer::new(consumer, producer, telemetry)),
+        producer: Some(TransactionalProducer::new(producer.clone(), telemetry)),
     }
 }

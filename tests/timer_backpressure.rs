@@ -9,7 +9,7 @@
 use color_eyre::eyre::Result;
 use prosody::tracing::init_test_logging;
 use prosody::{
-    JsonCodec, Topic,
+    JsonCodec, KafkaCluster, Topic,
     admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration},
     consumer::event_context::EventContext,
     consumer::message::UncommittedMessage,
@@ -132,6 +132,7 @@ async fn test_timer_backpressure() -> Result<()> {
 
     // Setup an admin client to manage the topic creation
     let admin_client = ProsodyAdminClient::cached(&AdminConfiguration::new(bootstrap.clone())?)?;
+    let kafka = KafkaCluster::new(bootstrap)?;
     admin_client
         .create_topic(
             &TopicConfiguration::builder()
@@ -147,19 +148,17 @@ async fn test_timer_backpressure() -> Result<()> {
 
     // Configure the consumer with a slow timer handler
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .group_id(Uuid::new_v4().to_string().as_str())
         .probe_port(None)
         .subscribed_topics(&[topic.to_string()])
-        .build()?;
+        .build(&kafka)?;
 
     // Set up the producer configuration. Every fallible step sits before the
     // consumer starts, so nothing between its start and its shutdown can
     // return early and leak the consumer or the topic.
     let producer_config = ProducerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .source_system("test-timer-producer")
-        .build()?;
+        .build(&kafka)?;
 
     let producer = ProsodyProducer::<JsonCodec>::new(&producer_config, Telemetry::new().sender())?;
 

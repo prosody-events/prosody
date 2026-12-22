@@ -328,7 +328,7 @@ fn loader_capacity(max_uncommitted: usize) -> usize {
 /// librdkafka requires `fetch.max.bytes` >= `message.max.bytes`.
 fn client_config(config: &LoaderConfiguration, client_id: &str) -> ClientConfig {
     let mut client_config = base_config(
-        config.bootstrap_servers.join(","),
+        config.kafka.bootstrap_servers().join(","),
         config.connections_max_idle,
     );
     client_config

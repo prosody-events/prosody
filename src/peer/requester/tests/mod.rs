@@ -5,6 +5,7 @@
 //! nothing and every schedule is the same on every machine.
 
 use super::registry::{PendingRegistry, Registration};
+use crate::KafkaCluster;
 use crate::codec::Codec;
 use crate::error::ErrorCategory;
 use crate::peer::requester::{ProsodyRequester, ResponseError};
@@ -144,10 +145,8 @@ pub(super) fn requester(
     registry: Arc<PendingRegistry>,
 ) -> Result<ProsodyRequester<RequestCodec, TestCodec>> {
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["localhost:9094".to_owned()])
         .source_system("requester-tests")
-        .mock(true)
-        .build()?;
+        .build(&KafkaCluster::mock())?;
     let producer = ProsodyProducer::new(&config, Telemetry::new().sender())?;
     Ok(ProsodyRequester::new(producer, PEER, registry))
 }

@@ -45,9 +45,9 @@ fn test_topic(name: &str) -> String {
     format!("loader_test_{name}_{}", uuid::Uuid::new_v4())
 }
 
-fn loader_config() -> LoaderConfiguration {
-    LoaderConfiguration {
-        bootstrap_servers: vec![BOOTSTRAP.to_owned()],
+fn loader_config() -> color_eyre::Result<LoaderConfiguration> {
+    Ok(LoaderConfiguration {
+        kafka: crate::KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?,
         group_id: "prosody-test".to_owned(),
         rack: None,
         connections_max_idle: None,
@@ -58,7 +58,7 @@ fn loader_config() -> LoaderConfiguration {
         message_spans: SpanRelation::default(),
         responder: None,
         cassandra_ttl: Duration::from_hours(1),
-    }
+    })
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn consumer_capacity_provisions_one_resolve_batch_per_event() {
 async fn try_load_reports_transient_capacity_exhaustion() -> color_eyre::Result<()> {
     let config = LoaderConfiguration {
         max_permits: 0,
-        ..loader_config()
+        ..loader_config()?
     };
     let loader = test_loader(config, &HeartbeatRegistry::test())?;
 

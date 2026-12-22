@@ -4,6 +4,7 @@
 use crate::settings::Settings;
 use color_eyre::eyre::Result;
 use futures::{StreamExt, TryStreamExt, stream};
+use prosody::KafkaCluster;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use prosody::producer::{ProducerConfiguration, ProsodyProducer};
 use prosody::telemetry::Telemetry;
@@ -86,11 +87,11 @@ impl Workload {
     }
 
     async fn produce(&self, settings: &Settings, fields: usize) -> Result<()> {
+        let kafka = KafkaCluster::new(settings.bootstrap.clone())?;
         let producer = ProsodyProducer::<JsonCodec>::new(
             &ProducerConfiguration::builder()
-                .bootstrap_servers(settings.bootstrap.clone())
                 .source_system("prosody-bench")
-                .build()?,
+                .build(&kafka)?,
             Telemetry::new().sender(),
         )?;
 

@@ -92,10 +92,10 @@ impl KeyedStateInputs {
             registry,
             topics,
             kafka: base_config(
-                consumer_config.bootstrap_servers.join(","),
+                consumer_config.kafka.bootstrap_servers().join(","),
                 consumer_config.connections_max_idle,
             ),
-            mock: consumer_config.mock,
+            mock: consumer_config.kafka.is_mock(),
             dedup_ttl: CompactDuration::from(dedup_ttl),
             sends: SendInputs::new(consumer_config)?,
         })

@@ -26,12 +26,10 @@ pub(crate) fn extends_base(config: &ClientConfig, connections_max_idle: Option<D
     keeps_base && config.get(CONNECTIONS_MAX_IDLE) == base.get(CONNECTIONS_MAX_IDLE)
 }
 
-/// A consumer configuration with only its required fields set.
+/// A consumer builder with a test group.
 pub(crate) fn consumer() -> ConsumerConfigurationBuilder {
     let mut builder = ConsumerConfiguration::builder();
-    builder
-        .bootstrap_servers(vec!["kafka:9092".to_owned()])
-        .group_id("configuration");
+    builder.group_id("configuration");
     builder
 }
 

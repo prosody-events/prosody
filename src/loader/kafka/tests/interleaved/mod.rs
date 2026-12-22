@@ -180,7 +180,8 @@ impl Arbitrary for InterleavedScenario {
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         let s = self.clone();
         Box::new(
-            // 1. Truncate ops from the end, re-draining so the scenario stays balanced.
+            // 1. Truncate ops from the end, re-draining so the scenario stays
+            //    balanced.
             (4..s.ops.len())
                 .rev()
                 .filter_map({
@@ -452,7 +453,7 @@ fn prop_interleaved_requests() -> color_eyre::Result<()> {
         TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
         color_eyre::eyre::bail!("the interleaving topics were already ready");
     }
-    let loader = Arc::new(test_loader(loader_config(), &HeartbeatRegistry::test())?);
+    let loader = Arc::new(test_loader(loader_config()?, &HeartbeatRegistry::test())?);
     if INTERLEAVED_LOADER.set(loader).is_err() {
         TEST_RUNTIME.block_on(cleanup_topics(&topic_names))?;
         color_eyre::eyre::bail!("the interleaving loader was already ready");

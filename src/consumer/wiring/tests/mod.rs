@@ -3,6 +3,7 @@
 
 use super::runtime::{StartupServices, initialize_consumer};
 use super::state::{KeyedStateInputs, memory_state_provider};
+use crate::KafkaCluster;
 use crate::cassandra::Ttl;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Uncommitted};
@@ -391,12 +392,10 @@ fn pipeline_config() -> Result<PipelineMiddlewareConfiguration> {
 
 fn consumer_config(group: &str) -> Result<ConsumerConfiguration> {
     Ok(ConsumerConfiguration::builder()
-        .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
         .group_id(group)
         .subscribed_topics(vec![TOPIC.to_owned()])
-        .mock(true)
         .probe_port(None)
-        .build()?)
+        .build(&KafkaCluster::mock())?)
 }
 
 fn common_config(subsystem: Option<SubsystemName>) -> Result<CommonConfiguration> {

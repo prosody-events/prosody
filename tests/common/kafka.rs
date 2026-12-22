@@ -4,7 +4,6 @@
 
 use super::create_cassandra_trigger_store_config;
 use color_eyre::eyre::{Result, eyre};
-use prosody::JsonCodec;
 use prosody::Topic;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use prosody::consumer::{
@@ -12,6 +11,7 @@ use prosody::consumer::{
 };
 use prosody::producer::{ProducerConfiguration, ProsodyProducer};
 use prosody::telemetry::Telemetry;
+use prosody::{JsonCodec, KafkaCluster};
 use serde_json::Value;
 use std::time::Duration as StdDuration;
 use tokio::time::timeout;
@@ -104,20 +104,19 @@ impl ConsumerEnv {
     {
         let (topic, admin) = create_topic_with_partitions(1).await?;
 
+        let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
         let consumer_config = ConsumerConfiguration::builder()
-            .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
             .group_id(format!("{test_name}-consumer-{}", Uuid::new_v4()))
             .subscribed_topics(&[topic.to_string()])
             .probe_port(None) // Disable probe server to allow parallel test execution
-            .build()?;
+            .build(&kafka)?;
 
         let handler_provider = build_provider(&consumer_config).await?;
 
         let producer = ProsodyProducer::<JsonCodec>::new(
             &ProducerConfiguration::builder()
-                .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
                 .source_system(test_name.to_owned())
-                .build()?,
+                .build(&kafka)?,
             Telemetry::new().sender(),
         )?;
 

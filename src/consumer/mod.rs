@@ -94,11 +94,11 @@
 //!
 //! // Create and start the consumer
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let kafka = prosody::KafkaCluster::new(vec!["kafka:9092".to_string()])?;
 //! let config = ConsumerConfiguration::builder()
-//!     .bootstrap_servers(vec!["kafka:9092".to_string()])
 //!     .group_id("my-consumer-group")
 //!     .subscribed_topics(vec!["my-topic".to_string()])
-//!     .build()?;
+//!     .build(&kafka)?;
 //!
 //! let telemetry = Telemetry::new();
 //!
@@ -128,9 +128,8 @@
 pub use crate::consumer::config::{
     Assignor, CallLimitError, CommonConfiguration, ConsumerConfiguration,
     ConsumerConfigurationBuilder, ConsumerConfigurationBuilderError, ConsumerSetup,
-    LowLatencyMiddlewareConfiguration, MockConfigurationError, ParseAssignorError,
-    PipelineMiddlewareConfiguration, StartupError, TransactionalLimitError,
-    TransactionalSendLimits,
+    LowLatencyMiddlewareConfiguration, ParseAssignorError, PipelineMiddlewareConfiguration,
+    StartupError, TransactionalLimitError, TransactionalSendLimits,
 };
 pub(crate) use crate::consumer::config::{
     MAX_UNCOMMITTED, TransactionalProducer, TypedConsumerSetup, decision_limits, startup,

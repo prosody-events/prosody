@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use color_eyre::eyre::{Result, ensure};
+use prosody::KafkaCluster;
 use prosody::consumer::event_context::EventContext;
 use prosody::consumer::message::UncommittedMessage;
 use prosody::consumer::middleware::CloneProvider;
@@ -97,15 +98,14 @@ async fn consumed_partition_matches_partition_for_key() -> Result<()> {
 
     let (topic, admin) = common::kafka::create_topic_with_partitions(PRIME_PARTITIONS).await?;
     let count = PartitionCount::try_from(i32::from(PRIME_PARTITIONS))?;
-    let bootstrap = vec!["localhost:9094".to_owned()];
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
 
     let (tx, mut rx) = mpsc::channel::<(String, Partition)>(256);
 
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .group_id(Uuid::new_v4().to_string())
         .subscribed_topics(&[topic.to_string()])
-        .build()?;
+        .build(&kafka)?;
     let consumer: ProsodyConsumer<JsonCodec> = ProsodyConsumer::new(
         &consumer_config,
         &common::create_cassandra_trigger_store_config(),
@@ -120,9 +120,8 @@ async fn consumed_partition_matches_partition_for_key() -> Result<()> {
     common::kafka::wait_for_assignment(&consumer, u32::from(PRIME_PARTITIONS)).await?;
 
     let producer_config = ProducerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .source_system("test-partitioner")
-        .build()?;
+        .build(&kafka)?;
     let producer = ProsodyProducer::<JsonCodec>::new(&producer_config, Telemetry::new().sender())?;
 
     let outcome: Result<()> = async {

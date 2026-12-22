@@ -27,6 +27,7 @@ use crate::output::{GUARD, Output};
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::try_join;
 use futures::{StreamExt, TryStreamExt, stream};
+use prosody::KafkaCluster;
 use prosody::codec::{JsonCodecError, UnitCodec};
 use prosody::consumer::event_context::{EventContext, StateAccessError};
 use prosody::consumer::message::ConsumerMessage;
@@ -311,14 +312,14 @@ pub(super) async fn writer(
 ) -> Result<(Writer, Receiver<Settle>)> {
     let ledger = client.register(value_state("tx_ledger")).await?;
     let (settled, settles) = channel(usize::try_from(records)?);
+    let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
     let writer = Writer {
         workload,
         output,
         direct: ProsodyProducer::new(
             &ProducerConfiguration::builder()
-                .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
                 .source_system("tx-baseline-direct")
-                .build()?,
+                .build(&kafka)?,
             Telemetry::new().sender(),
         )?,
         ledger,

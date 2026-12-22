@@ -59,6 +59,7 @@ pub mod error;
 pub mod heartbeat;
 pub mod high_level;
 mod kafka;
+pub use kafka::{KafkaCluster, KafkaClusterError};
 pub mod loader;
 pub mod otel;
 pub mod peer;
@@ -165,6 +166,7 @@ static MOCK_CLUSTER: LazyLock<MockClusterState> = LazyLock::new(|| {
     MockClusterState { bootstrap, topics }
 });
 
+#[cfg(test)]
 fn mock_cluster_bootstrap() -> String {
     MOCK_CLUSTER.bootstrap.clone()
 }

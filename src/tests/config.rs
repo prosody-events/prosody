@@ -2,6 +2,7 @@
 //! every valid one. Each rejection names the environment variable and the
 //! value that it received.
 
+use crate::KafkaCluster;
 use crate::cassandra::CassandraConfiguration;
 use crate::consumer::middleware::defer::DeferConfiguration;
 use crate::consumer::middleware::monopolization::MonopolizationConfiguration;
@@ -44,17 +45,20 @@ fn prop_durations_accept_only_their_range(anchor: u8, below: bool, exponent: u8)
     let above_zero = Duration::from_nanos(1);
     let rows: [(&str, Duration, Check); 10] = [
         ("PROSODY_POLL_INTERVAL", above_zero, |value| {
-            Ok(rejection(
-                consumer().poll_interval(value).build()?.validate(),
-            ))
+            let config = consumer()
+                .poll_interval(value)
+                .build(&KafkaCluster::mock())?;
+            Ok(rejection(config.validate()))
         }),
         ("PROSODY_SHUTDOWN_TIMEOUT", above_zero, |value| {
-            Ok(rejection(
-                consumer().shutdown_timeout(value).build()?.validate(),
-            ))
+            let config = consumer()
+                .shutdown_timeout(value)
+                .build(&KafkaCluster::mock())?;
+            Ok(rejection(config.validate()))
         }),
         ("PROSODY_SLAB_SIZE", Duration::from_secs(1), |value| {
-            Ok(rejection(consumer().slab_size(value).build()?.validate()))
+            let config = consumer().slab_size(value).build(&KafkaCluster::mock())?;
+            Ok(rejection(config.validate()))
         }),
         ("PROSODY_MONOPOLIZATION_WINDOW", above_zero, |value| {
             let config = MonopolizationConfiguration::builder()
@@ -92,10 +96,9 @@ fn prop_durations_accept_only_their_range(anchor: u8, below: bool, exponent: u8)
         }),
         ("PROSODY_SEND_TIMEOUT", above_zero, |value| {
             let config = ProducerConfiguration::builder()
-                .bootstrap_servers(vec!["kafka:9092".to_owned()])
                 .source_system("configuration")
                 .send_timeout(value)
-                .build();
+                .build(&KafkaCluster::mock());
             Ok(rejection(config?.validate()))
         }),
         ("PROSODY_RETRY_BASE", Duration::from_millis(1), |value| {

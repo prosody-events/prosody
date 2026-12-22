@@ -320,7 +320,7 @@ fn event_key(data: &Data) -> Option<&str> {
 /// Spawns a background task that subscribes to the telemetry broadcast channel
 /// and produces serialized events to Kafka concurrently.
 ///
-/// This is a no-op returning `Ok(false)` when `mock` is `true` or
+/// This returns `Ok(false)` when the client uses mock Kafka or
 /// `config.enabled` is `false` — in either case no producer is built and no
 /// broker connection is opened. Mock mode is offline by contract, so the
 /// emitter must not contact a real broker. Returns `Ok(true)` after a
@@ -332,19 +332,18 @@ fn event_key(data: &Data) -> Option<&str> {
 /// producer cannot be created, or the hostname cannot be resolved.
 pub fn spawn_telemetry_emitter(
     config: &TelemetryEmitterConfiguration,
-    bootstrap_servers: &[String],
+    kafka: &crate::KafkaCluster,
     connections_max_idle: Option<Duration>,
     telemetry: &Telemetry,
-    mock: bool,
 ) -> Result<bool, EmitterError> {
-    if mock || !config.enabled {
+    if kafka.is_mock() || !config.enabled {
         return Ok(false);
     }
     config.validate()?;
 
     let hostname: Arc<str> = hostname()?.into();
     let producer: FutureProducer<LogContext> =
-        client_config(bootstrap_servers, connections_max_idle, &hostname)
+        client_config(kafka.bootstrap_servers(), connections_max_idle, &hostname)
             .create_with_context(LogContext)?;
 
     let rx = telemetry.subscribe();

@@ -13,7 +13,6 @@ pub use assignor::{Assignor, ParseAssignorError};
 pub(crate) use bounds::MAX_UNCOMMITTED;
 pub use consumer::{
     ConsumerConfiguration, ConsumerConfigurationBuilder, ConsumerConfigurationBuilderError,
-    MockConfigurationError,
 };
 pub use modes::{
     CommonConfiguration, ConsumerSetup, LowLatencyMiddlewareConfiguration,
