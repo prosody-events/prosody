@@ -149,7 +149,14 @@ where
             .handler_for_partition(topic, partition);
         let timers = (self.handlers.queue)(&handler).cloned();
         let records = self.reader.read(queue);
-        PartitionManager::new(self.config.clone(), handler, timers, topic, partition, records)
+        PartitionManager::new(
+            self.config.clone(),
+            handler,
+            timers,
+            topic,
+            partition,
+            records,
+        )
     }
 }
 

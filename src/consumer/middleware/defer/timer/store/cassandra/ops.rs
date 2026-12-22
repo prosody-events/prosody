@@ -17,7 +17,6 @@ use std::future::Future;
 use tokio::task::coop::cooperative;
 use tracing::{debug, instrument};
 
-
 impl TimerDeferStore for CassandraTimerDeferStore {
     type Error = CassandraDeferStoreError;
 
@@ -37,14 +36,18 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             Some(entry) => entry,
             None => self.resolve_cache_or_read(key).await?.1,
         };
-        let Some(mut entry) = value.value.clone() else { return Ok(None) };
+        let Some(mut entry) = value.value.clone() else {
+            return Ok(None);
+        };
         if entry.head.legacy {
             let ttl = entry.head.ttl()?;
             let segment = self.segment_id().await?;
             let mut repaired = entry.clone();
             repaired.head.legacy = false;
             let write = self.repair(segment, key, &mut entry.head, ttl);
-            self.cache.write(key, value.then(Some(repaired), ttl), write).await?;
+            self.cache
+                .write(key, value.then(Some(repaired), ttl), write)
+                .await?;
         }
         Ok(Some(Selected {
             trigger: self.reconstruct_trigger(key, &entry.head, hit),
@@ -52,7 +55,10 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             next: entry.head.next,
             context: entry.head.context,
             assignment: self.assignment,
-            snapshot: Some(Snapshot { revision: entry.revision, expiry: entry.head.expiry }),
+            snapshot: Some(Snapshot {
+                revision: entry.revision,
+                expiry: entry.head.expiry,
+            }),
         }))
     }
 
@@ -64,8 +70,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     fn deferred_times(
         &self,
         key: &Key,
-    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static
-    {
+    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static {
         let store = self.store.clone();
         let query = self.queries.get_deferred_times.clone();
         let segment = self.segment.clone();
@@ -95,27 +100,54 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn prepare(&self, selected: &Selected, next: Option<Next>, stage: Option<Stamp>) -> Result<Prepared, Self::Error> {
+    async fn prepare(
+        &self,
+        selected: &Selected,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> Result<Prepared, Self::Error> {
         let queue = Queue::new(self, &selected.trigger.key).await?;
         let row = queue.selected(selected).await?;
         queue.plan(row, next, stage).await
     }
 
-    async fn recover(&self, key: &Key, time: CompactDateTime, tag: i32, next: Option<Next>, stage: Option<Stamp>) -> Result<Prepared, Self::Error> {
-        Queue::new(self, key).await?.recover(time, tag, next, stage).await
+    async fn recover(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+        tag: i32,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> Result<Prepared, Self::Error> {
+        Queue::new(self, key)
+            .await?
+            .recover(time, tag, next, stage)
+            .await
     }
 
     async fn finish(&self, prepared: Prepared) -> Result<(), Self::Error> {
-        let Some(change) = prepared.change else { return Ok(()) };
+        let Some(change) = prepared.change else {
+            return Ok(());
+        };
         Queue::new(self, &prepared.key).await?.finish(change).await
     }
 
-    async fn set_successor(&self, selected: &Selected, next: Option<&Next>) -> Result<(), Self::Error> {
-        Queue::new(self, &selected.trigger.key).await?.change(selected, next).await
+    async fn set_successor(
+        &self,
+        selected: &Selected,
+        next: Option<&Next>,
+    ) -> Result<(), Self::Error> {
+        Queue::new(self, &selected.trigger.key)
+            .await?
+            .change(selected, next)
+            .await
     }
 
     async fn clear_except(&self, selected: &Selected) -> Result<(), Self::Error> {
-        Queue::new(self, &selected.trigger.key).await?.clear_except(selected).await
+        Queue::new(self, &selected.trigger.key)
+            .await?
+            .clear_except(selected)
+            .await
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]

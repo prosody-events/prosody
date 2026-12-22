@@ -3,16 +3,18 @@
 //! Uses [`scc::HashMap`] for lock-free concurrent access. All data is volatile.
 
 use super::provider::TimerDeferStoreProvider;
-use super::{Change, Next, Prepared, Retry, Selected, Stamp, TimerConflict, TimerDeferStore, validate};
+use super::{
+    Change, Next, Prepared, Retry, Selected, Stamp, TimerConflict, TimerDeferStore, validate,
+};
 use crate::otel::SpanRelation;
 use crate::related_span;
 #[cfg(test)]
 use crate::state::tests::support::Hold;
-use educe::Educe;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use crate::{Key, Partition, Topic};
 use ahash::RandomState;
+use educe::Educe;
 use opentelemetry::Context;
 use scc::HashMap;
 use std::collections::BTreeMap;
@@ -104,7 +106,11 @@ impl MemoryTimerDeferStore {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn reassigned(&self) -> Self {
-        Self { assignment: Uuid::new_v4(), reply: None, ..self.clone() }
+        Self {
+            assignment: Uuid::new_v4(),
+            reply: None,
+            ..self.clone()
+        }
     }
 
     /// Pause the completion reply after the mutation releases the key.
@@ -141,13 +147,25 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         self.insert(trigger, Retry::Reset).await
     }
 
-    async fn set_successor(&self, selected: &Selected, next: Option<&Next>) -> Result<(), Self::Error> {
+    async fn set_successor(
+        &self,
+        selected: &Selected,
+        next: Option<&Next>,
+    ) -> Result<(), Self::Error> {
         selected.check(self.assignment)?;
         let trigger = &selected.trigger;
         validate(trigger.tag, next)?;
-        let mut entry = self.queues.get_async(trigger.key.as_ref()).await.ok_or(TimerConflict::Stale)?;
-        let row = entry.get_mut().timers.get_mut(&trigger.time)
-            .filter(|row| row.tag == trigger.tag).ok_or(TimerConflict::Stale)?;
+        let mut entry = self
+            .queues
+            .get_async(trigger.key.as_ref())
+            .await
+            .ok_or(TimerConflict::Stale)?;
+        let row = entry
+            .get_mut()
+            .timers
+            .get_mut(&trigger.time)
+            .filter(|row| row.tag == trigger.tag)
+            .ok_or(TimerConflict::Stale)?;
         if row.successor.as_ref().map(|value| value.tag) != next.map(|value| value.tag) {
             row.successor = next.cloned();
         }
@@ -157,26 +175,47 @@ impl TimerDeferStore for MemoryTimerDeferStore {
     async fn clear_except(&self, selected: &Selected) -> Result<(), Self::Error> {
         selected.check(self.assignment)?;
         let trigger = &selected.trigger;
-        let mut entry = self.queues.get_async(trigger.key.as_ref()).await.ok_or(TimerConflict::Stale)?;
+        let mut entry = self
+            .queues
+            .get_async(trigger.key.as_ref())
+            .await
+            .ok_or(TimerConflict::Stale)?;
         let timers = &mut entry.get_mut().timers;
-        if timers.get(&trigger.time).is_none_or(|row| row.tag != trigger.tag) {
+        if timers
+            .get(&trigger.time)
+            .is_none_or(|row| row.tag != trigger.tag)
+        {
             return Err(TimerConflict::Stale);
         }
         timers.retain(|time, _| *time == trigger.time);
         Ok(())
     }
 
-    async fn prepare(&self, selected: &Selected, next: Option<Next>, stage: Option<Stamp>) -> Result<Prepared, Self::Error> {
+    async fn prepare(
+        &self,
+        selected: &Selected,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> Result<Prepared, Self::Error> {
         selected.check(self.assignment)?;
         let trigger = &selected.trigger;
-        let plan = self.recover(&trigger.key, trigger.time, trigger.tag, next, stage).await?;
+        let plan = self
+            .recover(&trigger.key, trigger.time, trigger.tag, next, stage)
+            .await?;
         if !plan.matches() {
             return Err(TimerConflict::Stale);
         }
         Ok(plan)
     }
 
-    async fn recover(&self, key: &Key, time: CompactDateTime, tag: i32, next: Option<Next>, stage: Option<Stamp>) -> Result<Prepared, Self::Error> {
+    async fn recover(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+        tag: i32,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> Result<Prepared, Self::Error> {
         validate(tag, next.as_ref())?;
         let entry = self.queues.get_async(key.as_ref()).await;
         let queue = entry.as_ref().map(|entry| entry.get());
@@ -188,12 +227,21 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         Ok(Prepared {
             key: key.clone(),
             drains,
-            change: matches.then_some(Change { assignment: self.assignment, time, tag, next, stage, read: None }),
+            change: matches.then_some(Change {
+                assignment: self.assignment,
+                time,
+                tag,
+                next,
+                stage,
+                read: None,
+            }),
         })
     }
 
     async fn finish(&self, prepared: Prepared) -> Result<(), Self::Error> {
-        let Some(change) = prepared.change else { return Ok(()) };
+        let Some(change) = prepared.change else {
+            return Ok(());
+        };
         if change.assignment != self.assignment {
             return Err(TimerConflict::Stale);
         }
@@ -202,10 +250,17 @@ impl TimerDeferStore for MemoryTimerDeferStore {
                 return Ok(());
             };
             let queue = entry.get_mut();
-            if change.stage.is_some_and(|(id, _)| Some(id) == queue.applied) {
+            if change
+                .stage
+                .is_some_and(|(id, _)| Some(id) == queue.applied)
+            {
                 return Ok(());
             }
-            let Some(row) = queue.timers.get_mut(&change.time).filter(|row| row.tag == change.tag) else {
+            let Some(row) = queue
+                .timers
+                .get_mut(&change.time)
+                .filter(|row| row.tag == change.tag)
+            else {
                 return Ok(());
             };
             queue.retry_count = 0;
@@ -252,9 +307,10 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         let queues = Arc::clone(&self.queues);
         let key = key.clone();
         async move {
-            Ok(queues.get_async(key.as_ref()).await.map_or_default(|entry| {
-                entry.get().timers.keys().copied().collect()
-            }))
+            Ok(queues
+                .get_async(key.as_ref())
+                .await
+                .map_or_default(|entry| entry.get().timers.keys().copied().collect()))
         }
     }
 

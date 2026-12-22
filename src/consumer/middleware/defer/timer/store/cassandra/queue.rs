@@ -54,7 +54,12 @@ impl<'a> Queue<'a> {
         key: &'a Key,
     ) -> Result<Self, CassandraDeferStoreError> {
         let (segment, cached) = store.resolve_cache_or_read(key).await?;
-        Ok(Self { store, segment, key, cached })
+        Ok(Self {
+            store,
+            segment,
+            key,
+            cached,
+        })
     }
 
     fn entry(&self) -> Option<&CachedTimerEntry> {
@@ -63,29 +68,45 @@ impl<'a> Queue<'a> {
 
     /// Only a possible duplicate behind the minimum needs a point read.
     async fn row(&self, time: CompactDateTime) -> Result<Option<Row>, CassandraDeferStoreError> {
-        let Some(entry) = self.entry() else { return Ok(None) };
+        let Some(entry) = self.entry() else {
+            return Ok(None);
+        };
         if time == entry.head.time {
             return Ok(Some(entry.head.clone()));
         }
-        if time < entry.head.time || !matches!(entry.bound, Bound::AtMost(last) if i32::from(time) <= last) {
+        if time < entry.head.time
+            || !matches!(entry.bound, Bound::AtMost(last) if i32::from(time) <= last)
+        {
             return Ok(None);
         }
         self.store.lookup(self.segment, self.key, time).await
     }
 
-    pub(super) async fn selected(&self, selected: &Selected) -> Result<Row, CassandraDeferStoreError> {
+    pub(super) async fn selected(
+        &self,
+        selected: &Selected,
+    ) -> Result<Row, CassandraDeferStoreError> {
         selected.check(self.store.assignment)?;
         let timer = &selected.trigger;
         if self.entry().is_some_and(|entry| {
-            entry.head.time < timer.time && selected.snapshot.is_some_and(|snapshot| snapshot.revision == entry.revision)
+            entry.head.time < timer.time
+                && selected
+                    .snapshot
+                    .is_some_and(|snapshot| snapshot.revision == entry.revision)
         }) {
             return Ok(Row::selected(selected));
         }
-        self.row(timer.time).await?.filter(|row| row.tag == timer.tag)
+        self.row(timer.time)
+            .await?
+            .filter(|row| row.tag == timer.tag)
             .ok_or_else(|| TimerConflict::Stale.into())
     }
 
-    pub(super) async fn insert(&self, trigger: &Trigger, retry: Retry) -> Result<(), CassandraDeferStoreError> {
+    pub(super) async fn insert(
+        &self,
+        trigger: &Trigger,
+        retry: Retry,
+    ) -> Result<(), CassandraDeferStoreError> {
         let previous = self.row(trigger.time).await?;
         if previous.as_ref().is_some_and(|row| row.next.is_some()) {
             return Ok(());
@@ -99,10 +120,15 @@ impl<'a> Queue<'a> {
             expiry: expiry(Instant::now(), Some(ttl)),
             legacy: false,
         };
-        self.put(row, ttl, Write::Append(retry, previous.is_some())).await
+        self.put(row, ttl, Write::Append(retry, previous.is_some()))
+            .await
     }
 
-    pub(super) async fn change(&self, selected: &Selected, next: Option<&Next>) -> Result<(), CassandraDeferStoreError> {
+    pub(super) async fn change(
+        &self,
+        selected: &Selected,
+        next: Option<&Next>,
+    ) -> Result<(), CassandraDeferStoreError> {
         let mut row = self.selected(selected).await?;
         validate(row.tag, next)?;
         if row.next.as_ref().map(|n| n.tag) == next.map(|n| n.tag) {
@@ -115,7 +141,13 @@ impl<'a> Queue<'a> {
 
     /// An applied stage precedes the time lookup. The time and tag may
     /// already name a later delivery.
-    pub(super) async fn recover(&self, time: CompactDateTime, tag: i32, next: Option<Next>, stage: Option<Stamp>) -> Result<Prepared, CassandraDeferStoreError> {
+    pub(super) async fn recover(
+        &self,
+        time: CompactDateTime,
+        tag: i32,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> Result<Prepared, CassandraDeferStoreError> {
         validate(tag, next.as_ref())?;
         let applied = self.entry().and_then(|entry| entry.applied);
         if stage.is_none_or(|(id, _)| Some(id) != applied)
@@ -123,10 +155,19 @@ impl<'a> Queue<'a> {
         {
             return self.plan(row, next, stage).await;
         }
-        Ok(Prepared { key: self.key.clone(), drains: self.entry().is_none(), change: None })
+        Ok(Prepared {
+            key: self.key.clone(),
+            drains: self.entry().is_none(),
+            change: None,
+        })
     }
 
-    pub(super) async fn plan(&self, row: Row, next: Option<Next>, stage: Option<Stamp>) -> Result<Prepared, CassandraDeferStoreError> {
+    pub(super) async fn plan(
+        &self,
+        row: Row,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> Result<Prepared, CassandraDeferStoreError> {
         validate(row.tag, next.as_ref())?;
         let entry = self.entry().ok_or(TimerConflict::Stale)?;
         if stage.is_some_and(|(id, ttl)| Some(id) == entry.applied || bind_ttl(Some(ttl)) == 0) {
@@ -135,7 +176,9 @@ impl<'a> Queue<'a> {
         row.ttl()?;
         let advance = next.is_none() && row.time == entry.head.time;
         let later = if advance {
-            self.store.first(self.segment, self.key, Some(row.time), entry.bound).await?
+            self.store
+                .first(self.segment, self.key, Some(row.time), entry.bound)
+                .await?
         } else {
             None
         };
@@ -143,8 +186,19 @@ impl<'a> Queue<'a> {
             key: self.key.clone(),
             drains: advance && later.is_none(),
             change: Some(Change {
-                assignment: self.store.assignment, time: row.time, tag: row.tag, next, stage,
-                read: Some(Read { snapshot: Snapshot { revision: entry.revision, expiry: row.expiry }, later, had_successor: row.next.is_some() }),
+                assignment: self.store.assignment,
+                time: row.time,
+                tag: row.tag,
+                next,
+                stage,
+                read: Some(Read {
+                    snapshot: Snapshot {
+                        revision: entry.revision,
+                        expiry: row.expiry,
+                    },
+                    later,
+                    had_successor: row.next.is_some(),
+                }),
             }),
         })
     }
@@ -154,23 +208,47 @@ impl<'a> Queue<'a> {
             return Err(TimerConflict::Stale.into());
         }
         let mut read = change.read.take().ok_or(TimerConflict::Invalid)?;
-        if self.entry().is_none_or(|entry| entry.revision != read.snapshot.revision)
-            || read.snapshot.expiry.is_some_and(|end| end.saturating_duration_since(Instant::now()).as_secs() == 0)
-            || read.later.as_ref().is_some_and(|row| row.ttl().is_err()) {
-            let checked = self.recover(change.time, change.tag, change.next, change.stage).await?;
-            let Some(current) = checked.change else { return Ok(()) };
+        if self
+            .entry()
+            .is_none_or(|entry| entry.revision != read.snapshot.revision)
+            || read
+                .snapshot
+                .expiry
+                .is_some_and(|end| end.saturating_duration_since(Instant::now()).as_secs() == 0)
+            || read.later.as_ref().is_some_and(|row| row.ttl().is_err())
+        {
+            let checked = self
+                .recover(change.time, change.tag, change.next, change.stage)
+                .await?;
+            let Some(current) = checked.change else {
+                return Ok(());
+            };
             change = current;
             read = change.read.take().ok_or(TimerConflict::Invalid)?;
         }
         if let Some(next) = change.next {
             let ttl = self.store.store.calculate_ttl(change.time);
             let row = Row {
-                time: change.time, tag: next.tag, context: next.context, next: None,
-                expiry: expiry(Instant::now(), Some(ttl)), legacy: false,
+                time: change.time,
+                tag: next.tag,
+                context: next.context,
+                next: None,
+                expiry: expiry(Instant::now(), Some(ttl)),
+                legacy: false,
             };
-            return self.put(row, ttl, Write::Complete { clear: read.had_successor, stage: change.stage }).await;
+            return self
+                .put(
+                    row,
+                    ttl,
+                    Write::Complete {
+                        clear: read.had_successor,
+                        stage: change.stage,
+                    },
+                )
+                .await;
         }
-        self.remove(change.time, Retry::Reset, read.later, change.stage).await
+        self.remove(change.time, Retry::Reset, read.later, change.stage)
+            .await
     }
 
     async fn put(&self, row: Row, ttl: i32, write: Write) -> Result<(), CassandraDeferStoreError> {
@@ -185,19 +263,40 @@ impl<'a> Queue<'a> {
             Write::Complete { clear, stage } => (Retry::Reset, clear, stage),
         };
         let retry = if prior.is_none() { Retry::Reset } else { retry };
-        let retry_count = if retry == Retry::Keep { prior.map_or(0, |entry| entry.retry_count) } else { 0 };
-        let bound = prior.map_or(Bound::OnlyHead, |entry| entry.bound.append(entry.head.time, row.time));
+        let retry_count = if retry == Retry::Keep {
+            prior.map_or(0, |entry| entry.retry_count)
+        } else {
+            0
+        };
+        let bound = prior.map_or(Bound::OnlyHead, |entry| {
+            entry.bound.append(entry.head.time, row.time)
+        });
         let revision = match write {
             Write::Append(_, true) | Write::Complete { .. } => revision(),
-            Write::Explicit | Write::Append(_, false) => prior.map_or_else(revision, |entry| entry.revision),
+            Write::Explicit | Write::Append(_, false) => {
+                prior.map_or_else(revision, |entry| entry.revision)
+            }
         };
-        let applied = stage.map(|(id, _)| id).or_else(|| prior.and_then(|entry| entry.applied));
+        let applied = stage
+            .map(|(id, _)| id)
+            .or_else(|| prior.and_then(|entry| entry.applied));
         let (head, hint) = match prior {
             Some(entry) if entry.head.time < row.time => (entry.head.clone(), MaybeUnset::Unset),
             _ => (row, MaybeUnset::Set(&encoded)),
         };
-        let cached = self.cached.then((), stage.map_or(0, |(_, retention)| i32::from(retention)))
-            .then(Some(CachedTimerEntry { head, retry_count, applied, bound, revision }), ttl);
+        let cached = self
+            .cached
+            .then((), stage.map_or(0, |(_, retention)| i32::from(retention)))
+            .then(
+                Some(CachedTimerEntry {
+                    head,
+                    retry_count,
+                    applied,
+                    bound,
+                    revision,
+                }),
+                ttl,
+            );
         let successor = if encoded.successor.is_some() || clear {
             MaybeUnset::Set(encoded.successor.as_ref())
         } else {
@@ -205,46 +304,99 @@ impl<'a> Queue<'a> {
         };
         let write = async {
             if let Some((id, retention)) = stage {
-                store.store.execute_unpaged_discard(
-                    &store.queries.put_stamped,
-                    (segment, key, encoded.time, &encoded.span, encoded.tag, successor, retry.bind(), hint, ttl, retention, id, segment, key),
-                ).await
+                store
+                    .store
+                    .execute_unpaged_discard(
+                        &store.queries.put_stamped,
+                        (
+                            segment,
+                            key,
+                            encoded.time,
+                            &encoded.span,
+                            encoded.tag,
+                            successor,
+                            retry.bind(),
+                            hint,
+                            ttl,
+                            retention,
+                            id,
+                            segment,
+                            key,
+                        ),
+                    )
+                    .await
             } else {
-                store.store.execute_unpaged_discard(
-                    &store.queries.put,
-                    (segment, key, encoded.time, &encoded.span, encoded.tag, successor, retry.bind(), hint, ttl),
-                ).await
+                store
+                    .store
+                    .execute_unpaged_discard(
+                        &store.queries.put,
+                        (
+                            segment,
+                            key,
+                            encoded.time,
+                            &encoded.span,
+                            encoded.tag,
+                            successor,
+                            retry.bind(),
+                            hint,
+                            ttl,
+                        ),
+                    )
+                    .await
             }
         };
         store.cache.write(self.key, cached, write).await?;
         Ok(())
     }
 
-    pub(super) async fn discard(&self, time: CompactDateTime) -> Result<(), CassandraDeferStoreError> {
-        let Some(entry) = self.entry() else { return Ok(()) };
+    pub(super) async fn discard(
+        &self,
+        time: CompactDateTime,
+    ) -> Result<(), CassandraDeferStoreError> {
+        let Some(entry) = self.entry() else {
+            return Ok(());
+        };
         let later = if time == entry.head.time {
-            self.store.first(self.segment, self.key, Some(time), entry.bound).await?
+            self.store
+                .first(self.segment, self.key, Some(time), entry.bound)
+                .await?
         } else {
             None
         };
         self.remove(time, Retry::Keep, later, None).await
     }
 
-    async fn remove(&self, time: CompactDateTime, retry: Retry, later: Option<Row>, stage: Option<Stamp>) -> Result<(), CassandraDeferStoreError> {
-        let Some(mut entry) = self.entry().cloned() else { return Ok(()) };
+    async fn remove(
+        &self,
+        time: CompactDateTime,
+        retry: Retry,
+        later: Option<Row>,
+        stage: Option<Stamp>,
+    ) -> Result<(), CassandraDeferStoreError> {
+        let Some(mut entry) = self.entry().cloned() else {
+            return Ok(());
+        };
         let store = self.store;
         let key = self.key.as_ref();
         let segment = self.segment;
         entry.revision = revision();
         let (ttl, hint) = if time == entry.head.time {
-            let Some(next) = later else { return self.delete().await };
+            let Some(next) = later else {
+                return self.delete().await;
+            };
             let ttl = next.ttl()?;
             let hint = MaybeUnset::Set(next.encode(store));
             entry.head = next;
             (ttl, hint)
         } else if retry == Retry::Keep {
-            let write = store.store.execute_unpaged_discard(&store.queries.remove_deferred_timer, (segment, key, time));
-            store.cache.write(self.key, self.cached.then(Some(entry), 0), write).await?;
+            let write = store.store.execute_unpaged_discard(
+                &store.queries.remove_deferred_timer,
+                (segment, key, time),
+            );
+            store
+                .cache
+                .write(self.key, self.cached.then(Some(entry), 0), write)
+                .await?;
             return Ok(());
         } else {
             (entry.head.ttl()?, MaybeUnset::Unset)
@@ -262,13 +414,29 @@ impl<'a> Queue<'a> {
         let cached = self.cached.then((), stamp_ttl).then(Some(entry), ttl);
         let write = store.store.execute_unpaged_discard(
             &store.queries.remove,
-            (segment, key, time, ttl, hint, retry.bind(), segment, key, stamp_ttl, stamp, segment, key),
+            (
+                segment,
+                key,
+                time,
+                ttl,
+                hint,
+                retry.bind(),
+                segment,
+                key,
+                stamp_ttl,
+                stamp,
+                segment,
+                key,
+            ),
         );
         store.cache.write(self.key, cached, write).await?;
         Ok(())
     }
 
-    pub(super) async fn clear_except(&self, selected: &Selected) -> Result<(), CassandraDeferStoreError> {
+    pub(super) async fn clear_except(
+        &self,
+        selected: &Selected,
+    ) -> Result<(), CassandraDeferStoreError> {
         let row = self.selected(selected).await?;
         let mut entry = self.entry().cloned().ok_or(TimerConflict::Stale)?;
         if matches!(entry.bound, Bound::OnlyHead) {
@@ -276,7 +444,8 @@ impl<'a> Queue<'a> {
         }
         let ttl = row.ttl()?;
         let time = row.time;
-        let hint = MaybeUnset::from_option((entry.head.time != time).then(|| row.encode(self.store)));
+        let hint =
+            MaybeUnset::from_option((entry.head.time != time).then(|| row.encode(self.store)));
         entry.head = row;
         entry.bound = Bound::OnlyHead;
         entry.revision = revision();
@@ -284,9 +453,14 @@ impl<'a> Queue<'a> {
         let key = self.key.as_ref();
         let write = self.store.store.execute_unpaged_discard(
             &self.store.queries.clear_except,
-            (segment, key, time, segment, key, time, ttl, hint, segment, key),
+            (
+                segment, key, time, segment, key, time, ttl, hint, segment, key,
+            ),
         );
-        self.store.cache.write(self.key, self.cached.then(Some(entry), ttl), write).await?;
+        self.store
+            .cache
+            .write(self.key, self.cached.then(Some(entry), ttl), write)
+            .await?;
         Ok(())
     }
 
@@ -295,7 +469,10 @@ impl<'a> Queue<'a> {
             &self.store.queries.delete_key,
             (self.segment, self.key.as_ref()),
         );
-        self.store.cache.write(self.key, Cached::lasting(None), write).await?;
+        self.store
+            .cache
+            .write(self.key, Cached::lasting(None), write)
+            .await?;
         Ok(())
     }
 }

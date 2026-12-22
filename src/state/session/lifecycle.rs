@@ -1,11 +1,5 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
-use crate::consumer::middleware::defer::timer::FinalTimer;
-use crate::timers::datetime::CompactDateTime;
-use crate::timers::duration::CompactDuration;
-use crate::Key;
-use crate::cassandra::MAX_CASSANDRA_TTL_SECS;
-use crate::consumer::startup::CLOCK_MARGIN;
 use super::KeyedStateSession;
 use super::checkpoint::{Extent, Publish, checkpoint, publish, refuse_after_recovery};
 use super::sealed::DecisionRun;
@@ -14,9 +8,13 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
+use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
+use crate::cassandra::MAX_CASSANDRA_TTL_SECS;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::middleware::defer::timer::FinalTimer;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
+use crate::consumer::startup::CLOCK_MARGIN;
 use crate::coordinator::Completes;
 use crate::coordinator::{Plan, Transactional};
 use crate::decision::{Run, Source, Stage};
@@ -27,6 +25,8 @@ use crate::state::identity::CollectionId;
 use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::duration::CompactDuration;
 use futures::future::join;
 use smallvec::SmallVec;
 use std::future::Future;
@@ -353,21 +353,31 @@ impl<B, L> MarkerIdentity for KeyedStateSession<B, L>
 where
     B: StateBackend,
 {
-    fn timer_key(&self) -> Option<Key> { Some(self.inner.state_key.key.clone()) }
+    fn timer_key(&self) -> Option<Key> {
+        Some(self.inner.state_key.key.clone())
+    }
     fn reload_time(&self) -> Option<CompactDateTime> {
         match *self.inner.reload.lock() {
             Some(Reload::Timer(timer)) => Some(timer.time),
             _ => None,
         }
     }
-    fn set_remaining(&self, remaining: CompactDuration) { *self.inner.remaining.lock() = remaining; }
-    fn set_completion(&self, completion: FinalTimer) { *self.inner.completion.lock() = Some(completion); }
+    fn set_remaining(&self, remaining: CompactDuration) {
+        *self.inner.remaining.lock() = remaining;
+    }
+    fn set_completion(&self, completion: FinalTimer) {
+        *self.inner.completion.lock() = Some(completion);
+    }
     fn take_completion(&self) -> Option<FinalTimer> {
         if matches!(self.inner.event, EventRef::Timer(_)) {
             self.inner.completion.lock().take()
-        } else { None }
+        } else {
+            None
+        }
     }
-    fn rejected(&self) -> bool { matches!(*self.inner.stage.lock(), Some(StageResult::Rejected(_))) }
+    fn rejected(&self) -> bool {
+        matches!(*self.inner.stage.lock(), Some(StageResult::Rejected(_)))
+    }
 
     fn set_reload(&self, reload: Reload) {
         *self.inner.reload.lock() = Some(reload);

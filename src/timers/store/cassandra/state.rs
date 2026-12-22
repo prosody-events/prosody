@@ -16,7 +16,6 @@
 
 use crate::Key;
 use crate::consumer::middleware::defer::timer::store::cassandra::StoredSuccessor;
-use uuid::Uuid;
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::cassandra::error::CassandraTriggerStoreError;
@@ -29,6 +28,7 @@ use scylla::serialize::value::SerializeValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
 
 /// Cache key for the per-partition timer state cache.
 pub(super) type StateCacheKey = (Key, TimerType);
@@ -155,7 +155,10 @@ impl SerializeValue for TimerState {
                 time: Some(timer.time),
                 span: Some(timer.span.clone()),
                 tag: Some(timer.tag),
-                completion: timer.retry.as_ref().and_then(|retry| retry.completion.clone()),
+                completion: timer
+                    .retry
+                    .as_ref()
+                    .and_then(|retry| retry.completion.clone()),
             },
             Self::Overflow => RawTimerState {
                 inline: Some(false),

@@ -1,11 +1,9 @@
 //! Descriptor access to the lifecycle and marker of an event session.
 
-use crate::consumer::middleware::defer::timer::FinalTimer;
-use crate::timers::datetime::CompactDateTime;
-use crate::timers::duration::CompactDuration;
-use crate::Key;
 use super::sealed::{MarkerIdentity, MessageMarker, Reload};
+use crate::Key;
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::defer::timer::FinalTimer;
 use crate::state::CollectionKindId;
 use crate::state::access::StateAccessError;
 use crate::state::collection::StateSession;
@@ -13,6 +11,8 @@ use crate::state::descriptor::{
     DescriptorIdentity, Registered, SealedDescriptor, StateDescriptor, StructuralIdentity,
 };
 use crate::state::registry::CollectionDef;
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::duration::CompactDuration;
 use uuid::Uuid;
 
 /// Crate-private descriptor reaching a session through the one public
@@ -80,13 +80,25 @@ impl StateDescriptor for LifecycleAccess {
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {
-    pub(crate) fn timer_key(&self) -> Option<Key> { self.0.timer_key() }
-    pub(crate) fn reload_time(&self) -> Option<CompactDateTime> { self.0.reload_time() }
-    pub(crate) fn set_remaining(&self, remaining: CompactDuration) { self.0.set_remaining(remaining); }
-    pub(crate) fn set_completion(&self, completion: FinalTimer) { self.0.set_completion(completion); }
+    pub(crate) fn timer_key(&self) -> Option<Key> {
+        self.0.timer_key()
+    }
+    pub(crate) fn reload_time(&self) -> Option<CompactDateTime> {
+        self.0.reload_time()
+    }
+    pub(crate) fn set_remaining(&self, remaining: CompactDuration) {
+        self.0.set_remaining(remaining);
+    }
+    pub(crate) fn set_completion(&self, completion: FinalTimer) {
+        self.0.set_completion(completion);
+    }
     #[cfg(test)]
-    pub(crate) fn take_completion(&self) -> Option<FinalTimer> { self.0.take_completion() }
-    pub(crate) fn rejected(&self) -> bool { self.0.rejected() }
+    pub(crate) fn take_completion(&self) -> Option<FinalTimer> {
+        self.0.take_completion()
+    }
+    pub(crate) fn rejected(&self) -> bool {
+        self.0.rejected()
+    }
 
     /// Sets the deferred-reload identity override — see
     /// [`MarkerIdentity::set_reload`].

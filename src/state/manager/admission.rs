@@ -3,7 +3,6 @@
 
 mod sources;
 
-use sources::{retain_sources, same_timer_coordinate};
 use super::{Admission, StateManager};
 use crate::Key;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
@@ -19,12 +18,13 @@ use crate::state::{
     CollectionId, CollectionRef, EventRef, STATE_FANOUT_CONCURRENCY, StateBackend, StateKey,
     StateName, StateType,
 };
-use crate::timers::{TimerManager, TimerType};
 use crate::timers::store::TriggerStore;
+use crate::timers::{TimerManager, TimerType};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Counter;
 use smallvec::SmallVec;
+use sources::{retain_sources, same_timer_coordinate};
 use std::error::Error;
 use std::future::Future;
 use std::sync::LazyLock;
@@ -247,7 +247,8 @@ where
         if scope.incomplete() {
             return Err(Admission::Incomplete);
         }
-        let retries = Committed::collect(known(&states).map(|(_, state)| state)).ok_or(Admission::Incomplete)?;
+        let retries = Committed::collect(known(&states).map(|(_, state)| state))
+            .ok_or(Admission::Incomplete)?;
         if !retries.resolve(timers, key).await {
             return Err(Admission::Incomplete);
         }
@@ -309,7 +310,8 @@ where
         )
         .await?;
         if resolved.is_none() && decision == CommitDecision::Committed {
-            if matches!(marker.event(), EventRef::Timer(timer) if timer.timer_type == TimerType::DeferredTimer) {
+            if matches!(marker.event(), EventRef::Timer(timer) if timer.timer_type == TimerType::DeferredTimer)
+            {
                 return Err(Admission::Incomplete);
             }
             ADMISSION_TORN.add(1, &[]);

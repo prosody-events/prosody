@@ -81,7 +81,9 @@ impl Timers {
             Insert::Clear => self.take_all(&trigger.key, trigger.timer_type, |time| {
                 time != trigger.time
             }),
-            Insert::Replace(old) => self.take_all(&trigger.key, trigger.timer_type, |time| time == old),
+            Insert::Replace(old) => {
+                self.take_all(&trigger.key, trigger.timer_type, |time| time == old)
+            }
             Insert::Schedule | Insert::Repair => SmallVec::new(),
         };
         let (created, entry) = get_or_insert(

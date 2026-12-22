@@ -383,7 +383,9 @@ where
         self.inner.budget.clone()
     }
 
-    fn recovery_window(&self) -> CompactDuration { self.inner.settings.window }
+    fn recovery_window(&self) -> CompactDuration {
+        self.inner.settings.window
+    }
 
     fn call_limit(&self) -> Option<Weight> {
         Some(self.inner.settings.limits.call().into())

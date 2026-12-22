@@ -55,13 +55,24 @@ pub trait TriggerOperations: Clone + Send + Sync + 'static {
     fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error>;
 
     /// Read the current retry, even when a stale wakeup has a different time.
-    fn retry_slot(&self, key: &Key) -> impl Future<Output = Result<Option<RetrySlot>, Self::Error>> + Send;
+    fn retry_slot(
+        &self,
+        key: &Key,
+    ) -> impl Future<Output = Result<Option<RetrySlot>, Self::Error>> + Send;
 
     /// Overwrite the inline retry, including its completion.
-    fn write_retry_slot(&self, slot: &RetrySlot) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn write_retry_slot(
+        &self,
+        slot: &RetrySlot,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Restore the wakeup and delete an old coordinate in the same slab atomically.
-    fn move_retry_slab(&self, slot: &RetrySlot, slab: Slab, old: Option<CompactDateTime>) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn move_retry_slab(
+        &self,
+        slot: &RetrySlot,
+        slab: Slab,
+        old: Option<CompactDateTime>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Clear the inline retry after a confirmed drain.
     fn delete_retry_slot(&self, key: &Key) -> impl Future<Output = Result<(), Self::Error>> + Send;

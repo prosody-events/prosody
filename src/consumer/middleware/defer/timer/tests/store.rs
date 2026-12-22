@@ -171,7 +171,10 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
     }
 
     async fn clear_except(&self, selected: &Selected) -> Result<(), Self::Error> {
-        self.inner.clear_except(selected).await.map_err(FailableStoreError::Inner)
+        self.inner
+            .clear_except(selected)
+            .await
+            .map_err(FailableStoreError::Inner)
     }
 
     async fn prepare(
@@ -180,7 +183,10 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
         next: Option<Next>,
         stage: Option<Stamp>,
     ) -> Result<Prepared, Self::Error> {
-        self.inner.prepare(selected, next, stage).await.map_err(FailableStoreError::Inner)
+        self.inner
+            .prepare(selected, next, stage)
+            .await
+            .map_err(FailableStoreError::Inner)
     }
 
     async fn recover(
@@ -191,12 +197,16 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
         next: Option<Next>,
         stage: Option<Stamp>,
     ) -> Result<Prepared, Self::Error> {
-        self.inner.recover(key, time, tag, next, stage).await.map_err(FailableStoreError::Inner)
+        self.inner
+            .recover(key, time, tag, next, stage)
+            .await
+            .map_err(FailableStoreError::Inner)
     }
 
     async fn finish(&self, prepared: Prepared) -> Result<(), Self::Error> {
         let key = prepared.key().clone();
-        self.write(StoreOp::Remove, &key, self.inner.finish(prepared)).await?;
+        self.write(StoreOp::Remove, &key, self.inner.finish(prepared))
+            .await?;
         self.check(StoreOp::CompletionReply)
     }
 
@@ -250,8 +260,7 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
     fn deferred_times(
         &self,
         key: &Key,
-    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static
-    {
+    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static {
         let checked = self.check(StoreOp::DeferredTimes);
         let inner = self.inner.deferred_times(key);
         async move {

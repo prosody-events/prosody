@@ -19,8 +19,8 @@
 //! state for the next attempt. A deferred reload retains its last message
 //! identity across that reset.
 
-use crate::consumer::middleware::defer::timer::FinalTimer;
 use crate::batch::AttemptGate;
+use crate::consumer::middleware::defer::timer::FinalTimer;
 use crate::consumer::partition::ShutdownPhase;
 use crate::coordinator::Transactional;
 use crate::state::collection::WritableStateSession;

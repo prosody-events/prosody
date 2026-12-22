@@ -14,11 +14,13 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::defer::timer::FinalTimer;
 use crate::consumer::middleware::defer::timer::context::TimerDeferContext;
 use crate::consumer::middleware::defer::timer::replacement::Replacement;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
-use crate::consumer::middleware::defer::timer::store::{Next, Selected, TimerDeferStore, TimerConflict};
-use crate::consumer::middleware::defer::timer::FinalTimer;
+use crate::consumer::middleware::defer::timer::store::{
+    Next, Selected, TimerConflict, TimerDeferStore,
+};
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, RecordingSession, ScriptedHandler, TestError, recording_session,
@@ -109,8 +111,12 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
     let tag = selected.trigger.tag;
     let next_tag = tag.wrapping_add(1);
     let replacement = Arc::new(Replacement::new(selected));
-    let reload =
-        TimerDeferContext::reloading(reloaded, store.clone(), keys[0].clone(), replacement.clone());
+    let reload = TimerDeferContext::reloading(
+        reloaded,
+        store.clone(),
+        keys[0].clone(),
+        replacement.clone(),
+    );
     let after = TimerDeferContext::new(plain, store.clone(), keys[1].clone());
     ensure!(
         !reload.scheduled(APPLICATION).await?.contains(&first),
@@ -147,7 +153,10 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
             );
         }
         let kept = row(&store, &keys[0]).await?;
-        ensure!(kept.trigger.tag == tag, "flush {flush} changed the active tag");
+        ensure!(
+            kept.trigger.tag == tag,
+            "flush {flush} changed the active tag"
+        );
         let expected = after.scheduled(APPLICATION).await?;
         ensure!(
             reload.scheduled(APPLICATION).await? == expected,
@@ -171,7 +180,10 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
     }
 
     let result = replacement.finish::<TimerConflict>(first, false)?;
-    ensure!(result.next.as_ref().map(|next| next.tag) == waiting, "wrong final successor");
+    ensure!(
+        result.next.as_ref().map(|next| next.tag) == waiting,
+        "wrong final successor"
+    );
     complete(&manager, &store, &keys, result, waiting).await
 }
 
@@ -195,7 +207,9 @@ async fn seed(
         }
     }
     let other = row(&store, &keys[1]).await?;
-    store.finish(store.prepare(&other, None, None).await?).await?;
+    store
+        .finish(store.prepare(&other, None, None).await?)
+        .await?;
     Ok(store)
 }
 
@@ -209,9 +223,13 @@ async fn complete<T: TriggerStore>(
 ) -> Result<()> {
     let first = result.selected.trigger.time;
     let tag = result.selected.trigger.tag;
-    let plan = store.prepare(&result.selected, result.next.clone(), None).await?;
+    let plan = store
+        .prepare(&result.selected, result.next.clone(), None)
+        .await?;
     store.finish(plan).await?;
-    let repeated = store.recover(&keys[0], first, tag, result.next, None).await?;
+    let repeated = store
+        .recover(&keys[0], first, tag, result.next, None)
+        .await?;
     store.finish(repeated).await?;
     let actual = store
         .get_next_deferred_timer(&keys[0])
@@ -243,27 +261,44 @@ async fn complete<T: TriggerStore>(
 }
 
 /// Dispatch once with no timer calls and check the actual send source.
-async fn deliver(store: &MemoryTimerDeferStore, key: &Key, time: CompactDateTime, tag: i32) -> Result<()> {
+async fn deliver(
+    store: &MemoryTimerDeferStore,
+    key: &Key,
+    time: CompactDateTime,
+    tag: i32,
+) -> Result<()> {
     let id = Uuid::new_v4();
     let probe = ScriptedHandler::success();
     let handler = defer_handler(probe.clone(), store.clone(), "reload".into(), 0)?;
     let (scope, retry) = dispatch(key, id, time);
     let context = MockEventContext::new().with_session(scope.handle());
-    let output = handler.on_timer(context.clone(), retry, DemandType::Normal).await?;
+    let output = handler
+        .on_timer(context.clone(), retry, DemandType::Normal)
+        .await?;
     settle(store, &context).await?;
     handler.after_commit(context, Ok(output)).await;
     scope.end().await;
     let source = timer_source(id, key, TimerEventRef::new(APPLICATION, time, tag));
-    ensure!(probe.send_sources() == [source], "the retry ran a different delivery");
+    ensure!(
+        probe.send_sources() == [source],
+        "the retry ran a different delivery"
+    );
     Ok(())
 }
 
 /// Stand in for settlement when the handler runs without a partition.
 async fn settle(store: &MemoryTimerDeferStore, context: &impl EventContext) -> Result<()> {
-    let completion = context.marker_identity()?.take_completion().ok_or_eyre("missing timer result")?;
-    let plan = store.prepare(&completion.selected, completion.next, None).await?;
+    let completion = context
+        .marker_identity()?
+        .take_completion()
+        .ok_or_eyre("missing timer result")?;
+    let plan = store
+        .prepare(&completion.selected, completion.next, None)
+        .await?;
     if !plan.drains() {
-        context.clear_and_schedule(completion.retry_time, TimerType::DeferredTimer).await?;
+        context
+            .clear_and_schedule(completion.retry_time, TimerType::DeferredTimer)
+            .await?;
     }
     store.finish(plan).await?;
     Ok(())
@@ -348,17 +383,37 @@ impl FallibleHandler for Reject {
             let first = info_span!("first_schedule");
             let first_id = first.context().span().span_context().span_id();
             assert!(first.context().span().span_context().is_valid());
-            assert!(context.schedule(trigger.time, APPLICATION).instrument(first).await.is_ok());
-            assert!(context.schedule(trigger.time, APPLICATION).instrument(info_span!("repeat")).await.is_ok());
+            assert!(
+                context
+                    .schedule(trigger.time, APPLICATION)
+                    .instrument(first)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                context
+                    .schedule(trigger.time, APPLICATION)
+                    .instrument(info_span!("repeat"))
+                    .await
+                    .is_ok()
+            );
             assert!(context.commit().await.is_ok());
-            let Ok(Selected { trigger: original, next: Some(next), .. }) = row(&self.store, &trigger.key).await
+            let Ok(Selected {
+                trigger: original,
+                next: Some(next),
+                ..
+            }) = row(&self.store, &trigger.key).await
             else {
                 return Err(TestError(ErrorCategory::Terminal));
             };
             assert_eq!(original.tag, trigger.tag);
             assert_ne!(original.tag, next.tag);
             assert_eq!(*committed.get_or_insert(next.tag), next.tag);
-            assert_eq!(*trace.get_or_insert(first_id), next.context.span().span_context().span_id(), "a repeat changed the first trace");
+            assert_eq!(
+                *trace.get_or_insert(first_id),
+                next.context.span().span_context().span_id(),
+                "a repeat changed the first trace"
+            );
             assert_eq!(
                 context
                     .scheduled(APPLICATION)
@@ -424,7 +479,10 @@ async fn a_permanent_failure_keeps_the_committed_successor() -> Result<()> {
         matches!(&result, Err(error) if error.classify_error() == ErrorCategory::Permanent),
         "the handler did not reject the call"
     );
-    ensure!(row(&store, &key).await?.trigger.tag == active.tag, "a failed call advanced the queue before settlement");
+    ensure!(
+        row(&store, &key).await?.trigger.tag == active.tag,
+        "a failed call advanced the queue before settlement"
+    );
     settle(&store, &context).await?;
     ensure!(
         context.durable_scheduled(TimerType::DeferredTimer).len() == 1,

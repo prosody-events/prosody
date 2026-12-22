@@ -5,7 +5,6 @@
 //! park each retire, and samples a dedup record when each Kafka commit returns.
 
 use super::broker::Owner;
-use crate::timers::duration::CompactDuration;
 use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::Recorded;
@@ -21,6 +20,7 @@ use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::store::CellStore;
 use crate::state::tests::support::Hold;
 use crate::timers::TimerManager;
+use crate::timers::duration::CompactDuration;
 use crate::timers::store::TriggerStore;
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -234,7 +234,9 @@ impl<T: Transactional> Transactional for Watched<T> {
         self.inner.budget()
     }
 
-    fn recovery_window(&self) -> CompactDuration { self.inner.recovery_window() }
+    fn recovery_window(&self) -> CompactDuration {
+        self.inner.recovery_window()
+    }
 
     fn call_limit(&self) -> Option<Weight> {
         self.inner.call_limit()

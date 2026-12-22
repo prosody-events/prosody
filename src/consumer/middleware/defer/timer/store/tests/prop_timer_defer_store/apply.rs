@@ -3,9 +3,7 @@
 use super::verify::verify_head;
 use super::{TestKeyComponents, TimerDeferModel, TimerDeferOperation};
 use crate::Key;
-use crate::consumer::middleware::defer::timer::store::{
-    TimerDeferStore,
-};
+use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use color_eyre::eyre::{WrapErr, ensure};

@@ -6,8 +6,8 @@ mod state;
 
 use std::convert::Infallible;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
@@ -32,8 +32,8 @@ use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::message::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
-use crate::consumer::middleware::defer::timer::{TimerDeferHandler, TimerDeferStore};
 use crate::consumer::middleware::defer::timer::store::MemoryTimerDeferStore;
+use crate::consumer::middleware::defer::timer::{TimerDeferHandler, TimerDeferStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::process_event;
@@ -113,7 +113,8 @@ fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
                 Traffic::Selected(Some(Stall::Cleared)),
             ] {
                 let fixture = paused(Fixture::new(kind))?;
-                fixture.reload(writes, traffic)
+                fixture
+                    .reload(writes, traffic)
                     .wrap_err_with(|| format!("{kind:?}, writes {writes}, {traffic:?}"))?;
             }
         }
@@ -127,7 +128,12 @@ impl Fixture {
         let past = own_past_slabs(&store).await?;
         let key = Key::from(KEY);
         let original = Trigger::new(key.clone(), past, TimerType::Application, Span::current());
-        let wakeup = Trigger::new(key.clone(), past.add_duration(1_u32.into())?, kind, Span::current());
+        let wakeup = Trigger::new(
+            key.clone(),
+            past.add_duration(1_u32.into())?,
+            kind,
+            Span::current(),
+        );
         let queue = MemoryTimerDeferStore::default();
         let messages = MemoryMessageDeferStore::new();
         if kind == TimerType::DeferredTimer {
@@ -154,7 +160,9 @@ impl Fixture {
     }
 
     /// Each runtime owns a fresh scheduler and a fresh queue assignment.
-    async fn start(&self) -> Result<(
+    async fn start(
+        &self,
+    ) -> Result<(
         impl Stream<Item = PendingTimer<Adapter>> + use<>,
         Shared,
         watch::Sender<ShutdownPhase>,
@@ -162,14 +170,18 @@ impl Fixture {
         self.start_with(self.queue.reassigned()).await
     }
 
-    async fn start_with(&self, queue: MemoryTimerDeferStore) -> Result<(
+    async fn start_with(
+        &self,
+        queue: MemoryTimerDeferStore,
+    ) -> Result<(
         impl Stream<Item = PendingTimer<Adapter>> + use<>,
         Shared,
         watch::Sender<ShutdownPhase>,
     )> {
         let store = self.store.clone().with_queue(queue);
         let (stream, timers, shutdown) =
-            setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new()).await?;
+            setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new())
+                .await?;
         let shared = Shared {
             timers,
             shutdown_rx: shutdown.subscribe(),
@@ -212,16 +224,26 @@ impl Fixture {
         // End the runtime at each crash. No task from that owner can finish a write.
         paused(async {
             let owner = selected::partition(
-                &self.cells, self.dedup.clone(), self.store.segment_id(),
-                &tally.broker, decisions, inputs,
+                &self.cells,
+                self.dedup.clone(),
+                self.store.segment_id(),
+                &tally.broker,
+                decisions,
+                inputs,
             )?;
             let (stream, shared, _shutdown) = self.start().await?;
             shared.timers.schedule_trigger(self.wakeup.clone()).await?;
             let mut stream = pin!(stream);
             let event = self.fired(stream.as_mut()).await?;
-            ensure!(identity(event.trigger()) == identity(&self.wakeup), "the first retry changed");
+            ensure!(
+                identity(event.trigger()) == identity(&self.wakeup),
+                "the first retry changed"
+            );
             let crashed = self.dispatch(&publisher, event, &shared, &owner).await?;
-            ensure!(crashed == stall.is_some() && !shared.stop.is_set(), "unexpected dispatch end");
+            ensure!(
+                crashed == stall.is_some() && !shared.stop.is_set(),
+                "unexpected dispatch end"
+            );
             Ok(())
         })?;
 
@@ -254,8 +276,15 @@ impl Fixture {
         let source = if timer {
             timer_source(self.store.segment_id(), KEY, identity(&self.original))
         } else {
-            dedup_uuid(IDENTITY.version, IDENTITY.group_id, IDENTITY.topic, IDENTITY.partition,
-                KEY.as_bytes(), None, 0)
+            dedup_uuid(
+                IDENTITY.version,
+                IDENTITY.group_id,
+                IDENTITY.topic,
+                IDENTITY.partition,
+                KEY.as_bytes(),
+                None,
+                0,
+            )
         };
         let calls = if stall == Some(Stall::Deciding) { 2 } else { 1 };
         let copies = usize::from(!matches!(traffic, Traffic::Empty));
@@ -274,25 +303,42 @@ impl Fixture {
         }
         check_log(&tally.decisions, &tally.broker)?;
         paused(async {
-            ensure!(self.decisions.saved().await?.is_none(), "the final decision remains");
+            ensure!(
+                self.decisions.saved().await?.is_none(),
+                "the final decision remains"
+            );
             if timer {
-                self.deliver(prepared.filter(|_| stall != Some(Stall::Deciding))).await?;
-                ensure!(self.dedup.requests.load(Ordering::Relaxed) == 0, "timer used message deduplication");
+                self.deliver(prepared.filter(|_| stall != Some(Stall::Deciding)))
+                    .await?;
+                ensure!(
+                    self.dedup.requests.load(Ordering::Relaxed) == 0,
+                    "timer used message deduplication"
+                );
             } else {
-                ensure!(self.dedup.messages.exists(source).await?, "missing dedup record for {source}");
-                ensure!(self.messages.is_deferred(&self.wakeup.key).await?.is_none(),
-                    "the committed message stayed in the queue");
+                ensure!(
+                    self.dedup.messages.exists(source).await?,
+                    "missing dedup record for {source}"
+                );
+                ensure!(
+                    self.messages.is_deferred(&self.wakeup.key).await?.is_none(),
+                    "the committed message stayed in the queue"
+                );
             }
             Ok(())
         })
     }
 
-    async fn fired<S: Stream<Item = PendingTimer<Adapter>>>(&self, stream: S) -> Result<PendingTimer<Adapter>> {
-        let pending = timeout(GUARD, pin!(stream).next()).await?
+    async fn fired<S: Stream<Item = PendingTimer<Adapter>>>(
+        &self,
+        stream: S,
+    ) -> Result<PendingTimer<Adapter>> {
+        let pending = timeout(GUARD, pin!(stream).next())
+            .await?
             .ok_or_eyre("the retry timer never fired")?;
         ensure!(
             pending.timer_type() == self.wakeup.timer_type,
-            "unexpected timer type {:?}", pending.timer_type()
+            "unexpected timer type {:?}",
+            pending.timer_type()
         );
         Ok(pending)
     }
@@ -310,7 +356,14 @@ impl Fixture {
         let inner = filter(publisher.clone(), self.dedup.clone());
         if event.timer_type() == TimerType::DeferredTimer {
             let handler = retry(timer_handler(shared, inner)?)?;
-            return dispatch(UncommittedEvent::Timer(event), &handler, shared, manager, &self.tally).await;
+            return dispatch(
+                UncommittedEvent::Timer(event),
+                &handler,
+                shared,
+                manager,
+                &self.tally,
+            )
+            .await;
         }
 
         let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
@@ -328,7 +381,14 @@ impl Fixture {
             source: Arc::from(IDENTITY.group_id),
             dedup_version: Arc::from(IDENTITY.version),
         })?;
-        dispatch(UncommittedEvent::Timer(event), &handler, shared, manager, &self.tally).await
+        dispatch(
+            UncommittedEvent::Timer(event),
+            &handler,
+            shared,
+            manager,
+            &self.tally,
+        )
+        .await
     }
 }
 
@@ -343,7 +403,12 @@ fn timer_handler<H>(
     let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
     Ok(TimerDeferHandler {
         handler,
-        store: shared.timers.store().queue().ok_or_eyre("missing queue")?.clone(),
+        store: shared
+            .timers
+            .store()
+            .queue()
+            .ok_or_eyre("missing queue")?
+            .clone(),
         decider: AlwaysDefer,
         config: config()?,
         topic,
@@ -365,7 +430,13 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
 {
     let services = shared.services(manager);
-    let process = Box::pin(process_event(event, handler, services, IDENTITY, SpanRelation::default()));
+    let process = Box::pin(process_event(
+        event,
+        handler,
+        services,
+        IDENTITY,
+        SpanRelation::default(),
+    ));
     let crashed = async {
         select! {
             () = process => false,

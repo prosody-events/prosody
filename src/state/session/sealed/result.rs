@@ -7,7 +7,7 @@ use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::fanout::CollectionBudget;
-use crate::state::marker::{StageId,LaterIds};
+use crate::state::marker::{LaterIds, StageId};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::SessionInner;
 use crate::state::session::stage::{abort_collections, abort_stages, resolve_collections};

@@ -22,8 +22,8 @@
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::datetime::CompactDateTime;
-use crate::timers::retry::{RetrySlot, RetryWrite};
 use crate::timers::duration::CompactDuration;
+use crate::timers::retry::{RetrySlot, RetryWrite};
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::{TimerType, Trigger};
 use crate::{Key, Partition, Topic};
@@ -434,13 +434,24 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
     fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error>;
 
     /// Read the current retry, even when a stale wakeup has a different time.
-    fn retry_slot(&self, key: &Key) -> impl Future<Output = Result<Option<RetrySlot>, Self::Error>> + Send;
+    fn retry_slot(
+        &self,
+        key: &Key,
+    ) -> impl Future<Output = Result<Option<RetrySlot>, Self::Error>> + Send;
 
     /// Preserve a durable wakeup throughout a move or repair.
-    fn write_retry(&self, slot: &RetrySlot, write: RetryWrite) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn write_retry(
+        &self,
+        slot: &RetrySlot,
+        write: RetryWrite,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Remove both indexes after a confirmed drain.
-    fn remove_retry(&self, key: &Key, time: CompactDateTime) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn remove_retry(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Adds a trigger to both slab and key tables.
     ///

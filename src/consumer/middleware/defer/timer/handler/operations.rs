@@ -9,10 +9,10 @@ use super::{TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::consumer::middleware::defer::calculate_backoff;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
+use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::TimerEventRef;
 use crate::state::session::{MarkerAccessExt, Reload};
@@ -104,13 +104,17 @@ where
     {
         let key = &trigger.key;
 
-        let selected = self.store.get_next_deferred_timer(key).await.map_err(|error| {
-            if error.classify_error() == ErrorCategory::Transient {
-                return DeferError::Store(error);
-            }
-            stop(&context);
-            DeferError::Timer(Box::new(ReplacementError::Store(error)))
-        })?;
+        let selected = self
+            .store
+            .get_next_deferred_timer(key)
+            .await
+            .map_err(|error| {
+                if error.classify_error() == ErrorCategory::Transient {
+                    return DeferError::Store(error);
+                }
+                stop(&context);
+                DeferError::Timer(Box::new(ReplacementError::Store(error)))
+            })?;
         let Some(selected) = selected else {
             return Ok(TimerDeferOutput::NoInner);
         };
@@ -121,7 +125,11 @@ where
             DeferError::Timer(Box::new(error))
         })?;
         let timer = &selected.trigger;
-        marker.set_reload(Reload::Timer(TimerEventRef::new(timer.timer_type, timer.time, timer.tag)));
+        marker.set_reload(Reload::Timer(TimerEventRef::new(
+            timer.timer_type,
+            timer.time,
+            timer.tag,
+        )));
         marker.set_remaining(selected.remaining());
         let retry_count = selected.retry_count;
         let stored_trigger = timer.clone();
@@ -152,7 +160,9 @@ where
             .instrument(span)
             .await;
         if recovery_owns(&context) {
-            return result.map(TimerDeferOutput::Inner).map_err(DeferError::Handler);
+            return result
+                .map(TimerDeferOutput::Inner)
+                .map_err(DeferError::Handler);
         }
 
         let failed = result.as_ref().err().map(ClassifyError::classify_error);
@@ -163,11 +173,17 @@ where
 
         // Even a handler that ignored a failed commit must stop on an
         // uncertain write. Recovery reads the actual row.
-        if matches!(failed, Some(ErrorCategory::Transient | ErrorCategory::Terminal)) {
+        if matches!(
+            failed,
+            Some(ErrorCategory::Transient | ErrorCategory::Terminal)
+        ) {
             replacement.scheduled().map_err(uncertain)?;
         } else {
             let completion = replacement
-                .finish(self.next_retry_time(0)?, failed.is_some() || marker.rejected())
+                .finish(
+                    self.next_retry_time(0)?,
+                    failed.is_some() || marker.rejected(),
+                )
                 .map_err(uncertain)?;
             #[cfg(test)]
             if marker.timer_key().is_none() {
@@ -381,7 +397,8 @@ where
         context: &C,
         completion: &super::super::FinalTimer,
     ) -> Result<(), DeferError<S::Error, T::Error>> {
-        let prepared = self.store
+        let prepared = self
+            .store
             .prepare(&completion.selected, completion.next.clone(), None)
             .await
             .map_err(DeferError::Store)?;

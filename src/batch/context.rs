@@ -8,8 +8,8 @@ use crate::consumer::event_context::{EventContext, StateAccessError, Termination
 use crate::consumer::middleware::DispatchProof;
 use crate::coordinator::Transactional;
 use crate::state::descriptor::{Registered, StateDescriptor};
-use crate::state::session::{LifecycleAccess, MarkerAccessExt};
 use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{LifecycleAccess, MarkerAccessExt};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType};
 use opentelemetry::Context;
@@ -72,7 +72,10 @@ impl<C: EventContext, O> HoldingContext<C, O> {
 
     fn schedule_context(&self, timers: &TimerChange, time: CompactDateTime) -> Context {
         if let Some(context) = timers.scheduled_context(time)
-            && self.inner.marker_identity().is_ok_and(|marker| marker.reload_time() == Some(time))
+            && self
+                .inner
+                .marker_identity()
+                .is_ok_and(|marker| marker.reload_time() == Some(time))
         {
             return context.clone();
         }

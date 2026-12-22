@@ -11,10 +11,10 @@ use tokio::task::coop::cooperative;
 
 use super::{abort, record_required};
 use crate::batch::EarlierCalls;
-use crate::consumer::middleware::TimerPlan;
-use crate::consumer::middleware::defer::timer::store::Prepared;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::TimerPlan;
+use crate::consumer::middleware::defer::timer::store::Prepared;
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;

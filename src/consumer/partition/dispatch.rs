@@ -13,8 +13,8 @@ use crate::consumer::event_context::PartitionEventContext;
 use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
 };
-use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
+use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
@@ -118,7 +118,14 @@ pub(crate) async fn process_event<T, S, M, P>(
     P: Send + Sync + 'static + EventIdentity,
 {
     let admission = if services.recover().await {
-        services.state_manager.admit(event.key().clone(), services.timer_manager, services.shutdown_rx).await
+        services
+            .state_manager
+            .admit(
+                event.key().clone(),
+                services.timer_manager,
+                services.shutdown_rx,
+            )
+            .await
     } else {
         Admission::Abandoned
     };
@@ -223,11 +230,7 @@ async fn process_timer<T, S, M, P>(
     services
         .dispatch(firing.key().clone(), event, |context| {
             handler
-                .on_timer(
-                    context,
-                    firing,
-                    DemandType::Normal,
-                )
+                .on_timer(context, firing, DemandType::Normal)
                 .instrument(dispatch_span)
         })
         .await;

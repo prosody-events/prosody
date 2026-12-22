@@ -18,7 +18,10 @@ impl<T: TriggerStore> TimerManager<T> {
         &self,
         key: &Key,
     ) -> Result<Option<RetrySlot>, TimerManagerError<T::Error>> {
-        self.store().retry_slot(key).await.map_err(TimerManagerError::Store)
+        self.store()
+            .retry_slot(key)
+            .await
+            .map_err(TimerManagerError::Store)
     }
 
     /// Only the current owner can reuse the snapshot that authorized dispatch.
@@ -40,7 +43,9 @@ impl<T: TriggerStore> TimerManager<T> {
         completion: Option<Completion>,
     ) -> Result<RetrySlot, TimerManagerError<T::Error>> {
         if old.is_some_and(|slot| slot.trigger.key != trigger.key)
-            || completion.as_ref().is_some_and(|work| old.is_none_or(|slot| !slot.matches(work.retry)))
+            || completion
+                .as_ref()
+                .is_some_and(|work| old.is_none_or(|slot| !slot.matches(work.retry)))
         {
             return Err(TimerManagerError::InvalidRetry);
         }
@@ -52,9 +57,16 @@ impl<T: TriggerStore> TimerManager<T> {
         let slot = RetrySlot {
             trigger,
             completion,
-            expires: self.store().retry_expiry(time).map_err(TimerManagerError::Store)?,
+            expires: self
+                .store()
+                .retry_expiry(time)
+                .map_err(TimerManagerError::Store)?,
         };
-        self.move_retry(&slot, RetryWrite::Replace(old.map(|slot| slot.trigger.time))).await?;
+        self.move_retry(
+            &slot,
+            RetryWrite::Replace(old.map(|slot| slot.trigger.time)),
+        )
+        .await?;
         self.0.scheduled(&slot.trigger);
         Ok(slot)
     }
@@ -77,7 +89,10 @@ impl<T: TriggerStore> TimerManager<T> {
             completion: Some(completion),
             expires: slot.expires,
         };
-        self.store().write_retry(&slot, RetryWrite::Keep).await.map_err(TimerManagerError::Store)
+        self.store()
+            .write_retry(&slot, RetryWrite::Keep)
+            .await
+            .map_err(TimerManagerError::Store)
     }
 
     /// Repair a stale wakeup without changing the authoritative slot.
@@ -97,11 +112,20 @@ impl<T: TriggerStore> TimerManager<T> {
         slot: &RetrySlot,
         write: RetryWrite,
     ) -> Result<(), TimerManagerError<T::Error>> {
-        let action = write.previous()
+        let action = write
+            .previous()
             .filter(|&time| time != slot.trigger.time)
             .map_or(Insert::Repair, Insert::Replace);
-        let insert = self.0.scheduler.insert(slot.trigger.clone(), action).await?;
-        insert.ticket.run(self.store().write_retry(slot, write)).await.map_err(TimerManagerError::Store)
+        let insert = self
+            .0
+            .scheduler
+            .insert(slot.trigger.clone(), action)
+            .await?;
+        insert
+            .ticket
+            .run(self.store().write_retry(slot, write))
+            .await
+            .map_err(TimerManagerError::Store)
     }
 
     /// Retire a confirmed drain during admission, before the retry fires.

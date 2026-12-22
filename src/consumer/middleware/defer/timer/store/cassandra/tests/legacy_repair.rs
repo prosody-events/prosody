@@ -34,15 +34,30 @@ async fn test_legacy_get_next_repairs() -> color_eyre::Result<()> {
     store.seed_legacy_for_test(&k, &[t], Some(2)).await?;
 
     let got = store.get_next_deferred_timer(&k).await?;
-    let Selected { trigger, retry_count: rc, next: successor, .. } = got.ok_or_else(|| eyre!("expected timer"))?;
+    let Selected {
+        trigger,
+        retry_count: rc,
+        next: successor,
+        ..
+    } = got.ok_or_else(|| eyre!("expected timer"))?;
     assert_eq!(trigger.time, t);
     assert_eq!(rc, 2);
-    assert!(successor.is_none(), "a legacy delivery acquired an explicit request");
+    assert!(
+        successor.is_none(),
+        "a legacy delivery acquired an explicit request"
+    );
     assert_eq!(trigger.tag, 0_i32, "the row without a tag read another tag");
 
     let segment = store.segment_id().await?;
-    let result = store.session().execute_unpaged(&store.queries.probe_time, (segment, k.as_ref(), t)).await?;
-    assert_eq!(probed(result)?.and_then(|(row, _)| row.tag), Some(0_i32), "the repair did not persist the legacy tag");
+    let result = store
+        .session()
+        .execute_unpaged(&store.queries.probe_time, (segment, k.as_ref(), t))
+        .await?;
+    assert_eq!(
+        probed(result)?.and_then(|(row, _)| row.tag),
+        Some(0_i32),
+        "the repair did not persist the legacy tag"
+    );
     assert_next_timer(&store, &k, Some(t)).await?;
     for invalidate in [false, true] {
         if invalidate {
@@ -158,7 +173,10 @@ async fn test_legacy_orphan_retry_count_only() -> color_eyre::Result<()> {
     store.session().query_unpaged(format!("UPDATE {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} USING TTL 600 SET applied_stage_id = ? WHERE segment_id = ? AND key = ?"), (Uuid::new_v4(), segment, k.as_ref())).await?;
     let got = store.get_next_deferred_timer(&k).await?;
     assert!(got.is_none(), "a static stamp created a timer");
-    assert!(store.deferred_times(&k).await?.is_empty(), "the scan listed a static row");
+    assert!(
+        store.deferred_times(&k).await?.is_empty(),
+        "the scan listed a static row"
+    );
 
     assert_next_timer(&store, &k, None).await?;
     Ok(())
@@ -202,9 +220,17 @@ async fn test_legacy_timer_span_preserved_on_repair() -> color_eyre::Result<()> 
     store.cache.remove(&k);
 
     let got = store.get_next_deferred_timer(&k).await?;
-    let Selected { trigger, retry_count: count, next: successor, .. } = got.ok_or_else(|| eyre!("expected timer"))?;
+    let Selected {
+        trigger,
+        retry_count: count,
+        next: successor,
+        ..
+    } = got.ok_or_else(|| eyre!("expected timer"))?;
     assert_eq!((trigger.time, trigger.tag, count), (t, 0_i32, 0_u32));
-    assert!(successor.is_none(), "a legacy delivery acquired an explicit request");
+    assert!(
+        successor.is_none(),
+        "a legacy delivery acquired an explicit request"
+    );
 
     let db_next = store.read_next_timer_for_invariant_check(&k).await?;
     let (db_time, db_span) = db_next.ok_or_else(|| eyre!("no next_timer"))?;
@@ -228,7 +254,11 @@ async fn test_legacy_repair_idempotent() -> color_eyre::Result<()> {
     assert!(matches!(cached, Some(Some(entry)) if entry.head.time == t && entry.retry_count == 5));
 
     let second = store.get_next_deferred_timer(&k).await?;
-    let Selected { trigger, retry_count: rc, .. } = second.ok_or_else(|| eyre!("expected timer"))?;
+    let Selected {
+        trigger,
+        retry_count: rc,
+        ..
+    } = second.ok_or_else(|| eyre!("expected timer"))?;
     assert_eq!(trigger.time, t);
     assert_eq!(rc, 5);
     Ok(())
@@ -293,7 +323,11 @@ async fn test_legacy_set_retry_count_triggers_repair() -> color_eyre::Result<()>
 
     // Subsequent read serves from cache with the repaired state.
     let got = store.get_next_deferred_timer(&k).await?;
-    let Selected { trigger, retry_count: rc, .. } = got.ok_or_else(|| eyre!("expected timer"))?;
+    let Selected {
+        trigger,
+        retry_count: rc,
+        ..
+    } = got.ok_or_else(|| eyre!("expected timer"))?;
     assert_eq!(trigger.time, t);
     assert_eq!(rc, 9);
 
@@ -307,12 +341,20 @@ async fn test_live_tail_repairs_expired_hint_and_retry_count() -> color_eyre::Re
     let k = key("legacy-timer");
     let t = future_time(60);
     store.seed_legacy_for_test(&k, &[t], None).await?;
-    let Selected { trigger, retry_count: count, next: successor, .. } = store
+    let Selected {
+        trigger,
+        retry_count: count,
+        next: successor,
+        ..
+    } = store
         .get_next_deferred_timer(&k)
         .await?
         .ok_or_else(|| eyre!("the queue lost its live tail"))?;
     assert_eq!((trigger.time, trigger.tag, count), (t, 0_i32, 0_u32));
-    assert!(successor.is_none(), "a legacy delivery acquired an explicit request");
+    assert!(
+        successor.is_none(),
+        "a legacy delivery acquired an explicit request"
+    );
     assert_next_timer(&store, &k, Some(t)).await
 }
 
@@ -357,22 +399,28 @@ async fn a_legacy_reader_sees_the_tag_after_the_successor_drains() -> color_eyre
         .await?
         .ok_or_else(|| eyre!("the legacy hint lost its delivery"))?;
     let head = &selected.trigger;
-    assert_eq!((head.time, head.tag, selected.retry_count), (time, 17_i32, 3_u32));
-    assert!(selected.next.is_none(), "a legacy delivery acquired an explicit request");
+    assert_eq!(
+        (head.time, head.tag, selected.retry_count),
+        (time, 17_i32, 3_u32)
+    );
+    assert!(
+        selected.next.is_none(),
+        "a legacy delivery acquired an explicit request"
+    );
 
     let context = sampled_remote_context();
     let next = Next {
         tag: 93,
         context: context.clone(),
     };
-    store
-        .set_successor(&selected, Some(&next))
-        .await?;
+    store.set_successor(&selected, Some(&next)).await?;
 
     let span = assert_stored_waiting(&store, &key, head, &context).await?;
 
     store.evict(&key);
-    let plan = store.recover(&key, time, head.tag, Some(next), None).await?;
+    let plan = store
+        .recover(&key, time, head.tag, Some(next), None)
+        .await?;
     store.finish(plan).await?;
 
     let select = format!(

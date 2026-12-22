@@ -34,7 +34,12 @@ impl TriggerOperations for InMemoryTriggerStore {
         Ok(())
     }
 
-    async fn move_retry_slab(&self, slot: &RetrySlot, slab: Slab, old: Option<CompactDateTime>) -> Result<(), Self::Error> {
+    async fn move_retry_slab(
+        &self,
+        slot: &RetrySlot,
+        slab: Slab,
+        old: Option<CompactDateTime>,
+    ) -> Result<(), Self::Error> {
         retry::move_slab(self, slot, slab, old).await;
         Ok(())
     }

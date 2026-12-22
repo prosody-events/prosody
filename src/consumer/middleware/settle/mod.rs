@@ -252,8 +252,15 @@ where
     let stage = lifecycle.take_stage(&permit);
     let prepared = lifecycle.take_prepared(&permit);
     let recorded = timer::resolve_attempt(
-        &lifecycle, &mut sources, (settlement, category), stage, prepared, &alert, shutdown,
-    ).await;
+        &lifecycle,
+        &mut sources,
+        (settlement, category),
+        stage,
+        prepared,
+        &alert,
+        shutdown,
+    )
+    .await;
 
     let Some(recorded) = recorded else {
         // Admission completes any residue after source redelivery.

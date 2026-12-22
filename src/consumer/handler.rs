@@ -1,11 +1,11 @@
 //! The contract an application implements to receive events, and the types
 //! handed to it.
 
-use crate::consumer::middleware::TimerPlan;
-use crate::consumer::middleware::defer::timer::store::Prepared;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::UncommittedMessage;
 use crate::consumer::middleware::Recorded;
+use crate::consumer::middleware::TimerPlan;
+use crate::consumer::middleware::defer::timer::store::Prepared;
 use crate::timers::UncommittedTimer;
 use crate::{Partition, Topic};
 use serde::{Serialize, Serializer};

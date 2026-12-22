@@ -1,8 +1,6 @@
-use crate::consumer::middleware::defer::timer::FinalTimer;
-use crate::timers::datetime::CompactDateTime;
-use crate::timers::duration::CompactDuration;
 use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
+use crate::consumer::middleware::defer::timer::FinalTimer;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::coordinator::Completes;
 use crate::coordinator::{Plan, Transactional};
@@ -13,6 +11,8 @@ use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, LaterIds};
 use crate::state::store::CellStore;
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::duration::CompactDuration;
 use std::future::Future;
 use uuid::Uuid;
 
@@ -323,10 +323,14 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 /// lifecycle session.
 pub trait MarkerIdentity {
     /// The key of the active timer, including its failure hooks.
-    fn timer_key(&self) -> Option<Key> { None }
+    fn timer_key(&self) -> Option<Key> {
+        None
+    }
 
     /// The original time of a deferred application timer.
-    fn reload_time(&self) -> Option<CompactDateTime> { None }
+    fn reload_time(&self) -> Option<CompactDateTime> {
+        None
+    }
 
     /// Freeze the remaining queue lifetime before the attempt stages.
     fn set_remaining(&self, _remaining: CompactDuration) {}
@@ -335,10 +339,14 @@ pub trait MarkerIdentity {
     fn set_completion(&self, _completion: FinalTimer) {}
 
     /// Take the request once under the session gate.
-    fn take_completion(&self) -> Option<FinalTimer> { None }
+    fn take_completion(&self) -> Option<FinalTimer> {
+        None
+    }
 
     /// A rejected stage discards the tentative change.
-    fn rejected(&self) -> bool { false }
+    fn rejected(&self) -> bool {
+        false
+    }
 
     /// Sets the reload override: the event that the current dispatch loaded
     /// from a defer queue. Only the defer reloads call it, after the load and

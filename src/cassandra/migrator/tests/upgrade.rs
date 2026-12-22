@@ -1,10 +1,12 @@
 //! Apply the timer migration to real V6 declarations and rows.
 
 use super::{CassandraMigrator, cleanup_keyspace, create_test_session, random_keyspace};
+use crate::cassandra::migrator::MigrationError;
 use crate::cassandra::migrator::layout::MIGRATION;
 use crate::cassandra::migrator::loader::{Migration, parse_cql_statements};
-use crate::cassandra::migrator::MigrationError;
-use crate::cassandra::{CassandraConfiguration, CassandraStoreError, TABLE_DEFERRED_TIMERS, TABLE_TYPED_KEYS};
+use crate::cassandra::{
+    CassandraConfiguration, CassandraStoreError, TABLE_DEFERRED_TIMERS, TABLE_TYPED_KEYS,
+};
 use crate::consumer::middleware::defer::timer::store::cassandra::StoredSuccessor;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::test_util::test_cassandra_config;
@@ -28,10 +30,14 @@ where
             if migration.filename == MIGRATION {
                 return run(&migrator, &migration).await;
             }
-            migrator.executor.apply_migration(&migration, &keyspace).await?;
+            migrator
+                .executor
+                .apply_migration(&migration, &keyspace)
+                .await?;
         }
         Err(eyre!("the timer migration is missing"))
-    }.await;
+    }
+    .await;
     cleanup_keyspace(&session, &keyspace).await?;
     result
 }
@@ -44,61 +50,92 @@ async fn an_interrupted_upgrade_keeps_v6_timers() -> Result<()> {
         let keyspace = migrator.keyspace;
         let segment = test_segment("upgrade", 60_u32);
         let timers = format!("{keyspace}.{TABLE_DEFERRED_TIMERS}");
-        session.query_unpaged(
-            format!(
-                "INSERT INTO {timers} (segment_id, key, original_time, span, tag, next_timer) \
+        session
+            .query_unpaged(
+                format!(
+                    "INSERT INTO {timers} (segment_id, key, original_time, span, tag, next_timer) \
                  VALUES (?, 'a', 200, {{'id':'A'}}, -2, {{time:200, span:{{'id':'A'}}, tag:-2}}) \
                  USING TTL 1800"
-            ),
-            (segment.id,),
-        ).await?;
-        session.query_unpaged(
-            format!(
-                "UPDATE {keyspace}.{TABLE_TYPED_KEYS} USING TTL 1800 \
+                ),
+                (segment.id,),
+            )
+            .await?;
+        session
+            .query_unpaged(
+                format!(
+                    "UPDATE {keyspace}.{TABLE_TYPED_KEYS} USING TTL 1800 \
                  SET state[?] = {{inline:true, time:300, span:{{}}, tag:0}} \
                  WHERE segment_id = ? AND key = 'a'"
-            ),
-            (TimerType::DeferredTimer, segment.id),
-        ).await?;
+                ),
+                (TimerType::DeferredTimer, segment.id),
+            )
+            .await?;
 
         for statement in parse_cql_statements(&migration.content).into_iter().take(3) {
             session.query_unpaged(statement, &[]).await?;
         }
         migrator.migrate().await?;
         let metadata = session.get_cluster_state();
-        let state = metadata.get_keyspace(keyspace)
+        let state = metadata
+            .get_keyspace(keyspace)
             .and_then(|schema| schema.user_defined_types.get("key_timer_state"))
             .ok_or_else(|| eyre!("the driver lost the retry type"))?;
         ensure!(
-            state.field_types.last().is_some_and(|(name, _)| name == "completion"),
+            state
+                .field_types
+                .last()
+                .is_some_and(|(name, _)| name == "completion"),
             "the driver still sees a V6 retry"
         );
-        let row = session.query_unpaged(
-            format!(
-                "SELECT original_time, tag, next_timer.tag, successor, next_timer.successor, \
+        let row = session
+            .query_unpaged(
+                format!(
+                    "SELECT original_time, tag, next_timer.tag, successor, next_timer.successor, \
                  applied_stage_id FROM {timers} WHERE segment_id = ? AND key = 'a'"
-            ),
-            (segment.id,),
-        ).await?.into_rows_result()?.single_row::<(
-            i32, i32, i32, Option<StoredSuccessor>, Option<StoredSuccessor>, Option<Uuid>,
-        )>()?;
-        ensure!(row == (200, -2, -2, None, None, None), "V6 timer changed to {row:?}");
+                ),
+                (segment.id,),
+            )
+            .await?
+            .into_rows_result()?
+            .single_row::<(
+                i32,
+                i32,
+                i32,
+                Option<StoredSuccessor>,
+                Option<StoredSuccessor>,
+                Option<Uuid>,
+            )>()?;
+        ensure!(
+            row == (200, -2, -2, None, None, None),
+            "V6 timer changed to {row:?}"
+        );
 
         let config = CassandraConfiguration {
             keyspace: keyspace.to_owned(),
             ..test_cassandra_config()
         };
         let store = cassandra_store(&config, segment).await?;
-        let slot = store.retry_slot(&"a".into()).await?.ok_or_else(|| eyre!("lost V6 retry"))?;
-        ensure!(i32::from(slot.trigger.time) == 300 && slot.trigger.tag == 0 && slot.completion.is_none(), "V6 retry changed to {slot:?}");
+        let slot = store
+            .retry_slot(&"a".into())
+            .await?
+            .ok_or_else(|| eyre!("lost V6 retry"))?;
+        ensure!(
+            i32::from(slot.trigger.time) == 300
+                && slot.trigger.tag == 0
+                && slot.completion.is_none(),
+            "V6 retry changed to {slot:?}"
+        );
 
         // A recorded checksum cannot prove that the schema still matches.
-        session.query_unpaged(
-            format!("ALTER TYPE {keyspace}.key_timer_state ADD extra int"),
-            &[],
-        ).await?;
+        session
+            .query_unpaged(
+                format!("ALTER TYPE {keyspace}.key_timer_state ADD extra int"),
+                &[],
+            )
+            .await?;
         rejects(migrator, "key_timer_state").await
-    }).await
+    })
+    .await
 }
 
 /// Reject the obsolete column before the first V7 type reaches the schema.
@@ -142,7 +179,11 @@ async fn an_incompatible_successor_stops_the_upgrade() -> Result<()> {
 }
 
 async fn rejects(migrator: &CassandraMigrator<'_>, name: &str) -> Result<()> {
-    let error = migrator.migrate().await.err().ok_or_else(|| eyre!("accepted incompatible {name}"))?;
+    let error = migrator
+        .migrate()
+        .await
+        .err()
+        .ok_or_else(|| eyre!("accepted incompatible {name}"))?;
     ensure!(error.classify_error() == ErrorCategory::Terminal, "{error}");
     ensure!(
         matches!(&error, CassandraStoreError::Migration(MigrationError::TimerLayout(path))

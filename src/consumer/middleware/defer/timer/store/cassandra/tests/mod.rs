@@ -186,7 +186,11 @@ async fn test_cassandra_timer_defer_store() -> color_eyre::Result<()> {
     defer_store.defer_first_timer(&trigger).await?;
     assert_eq!(defer_store.is_deferred(&key).await?, Some(0));
 
-    let Selected { trigger: retrieved, retry_count, .. } = defer_store
+    let Selected {
+        trigger: retrieved,
+        retry_count,
+        ..
+    } = defer_store
         .get_next_deferred_timer(&key)
         .await?
         .ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;

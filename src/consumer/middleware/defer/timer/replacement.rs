@@ -100,7 +100,10 @@ impl Replacement {
         let (State::Open(row) | State::Final(row, _)) = &state else {
             return Err(ReplacementError::Uncertain);
         };
-        store.clear_except(row).await.map_err(ReplacementError::Store)?;
+        store
+            .clear_except(row)
+            .await
+            .map_err(ReplacementError::Store)?;
         *self.state.lock() = state;
         Ok(())
     }
@@ -123,7 +126,11 @@ impl Replacement {
             }
             State::Uncertain => return Err(ReplacementError::Uncertain),
         };
-        Ok(FinalTimer { selected, next, retry_time })
+        Ok(FinalTimer {
+            selected,
+            next,
+            retry_time,
+        })
     }
 }
 

@@ -12,13 +12,15 @@ use crate::state::marker::StageId;
 use crate::timers::duration::CompactDuration;
 use crate::timers::retry::{Authority, Completion, RetrySlot};
 use crate::timers::slab::Slab;
-use crate::timers::store::cassandra::state::{InlineTimer, RawTimerState, RetryMetadata, StoredCompletion, TimerState};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use crate::timers::store::cassandra::state::{
+    InlineTimer, RawTimerState, RetryMetadata, StoredCompletion, TimerState,
+};
 use crate::timers::store::cassandra::{CassandraTriggerStore, CassandraTriggerStoreError as Error};
 use crate::timers::{CompactDateTime, TimerType, Trigger};
 use opentelemetry::propagation::TextMapPropagator;
 use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 const RETRY: TimerType = TimerType::DeferredTimer;
 
@@ -30,7 +32,9 @@ pub(super) fn expiry(
     if ttl <= 0 {
         return Err(Error::InvalidRetry);
     }
-    now()?.add_duration(CompactDuration::new(ttl.cast_unsigned())).map_err(|_| Error::InvalidRetry)
+    now()?
+        .add_duration(CompactDuration::new(ttl.cast_unsigned()))
+        .map_err(|_| Error::InvalidRetry)
 }
 
 fn now() -> Result<CompactDateTime, Error> {
@@ -38,7 +42,9 @@ fn now() -> Result<CompactDateTime, Error> {
 }
 
 fn remaining(expires: CompactDateTime) -> Result<i32, Error> {
-    let ttl = expires.compact_duration_since(now()?).map_err(|_| Error::InvalidRetry)?;
+    let ttl = expires
+        .compact_duration_since(now()?)
+        .map_err(|_| Error::InvalidRetry)?;
     match bind_ttl(Some(ttl)) {
         0 => Err(Error::InvalidRetry),
         seconds => Ok(seconds),
@@ -59,12 +65,18 @@ pub(super) async fn read(
         return snapshot(store, key, timer, retry).map(Some);
     }
     store.state_cache.remove(&cache_key);
-    let row = store.session().execute_unpaged(
-        &store.queries().retry_slot,
-        (RETRY, RETRY, store.segment.id, key.as_ref()),
-    ).await.map_err(CassandraStoreError::from)?
-        .into_rows_result().map_err(CassandraStoreError::from)?
-        .maybe_first_row::<(Option<RawTimerState>, Option<i32>)>().map_err(CassandraStoreError::from)?;
+    let row = store
+        .session()
+        .execute_unpaged(
+            &store.queries().retry_slot,
+            (RETRY, RETRY, store.segment.id, key.as_ref()),
+        )
+        .await
+        .map_err(CassandraStoreError::from)?
+        .into_rows_result()
+        .map_err(CassandraStoreError::from)?
+        .maybe_first_row::<(Option<RawTimerState>, Option<i32>)>()
+        .map_err(CassandraStoreError::from)?;
     let Some((Some(raw), ttl)) = row else {
         return Ok(None);
     };
@@ -73,25 +85,48 @@ pub(super) async fn read(
     }
     let time = raw.time.ok_or(Error::InvalidRetry)?;
     let expires = match ttl {
-        Some(seconds) if seconds > 0 => start.add_duration(CompactDuration::new(seconds.cast_unsigned())).map_err(|_| Error::InvalidRetry)?,
+        Some(seconds) if seconds > 0 => start
+            .add_duration(CompactDuration::new(seconds.cast_unsigned()))
+            .map_err(|_| Error::InvalidRetry)?,
         None if raw.completion.is_none() => CompactDateTime::MAX,
         _ => return Err(Error::InvalidRetry),
     };
     let mut timer = InlineTimer {
-        time, tag: raw.tag.unwrap_or_default(), span: raw.span.unwrap_or_default(), retry: None,
+        time,
+        tag: raw.tag.unwrap_or_default(),
+        span: raw.span.unwrap_or_default(),
+        retry: None,
     };
-    let retry = RetryMetadata { expires, completion: raw.completion };
+    let retry = RetryMetadata {
+        expires,
+        completion: raw.completion,
+    };
     let slot = snapshot(store, key, &timer, &retry)?;
     timer.retry = Some(retry);
-    store.state_cache.insert(cache_key, Arc::new(Mutex::new(TimerState::Inline(timer))));
+    store
+        .state_cache
+        .insert(cache_key, Arc::new(Mutex::new(TimerState::Inline(timer))));
     Ok(Some(slot))
 }
 
-fn snapshot(store: &CassandraTriggerStore, key: &Key, timer: &InlineTimer, retry: &RetryMetadata) -> Result<RetrySlot, Error> {
+fn snapshot(
+    store: &CassandraTriggerStore,
+    key: &Key,
+    timer: &InlineTimer,
+    retry: &RetryMetadata,
+) -> Result<RetrySlot, Error> {
     let context = store.propagator().extract(&timer.span);
     let trigger = Trigger::restored(key.clone(), timer.time, RETRY, timer.tag, context);
-    let completion = retry.completion.as_ref().map(|work| decode(store, work)).transpose()?;
-    Ok(RetrySlot { trigger, completion, expires: retry.expires })
+    let completion = retry
+        .completion
+        .as_ref()
+        .map(|work| decode(store, work))
+        .transpose()?;
+    Ok(RetrySlot {
+        trigger,
+        completion,
+        expires: retry.expires,
+    })
 }
 
 pub(super) async fn write(store: &CassandraTriggerStore, slot: &RetrySlot) -> Result<(), Error> {
@@ -107,16 +142,27 @@ pub(super) async fn write(store: &CassandraTriggerStore, slot: &RetrySlot) -> Re
     // Invalidate before I/O. A lost reply can still change the durable slot.
     let cache_key = (trigger.key.clone(), RETRY);
     let previous = store.state_cache.remove(&cache_key);
-    store.execute_unpaged_discard(
-        &store.queries().set_state_inline,
-        (remaining(slot.expires)?, RETRY, &state, store.segment.id, trigger.key.as_ref()),
-    ).await?;
+    store
+        .execute_unpaged_discard(
+            &store.queries().set_state_inline,
+            (
+                remaining(slot.expires)?,
+                RETRY,
+                &state,
+                store.segment.id,
+                trigger.key.as_ref(),
+            ),
+        )
+        .await?;
 
     let cached = TimerState::Inline(InlineTimer {
         time: trigger.time,
         tag: trigger.tag,
         span: state.span.unwrap_or_default(),
-        retry: Some(RetryMetadata { expires: slot.expires, completion: state.completion }),
+        retry: Some(RetryMetadata {
+            expires: slot.expires,
+            completion: state.completion,
+        }),
     });
     let handle = if let Some((_, handle)) = previous {
         *handle.lock().await = cached;
@@ -130,7 +176,9 @@ pub(super) async fn write(store: &CassandraTriggerStore, slot: &RetrySlot) -> Re
 
 pub(super) async fn delete(store: &CassandraTriggerStore, key: &Key) -> Result<(), Error> {
     store.state_cache.remove(&(key.clone(), RETRY));
-    store.remove_state_entry(&store.segment.id, key, RETRY).await
+    store
+        .remove_state_entry(&store.segment.id, key, RETRY)
+        .await
 }
 
 pub(super) async fn move_slab(
@@ -155,16 +203,22 @@ pub(super) async fn move_slab(
     };
 
     if let Some(old) = old {
-        store.execute_unpaged_discard(
-            &store.queries().move_retry,
-            (segment, size, id, RETRY, key, time, span, tag, ttl,
-             segment, size, id, RETRY, key, old),
-        ).await
+        store
+            .execute_unpaged_discard(
+                &store.queries().move_retry,
+                (
+                    segment, size, id, RETRY, key, time, span, tag, ttl, segment, size, id, RETRY,
+                    key, old,
+                ),
+            )
+            .await
     } else {
-        store.execute_unpaged_discard(
-            &store.queries().insert_slab_trigger,
-            (segment, size, id, RETRY, key, time, span, tag, ttl),
-        ).await
+        store
+            .execute_unpaged_discard(
+                &store.queries().insert_slab_trigger,
+                (segment, size, id, RETRY, key, time, span, tag, ttl),
+            )
+            .await
     }
 }
 
@@ -172,7 +226,10 @@ fn encode(store: &CassandraTriggerStore, work: &Completion) -> StoredCompletion 
     let successor = work.successor.as_ref().map(|next| {
         let mut span = HashMap::with_capacity(2);
         store.propagator().inject_context(&next.context, &mut span);
-        StoredSuccessor { tag: next.tag, span }
+        StoredSuccessor {
+            tag: next.tag,
+            span,
+        }
     });
     StoredCompletion {
         retry_time: work.retry.time,
@@ -188,13 +245,23 @@ fn encode(store: &CassandraTriggerStore, work: &Completion) -> StoredCompletion 
 }
 
 fn decode(store: &CassandraTriggerStore, work: &StoredCompletion) -> Result<Completion, Error> {
-    if work.successor.as_ref().is_some_and(|next| next.tag == work.original_tag) {
+    if work
+        .successor
+        .as_ref()
+        .is_some_and(|next| next.tag == work.original_tag)
+    {
         return Err(Error::InvalidRetry);
     }
     Ok(Completion {
         retry: TimerEventRef::new(RETRY, work.retry_time, work.retry_tag),
-        original: TimerEventRef::new(TimerType::Application, work.original_time, work.original_tag),
-        authority: work.stage_id.map_or(Authority::Kafka, |stage| Authority::State(StageId::from_uuid(stage))),
+        original: TimerEventRef::new(
+            TimerType::Application,
+            work.original_time,
+            work.original_tag,
+        ),
+        authority: work.stage_id.map_or(Authority::Kafka, |stage| {
+            Authority::State(StageId::from_uuid(stage))
+        }),
         successor: work.successor.as_ref().map(|saved| Next {
             tag: saved.tag,
             context: store.propagator().extract(&saved.span),

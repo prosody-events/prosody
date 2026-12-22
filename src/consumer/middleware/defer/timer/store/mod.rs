@@ -18,8 +18,8 @@ use crate::timers::duration::CompactDuration;
 use opentelemetry::Context;
 use std::error::Error;
 use std::future::Future;
-use uuid::Uuid;
 use std::time::Instant;
+use uuid::Uuid;
 
 pub use cassandra::{CassandraTimerDeferStore, CassandraTimerDeferStoreProvider};
 pub use memory::{MemoryTimerDeferStore, MemoryTimerDeferStoreProvider};
@@ -73,9 +73,12 @@ impl Selected {
 
     /// Leave a whole second for Cassandra to round the TTL down.
     pub(crate) fn covers(&self, window: CompactDuration) -> bool {
-        self.snapshot.and_then(|snapshot| snapshot.expiry).is_none_or(|end| {
-            end.saturating_duration_since(Instant::now()).as_secs() > u64::from(window.seconds())
-        })
+        self.snapshot
+            .and_then(|snapshot| snapshot.expiry)
+            .is_none_or(|end| {
+                end.saturating_duration_since(Instant::now()).as_secs()
+                    > u64::from(window.seconds())
+            })
     }
 
     fn check(&self, assignment: Uuid) -> Result<(), TimerConflict> {
@@ -191,7 +194,10 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Remove every row except the selected delivery and its explicit request.
-    fn clear_except(&self, selected: &Selected) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn clear_except(
+        &self,
+        selected: &Selected,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Determine retry coverage. Hold the key until [`Self::finish`].
     fn prepare(
@@ -240,7 +246,10 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         key: &Key,
     ) -> impl Future<Output = Result<Option<u32>, Self::Error>> + Send {
         async move {
-            Ok(self.get_next_deferred_timer(key).await?.map(|head| head.retry_count))
+            Ok(self
+                .get_next_deferred_timer(key)
+                .await?
+                .map(|head| head.retry_count))
         }
     }
 

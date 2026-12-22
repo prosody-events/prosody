@@ -18,8 +18,12 @@ impl Committed {
     pub(crate) fn collect<'a>(states: impl Iterator<Item = &'a MarkerState>) -> Option<Self> {
         let mut retries = SmallVec::<[(StageId, TimerEventRef); 8]>::new();
         for state in states {
-            let Some(marker) = &state.committed else { continue };
-            let EventRef::Timer(retry) = marker.event else { continue };
+            let Some(marker) = &state.committed else {
+                continue;
+            };
+            let EventRef::Timer(retry) = marker.event else {
+                continue;
+            };
             if retry.timer_type != TimerType::DeferredTimer {
                 continue;
             }
@@ -36,7 +40,11 @@ impl Committed {
     }
 
     /// A message can arrive before the next retry. Resolve the instruction even then.
-    pub(crate) async fn resolve<T: TriggerStore>(self, timers: &TimerManager<T>, key: &Key) -> bool {
+    pub(crate) async fn resolve<T: TriggerStore>(
+        self,
+        timers: &TimerManager<T>,
+        key: &Key,
+    ) -> bool {
         if self.0.is_empty() {
             return true;
         }
@@ -48,8 +56,12 @@ impl Committed {
                 return false;
             }
         };
-        let Some(work) = &slot.completion else { return true };
-        let Authority::State(stage) = work.authority else { return true };
+        let Some(work) = &slot.completion else {
+            return true;
+        };
+        let Authority::State(stage) = work.authority else {
+            return true;
+        };
         let Some((_, retry)) = self.0.iter().find(|(id, _)| *id == stage) else {
             return true;
         };
@@ -76,16 +88,27 @@ pub(super) async fn kafka<T: TriggerStore>(
         }
     };
     if slot.matches(retry) {
-        let drain = Completion { retry, original, authority: Authority::Kafka, successor: None };
+        let drain = Completion {
+            retry,
+            original,
+            authority: Authority::Kafka,
+            successor: None,
+        };
         return finish(timers, key, &slot, &drain).await;
     }
-    let Some(work) = &slot.completion else { return false };
-    work.authority == Authority::Kafka && work.retry == retry && work.original == original
+    let Some(work) = &slot.completion else {
+        return false;
+    };
+    work.authority == Authority::Kafka
+        && work.retry == retry
+        && work.original == original
         && finish(timers, key, &slot, work).await
 }
 
 async fn empty<T: TriggerStore>(timers: &TimerManager<T>, key: &Key) -> bool {
-    let Some(queue) = timers.store().queue() else { return false };
+    let Some(queue) = timers.store().queue() else {
+        return false;
+    };
     match queue.get_next_deferred_timer(key).await {
         Ok(head) => head.is_none(),
         Err(error) => {
@@ -101,9 +124,13 @@ async fn finish<T: TriggerStore>(
     slot: &RetrySlot,
     work: &Completion,
 ) -> bool {
-    let Some(queue) = timers.store().queue() else { return false };
+    let Some(queue) = timers.store().queue() else {
+        return false;
+    };
     let retire = slot.matches(work.retry);
-    let Ok(ttl) = slot.expires.compact_duration_from_now() else { return false };
+    let Ok(ttl) = slot.expires.compact_duration_from_now() else {
+        return false;
+    };
     if ttl.is_zero() {
         return false;
     }
@@ -112,7 +139,16 @@ async fn finish<T: TriggerStore>(
         Authority::Kafka => None,
     };
     let original = work.original;
-    let change = match queue.recover(key, original.time, original.tag, work.successor.clone(), stamp).await {
+    let change = match queue
+        .recover(
+            key,
+            original.time,
+            original.tag,
+            work.successor.clone(),
+            stamp,
+        )
+        .await
+    {
         Ok(change) => change,
         Err(error) => {
             error!(%error, "Cannot match the deferred timer to the commit");

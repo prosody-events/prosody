@@ -5,8 +5,8 @@ use crate::timers::DELETE_CONCURRENCY;
 use crate::timers::TimerType;
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
-use crate::timers::retry::{RetrySlot, RetryWrite};
 use crate::timers::duration::CompactDuration;
+use crate::timers::retry::{RetrySlot, RetryWrite};
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, SegmentId, SegmentVersion, StoredSegment, TriggerStore};
@@ -93,7 +93,8 @@ impl<T: TriggerOperations> TriggerStore for TableAdapter<T> {
         }
         if let Some(at) = across {
             let old_slab = Slab::from_time(self.slab_size(), at);
-            ops.delete_slab_trigger(&old_slab, TimerType::DeferredTimer, &slot.trigger.key, at).await?;
+            ops.delete_slab_trigger(&old_slab, TimerType::DeferredTimer, &slot.trigger.key, at)
+                .await?;
         }
         Ok(())
     }
@@ -102,7 +103,8 @@ impl<T: TriggerOperations> TriggerStore for TableAdapter<T> {
         let slab = Slab::from_time(self.slab_size(), time);
         try_join!(
             self.operations().delete_retry_slot(key),
-            self.operations().delete_slab_trigger(&slab, TimerType::DeferredTimer, key, time),
+            self.operations()
+                .delete_slab_trigger(&slab, TimerType::DeferredTimer, key, time),
         )?;
         Ok(())
     }
@@ -242,7 +244,9 @@ impl<T: TriggerOperations> TriggerStore for TableAdapter<T> {
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<Option<Trigger>, Self::Error> {
-        self.operations().current_trigger(key, time, timer_type).await
+        self.operations()
+            .current_trigger(key, time, timer_type)
+            .await
     }
 
     #[instrument(level = "debug", skip(self, trigger), err(level = "warn"))]

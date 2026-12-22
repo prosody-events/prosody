@@ -5,7 +5,10 @@ use crate::Key;
 use crate::consumer::middleware::defer::timer::store::Next;
 use crate::state::TimerEventRef;
 use crate::state::marker::StageId;
-use crate::test_util::{TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, sampled_remote_context, test_cassandra_store};
+use crate::test_util::{
+    TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, sampled_remote_context,
+    test_cassandra_store,
+};
 use crate::timers::retry::{Authority, Completion, RetrySlot, RetryWrite};
 use crate::timers::slab::Slab;
 use crate::timers::store::adapter::TableAdapter;
@@ -15,8 +18,8 @@ use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, TriggerStore, TriggerStoreProvider};
 use crate::timers::test_support::test_segment;
 use crate::timers::{CompactDateTime, TimerType, Trigger};
-use color_eyre::eyre::{OptionExt, Result};
 use color_eyre::Report;
+use color_eyre::eyre::{OptionExt, Result};
 use futures::TryStreamExt;
 use opentelemetry::trace::{SpanId, TraceContextExt, TraceId};
 use quickcheck::QuickCheck;
@@ -36,20 +39,36 @@ struct Snapshot {
 fn prop_retry_slot_store_parity() {
     fn property(at: u32, tag: i32, next: i32, boundary: u8) -> Result<()> {
         TEST_RUNTIME.block_on(async {
-            let cassandra = CASSANDRA.get_or_try_init(|| async {
-                let store = test_cassandra_store().await?.clone();
-                Ok::<_, Report>(CassandraTriggerStoreProvider::with_store(store, TEST_KEYSPACE).await?)
-            }).await?;
+            let cassandra = CASSANDRA
+                .get_or_try_init(|| async {
+                    let store = test_cassandra_store().await?.clone();
+                    Ok::<_, Report>(
+                        CassandraTriggerStoreProvider::with_store(store, TEST_KEYSPACE).await?,
+                    )
+                })
+                .await?;
             let memory = InMemoryTriggerStoreProvider::new();
             let segment = test_segment("retry", 60_u32);
             let key = Key::from("deferred");
-            let first = Trigger::restored(key, 120_u32.into(), RETRY, tag, sampled_remote_context());
-            let next = if next == tag { next.wrapping_add(1) } else { next };
+            let first =
+                Trigger::restored(key, 120_u32.into(), RETRY, tag, sampled_remote_context());
+            let next = if next == tag {
+                next.wrapping_add(1)
+            } else {
+                next
+            };
             let work = Completion {
                 retry: TimerEventRef::new(RETRY, first.time, first.tag),
                 original: TimerEventRef::new(TimerType::Application, at.into(), tag),
-                authority: if boundary & 1 == 0 { Authority::Kafka } else { Authority::State(StageId::new()) },
-                successor: Some(Next { tag: next, context: sampled_remote_context() }),
+                authority: if boundary & 1 == 0 {
+                    Authority::Kafka
+                } else {
+                    Authority::State(StageId::new())
+                },
+                successor: Some(Next {
+                    tag: next,
+                    context: sampled_remote_context(),
+                }),
             };
             let expected = history(&memory, &segment, &first, &work, boundary).await?;
             let observed = history(cassandra, &segment, &first, &work, boundary).await?;
@@ -57,7 +76,9 @@ fn prop_retry_slot_store_parity() {
             Ok(())
         })
     }
-    QuickCheck::new().tests(integration_test_count(25)).quickcheck(property as fn(u32, i32, i32, u8) -> Result<()>);
+    QuickCheck::new()
+        .tests(integration_test_count(25))
+        .quickcheck(property as fn(u32, i32, i32, u8) -> Result<()>);
 }
 
 async fn history<T: TriggerOperations, P: TriggerStoreProvider<Store = TableAdapter<T>>>(
@@ -74,14 +95,22 @@ async fn history<T: TriggerOperations, P: TriggerStoreProvider<Store = TableAdap
         completion: None,
         expires: store.retry_expiry(first.time)?,
     };
-    store.write_retry(&original, RetryWrite::Replace(None)).await?;
+    store
+        .write_retry(&original, RetryWrite::Replace(None))
+        .await?;
     let at = match boundary % 6 {
         0 => first.time,
         1 | 2 => 179_u32.into(),
         _ => 180_u32.into(),
     };
     let replacement = RetrySlot {
-        trigger: Trigger::restored(key.clone(), at, RETRY, first.tag.wrapping_add(1), sampled_remote_context()),
+        trigger: Trigger::restored(
+            key.clone(),
+            at,
+            RETRY,
+            first.tag.wrapping_add(1),
+            sampled_remote_context(),
+        ),
         completion: Some(work.clone()),
         expires: store.retry_expiry(at)?,
     };
@@ -94,41 +123,83 @@ async fn history<T: TriggerOperations, P: TriggerStoreProvider<Store = TableAdap
             (&replacement, Some(first.time))
         }
         4 => {
-            store.operations().move_retry_slab(&replacement, slab, None).await?;
+            store
+                .operations()
+                .move_retry_slab(&replacement, slab, None)
+                .await?;
             (&original, Some(at))
         }
         5 => {
             store.operations().write_retry_slot(&replacement).await?;
-            store.operations().move_retry_slab(&replacement, slab, None).await?;
+            store
+                .operations()
+                .move_retry_slab(&replacement, slab, None)
+                .await?;
             (&replacement, Some(first.time))
         }
         _ => {
-            store.write_retry(&replacement, RetryWrite::Replace(Some(first.time))).await?;
+            store
+                .write_retry(&replacement, RetryWrite::Replace(Some(first.time)))
+                .await?;
             (&replacement, None)
         }
     };
 
     let store = provider.create_store(segment.clone());
-    let saved = store.retry_slot(key).await?.ok_or_eyre("missing retry slot")?;
+    let saved = store
+        .retry_slot(key)
+        .await?
+        .ok_or_eyre("missing retry slot")?;
     if let Some(time) = stale {
         store.write_retry(&saved, RetryWrite::Repair(time)).await?;
     }
 
     let store = provider.create_store(segment.clone());
-    let slot = store.retry_slot(key).await?.ok_or_eyre("repair lost the retry")?;
+    let slot = store
+        .retry_slot(key)
+        .await?
+        .ok_or_eyre("repair lost the retry")?;
     let snapshot = check_repair(&store, &slot, current).await?;
     check_drain(&store, original, work, slot.trigger.time).await?;
     Ok(snapshot)
 }
 
-async fn check_repair<S: TriggerStore>(store: &S, slot: &RetrySlot, current: &RetrySlot) -> Result<Snapshot> {
-    assert_eq!(slot.trigger.time, current.trigger.time, "repair changed the fire time");
-    assert_eq!(slot.trigger.tag, current.trigger.tag, "repair changed the retry tag");
-    assert!(slot.expires.epoch_seconds().abs_diff(current.expires.epoch_seconds()) <= 2, "repair changed the slot expiry");
+async fn check_repair<S: TriggerStore>(
+    store: &S,
+    slot: &RetrySlot,
+    current: &RetrySlot,
+) -> Result<Snapshot> {
+    assert_eq!(
+        slot.trigger.time, current.trigger.time,
+        "repair changed the fire time"
+    );
+    assert_eq!(
+        slot.trigger.tag, current.trigger.tag,
+        "repair changed the retry tag"
+    );
+    assert!(
+        slot.expires
+            .epoch_seconds()
+            .abs_diff(current.expires.epoch_seconds())
+            <= 2,
+        "repair changed the slot expiry"
+    );
     let snapshot = inspect(store, slot).await?;
-    assert_eq!(snapshot.wakeups, [(current.trigger.time, current.trigger.tag)], "repair must leave exactly the authoritative wakeup");
-    assert_eq!(snapshot.completion, current.completion.as_ref().map(identity), "repair changed the instruction");
-    assert_eq!(snapshot.successor, current.completion.as_ref().and_then(successor), "repair changed the successor");
+    assert_eq!(
+        snapshot.wakeups,
+        [(current.trigger.time, current.trigger.tag)],
+        "repair must leave exactly the authoritative wakeup"
+    );
+    assert_eq!(
+        snapshot.completion,
+        current.completion.as_ref().map(identity),
+        "repair changed the instruction"
+    );
+    assert_eq!(
+        snapshot.successor,
+        current.completion.as_ref().and_then(successor),
+        "repair changed the successor"
+    );
 
     Ok(snapshot)
 }
@@ -142,22 +213,41 @@ async fn check_drain<S: TriggerStore>(
     // A new retry without an instruction must erase the previous one.
     let first = &drain.trigger;
     let key = &first.key;
-    store.write_retry(&drain, RetryWrite::Replace(Some(from))).await?;
+    store
+        .write_retry(&drain, RetryWrite::Replace(Some(from)))
+        .await?;
     let fresh = store.retry_slot(key).await?.ok_or_eyre("no new retry")?;
-    assert!(fresh.completion.is_none(), "the new retry inherited an old completion");
+    assert!(
+        fresh.completion.is_none(),
+        "the new retry inherited an old completion"
+    );
     drain.completion = Some(Completion {
         authority: Authority::State(StageId::new()),
         successor: None,
         ..work.clone()
     });
     store.write_retry(&drain, RetryWrite::Keep).await?;
-    let kept = store.retry_slot(key).await?.ok_or_eyre("drain lost the retry")?;
-    assert_eq!(kept.completion.as_ref().map(identity), drain.completion.as_ref().map(identity), "drain changed the stage");
-    assert_eq!(inspect(store, &kept).await?.wakeups, [(first.time, first.tag)], "drain moved the retry");
+    let kept = store
+        .retry_slot(key)
+        .await?
+        .ok_or_eyre("drain lost the retry")?;
+    assert_eq!(
+        kept.completion.as_ref().map(identity),
+        drain.completion.as_ref().map(identity),
+        "drain changed the stage"
+    );
+    assert_eq!(
+        inspect(store, &kept).await?.wakeups,
+        [(first.time, first.tag)],
+        "drain moved the retry"
+    );
 
     store.remove_retry(key, first.time).await?;
     assert!(store.retry_slot(key).await?.is_none(), "drain left a slot");
-    assert!(inspect(store, &kept).await?.wakeups.is_empty(), "drain left a slab row");
+    assert!(
+        inspect(store, &kept).await?.wakeups.is_empty(),
+        "drain left a slab row"
+    );
     Ok(())
 }
 
@@ -173,7 +263,12 @@ fn successor(work: &Completion) -> Option<(i32, TraceId, SpanId)> {
 }
 
 async fn inspect<S: TriggerStore>(store: &S, slot: &RetrySlot) -> Result<Snapshot> {
-    let rows = |slab| store.get_slab_triggers_all_types(slab).map_ok(|trigger| (trigger.time, trigger.tag)).try_collect::<Vec<_>>();
+    let rows = |slab| {
+        store
+            .get_slab_triggers_all_types(slab)
+            .map_ok(|trigger| (trigger.time, trigger.tag))
+            .try_collect::<Vec<_>>()
+    };
     let (mut wakeups, later) = tokio::try_join!(rows(2), rows(3))?;
     wakeups.extend(later);
     Ok(Snapshot {

@@ -319,7 +319,8 @@ where
     ) -> Result<(), TimerManagerError<T::Error>> {
         if request.timer_type == TimerType::DeferredTimer {
             let slot = self.retry_slot(&request.key).await?;
-            self.install_retry(request.into_trigger(), slot.as_ref(), None).await?;
+            self.install_retry(request.into_trigger(), slot.as_ref(), None)
+                .await?;
             return Ok(());
         }
         let inner = &self.0;

@@ -90,7 +90,10 @@ where
         Ok(())
     }
 
-    fn pass_through(&self, timer_type: TimerType) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
+    fn pass_through(
+        &self,
+        timer_type: TimerType,
+    ) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
         check_access(&self.inner).map_err(TimerDeferContextError::Replacement)?;
         Ok(timer_type != TimerType::Application || self.inner.should_cancel())
     }
@@ -251,10 +254,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        if !self.pass_through(timer_type)?
-            && self.deferred().await?
-            && self.queue_at(time)?
-        {
+        if !self.pass_through(timer_type)? && self.deferred().await? && self.queue_at(time)? {
             self.append(time, Span::current().context(), Flush::Commit)
                 .await
         } else {
@@ -446,12 +446,16 @@ where
                 inner
                     .scheduled(timer_type)
                     .map_err(TimerDeferContextError::Context),
-                store.deferred_times(&key).map_err(TimerDeferContextError::Store),
+                store
+                    .deferred_times(&key)
+                    .map_err(TimerDeferContextError::Store),
             )?;
 
             active.extend(deferred);
             if let Some(row) = replacement
-                && !row.scheduled().map_err(TimerDeferContextError::Replacement)?
+                && !row
+                    .scheduled()
+                    .map_err(TimerDeferContextError::Replacement)?
             {
                 active.retain(|time| *time != row.time);
             }

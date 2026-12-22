@@ -1,7 +1,7 @@
 use super::*;
 use crate::cassandra::TABLE_DEFERRED_TIMERS;
-use color_eyre::eyre::eyre;
 use crate::timers::duration::CompactDuration;
+use color_eyre::eyre::eyre;
 
 /// Tolerance for the gap between our local clock reading of `target` and
 /// the wall-clock the cluster used when it bound the TTL: request latency
@@ -139,7 +139,8 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_waiting_row() -> color_eyre::Res
 
     let span = HashMap::<String, String>::new();
     let saved = StoredSuccessor {
-        tag: 32, span: span.clone(),
+        tag: 32,
+        span: span.clone(),
     };
     let ttl = 180_i32;
     store
@@ -180,9 +181,19 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_waiting_row() -> color_eyre::Res
             .get_next_deferred_timer(&key)
             .await?
             .ok_or_else(|| eyre!("the live waiting timer disappeared"))?;
-        assert!(selected.covers(CompactDuration::new(60)), "the store rejected a covered recovery window");
-        assert!(!selected.covers(CompactDuration::new(180)), "the store accepted a short recovery window");
-        let Selected { trigger: head, next, .. } = selected;
+        assert!(
+            selected.covers(CompactDuration::new(60)),
+            "the store rejected a covered recovery window"
+        );
+        assert!(
+            !selected.covers(CompactDuration::new(180)),
+            "the store accepted a short recovery window"
+        );
+        let Selected {
+            trigger: head,
+            next,
+            ..
+        } = selected;
         assert_eq!(
             (head.time, head.tag),
             (time, 31_i32),

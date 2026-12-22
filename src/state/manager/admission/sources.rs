@@ -43,4 +43,3 @@ pub(super) fn retain_sources<'a>(
         }
     }
 }
-

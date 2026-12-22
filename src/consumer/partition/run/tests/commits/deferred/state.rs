@@ -48,13 +48,23 @@ impl FallibleHandler for Earlier {
     where
         C: EventContext<Payload = Value>,
     {
-        context.marker_identity().map_err(terminal)?.set_remaining(REMAINING);
+        context
+            .marker_identity()
+            .map_err(terminal)?
+            .set_remaining(REMAINING);
         let earlier = CompactDateTime::from(trigger.time.epoch_seconds() - 1);
         for time in [earlier, trigger.time] {
-            context.schedule(time, TimerType::Application).await.map_err(terminal)?;
+            context
+                .schedule(time, TimerType::Application)
+                .await
+                .map_err(terminal)?;
         }
-        context.state(Registered::new(value_state::<JsonCodec>(COUNT)))
-            .map_err(terminal)?.set(json!(1)).await.map_err(terminal)?;
+        context
+            .state(Registered::new(value_state::<JsonCodec>(COUNT)))
+            .map_err(terminal)?
+            .set(json!(1))
+            .await
+            .map_err(terminal)?;
         Ok(())
     }
 
@@ -67,9 +77,17 @@ impl FallibleHandler for Earlier {
     where
         C: EventContext<Payload = Value>,
     {
-        let probe = self.queue.recover(
-            &Key::from(KEY), self.original.time, self.original.tag, None, None,
-        ).await.map_err(terminal)?;
+        let probe = self
+            .queue
+            .recover(
+                &Key::from(KEY),
+                self.original.time,
+                self.original.tag,
+                None,
+                None,
+            )
+            .await
+            .map_err(terminal)?;
         *self.observed.lock() = Some(probe.matches());
         Ok(())
     }
@@ -91,7 +109,13 @@ impl FallibleHandler for Earlier {
 
 #[test]
 fn a_message_resolves_the_committed_timer_behind_an_earlier_head() -> Result<()> {
-    for cut in [Cut::Start, Cut::Middle { promoted: 0, erased: 0 }] {
+    for cut in [
+        Cut::Start,
+        Cut::Middle {
+            promoted: 0,
+            erased: 0,
+        },
+    ] {
         let fixture = paused(Fixture::new(TimerType::DeferredTimer))?;
         let (head, next, retry) = paused(fixture.interrupt_promotion(cut))?;
         let committed = matches!(cut, Cut::Middle { .. });
@@ -116,12 +140,20 @@ impl Fixture {
         let name = StateName::try_new(COUNT)?;
         let poison = Poison::Cuts(BTreeMap::from([(name.clone(), cut)]));
         let cells = HoldingCellStore::new(FailingCellStore::with_handle(
-            self.raw.clone(), Arc::new(Mutex::new(Some(poison))),
+            self.raw.clone(),
+            Arc::new(Mutex::new(Some(poison))),
         ));
         let holds = cells.holds();
         holds.commit_provisional().arm(1);
         let segment = self.store.segment_id();
-        let manager = test_manager(cells, self.dedup.clone(), registry()?, segment, (), MemoryLoader::<Value>::new());
+        let manager = test_manager(
+            cells,
+            self.dedup.clone(),
+            registry()?,
+            segment,
+            (),
+            MemoryLoader::<Value>::new(),
+        );
         let (stream, shared, _shutdown) = self.start().await?;
         let mut stream = pin!(stream);
         shared.timers.schedule_trigger(self.wakeup.clone()).await?;
@@ -134,10 +166,20 @@ impl Fixture {
         }
 
         let key = &self.original.key;
-        let id = CollectionId::new(StateKey::new(segment, key.clone()), StateType::Application, name);
+        let id = CollectionId::new(
+            StateKey::new(segment, key.clone()),
+            StateType::Application,
+            name,
+        );
         let markers = self.raw.marker_state(&id).await?;
-        let staged = markers.staged.ok_or_eyre("the cut lost the pending stage")?;
-        let slot = self.store.retry_slot(key).await?.ok_or_eyre("missing retry")?;
+        let staged = markers
+            .staged
+            .ok_or_eyre("the cut lost the pending stage")?;
+        let slot = self
+            .store
+            .retry_slot(key)
+            .await?
+            .ok_or_eyre("missing retry")?;
         let work = slot.completion.ok_or_eyre("missing state instruction")?;
         ensure!(
             work.authority == Authority::State(staged.stage())
@@ -145,17 +187,29 @@ impl Fixture {
                 && work.original == identity(&self.original)
                 && staged.event() == EventRef::Timer(work.retry)
                 && staged.dedup().is_none()
-                && staged.evidence_ttl() == REMAINING.checked_add(CompactDuration::try_from(CLOCK_MARGIN)?)?,
+                && staged.evidence_ttl()
+                    == REMAINING.checked_add(CompactDuration::try_from(CLOCK_MARGIN)?)?,
             "the stage lost its identity or expiry"
         );
         ensure!(
-            markers.committed.is_some_and(|marker| marker.certifies(&staged)) == matches!(cut, Cut::Middle { .. }),
+            markers
+                .committed
+                .is_some_and(|marker| marker.certifies(&staged))
+                == matches!(cut, Cut::Middle { .. }),
             "the promote stopped on the wrong side of the commit"
         );
-        let head = self.queue.get_next_deferred_timer(key).await?.ok_or_eyre("missing earlier timer")?;
+        let head = self
+            .queue
+            .get_next_deferred_timer(key)
+            .await?
+            .ok_or_eyre("missing earlier timer")?;
         ensure!(
             head.trigger.time < self.original.time
-                && self.queue.recover(key, self.original.time, self.original.tag, None, None).await?.matches(),
+                && self
+                    .queue
+                    .recover(key, self.original.time, self.original.tag, None, None)
+                    .await?
+                    .matches(),
             "the earlier timer did not precede the pending delivery"
         );
         let next = work.successor.ok_or_eyre("lost the final schedule")?;
@@ -170,7 +224,14 @@ impl Fixture {
         committed: bool,
     ) -> Result<()> {
         let segment = self.store.segment_id();
-        let manager = test_manager(self.raw.clone(), self.dedup.clone(), registry()?, segment, (), MemoryLoader::<Value>::new());
+        let manager = test_manager(
+            self.raw.clone(),
+            self.dedup.clone(),
+            registry()?,
+            segment,
+            (),
+            MemoryLoader::<Value>::new(),
+        );
         let (_stream, shared, _shutdown) = self.start().await?;
         let leaf = self.earlier();
         let handler = retry(timer_handler(&shared, LeafHandler::new(leaf.clone()))?)?;
@@ -183,14 +244,27 @@ impl Fixture {
             "the message saw the wrong delivery"
         );
         let key = &self.original.key;
-        let first = self.queue.get_next_deferred_timer(key).await?.ok_or_eyre("lost the earlier head")?;
+        let first = self
+            .queue
+            .get_next_deferred_timer(key)
+            .await?
+            .ok_or_eyre("lost the earlier head")?;
         let tag = if committed { next } else { self.original.tag };
-        let state = committed_json_value(&self.raw, StateKey::new(segment, key.clone()), COUNT).await?;
+        let state =
+            committed_json_value(&self.raw, StateKey::new(segment, key.clone()), COUNT).await?;
         ensure!(
             identity(&first.trigger) == head
                 && self.queue.deferred_times(key).await? == [head.time, self.original.time]
-                && self.queue.recover(key, self.original.time, tag, None, None).await?.matches()
-                && self.store.retry_slot(key).await?.is_some_and(|slot| slot.matches(retry_id))
+                && self
+                    .queue
+                    .recover(key, self.original.time, tag, None, None)
+                    .await?
+                    .matches()
+                && self
+                    .store
+                    .retry_slot(key)
+                    .await?
+                    .is_some_and(|slot| slot.matches(retry_id))
                 && state == committed.then(|| json!(1)),
             "admission lost the earlier head, delivery, retry or count"
         );
@@ -201,13 +275,32 @@ impl Fixture {
     async fn reuse(&self, retry: TimerEventRef) -> Result<()> {
         let key = &self.original.key;
         self.queue.append_deferred_timer(&self.original).await?;
-        let manager = test_manager(self.raw.clone(), self.dedup.clone(), registry()?, self.store.segment_id(), (), MemoryLoader::<Value>::new());
+        let manager = test_manager(
+            self.raw.clone(),
+            self.dedup.clone(),
+            registry()?,
+            self.store.segment_id(),
+            (),
+            MemoryLoader::<Value>::new(),
+        );
         let (_stream, shared, _shutdown) = self.start().await?;
-        let admitted = timeout(GUARD, manager.admit(key.clone(), &shared.timers, &shared.shutdown_rx)).await?;
+        let admitted = timeout(
+            GUARD,
+            manager.admit(key.clone(), &shared.timers, &shared.shutdown_rx),
+        )
+        .await?;
         ensure!(
             admitted == Admission::Fresh
-                && self.queue.recover(key, self.original.time, self.original.tag, None, None).await?.matches()
-                && self.store.retry_slot(key).await?.is_some_and(|slot| slot.matches(retry)),
+                && self
+                    .queue
+                    .recover(key, self.original.time, self.original.tag, None, None)
+                    .await?
+                    .matches()
+                && self
+                    .store
+                    .retry_slot(key)
+                    .await?
+                    .is_some_and(|slot| slot.matches(retry)),
             "a repeated stage changed a new delivery with the old tag"
         );
         Ok(())

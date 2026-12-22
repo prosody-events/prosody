@@ -85,7 +85,10 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
         SpanRelation::default(),
     ))
     .await;
-    ensure!(log.lock().len() == if poisoned { 0 } else { 2 }, "dispatch must wait for complete admission");
+    ensure!(
+        log.lock().len() == if poisoned { 0 } else { 2 },
+        "dispatch must wait for complete admission"
+    );
     ensure!(dedup.exists(id).await? != poisoned);
     ensure!(
         checks.contains(&key).await? != poisoned,

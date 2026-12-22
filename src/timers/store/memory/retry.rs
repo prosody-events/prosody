@@ -9,8 +9,14 @@ use crate::timers::{CompactDateTime, TimerType};
 const RETRY: TimerType = TimerType::DeferredTimer;
 
 pub(super) async fn read(store: &InMemoryTriggerStore, key: &Key) -> Option<RetrySlot> {
-    let entry = store.inner.key_triggers.get_async(&(store.segment.id, key.clone())).await?;
-    let (_, (trigger, completion)) = entry.range((RETRY, CompactDateTime::MIN)..=(RETRY, CompactDateTime::MAX)).next()?;
+    let entry = store
+        .inner
+        .key_triggers
+        .get_async(&(store.segment.id, key.clone()))
+        .await?;
+    let (_, (trigger, completion)) = entry
+        .range((RETRY, CompactDateTime::MIN)..=(RETRY, CompactDateTime::MAX))
+        .next()?;
     Some(RetrySlot {
         trigger: trigger.clone(),
         completion: completion.clone(),
@@ -20,10 +26,18 @@ pub(super) async fn read(store: &InMemoryTriggerStore, key: &Key) -> Option<Retr
 
 pub(super) async fn write(store: &InMemoryTriggerStore, slot: &RetrySlot) {
     let trigger = &slot.trigger;
-    let mut entry = store.inner.key_triggers.entry_async((store.segment.id, trigger.key.clone())).await.or_default();
+    let mut entry = store
+        .inner
+        .key_triggers
+        .entry_async((store.segment.id, trigger.key.clone()))
+        .await
+        .or_default();
     let rows = entry.get_mut();
     rows.retain(|(ty, _), _| *ty != RETRY);
-    rows.insert((RETRY, trigger.time), (trigger.clone(), slot.completion.clone()));
+    rows.insert(
+        (RETRY, trigger.time),
+        (trigger.clone(), slot.completion.clone()),
+    );
 }
 
 pub(super) async fn move_slab(
@@ -33,7 +47,12 @@ pub(super) async fn move_slab(
     old: Option<CompactDateTime>,
 ) {
     let trigger = &slot.trigger;
-    let mut entry = store.inner.slab_triggers.entry_async((store.segment.id, slab.size(), slab.id())).await.or_default();
+    let mut entry = store
+        .inner
+        .slab_triggers
+        .entry_async((store.segment.id, slab.size(), slab.id()))
+        .await
+        .or_default();
     let rows = entry.get_mut();
     if let Some(time) = old {
         rows.remove(&(RETRY, trigger.key.clone(), time));

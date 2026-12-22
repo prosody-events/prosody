@@ -32,13 +32,13 @@
 //! to recovery. The partition then processes no more events in this
 //! assignment. The next owner recovers the batch before its first admission.
 
-use crate::timers::duration::CompactDuration;
 use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::error::ClassifyError;
 use crate::state::fanout::CollectionBudget;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
+use crate::timers::duration::CompactDuration;
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, Pending, pending};
@@ -227,7 +227,9 @@ impl Transactional for () {
         CollectionBudget::default()
     }
 
-    fn recovery_window(&self) -> CompactDuration { CompactDuration::MIN }
+    fn recovery_window(&self) -> CompactDuration {
+        CompactDuration::MIN
+    }
 
     fn call_limit(&self) -> Option<Weight> {
         None

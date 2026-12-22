@@ -12,28 +12,40 @@ const SPAN: &str = "frozen<map<text, text>>";
 const SUCCESSOR: &str = "frozen<deferred_timer_successor>";
 
 const TYPES: &[(&str, Fields)] = &[
-    ("deferred_timer_successor", &[("tag", "int"), ("span", SPAN)]),
-    ("deferred_timer_completion", &[
-        ("retry_time", "int"),
-        ("retry_tag", "int"),
-        ("original_time", "int"),
-        ("original_tag", "int"),
-        ("stage_id", "uuid"),
-        ("successor", SUCCESSOR),
-    ]),
-    ("deferred_next_timer", &[
-        ("time", "int"),
-        ("span", SPAN),
-        ("tag", "int"),
-        ("successor", SUCCESSOR),
-    ]),
-    ("key_timer_state", &[
-        ("inline", "boolean"),
-        ("time", "int"),
-        ("span", SPAN),
-        ("tag", "int"),
-        ("completion", "frozen<deferred_timer_completion>"),
-    ]),
+    (
+        "deferred_timer_successor",
+        &[("tag", "int"), ("span", SPAN)],
+    ),
+    (
+        "deferred_timer_completion",
+        &[
+            ("retry_time", "int"),
+            ("retry_tag", "int"),
+            ("original_time", "int"),
+            ("original_tag", "int"),
+            ("stage_id", "uuid"),
+            ("successor", SUCCESSOR),
+        ],
+    ),
+    (
+        "deferred_next_timer",
+        &[
+            ("time", "int"),
+            ("span", SPAN),
+            ("tag", "int"),
+            ("successor", SUCCESSOR),
+        ],
+    ),
+    (
+        "key_timer_state",
+        &[
+            ("inline", "boolean"),
+            ("time", "int"),
+            ("span", SPAN),
+            ("tag", "int"),
+            ("completion", "frozen<deferred_timer_completion>"),
+        ],
+    ),
 ];
 
 const COLUMNS: &[(&str, &str, &str, &str)] = &[
@@ -43,7 +55,12 @@ const COLUMNS: &[(&str, &str, &str, &str)] = &[
     (TABLE_DEFERRED_TIMERS, "tag", "regular", "int"),
     (TABLE_DEFERRED_TIMERS, "span", "regular", SPAN),
     (TABLE_DEFERRED_TIMERS, "retry_count", "static", "int"),
-    (TABLE_DEFERRED_TIMERS, "next_timer", "static", "frozen<deferred_next_timer>"),
+    (
+        TABLE_DEFERRED_TIMERS,
+        "next_timer",
+        "static",
+        "frozen<deferred_next_timer>",
+    ),
     (TABLE_DEFERRED_TIMERS, "successor", "regular", SUCCESSOR),
     (TABLE_DEFERRED_TIMERS, "applied_stage_id", "static", "uuid"),
     (TABLE_TYPED_KEYS, "segment_id", "partition_key", "uuid"),
@@ -52,7 +69,12 @@ const COLUMNS: &[(&str, &str, &str, &str)] = &[
     (TABLE_TYPED_KEYS, "time", "clustering", "int"),
     (TABLE_TYPED_KEYS, "tag", "regular", "int"),
     (TABLE_TYPED_KEYS, "span", "regular", SPAN),
-    (TABLE_TYPED_KEYS, "state", "static", "map<tinyint, frozen<key_timer_state>>"),
+    (
+        TABLE_TYPED_KEYS,
+        "state",
+        "static",
+        "map<tinyint, frozen<key_timer_state>>",
+    ),
 ];
 
 type Fields = &'static [(&'static str, &'static str)];
@@ -66,8 +88,15 @@ pub(super) enum Layout {
 }
 
 impl Layout {
-    pub(super) async fn verify(self, session: &Session, keyspace: &str) -> Result<(), CassandraStoreError> {
-        session.await_schema_agreement().await.map_err(ExecutionError::from)?;
+    pub(super) async fn verify(
+        self,
+        session: &Session,
+        keyspace: &str,
+    ) -> Result<(), CassandraStoreError> {
+        session
+            .await_schema_agreement()
+            .await
+            .map_err(ExecutionError::from)?;
         let (types, columns) = try_join!(
             session.query_unpaged(
                 "SELECT type_name, field_names, field_types FROM system_schema.types \
@@ -81,15 +110,20 @@ impl Layout {
                 (keyspace, TABLE_DEFERRED_TIMERS, TABLE_TYPED_KEYS),
             )
         )?;
-        let types = types.into_rows_result()?
+        let types = types
+            .into_rows_result()?
             .rows::<(String, Vec<String>, Vec<String>)>()?
             .collect::<Result<Vec<_>, _>>()?;
-        let columns = columns.into_rows_result()?
+        let columns = columns
+            .into_rows_result()?
             .rows::<(String, String, String, String)>()?
             .collect::<Result<Vec<_>, _>>()?;
 
         for &(name, fields) in TYPES {
-            let new = matches!(name, "deferred_timer_successor" | "deferred_timer_completion");
+            let new = matches!(
+                name,
+                "deferred_timer_successor" | "deferred_timer_completion"
+            );
             let Some((_, names, kinds)) = types.iter().find(|(ty, _, _)| ty == name) else {
                 if self == Self::Upgrade && new {
                     continue;
@@ -101,24 +135,40 @@ impl Layout {
             } else {
                 fields
             };
-            if names.len() != kinds.len() || !names.iter().zip(kinds)
-                .map(|(field, kind)| (field.as_str(), kind.as_str())).eq(expected.iter().copied())
+            if names.len() != kinds.len()
+                || !names
+                    .iter()
+                    .zip(kinds)
+                    .map(|(field, kind)| (field.as_str(), kind.as_str()))
+                    .eq(expected.iter().copied())
             {
                 return Err(MigrationError::TimerLayout(format!("{keyspace}.{name}")).into());
             }
         }
         for &(table, column, kind, ty) in COLUMNS {
-            let actual = columns.iter().find(|(t, c, _, _)| t == table && c == column);
+            let actual = columns
+                .iter()
+                .find(|(t, c, _, _)| t == table && c == column);
             match actual {
                 Some((_, _, k, t)) if k == kind && t == ty => {}
-                None if self == Self::Upgrade && matches!(column, "successor" | "applied_stage_id") => {}
-                _ => return Err(MigrationError::TimerLayout(format!("{keyspace}.{table}.{column}")).into()),
+                None if self == Self::Upgrade
+                    && matches!(column, "successor" | "applied_stage_id") => {}
+                _ => {
+                    return Err(
+                        MigrationError::TimerLayout(format!("{keyspace}.{table}.{column}")).into(),
+                    );
+                }
             }
         }
 
         for (table, column, _, _) in columns {
-            if !COLUMNS.iter().any(|&(t, c, _, _)| t == table && c == column) {
-                return Err(MigrationError::TimerLayout(format!("{keyspace}.{table}.{column}")).into());
+            if !COLUMNS
+                .iter()
+                .any(|&(t, c, _, _)| t == table && c == column)
+            {
+                return Err(
+                    MigrationError::TimerLayout(format!("{keyspace}.{table}.{column}")).into(),
+                );
             }
         }
 

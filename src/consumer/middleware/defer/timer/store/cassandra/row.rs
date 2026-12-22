@@ -52,7 +52,9 @@ impl Row {
 
     /// Do not renew an old row when it becomes the minimum.
     pub(super) fn ttl(&self) -> Result<i32, TimerConflict> {
-        let Some(expiry) = self.expiry else { return Ok(0) };
+        let Some(expiry) = self.expiry else {
+            return Ok(0);
+        };
         let seconds = expiry.saturating_duration_since(Instant::now()).as_secs();
         if seconds == 0 {
             return Err(TimerConflict::Stale);
@@ -74,7 +76,12 @@ impl Row {
 }
 
 impl DeferredNextTimer {
-    pub(super) fn decode(&self, store: &CassandraTimerDeferStore, start: Instant, ttl: Option<i32>) -> Result<Row, TimerConflict> {
+    pub(super) fn decode(
+        &self,
+        store: &CassandraTimerDeferStore,
+        start: Instant,
+        ttl: Option<i32>,
+    ) -> Result<Row, TimerConflict> {
         if self.tag.is_none() && self.successor.is_some() {
             return Err(TimerConflict::Invalid);
         }

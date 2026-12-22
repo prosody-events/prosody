@@ -172,7 +172,10 @@ impl<'a> CassandraMigrator<'a> {
     /// it records the checksum. All other processes verify it here.
     async fn pending(&self) -> Result<Vec<Migration>, CassandraStoreError> {
         let pending = self.get_pending_migrations(self.keyspace).await?;
-        if !pending.iter().any(|migration| migration.filename == layout::MIGRATION) {
+        if !pending
+            .iter()
+            .any(|migration| migration.filename == layout::MIGRATION)
+        {
             Layout::Ready.verify(self.session, self.keyspace).await?;
         }
         Ok(pending)
@@ -341,7 +344,9 @@ pub enum MigrationError {
     },
 
     /// The deferred timer schema cannot represent the required data.
-    #[error("Incompatible timer schema at {0}. Check the type and column declarations before retry.")]
+    #[error(
+        "Incompatible timer schema at {0}. Check the type and column declarations before retry."
+    )]
     TimerLayout(String),
 
     /// Migration checksum mismatch - file has been modified after being

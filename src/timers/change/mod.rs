@@ -188,17 +188,24 @@ impl TimerChange {
     pub(crate) fn scheduled_context(&self, time: CompactDateTime) -> Option<&Context> {
         match &self.0 {
             Change::NoClear(entries) => {
-                let Ok(index) = entries.binary_search_by_key(&time, |(at, _)| *at) else { return None; };
+                let Ok(index) = entries.binary_search_by_key(&time, |(at, _)| *at) else {
+                    return None;
+                };
                 match &entries[index].1 {
                     Entry::Schedule(context) => Some(context),
                     Entry::Unschedule => None,
                 }
             }
-            Change::ClearAndSchedule {time: at, context, unscheduled, ..} if *at == time => {
-                (!*unscheduled).then_some(context)
-            }
-            Change::ClearScheduled(others) | Change::ClearAndSchedule {others, ..} => {
-                let Ok(index) = others.binary_search_by_key(&time, |(at, _)| *at) else { return None; };
+            Change::ClearAndSchedule {
+                time: at,
+                context,
+                unscheduled,
+                ..
+            } if *at == time => (!*unscheduled).then_some(context),
+            Change::ClearScheduled(others) | Change::ClearAndSchedule { others, .. } => {
+                let Ok(index) = others.binary_search_by_key(&time, |(at, _)| *at) else {
+                    return None;
+                };
                 Some(&others[index].1)
             }
         }

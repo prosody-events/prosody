@@ -84,7 +84,9 @@ where
 
             // Partition has been shut down. System is shutting down - cannot process operations.
             // Terminal to crash and signal that partition is no longer operational.
-            TimerManagerError::Shutdown | TimerManagerError::InvalidRetry => ErrorCategory::Terminal,
+            TimerManagerError::Shutdown | TimerManagerError::InvalidRetry => {
+                ErrorCategory::Terminal
+            }
 
             // Message processing was cancelled due to timeout or graceful shutdown. Transient
             // allows retry after system recovers - cancellation was due to external constraint,

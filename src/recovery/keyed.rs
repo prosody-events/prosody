@@ -162,12 +162,17 @@ where
                 }
                 Ok(())
             }
-            Source::Timer { fired, reload: Some(Reload::Timer(original)) } => {
+            Source::Timer {
+                fired,
+                reload: Some(Reload::Timer(original)),
+            } => {
                 if lost() {
                     return Err(RecoveryError::Revoked);
                 }
                 super::deferred::kafka(self.timers, &run.key, *fired, *original)
-                    .await.then_some(()).ok_or(RecoveryError::Deferred)
+                    .await
+                    .then_some(())
+                    .ok_or(RecoveryError::Deferred)
             }
             Source::Timer { fired, reload } => {
                 let step = Step {
@@ -179,7 +184,8 @@ where
                     return Err(RecoveryError::Revoked);
                 }
                 if let Some(Reload::Message(marker)) = reload
-                    && !record(*marker).await {
+                    && !record(*marker).await
+                {
                     return Err(RecoveryError::Revoked);
                 }
                 Ok(())

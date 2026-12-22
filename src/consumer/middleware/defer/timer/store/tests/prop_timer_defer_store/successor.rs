@@ -67,7 +67,10 @@ impl Arbitrary for Case {
 }
 
 async fn head<S: Reload>(store: &S, key: &Key) -> Result<Selected> {
-    store.get_next_deferred_timer(key).await?.ok_or_eyre("the queue lost a delivery")
+    store
+        .get_next_deferred_timer(key)
+        .await?
+        .ok_or_eyre("the queue lost a delivery")
 }
 
 impl Case {
@@ -78,11 +81,22 @@ impl Case {
         let low = create_test_trigger(key, CompactDateTime::from(self.time - 1), 5);
         let high = create_test_trigger(key, CompactDateTime::from(self.time + 1), 7);
         let duplicate = create_test_trigger(key, time, self.tag.wrapping_sub(1));
-        store.defer_first_timer(&create_test_trigger(key, time, self.tag)).await?;
+        store
+            .defer_first_timer(&create_test_trigger(key, time, self.tag))
+            .await?;
         store.set_retry_count(key, self.retry).await?;
         let mut selected = head(store, key).await?;
-        let invalid = Next { tag: self.tag, context: next.context.clone() };
-        assert!(store.set_successor(&selected, Some(&invalid)).await.is_err(), "the successor reused the original tag");
+        let invalid = Next {
+            tag: self.tag,
+            context: next.context.clone(),
+        };
+        assert!(
+            store
+                .set_successor(&selected, Some(&invalid))
+                .await
+                .is_err(),
+            "the successor reused the original tag"
+        );
         store.set_successor(&selected, Some(next)).await?;
         selected.next = Some(next.clone());
         store.append_deferred_timer(&duplicate).await?;
@@ -94,15 +108,34 @@ impl Case {
                 store.evict(key);
             }
             store.append_deferred_timer(&duplicate).await?;
-            assert_eq!(store.deferred_times(key).await?, [low.time, time, high.time], "the queue lost unsigned time order");
+            assert_eq!(
+                store.deferred_times(key).await?,
+                [low.time, time, high.time],
+                "the queue lost unsigned time order"
+            );
             store.clear_except(&selected).await?;
             store.evict(key);
-            assert_eq!(store.deferred_times(key).await?, [time], "the clear kept an intervening timer");
+            assert_eq!(
+                store.deferred_times(key).await?,
+                [time],
+                "the clear kept an intervening timer"
+            );
             selected = head(store, key).await?;
-            assert_eq!((selected.trigger.tag, selected.retry_count), (self.tag, self.retry), "the duplicate replaced the original");
-            let saved = selected.next.as_ref().ok_or_eyre("a duplicate erased the explicit request")?;
+            assert_eq!(
+                (selected.trigger.tag, selected.retry_count),
+                (self.tag, self.retry),
+                "the duplicate replaced the original"
+            );
+            let saved = selected
+                .next
+                .as_ref()
+                .ok_or_eyre("a duplicate erased the explicit request")?;
             assert_eq!(saved.tag, next.tag, "the successor tag changed");
-            assert_eq!(saved.context.span().span_context(), next.context.span().span_context(), "the successor trace changed");
+            assert_eq!(
+                saved.context.span().span_context(),
+                next.context.span().span_context(),
+                "the successor trace changed"
+            );
         }
 
         if !self.requests[0] {
@@ -119,7 +152,10 @@ impl Case {
     }
 
     pub(super) async fn check<S: Reload>(&self, store: &S, key: &Key) -> Result<()> {
-        let next = Next { tag: self.tag.wrapping_add(1), context: sampled_remote_context() };
+        let next = Next {
+            tag: self.tag.wrapping_add(1),
+            context: sampled_remote_context(),
+        };
         let selected = self.setup(store, key, &next).await?;
         let time = selected.trigger.time;
         let stage = Some((self.stage, CompactDuration::new(600)));
@@ -127,25 +163,45 @@ impl Case {
         let requested = schedule.then(|| next.clone());
         let plan = store.prepare(&selected, requested.clone(), stage).await?;
         let alone = !self.earlier && !self.later;
-        assert_eq!(plan.drains(), alone && !schedule, "incorrect retry coverage");
+        assert_eq!(
+            plan.drains(),
+            alone && !schedule,
+            "incorrect retry coverage"
+        );
         let mut installed = schedule;
         let plan = match self.outcome {
             Outcome::Commit => plan,
             Outcome::Recover => {
                 store.evict(key);
-                let replay = store.recover(key, time, self.tag, requested.clone(), stage).await?;
+                let replay = store
+                    .recover(key, time, self.tag, requested.clone(), stage)
+                    .await?;
                 assert!(replay.matches(), "recovery lost the original");
-                assert_eq!(replay.drains(), plan.drains(), "recovery changed retry coverage");
+                assert_eq!(
+                    replay.drains(),
+                    plan.drains(),
+                    "recovery changed retry coverage"
+                );
                 replay
             }
             Outcome::Abort => {
                 store.evict(key);
                 if self.earlier {
-                    store.remove_deferred_timer(key, CompactDateTime::from(self.time - 1)).await?;
+                    store
+                        .remove_deferred_timer(key, CompactDateTime::from(self.time - 1))
+                        .await?;
                 }
                 let row = head(store, key).await?;
-                assert_eq!((row.trigger.tag, row.retry_count), (self.tag, self.retry), "preparation changed the row");
-                assert_eq!(row.next.as_ref().map(|n| n.tag), explicit.then_some(next.tag), "an abort lost the explicit result");
+                assert_eq!(
+                    (row.trigger.tag, row.retry_count),
+                    (self.tag, self.retry),
+                    "preparation changed the row"
+                );
+                assert_eq!(
+                    row.next.as_ref().map(|n| n.tag),
+                    explicit.then_some(next.tag),
+                    "an abort lost the explicit result"
+                );
                 installed = explicit;
                 store.prepare(&row, row.next.clone(), None).await?
             }
@@ -154,51 +210,103 @@ impl Case {
         store.evict(key);
         if self.earlier && !matches!(self.outcome, Outcome::Abort) {
             let earlier = head(store, key).await?;
-            assert_eq!((earlier.trigger.time, earlier.trigger.tag, earlier.retry_count), (CompactDateTime::from(self.time - 1), 5_i32, 0_u32), "the completion moved the earlier head");
-            store.remove_deferred_timer(key, earlier.trigger.time).await?;
+            assert_eq!(
+                (
+                    earlier.trigger.time,
+                    earlier.trigger.tag,
+                    earlier.retry_count
+                ),
+                (CompactDateTime::from(self.time - 1), 5_i32, 0_u32),
+                "the completion moved the earlier head"
+            );
+            store
+                .remove_deferred_timer(key, earlier.trigger.time)
+                .await?;
         }
         self.replay(store, &selected, &next, installed).await?;
         if (installed || self.later) && !matches!(self.outcome, Outcome::Abort) {
-            store.append_deferred_timer(&create_test_trigger(key, time, self.tag)).await?;
+            store
+                .append_deferred_timer(&create_test_trigger(key, time, self.tag))
+                .await?;
             store.evict(key);
             let stale = store.recover(key, time, self.tag, requested, stage).await?;
             assert!(!stale.matches(), "an applied stage matched a reused tag");
             store.finish(stale).await?;
-            assert_eq!(head(store, key).await?.trigger.tag, self.tag, "replay changed a reused tag");
+            assert_eq!(
+                head(store, key).await?.trigger.tag,
+                self.tag,
+                "replay changed a reused tag"
+            );
         }
         store.delete_key(key).await?;
         Ok(())
     }
 
-    async fn replay<S: Reload>(&self, store: &S, selected: &Selected, next: &Next, installed: bool) -> Result<()> {
+    async fn replay<S: Reload>(
+        &self,
+        store: &S,
+        selected: &Selected,
+        next: &Next,
+        installed: bool,
+    ) -> Result<()> {
         let key = &selected.trigger.key;
         let time = selected.trigger.time;
         let requested = self.requests[1].then(|| next.clone());
-        let expected_times: Vec<_> = installed.then_some(time).into_iter()
-            .chain(self.later.then_some(CompactDateTime::from(self.time + 1))).collect();
-        assert_eq!(store.deferred_times(key).await?, expected_times, "completion changed a neighboring row");
+        let expected_times: Vec<_> = installed
+            .then_some(time)
+            .into_iter()
+            .chain(self.later.then_some(CompactDateTime::from(self.time + 1)))
+            .collect();
+        assert_eq!(
+            store.deferred_times(key).await?,
+            expected_times,
+            "completion changed a neighboring row"
+        );
         store.set_retry_count(key, self.retry).await?;
         for _ in 0_u8..2 {
             store.evict(key);
-            let stale = store.recover(key, time, self.tag, requested.clone(), None).await?;
-            assert_eq!(stale.drains(), !installed && !self.later, "a lost reply changed retry coverage");
+            let stale = store
+                .recover(key, time, self.tag, requested.clone(), None)
+                .await?;
+            assert_eq!(
+                stale.drains(),
+                !installed && !self.later,
+                "a lost reply changed retry coverage"
+            );
             assert!(!stale.matches(), "a stale tag matched the new delivery");
             store.finish(stale).await?;
             let actual = store.get_next_deferred_timer(key).await?;
             let expected = if installed {
                 Some((time, next.tag, self.retry))
             } else {
-                self.later.then_some((CompactDateTime::from(self.time + 1), 7_i32, self.retry))
+                self.later
+                    .then_some((CompactDateTime::from(self.time + 1), 7_i32, self.retry))
             };
             if installed {
-                let row = actual.as_ref().ok_or_eyre("the completion lost the successor")?;
-                assert_eq!(row.context.span().span_context(), next.context.span().span_context(), "the completion lost the trace");
+                let row = actual
+                    .as_ref()
+                    .ok_or_eyre("the completion lost the successor")?;
+                assert_eq!(
+                    row.context.span().span_context(),
+                    next.context.span().span_context(),
+                    "the completion lost the trace"
+                );
             }
-            assert!(actual.as_ref().is_none_or(|row| row.next.is_none()), "the successor kept a request");
-            assert_eq!(actual.map(|row| (row.trigger.time, row.trigger.tag, row.retry_count)), expected, "a stale completion changed the successor");
+            assert!(
+                actual.as_ref().is_none_or(|row| row.next.is_none()),
+                "the successor kept a request"
+            );
+            assert_eq!(
+                actual.map(|row| (row.trigger.time, row.trigger.tag, row.retry_count)),
+                expected,
+                "a stale completion changed the successor"
+            );
         }
-        assert!(matches!(store.set_successor(selected, Some(next)).await,
-            Err(error) if error.classify_error() == ErrorCategory::Terminal), "a stale owner recreated a request");
+        assert!(
+            matches!(store.set_successor(selected, Some(next)).await,
+            Err(error) if error.classify_error() == ErrorCategory::Terminal),
+            "a stale owner recreated a request"
+        );
 
         Ok(())
     }

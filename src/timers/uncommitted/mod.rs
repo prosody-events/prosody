@@ -22,8 +22,8 @@
 //! remove timers permanently; aborts deactivate them in-memory while preserving
 //! persistent state for potential reloading.
 
-use crate::consumer::middleware::{Recorded, TimerPlan};
 use crate::consumer::middleware::defer::timer::store::{Prepared, TimerDeferStore};
+use crate::consumer::middleware::{Recorded, TimerPlan};
 use crate::consumer::{Keyed, Uncommitted};
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::otel::SpanRelation;
@@ -335,7 +335,9 @@ impl<T: TriggerStore> Uncommitted for UncommittedTriggerGuard<T> {
     }
 
     async fn finish_timer(&mut self, change: Prepared) -> bool {
-        let Some(queue) = self.manager.store().queue() else { return false; };
+        let Some(queue) = self.manager.store().queue() else {
+            return false;
+        };
         let moved = !change.drains();
         if let Err(error) = queue.finish(change).await {
             tracing::error!(%error, "Deferred timer completion needs recovery");

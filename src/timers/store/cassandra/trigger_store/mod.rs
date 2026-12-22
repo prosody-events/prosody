@@ -38,8 +38,8 @@ use crate::Key;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::timer::store::CassandraTimerDeferStore;
 use crate::timers::datetime::CompactDateTime;
-use crate::timers::retry::RetrySlot;
 use crate::timers::duration::CompactDuration;
+use crate::timers::retry::RetrySlot;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::cassandra::CassandraTriggerStore;
 use crate::timers::store::cassandra::error::CassandraTriggerStoreError;
@@ -78,7 +78,12 @@ impl TriggerOperations for CassandraTriggerStore {
         retry::write(self, slot).await
     }
 
-    async fn move_retry_slab(&self, slot: &RetrySlot, slab: Slab, old: Option<CompactDateTime>) -> Result<(), Self::Error> {
+    async fn move_retry_slab(
+        &self,
+        slot: &RetrySlot,
+        slab: Slab,
+        old: Option<CompactDateTime>,
+    ) -> Result<(), Self::Error> {
         retry::move_slab(self, slot, slab, old).await
     }
 

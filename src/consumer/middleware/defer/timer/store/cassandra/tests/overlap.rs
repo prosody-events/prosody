@@ -19,7 +19,10 @@ fn prop_signed_bound_covers_every_append(first: u32, times: Vec<u32>) {
         maximum = maximum.max(i32::from(time));
         singleton &= head == time;
         if !singleton {
-            assert!(matches!(bound, Bound::AtMost(last) if last == maximum), "the bound excluded a signed time");
+            assert!(
+                matches!(bound, Bound::AtMost(last) if last == maximum),
+                "the bound excluded a signed time"
+            );
         }
         head = head.min(time);
     }
@@ -31,14 +34,24 @@ async fn a_replay_preserves_the_other_waiting_pair() -> Result<()> {
     let key = key("overlap");
     let early = CompactDateTime::from(i32::MAX);
     let late = CompactDateTime::from(i32::MIN);
-    let next = Next { tag: -1, context: Context::new() };
+    let next = Next {
+        tag: -1,
+        context: Context::new(),
+    };
     for time in [late, early] {
-        store.append_deferred_timer(&create_test_trigger(&key, time, 0)).await?;
-        let selected = store.get_next_deferred_timer(&key).await?.ok_or_eyre("missing head")?;
+        store
+            .append_deferred_timer(&create_test_trigger(&key, time, 0))
+            .await?;
+        let selected = store
+            .get_next_deferred_timer(&key)
+            .await?
+            .ok_or_eyre("missing head")?;
         store.set_successor(&selected, Some(&next)).await?;
         store.evict(&key);
     }
-    store.append_deferred_timer(&create_test_trigger(&key, late, 3)).await?;
+    store
+        .append_deferred_timer(&create_test_trigger(&key, late, 3))
+        .await?;
     let id = Uuid::new_v4();
     let stage = Some((id, CompactDuration::new(600)));
     let plan = store.recover(&key, early, 0, None, stage).await?;
@@ -46,21 +59,47 @@ async fn a_replay_preserves_the_other_waiting_pair() -> Result<()> {
     store.finish(plan).await?;
     store.evict(&key);
     let segment = store.segment_id().await?;
-    let (_, _, _, _, _, stamp, ttl) = store.session()
+    let (_, _, _, _, _, stamp, ttl) = store
+        .session()
         .execute_unpaged(&store.queries.get_next_static, (segment, key.as_ref()))
-        .await?.into_rows_result()?.first_row::<StaticRow>()?;
+        .await?
+        .into_rows_result()?
+        .first_row::<StaticRow>()?;
     assert_eq!(stamp, Some(id), "the advance lost the stage");
-    assert!(matches!(ttl, Some(540..=600)), "the stamp did not use the instruction TTL");
-    let late_row = store.get_next_deferred_timer(&key).await?.ok_or_eyre("the signed maximum hid a later timer")?;
-    assert_eq!((late_row.trigger.time, late_row.trigger.tag), (late, 0_i32), "the advance replaced the other delivery");
-    assert_eq!(late_row.next.map(|saved| saved.tag), Some(next.tag), "the advance lost the other request");
+    assert!(
+        matches!(ttl, Some(540..=600)),
+        "the stamp did not use the instruction TTL"
+    );
+    let late_row = store
+        .get_next_deferred_timer(&key)
+        .await?
+        .ok_or_eyre("the signed maximum hid a later timer")?;
+    assert_eq!(
+        (late_row.trigger.time, late_row.trigger.tag),
+        (late, 0_i32),
+        "the advance replaced the other delivery"
+    );
+    assert_eq!(
+        late_row.next.map(|saved| saved.tag),
+        Some(next.tag),
+        "the advance lost the other request"
+    );
 
-    store.append_deferred_timer(&create_test_trigger(&key, early, 0)).await?;
+    store
+        .append_deferred_timer(&create_test_trigger(&key, early, 0))
+        .await?;
     store.evict(&key);
     let stale = store.recover(&key, early, 0, None, stage).await?;
-    assert!(!stale.matches(), "the applied stage selected the reused tag");
+    assert!(
+        !stale.matches(),
+        "the applied stage selected the reused tag"
+    );
     store.finish(stale).await?;
-    assert_eq!(store.deferred_times(&key).await?, [early, late], "the replay deleted a later timer");
+    assert_eq!(
+        store.deferred_times(&key).await?,
+        [early, late],
+        "the replay deleted a later timer"
+    );
     store.delete_key(&key).await?;
     Ok(())
 }

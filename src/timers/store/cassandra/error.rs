@@ -65,9 +65,9 @@ impl ClassifyError for CassandraTriggerStoreError {
             // Attempting to insert segment with slab_size different from store's configured
             // slab_size, or serializing Absent as a UDT — both are programming/configuration
             // errors that are not retryable.
-            Self::SlabSizeMismatch { .. } | Self::AbsentStateNotSerializable | Self::InvalidRetry => {
-                ErrorCategory::Terminal
-            }
+            Self::SlabSizeMismatch { .. }
+            | Self::AbsentStateNotSerializable
+            | Self::InvalidRetry => ErrorCategory::Terminal,
 
             Self::Parse(e) => e.classify_error(),
         }

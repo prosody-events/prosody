@@ -259,7 +259,13 @@ impl PartitionManager {
             heartbeats: heartbeats.clone(),
             shutdown_rx,
         };
-        let handle = spawn(handle_messages(config, partition_info, handler, queue, context));
+        let handle = spawn(handle_messages(
+            config,
+            partition_info,
+            handler,
+            queue,
+            context,
+        ));
 
         Self {
             topic,
