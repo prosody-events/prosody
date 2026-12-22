@@ -13,6 +13,7 @@ pub(super) fn concurrency() -> Result<usize, String> {
 }
 
 pub(crate) fn validate_selection(config: &ConsumerConfiguration) -> Result<(), ValidationError> {
+    config.transactional_send_limits()?;
     let selected = &config.transactional_sends_from_topics;
     if selected.iter().enumerate().any(|(i, t)| {
         t.starts_with('^') || selected[..i].contains(t) || !config.subscribed_topics.contains(t)

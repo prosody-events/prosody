@@ -107,3 +107,22 @@ fn the_defaults_validate() -> Result<()> {
     consumer().build()?.validate()?;
     Ok(())
 }
+
+/// The preflight check and the configuration agree at each limit.
+#[quickcheck]
+fn prop_transactional_limits(raw: u16) -> Result<bool> {
+    let n = 1024 + usize::from(raw) % 8977;
+    let mut config = consumer().max_transactional_sends_per_call(n).build()?;
+    let limits = config.transactional_send_limits()?;
+    let bytes = 8 << 20_u32;
+    config.validate()?;
+    config.max_transactional_bytes_per_call = ByteSize::bytes(8_388_609);
+    Ok(limits.check_call(n, bytes, 32).is_ok()
+        && limits.check_call(n + 1, bytes, 32).is_err()
+        && limits.check_call(n, bytes + 1, 32).is_err()
+        && limits.check_call(n, bytes, 33).is_err()
+        && limits.metadata_bytes(n) == Some(128 * 1024 - 3 - 16 * 1024)
+        && limits.metadata_bytes(n + 1).is_none()
+        && config.validate().is_err()
+        && config.transactional_send_limits().is_err())
+}

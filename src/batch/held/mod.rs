@@ -17,7 +17,7 @@ use super::{BatchAccessError, CancelSignal};
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::producer::transaction::{MAX_BYTES, Output, Transaction, header_bytes};
+use crate::producer::transaction::{MAX_BYTES, Output, Transaction, check_call, header_bytes};
 use crate::record::Sender;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -139,9 +139,7 @@ impl HeldWork {
                 work.topics.push(record.topic);
             }
             if work.exceeded
-                || work.topics.len() > 32
-                || self.call.total > limit
-                || self.call.bytes > MAX_BYTES
+                || check_call(limit, self.call.total, self.call.bytes, work.topics.len()).is_err()
                 || work.bytes > MAX_BYTES
                 || (self.layer.sends != 0 && work.sends.len() >= 1024)
             {

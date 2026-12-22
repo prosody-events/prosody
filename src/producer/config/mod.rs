@@ -4,11 +4,14 @@ use derive_builder::Builder;
 use rdkafka::ClientConfig;
 use std::env::var;
 use std::time::Duration;
+use uuid::fmt::Hyphenated;
 use validator::Validate;
 use whoami::hostname;
 
+use crate::SOURCE_SYSTEM_HEADER;
 use crate::kafka::{base_config, validate_connections_max_idle};
 use crate::mock_cluster_bootstrap;
+use crate::record::RECORD_ID_HEADER;
 use crate::util::{
     from_env, from_env_with_fallback, from_option_duration_env,
     from_option_duration_env_with_fallback, from_vec_env, validate_non_zero,
@@ -101,6 +104,30 @@ impl ProducerConfigurationBuilder {
 }
 
 impl ProducerConfiguration {
+    /// Estimate the Kafka header bytes for one transactional send.
+    /// Use `None` for a derived record ID. Include the longest trace values you
+    /// expect.
+    #[must_use]
+    pub fn transactional_header_bytes(
+        &self,
+        event_id: Option<&str>,
+        tracestate: &str,
+        baggage: &str,
+    ) -> usize {
+        let mut bytes = SOURCE_SYSTEM_HEADER.len()
+            + self.source_system.len()
+            + RECORD_ID_HEADER.len()
+            + event_id.map_or(Hyphenated::LENGTH, str::len)
+            + "traceparent".len()
+            + 55;
+        for (key, value) in [("tracestate", tracestate), ("baggage", baggage)] {
+            if !value.is_empty() {
+                bytes += key.len() + value.len();
+            }
+        }
+        bytes
+    }
+
     /// Creates a new `ProducerConfigurationBuilder`.
     #[must_use]
     pub fn builder() -> ProducerConfigurationBuilder {

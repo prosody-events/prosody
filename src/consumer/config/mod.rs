@@ -16,7 +16,9 @@ use validator::{Validate, ValidationError};
 
 mod assignor;
 mod builder;
+mod limits;
 mod modes;
+pub use limits::{CallLimitError, TransactionalSendLimits};
 pub(crate) mod startup;
 
 pub use assignor::{Assignor, ParseAssignorError};
@@ -76,32 +78,30 @@ pub struct ConsumerConfiguration {
     #[validate(range(min = 1_usize, max = 65535_usize))]
     pub max_concurrent_transactions: usize,
     /// Maximum number of sends per selected call.
-    #[builder(default = "1024")]
-    #[validate(range(min = 1024_usize, max = 10000_usize))]
+    #[builder(
+        default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL\",\
+                   1024_usize)?"
+    )]
     pub max_transactional_sends_per_call: usize,
+    /// Limit for keys, values and headers. This release supports 8 MiB.
+    #[builder(
+        default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL\", \
+                   ByteSize::bytes(8 << 20_u32))?"
+    )]
+    pub max_transactional_bytes_per_call: ByteSize,
 
     /// Input topics whose context sends commit after keyed state.
     #[builder(default)]
     pub transactional_sends_from_topics: Vec<String>,
 
-    /// List of Kafka bootstrap servers.
-    ///
-    /// Environment variable: `PROSODY_BOOTSTRAP_SERVERS`
-    /// Default: None (must be specified)
-    ///
-    /// At least one server must be specified.
+    /// Supply at least one Kafka bootstrap server.
+    /// Set `PROSODY_BOOTSTRAP_SERVERS` to configure the list.
     #[builder(default = "from_vec_env(\"PROSODY_BOOTSTRAP_SERVERS\")?", setter(into))]
     #[validate(length(min = 1_u64))]
     pub bootstrap_servers: Vec<String>,
 
-    /// Consumer group ID.
-    ///
-    /// Environment variable: `PROSODY_GROUP_ID`
-    /// Default: None (must be specified)
-    ///
-    /// The group ID must be a non-empty string and should be unique for each
-    /// logically separate consumer application. Consumers with the same group
-    /// ID will form a consumer group and share the load of consuming topics.
+    /// Use a distinct group ID for each application.
+    /// Set `PROSODY_GROUP_ID` to configure the group.
     #[builder(default = "from_env(PROSODY_GROUP_ID)?", setter(into))]
     #[validate(length(min = 1_u64))]
     pub group_id: String,
@@ -437,10 +437,7 @@ pub struct ConsumerConfiguration {
     #[builder(default = "from_env_with_fallback(\"PROSODY_MESSAGE_SPANS\", SpanRelation::Child)?")]
     pub message_spans: SpanRelation,
 
-    /// Span relation for timer execution spans.
-    ///
-    /// Controls how timer spans connect to the `OTel` context stored when the
-    /// timer was scheduled.
+    /// Relation between a timer span and the original trace context.
     ///
     /// Environment variable: `PROSODY_TIMER_SPANS`
     /// Default: `follows_from`
@@ -449,25 +446,26 @@ pub struct ConsumerConfiguration {
     )]
     pub timer_spans: SpanRelation,
 
-    /// Tuning for the Kafka message loader (deferred-retry reload and
-    /// keyed-state message resolution).
-    ///
-    /// The loader is consumer-wide and shares this struct's connection and
-    /// concurrency settings; only its own knobs live here. Env-loaded like the
-    /// rest of the configuration (`PROSODY_LOADER_*`).
+    /// Settings for the Kafka loader. The loader shares the consumer
+    /// connection. Use `PROSODY_LOADER_*` to set the loader options.
     #[builder(default = "KafkaLoaderConfiguration::builder().build().map_err(|e| e.to_string())?")]
     #[validate(nested)]
     pub loader: KafkaLoaderConfiguration,
 }
 
 impl ConsumerConfiguration {
-    /// Creates a new `ConsumerConfigurationBuilder`.
-    ///
-    /// This method provides a convenient way to start building a
-    /// `ConsumerConfiguration` using the builder pattern.
+    /// Start with the default consumer settings.
     #[must_use]
     pub fn builder() -> ConsumerConfigurationBuilder {
         ConsumerConfigurationBuilder::default()
+    }
+
+    /// Check capacity before the first send. This requires no Kafka connection.
+    ///
+    /// # Errors
+    /// Returns the unsupported setting if a call limit is invalid.
+    pub fn transactional_send_limits(&self) -> Result<TransactionalSendLimits, ValidationError> {
+        limits::resolve(self)
     }
 
     /// The assignor that the user set, or else the one that

@@ -30,7 +30,8 @@ mod vote;
 use vote::{Delivery, Request, Vote};
 use vote::{backoff, save};
 
-pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
+mod limits;
+pub(crate) use limits::{MAX_BYTES, check_call, metadata_budget};
 const WAIT: Duration = Duration::from_secs(60);
 pub(crate) type Prepared<'a> = FutureRecord<'a, str, [u8]>;
 type Sender = FutureProducer<LogContext>;
@@ -374,7 +375,7 @@ impl Pool {
         // replay.
         let mut bytes = rmp_serde::to_vec(&(origins, (topics.as_slice(), ()))).map_err(failed)?;
         bytes.pop();
-        if bytes.len() + 3 + 16 * records.len().min(1024) > 128 * 1024 {
+        if bytes.len() > metadata_budget(records.len()) {
             return Err(too_large());
         }
         bytes.reserve(3 + 16 * records.len());

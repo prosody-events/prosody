@@ -126,9 +126,10 @@
 //! - **Best effort processing**: Failed messages are logged and discarded
 
 pub use crate::consumer::config::{
-    Assignor, CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
-    ConsumerConfigurationBuilderError, ConsumerSetup, LowLatencyMiddlewareConfiguration,
-    MockConfigurationError, ParseAssignorError, PipelineMiddlewareConfiguration, StartupError,
+    Assignor, CallLimitError, CommonConfiguration, ConsumerConfiguration,
+    ConsumerConfigurationBuilder, ConsumerConfigurationBuilderError, ConsumerSetup,
+    LowLatencyMiddlewareConfiguration, MockConfigurationError, ParseAssignorError,
+    PipelineMiddlewareConfiguration, StartupError, TransactionalSendLimits,
 };
 pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
 pub use crate::consumer::error::{
