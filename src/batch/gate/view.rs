@@ -6,9 +6,11 @@ use super::super::table::{BatchRegistration, Row};
 use super::super::{BatchAccessError, FlushError};
 use super::run::RunState;
 use super::scope::Lifecycle;
+use super::serve::unpublished;
 use super::{
     Access, Accesses, AttemptGate, AttemptStatus, CommitKind, Emptied, HandleScope, RunView,
 };
+use crate::error::ErrorCategory;
 use crate::state::access::StateAccessError;
 use crate::state::session::OpPermit;
 use std::marker::PhantomData;
@@ -131,17 +133,6 @@ impl<'a> AttemptView<'a> {
         locks.lock().await
     }
 
-    /// Fails a collection commit of a partition that sends transactionally
-    /// while the attempt holds a send. It fails before the commit takes
-    /// work, so the end of the attempt publishes the send.
-    ///
-    /// # Errors
-    ///
-    /// [`FlushError`] when the attempt holds a send.
-    pub(crate) fn refuse_sends(&self) -> Result<(), FlushError> {
-        self.gate.state.lock().held.refuse_sends()
-    }
-
     /// Fails the attempt after a whole commit aborted the Kafka transaction
     /// of its serve before the decision. Each later commit of the attempt then
     /// fails with `error`, the discard of a call refuses, and the attempt
@@ -171,7 +162,8 @@ impl<'a> AttemptView<'a> {
     /// `Terminated` for a commit outside the running call. It also fails this
     /// way when the call returns before the commit sees the serve of its
     /// ticket. [`StateAccessError::Flush`] when that serve, an earlier one,
-    /// or an earlier commit failed.
+    /// or an earlier commit failed. A collection commit with transactional
+    /// sends returns the same error and leaves all work in the attempt.
     pub(crate) async fn flush<'p>(
         &self,
         access: Accesses,
@@ -204,13 +196,16 @@ impl<'a> AttemptView<'a> {
                     return Err(error.clone().into());
                 }
                 let ticket = *ticket.get_or_insert_with(|| {
+                    tickets.kind = Some(kind);
                     if open.used != 0 || !state.held.is_empty() {
                         tickets.asked += 1;
-                        tickets.kind = kind;
                     }
                     tickets.asked
                 });
                 if tickets.done >= ticket {
+                    if tickets.kind.is_none() {
+                        return Err(unpublished(ErrorCategory::Transient).into());
+                    }
                     return Ok(emptied());
                 }
                 let locks = access.take().map(|access| (ticket, access));

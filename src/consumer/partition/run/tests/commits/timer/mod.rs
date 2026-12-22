@@ -266,10 +266,7 @@ async fn timer_commit(
         };
         let manager = selected::owner(&cells, dedup.clone(), segment, &tally.broker, first)?;
         let crashed = dispatch(event, &handler, &timers, &manager, &shutdown_rx, &tally).await?;
-        ensure!(
-            crashed == stall.is_some(),
-            "the first owner ended with {crashed:?}, expected a stop at {stall:?}"
-        );
+        ensure!(crashed == stall.is_some(), "unexpected stop at {stall:?}");
         if stall.is_some() {
             let broker = tally.broker.restarted();
             broker.expire();

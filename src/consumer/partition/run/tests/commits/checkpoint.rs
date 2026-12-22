@@ -171,56 +171,39 @@ impl Arbitrary for Case {
     }
 }
 
-/// A run of messages that each count and send one record, where one call
-/// commits after its send. A run of one message processes alone. Without a
-/// crash, the run settles, and the committing call fails until its attempt
-/// `heals`. With a crash, its first attempt never returns, after its commit
-/// or inside it. The next owner then gets every message again, alone.
+/// The commit publishes each send once. A retry of the current call can
+/// send again. A whole commit retires only completed calls. A collection
+/// commit cannot take transactional sends.
 ///
-/// - A whole commit returns after the dedup records of exactly the earlier
-///   calls of its run. A collection commit retires no call in its run.
-/// - Each commit that succeeds returns after the broker confirmed the records
-///   of the earlier calls. It also waits for one copy of its own record for
-///   each of its attempts.
-/// - On a selected partition, a whole commit saves one decision. It names the
-///   dedup ids of exactly the earlier calls of its run, also an empty list, and
-///   the records that it publishes. A collection commit fails and publishes
-///   nothing. Each decision comes before the promotion of its stage, each Kafka
-///   commit has its decision, and each Kafka transaction holds a record.
-/// - On a selected partition, a whole commit whose stage the store rejects, or
-///   that its call leaves before its decision, fails its attempt. The call
-///   leaves before the commit takes the transaction, or while the commit aborts
-///   it. The attempt publishes nothing and settles no call, even when the call
-///   returns `Ok`. The earlier calls run again, and the call then runs alone.
-/// - After a crash, the next owner calls no message that a whole commit
-///   completed. A stalled record leaves the admission of the key to record its
-///   id from the Committed row. On a selected partition, the next owner
-///   recovers the saved decision of the commit first: it records the ids of the
-///   decision and clears the row, and it resends nothing that Kafka committed.
-///   A crash after the decision write leaves its Kafka transaction open, and
-///   Kafka aborts it. Recovery then sends its records again. After recovery,
-///   each event of a whole commit has exactly one visible copy. The last owner
-///   leaves the row idle.
-/// - On a selected partition, an attempt that fails after a whole commit can
-///   first send [`TRANSACTION`] more records. The record that the commit
-///   published counts, so the call limit refuses exactly the last send. The
-///   earlier copies stay visible.
-/// - Each event has its expected calls and its expected copies. A retry of the
-///   current call adds a call. Only a call adds a visible copy, so a flush
-///   never publishes twice and recovery resends only what Kafka aborted.
-/// - Every copy of a message's record has the identity that its dedup id
-///   derives.
-/// - Only the end of a run commits the source offsets of its messages. The
-///   first owner commits every offset when it does not crash. After a crash, it
-///   has committed no offset, so the next owner gets every message. The next
-///   owner then commits no offset before it dispatches, and each offset after
-///   the dedup record of its message and of every earlier message. At the end,
-///   it is at the last message, as the run without a crash is.
+/// Stop during publication, after the decision or during the dedup write.
+/// Recovery must publish the original batch once before the next dispatch.
+/// Only the end of the run can commit its source offsets.
 ///
-/// Each crash point notifies the tally. The timeout only stops a hang.
+/// The handler can leave a serve or an abort. Either case fails the attempt
+/// before the decision. A later call must wait for the abort.
 #[test]
 fn prop_a_commit_in_a_run_publishes_the_held_sends() {
     QuickCheck::new().quickcheck((|case| paused(commit_in_run(case))) as fn(Case) -> Result<()>);
+}
+
+/// A handler returns while its rejected stage waits for Kafka to abort.
+/// The attempt must retry the single message after the abort.
+#[test]
+fn a_call_that_leaves_an_abort_retries_the_message() -> Result<()> {
+    paused(commit_in_run(Case {
+        length: 1,
+        plan: Plan {
+            at: 0,
+            commit: Commit::Left(Leave::Abort),
+            heals: 1,
+            crash: false,
+            overflows: false,
+        },
+        selected: true,
+        stalls: None,
+        rejects: true,
+        delays: false,
+    }))
 }
 
 /// One fixed case of the property: call 2 of a run of two messages commits,

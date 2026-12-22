@@ -281,16 +281,16 @@ async fn left<F>(
     checkpoint: Option<&impl StateLifecycle>,
 ) -> Option<PhaseFailure<F>> {
     let session = checkpoint?;
-    // Remember a return before the decision. A later decision can still
-    // transfer the event to recovery while the call waits for the gate.
-    let publishing = session.publishing();
+    // Record a return before the decision while the abort can still wait.
+    // A later stage rejection must not turn this retry into a permanent error.
+    let early = session.publishing().then_some(ErrorCategory::Transient);
+    let failure = serves.left(early);
     session.wait_for_checkpoint().await;
-    let failure = if session.recovery_owns() {
-        Some(ErrorCategory::Terminal)
+    let error = if session.recovery_owns() {
+        serves.left(Some(ErrorCategory::Terminal))
     } else {
-        publishing.then_some(ErrorCategory::Transient)
-    };
-    let error = serves.left(failure)?;
+        failure
+    }?;
     Some(PhaseFailure::HeldWork {
         batch: SEND,
         category: error.classify_error(),

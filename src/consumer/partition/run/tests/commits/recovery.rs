@@ -106,48 +106,18 @@ async fn recover(commit: Commit, length: usize) -> Result<()> {
     let broker = broker.restarted();
     drop(held);
     timeout(GUARD, process).await?;
-    if commit == Commit::Whole {
-        ensure!(
-            matches!(
-                tally.seen.lock().as_slice(),
-                [seen] if seen.outcome == Err(Some(ErrorCategory::Transient))
-            ),
-            "the handler must receive a commit error"
-        );
-    }
-    let called = tally.calls.lock().clone();
-    ensure!(called == [0], "the old owner made the calls {called:?}");
+    check_abandonment(commit, &tally, &ids, &dedup, &decisions).await?;
     ensure!(
         cells.durable_writes() == writes,
         "the old owner staged again"
     );
-    for id in ids.iter() {
-        ensure!(
-            !dedup.exists(*id).await?,
-            "the old owner recorded a message"
-        );
-    }
     ensure!(
         timeout(GUARD, first.shutdown()).await?.is_none(),
         "the old owner committed the source"
     );
-    ensure!(
-        !tally.applied.load(Ordering::SeqCst),
-        "the old owner ran the commit hook"
-    );
+    // The next admission must observe the stopped coordinator.
+    ensure!(!shared.services(&manager).recover().await);
     ensure!(shared.stop.is_set(), "the partition did not stop");
-    tally.check(
-        length,
-        |index| (usize::from(index == 0), 0),
-        |index| ids[index],
-    )?;
-    let Some(saved) = decisions.saved().await? else {
-        bail!("the segment lost the decision");
-    };
-    let [run] = saved.runs() else {
-        bail!("the decision must contain one run");
-    };
-    check_commit_run(run, &ids, 0..0, 1)?;
 
     broker.expire();
     let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
@@ -175,6 +145,54 @@ async fn recover(commit: Commit, length: usize) -> Result<()> {
         resume(&script, &ids, &dedup, &handler, shared.services(&next)),
     )
     .await??;
+    shutdown.send_replace(ShutdownPhase::Cancelling);
+    check_redelivery(&tally, &ids)
+}
+
+async fn check_abandonment(
+    commit: Commit,
+    tally: &Tally,
+    ids: &[Uuid],
+    dedup: &MemoryDeduplicationStore,
+    decisions: &Decisions,
+) -> Result<()> {
+    if commit == Commit::Whole {
+        ensure!(
+            matches!(
+                tally.seen.lock().as_slice(),
+                [seen] if seen.outcome == Err(Some(ErrorCategory::Transient))
+            ),
+            "the handler must receive a commit error"
+        );
+    }
+    let called = tally.calls.lock().clone();
+    ensure!(called == [0], "the old owner made the calls {called:?}");
+    for id in ids {
+        ensure!(
+            !dedup.exists(*id).await?,
+            "the old owner recorded a message"
+        );
+    }
+    ensure!(
+        !tally.applied.load(Ordering::SeqCst),
+        "the old owner ran the commit hook"
+    );
+    tally.check(
+        ids.len(),
+        |index| (usize::from(index == 0), 0),
+        |index| ids[index],
+    )?;
+    let Some(saved) = decisions.saved().await? else {
+        bail!("the segment lost the decision");
+    };
+    let [run] = saved.runs() else {
+        bail!("the decision must contain one run");
+    };
+    check_commit_run(run, ids, 0..0, 1)
+}
+
+fn check_redelivery(tally: &Tally, ids: &[Uuid]) -> Result<()> {
+    let length = ids.len();
     let called = tally.calls.lock().clone();
     ensure!(
         called.iter().copied().eq(once(0).chain(0..length)),
@@ -197,6 +215,5 @@ async fn recover(commit: Commit, length: usize) -> Result<()> {
         tally.applied.load(Ordering::SeqCst),
         "the next owner omitted the commit hook"
     );
-    shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
 }

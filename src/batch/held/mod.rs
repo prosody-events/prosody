@@ -18,7 +18,7 @@ pub(crate) use call::Weight;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
-use super::error::{FlushError, PhaseFailure};
+use super::error::PhaseFailure;
 use super::method::flush_held;
 use super::{BatchAccessError, CancelSignal};
 use crate::Topic;
@@ -37,7 +37,6 @@ use call::{CallSends, Held, Mark};
 use futures::future::{OptionFuture, join3};
 use std::future::ready;
 use std::mem::take;
-use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -212,20 +211,10 @@ impl HeldWork {
             && self.call.refused.is_none()
     }
 
-    /// Refuses a commit that no transaction can publish when the work holds
-    /// a send. The work stays held for the end of the attempt.
-    ///
-    /// # Errors
-    ///
-    /// The failure of [`CommitWithSends`], when the work holds a send.
-    pub(crate) fn refuse_sends(&self) -> Result<(), FlushError> {
-        if self.unflushed.sends.is_empty() {
-            return Ok(());
-        }
-        Err(FlushError::Batch {
-            batch: Arc::from(SEND),
-            category: CommitWithSends.classify_error(),
-        })
+    /// Only a transactional input counts its sends at admission. Discard and
+    /// flush remove the same records from this count and the held work.
+    pub(in crate::batch) fn has_transactional_sends(&self) -> bool {
+        self.open.weight.records != 0
     }
 
     /// Moves out the work since the last commit, with the work of the

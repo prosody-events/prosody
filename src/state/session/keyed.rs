@@ -4,7 +4,6 @@ use super::checkpoint::{Extent, Publish, checkpoint, refuse_after_recovery, run_
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::{SessionInner, SessionParts};
 use crate::batch::{Access, AttemptGate, CommitKind, HandleScope};
-use crate::coordinator::Transactional;
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
@@ -373,9 +372,6 @@ where
             let access = view.lock_accesses().await;
             let permit = session.mutate_permit().await?;
             refuse_after_recovery(&session)?;
-            if inner.transactional.selected() {
-                view.refuse_sends()?;
-            }
             let emptied = view.flush(access, &permit, CommitKind::Collection).await?;
             if !inner.overlay.dirty().collection_dirty(&id) {
                 return Ok(StoreOutcome::NoOp);
