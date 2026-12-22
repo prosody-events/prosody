@@ -7,12 +7,14 @@ use super::super::table::{BatchRegistration, Row};
 use super::run::RunState;
 use super::scope::Lifecycle;
 use super::{Access, Accesses, AttemptGate, AttemptStatus, Emptied, HandleScope, RunView};
+use crate::producer::transaction::Transaction;
 use crate::state::access::StateAccessError;
 use crate::state::session::OpPermit;
 use std::marker::PhantomData;
 use std::mem::replace;
 use std::pin::pin;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
 /// The view of a session's attempt gate from one context clone: the gate and
 /// the scope of the clone.
@@ -22,13 +24,32 @@ pub struct AttemptView<'a> {
 }
 
 impl<'a> AttemptView<'a> {
+    pub(crate) fn check_collection_commit(&self) -> Result<(), StateAccessError> {
+        if self.gate.publisher.get().is_some() && self.gate.state.lock().held.has_sends() {
+            return Err(super::super::FlushError::HeldSends.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn publish(&self) -> Result<(), StateAccessError> {
+        let pending = self.gate.transaction.lock().take();
+        if let Some(Transaction::Decided(promoted)) = pending {
+            let (ack, wait) = oneshot::channel();
+            promoted
+                .send(ack)
+                .map_err(|_| StateAccessError::Terminated)?;
+            wait.await.map_err(|_| StateAccessError::Terminated)?;
+        }
+        Ok(())
+    }
+
     /// The run view of the gate.
     pub(crate) fn run_view(&self) -> RunView<'a> {
         self.gate.run_view()
     }
 
     /// The gate itself, for the cleanup of an attempt or a run.
-    pub(in crate::batch) fn gate(&self) -> &'a AttemptGate {
+    pub(crate) fn gate(&self) -> &'a AttemptGate {
         self.gate
     }
 

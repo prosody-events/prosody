@@ -75,6 +75,9 @@ where
         // The `settle` durability boundary never runs on this path, so a
         // registered collection could never be staged or recovered. Reject it
         // rather than silently accept a non-functional registration.
+        if !consumer_config.transactional_sends_from_topics.is_empty() {
+            return Err(ConsumerError::TransactionalSends);
+        }
         if keyed_state_config.has_registrations() {
             return Err(KeyedStateInitError::StateUnsupported.into());
         }

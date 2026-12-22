@@ -17,15 +17,17 @@ pub use provider::{StateAcquireError, StateManagerProvider};
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::ClassifyError;
+use crate::producer::transaction::{Decision, Pool, Publisher, failed};
+use crate::state::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::descriptor_identity::DescriptorIdentityStore;
 use crate::state::dirty::DirtyStore;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
+use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, KeyedStateSession, SessionParts, TerminationWatch};
 #[cfg(test)]
 use crate::state::store::CellStore;
@@ -43,7 +45,7 @@ use futures::FutureExt;
 use std::error::Error;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
 
 /// The identity store error of a backend.
@@ -155,6 +157,13 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
         termination: TerminationWatch,
     ) -> EventStateScope<Self::Session>;
 
+    /// Finish a pending transaction before dispatch starts on this partition.
+    fn recover<T: TriggerStore>(
+        &self,
+        timers: &TimerManager<T>,
+        shutdown: &watch::Receiver<ShutdownPhase>,
+    ) -> impl Future<Output = Result<(), StateAccessError>> + Send;
+
     /// Repairs the key's durable state before its first dispatch.
     ///
     /// An interrupted event can leave a Staged row and provisional cells in a
@@ -233,6 +242,9 @@ struct StateManagerInner<B, L>
 where
     B: StateBackend,
 {
+    pool: Arc<Pool>,
+    publisher: OnceLock<Publisher>,
+    selected: bool,
     cell: B::Cell,
     /// Per-partition shared dirty workspace; each session's [`Overlay`] shares
     /// it and clears its own key's sub-range at settle.
@@ -282,7 +294,9 @@ where
         event: EventRef,
         termination: TerminationWatch,
     ) -> EventStateScope<Self::Session> {
-        EventStateScope::new(KeyedStateSession::new(SessionParts {
+        let queue = self.inner.publisher.get();
+        let target = queue.map(|q| (q.clone(), key.clone(), event));
+        let session = KeyedStateSession::<B, L>::new(SessionParts {
             cell: self.inner.cell.clone(),
             dirty: self.inner.dirty.clone(),
             dedup: self.inner.dedup.clone(),
@@ -294,7 +308,44 @@ where
             checks: self.inner.checks.clone(),
             routes: self.inner.routes.clone(),
             termination,
-        }))
+        });
+        if let Some(target) = target {
+            let gate = session.attempt_view().gate();
+            gate.publisher.get_or_init(|| target);
+        }
+        EventStateScope::new(session)
+    }
+
+    async fn recover<T: TriggerStore>(
+        &self,
+        timers: &TimerManager<T>,
+        shutdown: &watch::Receiver<ShutdownPhase>,
+    ) -> Result<(), StateAccessError> {
+        let inner = &self.inner;
+        let segment = inner.segment_id;
+        let db = &inner.dedup;
+        let saved = db.pending(segment, None).await.map_err(failed)?;
+        if inner.selected && saved.is_none() {
+            return Err(StateAccessError::Unavailable);
+        }
+        let bytes = saved.unwrap_or_default();
+        if !bytes.is_empty() {
+            let decision: Decision = rmp_serde::from_slice(&bytes).map_err(failed)?;
+            let mut scope = AdmissionScope::new(shutdown);
+            scope.required = true;
+            for (key, stage, sources) in &decision.0 {
+                self.admit_unchecked(key, timers, &scope, *stage, sources)
+                    .await
+                    .map_err(|_| StateAccessError::Terminated)?;
+            }
+            inner.pool.resume(db, segment, Some(decision)).await?;
+            db.pending(segment, Some(&[])).await.map_err(failed)?;
+        }
+        if inner.selected {
+            let start = || inner.pool.start(db.clone(), segment, shutdown.clone());
+            inner.publisher.get_or_init(start);
+        }
+        Ok(())
     }
 
     async fn admit<T>(
@@ -316,7 +367,7 @@ where
             Ok(Some(false) | None) => {}
             Err(admission) => return admission,
         }
-        if let Err(admission) = self.admit_unchecked(&key, timers, &scope).await {
+        if let Err(admission) = self.admit_unchecked(&key, timers, &scope, None, &[]).await {
             return admission;
         }
         match admission_step(&scope, &key, "record the admission check", None, || {
@@ -340,9 +391,13 @@ pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionC
     loader: L,
 ) -> StateManager<PartitionBackend<D, MemoryDescriptorIdentityStore, S, K, MemoryPublicationStore>, L>
 {
+    use rdkafka::ClientConfig;
     StateManager {
         inner: Arc::new(StateManagerInner {
             cell,
+            pool: Pool::new(ClientConfig::new(), 2),
+            publisher: OnceLock::new(),
+            selected: false,
             dirty: Arc::new(DirtyStore::new()),
             dedup,
             loader,

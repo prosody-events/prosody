@@ -7,7 +7,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, RetryAlert};
 use crate::state::CommitDecision;
-use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion};
+use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion, StageId};
 use crate::state::resolve::resolve_event_marker;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
@@ -50,6 +50,7 @@ static ADMISSION_TORN: LazyLock<Counter<u64>> = LazyLock::new(|| {
 /// The shutdown signal and the alert of one key's admission. The steps of one
 /// admission share the alert.
 pub(super) struct AdmissionScope<'a> {
+    pub(super) required: bool,
     shutdown: &'a watch::Receiver<ShutdownPhase>,
     alert: RetryAlert,
 }
@@ -62,6 +63,7 @@ impl<'a> AdmissionScope<'a> {
     pub(super) fn new(shutdown: &'a watch::Receiver<ShutdownPhase>) -> Self {
         Self {
             shutdown,
+            required: false,
             alert: RetryAlert::default(),
         }
     }
@@ -147,6 +149,8 @@ where
         key: &Key,
         timers: &TimerManager<T>,
         scope: &AdmissionScope<'_>,
+        decided: Option<StageId>,
+        completed: &[EventRef],
     ) -> Result<(), Admission> {
         let states = self.load_markers(key, scope).await?;
         let mut legacy_events: SmallVec<[EventRef; 8]> = SmallVec::with_capacity(states.len());
@@ -189,6 +193,7 @@ where
         }
         let capacity = distinct.iter().map(|(.., run)| 2 + run.len()).sum();
         let mut sources: SmallVec<[EventRef; 32]> = SmallVec::with_capacity(capacity);
+        sources.extend_from_slice(completed);
         let mut retained = SmallVec::<[Origin<'_>; 16]>::with_capacity(distinct.len());
         let mut resolutions: SmallVec<[_; 8]> = SmallVec::with_capacity(states.len());
         for (collection, state) in &states {
@@ -199,7 +204,9 @@ where
             let Some(marker) = &state.staged else {
                 continue;
             };
-            let committed = if marker.version() == MarkerVersion::V1 {
+            let committed = if decided == Some(marker.stage()) {
+                true
+            } else if marker.version() == MarkerVersion::V1 {
                 legacy
                     .iter()
                     .any(|(event, decision)| *event == marker.event() && *decision == Some(true))
@@ -461,6 +468,7 @@ where
     let outcome = retry_step(&scope.alert, || scope.cancelled(), step, operation).await;
     match outcome {
         StepOutcome::Done(value) => Ok(Some(value)),
+        StepOutcome::Skip(_) if scope.required => Err(Admission::Abandoned),
         StepOutcome::Skip(_) => Ok(None),
         StepOutcome::Abandon => Err(Admission::Abandoned),
     }

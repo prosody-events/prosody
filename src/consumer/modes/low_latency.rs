@@ -165,6 +165,9 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
+        if !setup.consumer.transactional_sends_from_topics.is_empty() {
+            return Err(ConsumerError::TransactionalSends);
+        }
         let (components, keyed_state, heartbeats, max_uncommitted) =
             build_typed_state(&setup).await?;
         let retry = RetryMiddleware::new(low_latency_config.retry)?;

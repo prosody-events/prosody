@@ -7,15 +7,18 @@ use super::table::{BatchRegistration, Row, Used};
 use super::tables::Tables;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::DispatchProof;
+use crate::producer::transaction::{Publisher, Transaction};
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, OpPermit};
+use crate::{Key, state::EventRef};
 use futures::future::OptionFuture;
 use parking_lot::Mutex;
 use run::RunState;
 use scope::{Epoch, Lifecycle, MiddlewareScope, Tickets};
 use std::mem::take;
 use std::pin::pin;
+use std::sync::OnceLock;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -50,6 +53,8 @@ use uuid::Uuid;
 /// loop, or with an interpreter lock held.
 #[derive(Default)]
 pub struct AttemptGate {
+    pub(crate) publisher: OnceLock<(Publisher, Key, EventRef)>,
+    pub(crate) transaction: Mutex<Option<Transaction>>,
     state: Mutex<State>,
     asked: Notify,
     /// Wakes the waiters of a serve and of a lifecycle change.
@@ -231,6 +236,7 @@ impl AttemptGate {
     /// The permit shows that the caller holds the session gate for the whole
     /// reset.
     pub(crate) fn reset(&self, _permit: &OpPermit<'_>) {
+        self.transaction.lock().take();
         let mut state = self.state.lock();
         if !matches!(state.lifecycle, Lifecycle::Ended) {
             state.lifecycle = Lifecycle::Idle;
@@ -244,6 +250,7 @@ impl AttemptGate {
 
     /// Ends the event. Every handle then fails.
     pub(crate) fn end(&self) {
+        self.transaction.lock().take();
         self.state.lock().lifecycle = Lifecycle::Ended;
         self.changed.notify_waiters();
     }

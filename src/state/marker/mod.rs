@@ -45,7 +45,7 @@ pub use stage::ProvisionalStage;
 /// A Committed row certifies a Staged row exactly when their stage ids match.
 /// The event and the touched list play no part in the match. Each attempt
 /// creates its own id, so a Committed row certifies only its own attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StageId(Uuid);
 
 impl StageId {

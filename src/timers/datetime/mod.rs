@@ -24,7 +24,9 @@ const ROUND_UP_NANOS: u32 = 500_000_000;
 ///
 /// Conversions from higher-precision types round to the nearest second:
 /// sub-second values ≥500ms round up, <500ms round down.
-#[derive(Copy, Clone, Hash, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(
+    Copy, Clone, Hash, PartialEq, Eq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct CompactDateTime {
     epoch_seconds: u32,
 }

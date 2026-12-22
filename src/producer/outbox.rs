@@ -5,6 +5,7 @@ use crate::batch::{
     Answer, BatchAccessError, CancelSignal, EnqueueError, Outbox, Record, SendError,
 };
 use crate::codec::SerializeBufGuard;
+use crate::producer::transaction::Prepared;
 use crate::record::{RecordId, Sender};
 use crate::{Codec, EventIdentity, Topic};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
@@ -46,6 +47,17 @@ where
         Ok(Record::new(topic, key, None, id))
     }
 
+    fn prepare<'a>(&self, record: &'a Record, span: &Span) -> Result<Prepared<'a>, Self::Error> {
+        self.record(
+            OwnedHeaders::new_with_capacity(2),
+            &record.topic,
+            &record.key,
+            &record.id,
+            record.payload.as_deref(),
+            span,
+        )
+    }
+
     fn send_timeout(&self) -> Option<Duration> {
         match self.send_timeout {
             Timeout::After(timeout) => Some(timeout),
@@ -59,16 +71,7 @@ where
         span: &Span,
     ) -> Result<impl Future<Output = Result<(), Self::Error>> + Send + 'a, EnqueueError<Self::Error>>
     {
-        let built = self
-            .record(
-                OwnedHeaders::new_with_capacity(2),
-                &record.topic,
-                &record.key,
-                &record.id,
-                record.payload.as_deref(),
-                span,
-            )
-            .map_err(EnqueueError::Failed)?;
+        let built = self.prepare(record, span).map_err(EnqueueError::Failed)?;
         let delivery = self
             .producer
             .send_result(built)

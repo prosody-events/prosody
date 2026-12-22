@@ -366,6 +366,7 @@ where
             let view = inner.attempt_gate.attempt_view(session.scope);
             let access = view.lock_accesses().await;
             let permit = session.mutate_permit().await?;
+            view.check_collection_commit()?;
             let emptied = view.flush(access, &permit).await?;
             if !inner.overlay.dirty().collection_dirty(&id) {
                 return Ok(StoreOutcome::NoOp);

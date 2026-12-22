@@ -150,11 +150,12 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
     let (steps, context) = (session.clone(), context.clone());
     run_to_end(&session, async move {
         let checkpoint = steps.checkpoint().await?;
+        let view = steps.attempt_view();
         let Some((persisted, returned)) = checkpoint.completed else {
-            return Ok(());
+            return view.publish().await;
         };
         let Some((markers, count)) = returned.unrecorded() else {
-            return Ok(());
+            return view.publish().await;
         };
         // Each durability sequence has its own alert, as each settle does.
         let alert = RetryAlert::default();
@@ -165,7 +166,7 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
             .attempt_view()
             .run_view()
             .recorded(returned, recorded_all);
-        Ok(())
+        view.publish().await
     })
     .await
 }
@@ -237,7 +238,16 @@ where
     let permit = lifecycle.close_state().await;
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
-    let recorded = match (settlement, category, lifecycle.take_stage(&permit)) {
+    let stage = lifecycle.take_stage(&permit);
+    let gate = lifecycle.attempt_view().gate();
+    if let (Settlement::Final, None, Some(value)) = (settlement, category, &stage)
+        && let Err(error) = value.decide(gate, lifecycle.message_marker(), true).await
+    {
+        error!(%error, "Prosody could not confirm the send decision.");
+        abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
+        return Settled::Abandoned;
+    }
+    let recorded = match (settlement, category, stage) {
         // The first successful promote is the commit point.
         (Settlement::Final, None, Some(StageResult::Staged(staged))) => {
             match staged.promote(&alert, shutdown).await {

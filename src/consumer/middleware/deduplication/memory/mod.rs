@@ -13,6 +13,7 @@ use uuid::Uuid;
 /// In-memory deduplication store backed by a lock-free hash set.
 #[derive(Clone, Debug)]
 pub struct MemoryDeduplicationStore {
+    pending: Arc<scc::HashMap<Uuid, Vec<u8>>>,
     set: Arc<HashSet<Uuid, RandomState>>,
 }
 
@@ -27,6 +28,7 @@ impl MemoryDeduplicationStore {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            pending: Arc::default(),
             set: Arc::new(HashSet::with_hasher(RandomState::new())),
         }
     }
@@ -40,6 +42,19 @@ impl Default for MemoryDeduplicationStore {
 
 impl DeduplicationStore for MemoryDeduplicationStore {
     type Error = Infallible;
+
+    async fn pending(&self, id: Uuid, data: Option<&[u8]>) -> Result<Option<Vec<u8>>, Self::Error> {
+        if let Some(bytes) = data {
+            if bytes.is_empty() {
+                self.pending.remove_async(&id).await;
+            } else {
+                self.pending.upsert_async(id, bytes.to_vec()).await;
+            }
+            return Ok(Some(Vec::new()));
+        }
+        let saved = self.pending.read_async(&id, |_, v| v.clone()).await;
+        Ok(Some(saved.unwrap_or_default()))
+    }
 
     async fn exists(&self, id: Uuid) -> Result<bool, Self::Error> {
         Ok(self.set.contains_async(&id).await)

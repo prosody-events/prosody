@@ -42,6 +42,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::peer::response::headers::ResultRequest;
 use crate::peer::response::sender::{DropReason, PeerMetricSource, ResponseRoute, stage};
+use crate::producer::transaction::Prepared;
 use crate::record::Sender;
 use crate::subsystem::SubsystemName;
 use crate::timers::Trigger;
@@ -289,6 +290,10 @@ where
 
     fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError> {
         self.outbox.excise(topic, key, sender)
+    }
+
+    fn prepare<'a>(&self, record: &'a Record, span: &Span) -> Result<Prepared<'a>, O::Error> {
+        self.outbox.prepare(record, span)
     }
 
     fn send_timeout(&self) -> Option<Duration> {

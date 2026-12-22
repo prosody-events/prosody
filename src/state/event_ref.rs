@@ -10,7 +10,7 @@ use crate::timers::datetime::CompactDateTime;
 use uuid::Uuid;
 
 /// Durable reference to the upstream event that owns a provisional cell.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EventRef {
     /// Kafka message event identified by its deduplication marker.
     Message {
@@ -32,7 +32,7 @@ impl EventRef {
 }
 
 /// Durable timer identity stored in a provisional cell.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TimerEventRef {
     /// Timer namespace.
     pub timer_type: TimerType,

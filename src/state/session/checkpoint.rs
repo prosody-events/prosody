@@ -73,13 +73,17 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     let (head, run) = returned.as_ref().map(EarlierCalls::evidence).unzip();
     let run = run.unwrap_or_default();
     if names.is_empty() {
+        let clean = StageResult::<B::Cell, B::Checks>::Clean(Clean(run.clone()));
+        clean.decide(&inner.attempt_gate, head, false).await?;
         return Ok(returned.map(|returned| (Persisted::Clean(Clean(run)), returned)));
     }
     let evidence = new_evidence(inner, &names, head, run);
     let event = evidence.stage.event();
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();
-    let persisted = match stage(inner, event, &names, evidence, STAGE, &alert).await {
+    let staged = stage(inner, event, &names, evidence, STAGE, &alert).await;
+    staged.decide(&inner.attempt_gate, head, false).await?;
+    let persisted = match staged {
         StageResult::Clean(clean) => Persisted::Clean(clean),
         StageResult::Staged(staged) => staged
             .promote(&alert, shutdown)

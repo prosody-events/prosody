@@ -5,6 +5,7 @@ use super::Answer;
 use crate::consumer::event_context::EventContextError;
 use crate::error::ClassifyError;
 use crate::otel::{context_with_parent, mark_failed};
+use crate::producer::transaction::Prepared;
 use crate::record::{RecordId, Sender};
 use crate::{Key, Topic};
 use futures::FutureExt;
@@ -45,7 +46,7 @@ pub struct Record {
 /// drops the records of that call only, and the replay of its message sends
 /// them again.
 #[derive(Default)]
-pub(crate) struct Sends(SmallVec<[Record; 1]>);
+pub(crate) struct Sends(pub(super) SmallVec<[Record; 1]>);
 
 /// Where the held records of a leaf go. `()` has no producer, so each send
 /// fails `Unregistered`.
@@ -79,6 +80,10 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     ///
     /// Returns `Unregistered` without a producer.
     fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError>;
+
+    fn prepare<'a>(&self, _record: &'a Record, _span: &Span) -> Result<Prepared<'a>, Self::Error> {
+        Err(self.stopped())
+    }
 
     /// The longest wait of one flush for room in the producer queue. `None`
     /// waits until the signal fires.
@@ -129,7 +134,7 @@ impl Record {
     /// The span of a send or an excise, as a child of the call's trace
     /// context. It has the fields of the span of `ProsodyProducer::send_owned`.
     /// One span covers the enqueue and the delivery of the record.
-    fn span(&self) -> Span {
+    pub(super) fn span(&self) -> Span {
         let span = if let Some(payload) = &self.payload {
             info_span!(
                 "send",

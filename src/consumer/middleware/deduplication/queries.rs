@@ -11,6 +11,8 @@ cassandra_queries! {
     /// `insert` returns Ok the framework commits the Kafka offset, so the
     /// write must be observable by any subsequent reader in the local DC.
     pub struct DeduplicationQueries {
+        save: ("INSERT INTO $keyspace.{} (segment_id, recovery_data) VALUES (?, ?)", "pending_sends"),
+        pending: ("SELECT recovery_data FROM $keyspace.{} WHERE segment_id = ?", "pending_sends"),
         /// Check if a deduplication ID exists.
         check_exists: (
             "SELECT id FROM $keyspace.{} WHERE id = ?",

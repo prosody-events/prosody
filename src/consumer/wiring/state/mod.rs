@@ -10,6 +10,8 @@ use crate::consumer::middleware::deduplication::{
 use crate::error::ClassifyError;
 use crate::kafka::{LogContext, base_config};
 use crate::loader::{KafkaLoader, MemoryLoader};
+use crate::producer::transaction::Pool;
+use crate::state::CommitMode;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -51,6 +53,8 @@ pub(crate) struct KeyedStateInputs {
     topics: Vec<Topic>,
     /// The base configuration of the client that fetches partition counts.
     kafka: ClientConfig,
+    limit: usize,
+    transactional: Vec<String>,
     mock: bool,
     /// The deduplication TTL, which is also the TTL of the commit evidence.
     dedup_ttl: CompactDuration,
@@ -70,6 +74,14 @@ impl KeyedStateInputs {
         CompactDuration::try_from(consumer_config.slab_size)
             .map_err(ConsumerError::InvalidSlabSize)?;
         let registry = Arc::new(config.build_registry().map_err(KeyedStateInitError::from)?);
+        if !consumer_config.transactional_sends_from_topics.is_empty()
+            && registry.collections().any(|(kind, name)| {
+                let def = registry.def_for(kind, name);
+                def.ttl.is_some() || def.commit_mode != CommitMode::ReadCommitted
+            })
+        {
+            return Err(ConsumerError::TransactionalSends);
+        }
         let subscribed = &consumer_config.subscribed_topics;
         if registry.has_published()
             && let Some(pattern) = subscribed.iter().find(|name| name.starts_with('^'))
@@ -87,6 +99,8 @@ impl KeyedStateInputs {
             owned: OwnedPartitions::default(),
             registry,
             topics,
+            limit: consumer_config.max_concurrent_transactions,
+            transactional: consumer_config.transactional_sends_from_topics.clone(),
             kafka: base_config(
                 consumer_config.bootstrap_servers.join(","),
                 consumer_config.connections_max_idle,
@@ -101,13 +115,16 @@ impl KeyedStateInputs {
     /// per assignment from it; the pending-index scanner travels inside
     /// the backend the factory mints.
     fn provider<B, L>(&self, backend: B, loader: L) -> StateManagerProvider<B, L> {
-        StateManagerProvider::new(
+        let mut provider = StateManagerProvider::new(
             backend,
             loader,
             self.registry.clone(),
             self.group.clone(),
             self.dedup_ttl,
-        )
+        );
+        provider.pool = Pool::new(self.kafka.clone(), self.limit);
+        provider.transactional.clone_from(&self.transactional);
+        provider
     }
 
     /// Opens the local keyed-state cache that a Cassandra backend reads

@@ -32,6 +32,7 @@ mod config;
 mod error;
 mod injector;
 mod outbox;
+pub(crate) mod transaction;
 
 use config::client_config;
 pub use config::{

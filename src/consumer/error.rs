@@ -27,6 +27,10 @@ use validator::ValidationErrors;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConsumerError {
+    /// The consumer cannot recover transactional sends with these settings.
+    #[error("transactional sends require Pipeline mode and ReadCommitted state without a TTL")]
+    TransactionalSends,
+
     /// Indicates invalid consumer configuration.
     #[error("invalid consumer configuration: {0:#}")]
     Configuration(#[from] ValidationErrors),

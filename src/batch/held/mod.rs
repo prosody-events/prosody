@@ -17,7 +17,11 @@ use super::method::flush_held;
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
 use crate::error::ClassifyError;
+use crate::producer::transaction::{Output, Transaction};
 use crate::record::Sender;
+use crate::state::descriptor::Registered;
+use crate::state::session::LifecycleAccess;
+use crate::state::session::sealed::StateLifecycle;
 use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 use answer::{Answers, deliver_all};
@@ -136,6 +140,10 @@ impl HeldWork {
         }
     }
 
+    pub(super) fn has_sends(&self) -> bool {
+        !self.unflushed.sends.is_empty()
+    }
+
     /// Whether no work waits for a flush.
     pub(crate) fn is_empty(&self) -> bool {
         let unflushed = &self.unflushed;
@@ -228,8 +236,30 @@ impl Unflushed {
             timers,
             answers,
         } = self;
-        let sends = (!sends.is_empty())
-            .then(|| flush_held("prosody::send", cancel, sends.flush(outbox, cancel)));
+        let sends = (!sends.is_empty()).then(|| {
+            flush_held("prosody::send", cancel, async {
+                let session = context
+                    .state(Registered::new(LifecycleAccess))
+                    .map_err(|_| outbox.stopped())?;
+                let gate = session.attempt_view().gate();
+                if gate.publisher.get().is_none() {
+                    return sends.flush(outbox, cancel).await;
+                }
+                let mut batch = Vec::with_capacity(sends.len());
+                for record in sends.0 {
+                    let headers = outbox.prepare(&record, &record.span())?.headers;
+                    batch.push(Output {
+                        topic: record.topic,
+                        key: record.key,
+                        value: record.payload,
+                        headers,
+                        partition: None,
+                    });
+                }
+                *gate.transaction.lock() = Some(Transaction::Held(batch));
+                Ok(())
+            })
+        });
         let timers = timers
             .as_ref()
             .map(|timers| flush_held("prosody::timer", cancel, context.apply_timers(timers)));

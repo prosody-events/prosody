@@ -169,6 +169,10 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
         let markers = head.into_iter().chain(later).skip(recorded);
         record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?;
     }
+    if let Err(error) = lifecycle.attempt_view().publish().await {
+        tracing::error!(%error, "Kafka did not confirm the transaction.");
+        return None;
+    }
     Some(Recorded(()))
 }
 

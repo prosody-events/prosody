@@ -1,19 +1,21 @@
 use super::SessionInner;
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
-use crate::batch::{AttemptView, CallScope, EarlierCalls};
+use crate::batch::{AttemptGate, AttemptView, CallScope, EarlierCalls};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::error::RetryAlert;
+use crate::producer::transaction::Transaction;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, LaterIds};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CellStore;
-use crate::state::{StateBackend, StateKey, TimerEventRef};
+use crate::state::{EventRef, StateBackend, StateKey, TimerEventRef};
 use crate::state::{StateName, StateType};
 use std::future::Future;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -168,6 +170,45 @@ pub struct Rejection<S: CellStore> {
 }
 
 impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
+    pub(crate) async fn decide(
+        &self,
+        gate: &AttemptGate,
+        head: Option<MessageMarker>,
+        final_call: bool,
+    ) -> Result<(), StateAccessError> {
+        let Some((queue, key, event)) = gate.publisher.get() else {
+            return Ok(());
+        };
+        let Some(Transaction::Held(records)) = gate.transaction.lock().take() else {
+            return Ok(());
+        };
+        let (id, run) = match self {
+            Self::Staged(s) => (
+                s.collections.first().map(|c| c.stage.marker().stage()),
+                &s.later,
+            ),
+            Self::Clean(c) => (None, &c.0),
+            _ => return Ok(()),
+        };
+        let mut sources = Vec::with_capacity(run.len() + 2);
+        if final_call && matches!(event, EventRef::Timer(_)) {
+            sources.push(*event);
+        }
+        let first = head.map(MessageMarker::into_uuid);
+        for dedup_id in first.into_iter().chain(run.ids()) {
+            sources.push(EventRef::Message { dedup_id });
+        }
+        let origin = (key.clone(), id, sources);
+        let (reply, wait) = oneshot::channel();
+        queue
+            .send((origin, records, reply))
+            .await
+            .map_err(|_| StateAccessError::Terminated)?;
+        let promoted = wait.await.map_err(|_| StateAccessError::Terminated)?;
+        *gate.transaction.lock() = Some(Transaction::Decided(promoted));
+        Ok(())
+    }
+
     /// The status of this result at the end of an attempt.
     pub(crate) fn status(&self) -> StageStatus {
         match self {

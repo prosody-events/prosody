@@ -112,6 +112,7 @@ pub mod uncommitted;
     Hash,
     Ord,
     PartialOrd,
+    serde::Deserialize,
     Serialize,
     strum::EnumCount,
     strum::VariantArray,

@@ -27,6 +27,18 @@ pub struct CassandraDeduplicationStore {
 impl DeduplicationStore for CassandraDeduplicationStore {
     type Error = CassandraStoreError;
 
+    async fn pending(&self, id: Uuid, data: Option<&[u8]>) -> Result<Option<Vec<u8>>, Self::Error> {
+        let db = self.store.session();
+        let q = &self.queries;
+        if let Some(bytes) = data {
+            db.execute_unpaged(&q.save, (id, bytes)).await?;
+            return Ok(Some(Vec::new()));
+        }
+        let result = db.execute_unpaged(&q.pending, (id,)).await?;
+        let row = result.into_rows_result()?.maybe_first_row::<(Vec<u8>,)>()?;
+        Ok(Some(row.unwrap_or_default().0))
+    }
+
     async fn exists(&self, id: Uuid) -> Result<bool, Self::Error> {
         if self.cache.get(&id).is_some() {
             return Ok(true);

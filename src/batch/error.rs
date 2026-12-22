@@ -155,6 +155,9 @@ pub enum BatchAsyncError<E> {
 /// the handler returns the error.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum FlushError {
+    /// Only a context commit can publish held transactional sends.
+    #[error("commit the context to include transactional sends")]
+    HeldSends,
     /// The commit runs inside an access closure. It fails immediately,
     /// because it would wait for that closure. This is the commit's form of
     /// [`BatchAccessError::Reentered`].
@@ -287,6 +290,7 @@ impl<E: ClassifyError> ClassifyError for BatchAsyncError<E> {
 impl ClassifyError for FlushError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
+            Self::HeldSends => ErrorCategory::Permanent,
             Self::Reentered => ErrorCategory::Transient,
             Self::Batch { category, .. } => *category,
         }

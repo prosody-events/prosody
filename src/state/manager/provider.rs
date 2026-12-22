@@ -2,6 +2,7 @@
 
 use super::{IdentityErr, PartitionStateProvider, StateManager, StateManagerInner};
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::producer::transaction::Pool;
 use crate::segment::partition_segment_id;
 use crate::state::descriptor_identity::{DescriptorIdentityError, acquire_descriptor_identities};
 use crate::state::dirty::DirtyStore;
@@ -10,7 +11,7 @@ use crate::state::{StateBackend, StateBackendFactory};
 use crate::timers::duration::CompactDuration;
 use crate::{Partition, Topic};
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use tokio::sync::OnceCell;
 
@@ -20,6 +21,8 @@ use tokio::sync::OnceCell;
 /// unpublished collections.
 #[derive(Clone)]
 pub struct StateManagerProvider<F, L> {
+    pub(crate) pool: Arc<Pool>,
+    pub(crate) transactional: Vec<String>,
     backend: F,
     loader: L,
     registry: Arc<CollectionDefRegistry>,
@@ -64,6 +67,8 @@ impl<F, L> StateManagerProvider<F, L> {
             registry,
             consumer_group,
             dedup_ttl,
+            transactional: Vec::new(),
+            pool: Pool::new(rdkafka::ClientConfig::new(), 2),
             validated: Arc::new(OnceCell::new()),
         }
     }
@@ -110,6 +115,9 @@ where
             .ok_or(StateAcquireError::Unrouted(topic))?;
         Ok(StateManager {
             inner: Arc::new(StateManagerInner {
+                pool: self.pool.clone(),
+                publisher: OnceLock::new(),
+                selected: self.transactional.iter().any(|t| t == topic.as_ref()),
                 cell: backend.cell(),
                 dirty: Arc::new(DirtyStore::new()),
                 dedup,

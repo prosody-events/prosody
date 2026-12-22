@@ -226,6 +226,14 @@ async fn run_partition<T, D, S, M, P, Q>(
         return;
     };
 
+    let resume = || state_manager.recover(&timer_manager, &shutdown_rx);
+    if retry_init(&shutdown_rx, &partition_info, "recover sends", resume)
+        .await
+        .is_none()
+    {
+        return;
+    }
+
     spawn(metrics::run(
         timer_manager.clone(),
         group_id.clone(),

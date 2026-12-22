@@ -73,6 +73,15 @@ const MAX_FETCH_WAIT: Duration = Duration::from_secs(59);
 /// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
 pub struct ConsumerConfiguration {
+    /// Maximum number of simultaneous Kafka transactions for this client.
+    #[builder(default = "2")]
+    #[validate(range(min = 1_usize, max = 1024_usize))]
+    pub max_concurrent_transactions: usize,
+
+    /// Input topics whose context sends commit after keyed state.
+    #[builder(default)]
+    pub transactional_sends_from_topics: Vec<String>,
+
     /// List of Kafka bootstrap servers.
     ///
     /// Environment variable: `PROSODY_BOOTSTRAP_SERVERS`
