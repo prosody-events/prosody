@@ -146,10 +146,6 @@ impl<P> UncommittedMessage<P> {
     pub(crate) fn message(&self) -> &ConsumerMessage<P> {
         &self.inner
     }
-
-    fn processing_state(&self) -> Arc<ArcSwapOption<ProcessingState>> {
-        self.inner.processing_state.clone()
-    }
 }
 
 impl<P: Send + Sync + 'static> Uncommitted for UncommittedMessage<P> {
@@ -208,7 +204,7 @@ impl<P: Send + 'static> ProcessScope for UncommittedMessage<P> {
     type Guard = MessageProcessGuard;
 
     fn process_scope(&self) -> Self::Guard {
-        MessageProcessGuard(self.processing_state())
+        self.inner.process_scope()
     }
 }
 
@@ -405,6 +401,12 @@ impl<P> ConsumerMessage<P> {
         state
             .as_deref()
             .map_or_else(Span::none, |state| state.span.clone())
+    }
+
+    /// When dispatch ends, release the span and permit for all copies.
+    /// Each copy keeps its payload.
+    pub(crate) fn process_scope(&self) -> MessageProcessGuard {
+        MessageProcessGuard(Arc::clone(&self.processing_state))
     }
 
     /// Releases the message's span and buffer permit.
