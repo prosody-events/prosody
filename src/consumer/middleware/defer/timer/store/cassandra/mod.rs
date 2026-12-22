@@ -156,7 +156,7 @@ impl CassandraTimerDeferStore {
         trigger
     }
 
-    /// A V6 hint can outlive its row. The reverse read confirms a hint
+    /// A V5 hint can outlive its row. The reverse read confirms a hint
     /// at the tail. Check any other hint at its exact time. Use the
     /// live row's TTL in both cases.
     async fn read_next_static(
@@ -189,7 +189,7 @@ impl CassandraTimerDeferStore {
                 (row.decode(self, start, tail_ttl)?, tail_ttl)
             }
             hint => {
-                // V6 could save the signed minimum. Read the live minimum in
+                // V5 could save the signed minimum. Read the live minimum in
                 // application order before we trust a hint on another row.
                 let Some((raw, ttl)) = self.first(*segment_id, key, None, bound).await? else {
                     return Ok(Cached::lasting(None));

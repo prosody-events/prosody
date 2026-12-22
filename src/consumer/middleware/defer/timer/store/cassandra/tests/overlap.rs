@@ -40,13 +40,13 @@ async fn a_replay_preserves_the_other_waiting_pair() -> Result<()> {
     };
     for time in [late, early] {
         // The test cluster cannot expire cells after 2038. Seed both
-        // coordinates with a short TTL and keep the V6 hint on the late row.
+        // coordinates with a short TTL and keep the V5 hint on the late row.
         store.seed_timer(&key, time, Some(0_i32), 600_i32).await?;
         let selected = store
             .get_next_deferred_timer(&key)
             .await?
             .ok_or_eyre("missing head")?;
-        assert_eq!(selected.trigger.time, time, "V6 kept the signed minimum");
+        assert_eq!(selected.trigger.time, time, "V5 kept the signed minimum");
         store.set_successor(&selected, Some(&next)).await?;
         store.evict(&key);
     }

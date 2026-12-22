@@ -73,7 +73,7 @@ impl CassandraTimerDeferStore {
         Ok((has_clustering, next_set, rc_set))
     }
 
-    /// Insert a row without a hint. V6 can leave an older hint in place.
+    /// Insert a row without a hint. V5 can leave an older hint in place.
     pub(crate) async fn seed_timer(
         &self,
         key: &Key,

@@ -1,4 +1,4 @@
-//! A V6 hint can have more time left than the row that it names.
+//! A V5 hint can have more time left than the row that it names.
 
 use super::*;
 use crate::cassandra::TABLE_DEFERRED_TIMERS;
@@ -8,7 +8,7 @@ use color_eyre::eyre::eyre;
 #[tokio::test]
 async fn a_tagged_hint_cannot_revive_an_expired_row() -> color_eyre::Result<()> {
     let store = build_test_store().await?;
-    let key = key("v6-expiry");
+    let key = key("v5-expiry");
     let segment = store.segment_id().await?;
     let head = LegacyHint {
         time: CompactDateTime::from(10_u32),
@@ -43,7 +43,7 @@ async fn a_tagged_hint_cannot_revive_an_expired_row() -> color_eyre::Result<()> 
             .await?;
     }
 
-    // V6 renewed the hint when it removed the previous head.
+    // V5 renewed the hint when it removed the previous head.
     let update = format!(
         "UPDATE {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} USING TTL 7200 SET next_timer = ?, \
          retry_count = ? WHERE segment_id = ? AND key = ?"
@@ -55,7 +55,7 @@ async fn a_tagged_hint_cannot_revive_an_expired_row() -> color_eyre::Result<()> 
     let first = store
         .get_next_deferred_timer(&key)
         .await?
-        .ok_or_else(|| eyre!("the live V6 head disappeared"))?;
+        .ok_or_else(|| eyre!("the live V5 head disappeared"))?;
     assert_eq!(first.trigger.time, head.time);
     assert!(
         first.remaining().seconds() <= ttl.cast_unsigned(),
