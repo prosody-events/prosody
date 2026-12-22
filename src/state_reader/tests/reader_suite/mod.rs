@@ -13,8 +13,7 @@
 //! Trace generators favor inserts. Trace shrinking preserves event structure.
 
 use super::support::{
-    OwnerSession, ReaderBackend, all_match, collect_stream, owner_commit_cell, source_state_key,
-    state_name,
+    ReaderBackend, all_match, collect_stream, owner_commit_cell, source_state_key, state_name,
 };
 use crate::Key;
 use crate::Topic;
@@ -27,6 +26,7 @@ use crate::state::descriptor_identity::DurableDescriptorIdentity;
 use crate::state::identity::StateKey;
 use crate::state::order_codec::I64KeyCodec;
 use crate::state::tests::collection_suite::{DequeOp, KEY_POOL, MapOp, Trace};
+use crate::state::tests::support::SessionOver;
 use crate::state::tests::support::reader_residue;
 use crate::state_reader::backend::ReaderBackend as CoreReaderBackend;
 use crate::state_reader::{PartitionCount, StateReader};
@@ -78,10 +78,10 @@ where
 
 /// The concrete Map handle the owner session binds.
 type OwnerMapHandle<B> =
-    MapHandle<OwnerSession<<B as ReaderBackend>::OwnerCell>, I64KeyCodec, JsonCodec>;
+    MapHandle<SessionOver<<B as ReaderBackend>::OwnerCell>, I64KeyCodec, JsonCodec>;
 
 /// The concrete Deque handle the owner session binds.
-type OwnerDequeHandle<B> = DequeHandle<OwnerSession<<B as ReaderBackend>::OwnerCell>, JsonCodec>;
+type OwnerDequeHandle<B> = DequeHandle<SessionOver<<B as ReaderBackend>::OwnerCell>, JsonCodec>;
 
 /// Applies one Map event's ops to the owner `handle` (ignoring the generators'
 /// mid-handler `Get`/`Commit`, which are no-ops for a committed read).

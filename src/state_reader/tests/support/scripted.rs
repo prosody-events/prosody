@@ -2,7 +2,7 @@
 //! refresh suites drive: a scripted cell source, a read-counting identity
 //! store, and the deps bundle that wires them together.
 
-use super::owner::{OwnerSession, owner_commit, registry_of, source_state_key};
+use super::owner::{owner_commit, registry_of, source_state_key};
 use super::{mock_count, state_name, subsystem};
 use crate::codec::JsonCodec;
 use crate::error::{ClassifyError, ErrorCategory};
@@ -22,6 +22,7 @@ use crate::state::registry::CollectionDef;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::{Answers, ReadBatch};
 use crate::state::tests::support::ScriptedPublicationStore;
+use crate::state::tests::support::SessionOver;
 use crate::state::{StateName, StateType};
 use crate::state_reader::backend::{ReaderComponents, ScriptedReaderBackend};
 use crate::state_reader::cache::ReaderCache;
@@ -378,7 +379,7 @@ impl<D: StateDescriptor> ScriptedEnv<D> {
         ops: F,
     ) -> Result<StateKey>
     where
-        F: FnOnce(D::Handle<OwnerSession<MemoryCellStore>>) -> Fut,
+        F: FnOnce(D::Handle<SessionOver<MemoryCellStore>>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         let state_key = source_state_key(tp, group, key, self.count)?;

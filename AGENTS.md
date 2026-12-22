@@ -2,6 +2,23 @@
 
 Distributed Kafka consumer framework with a timer system and pluggable storage backends. This file documents the patterns and practices coding agents should follow when working in this repository.
 
+## Reviews and delivery
+
+For maintainer delivery, [assign the owner](DELIVERY.md#ownership) when work starts.
+Verify the GitHub assignee on both the issue and the PR before review.
+
+Keep the PR in draft during [Automated review](DELIVERY.md#automated-review).
+Complete [Decomplect](DELIVERY.md#decomplect-review) for nontrivial code, including fixes.
+Check correctness, simplicity and runtime cost. Report the findings for the reviewed revision.
+For the final feature PR, also [check how the components work together](DELIVERY.md#feature-composition).
+
+Move to [Human review](DELIVERY.md#human-review) only after the review and required checks pass on the current commit.
+Respond to maintainer feedback. Preserve explicit draft holds.
+Leave approval and merge to the maintainer. Never approve a PR, enable auto-merge or merge a PR.
+
+The [maintainer workflows](DELIVERY.md#maintainer-workflows) are optional.
+Contributors can use their own tools and do not need project access.
+
 ## Design Principles
 
 These come before everything else. Every change is judged against them.
@@ -828,65 +845,57 @@ reference implementation.
 
 ## Workflows
 
-When launching multi-agent workflows or subagents:
+Run simple commands directly. Choose the cheapest qualified setting.
+**Choose the model and effort for each subagent based on the current task.**
+Set both explicitly when you launch a Codex or Claude Code subagent.
+Before you reuse a subagent, check that its model, effort and context fit
+the new task. Otherwise, start a new subagent with the required settings.
+Apply the same acceptance criteria to both clients. Verify each delegated result before approval.
+Archive a subagent’s thread after you verify its work and finish all follow-up tasks.
+Check that all its subagents have finished first.
 
-- **Set the model and the effort on every agent.** Do not let an agent
-  inherit the session model or the model's default effort. The defaults
-  differ: Opus 5.5 and Haiku 5.5 default to `medium`, and Sonnet 5.5 and
-  Fable 5.2 default to `high`. Pick the cheapest row that does the task well.
-  Never downgrade a stage whose output gates a commit or ship decision.
+| Task | Codex | Claude Code |
+| --- | --- | --- |
+| Grep, checks, file moves, extraction | `gpt-6-luna` high | Haiku 5.5 low |
+| Lookups, summaries, PR inventory and status | `gpt-6.2-sol` low | Haiku 5.5 medium |
+| Documentation research and code tracing | Parent agent | Opus 5.5 medium |
+| Narrow edits with a complete check | `gpt-6.2-sol` low | Sonnet 5.5 medium |
+| General implementation | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| CI diagnosis, reproduction and fixes | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| Write tests and falsify properties | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| Local refactors and simplification | `gpt-6.2-sol` medium | Opus 5.5 medium |
+| Design within existing constraints | `gpt-6.2-sol` medium | Opus 5.5 medium |
+| Complex architecture or simplification | `gpt-6.3-astra` high | Fable 5.2 high |
+| Focused review and finding checks | `gpt-6.2-sol` low | Sonnet 5.5 high |
+| Broader review of a diff | `gpt-6.1-terra` medium | Opus 5.5 high |
+| Optimize allocation, layout and I/O | `gpt-6.3-astra` high | Opus 5.5 high |
+| Find and fix repository defects | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| Investigate unresolved defects | `gpt-6.3-astra` high | Fable 5.2 low |
+| Critical code and adversarial verification | `gpt-6.3-astra` high | Opus 5.5 high |
+| Plan issues, dependencies, tests and handoffs | `gpt-6.3-astra` medium | Opus 5.5 medium |
+| Update GitHub projects and reconcile PRs | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| Supervise workers, capacity, blockers and merge order | `gpt-6.3-astra` high | Opus 5.5 high |
+| Verify acceptance at the PR head | `gpt-6.2-sol` medium | Opus 5.5 medium |
+| Independent feature composition review | `gpt-6.3-astra` high | Opus 5.5 high |
+| Verify integration, release and rollback | `gpt-6.3-astra` high | Opus 5.5 high |
 
-  | Task | Model | Effort |
-  | --- | --- | --- |
-  | Mechanical work: grep enumeration, gate commands, file moves | Haiku 5.5 | `low` |
-  | Lookups, documentation research, summaries, checkable extraction | Haiku 5.5 | `medium` |
-  | Narrow review lenses, narrow edits that follow a clear rule | Sonnet 5.5 | `high` |
-  | Implementation, design, refactors, most agent work | Opus 5.5 | `medium` |
-  | Correctness-critical code: concurrency, durability, state machines | Opus 5.5 | `high` |
-  | Defect search, adversarial verification, long unattended runs | Fable 5.2 | `high` |
+- **Routine.** Treat a configuration rename as a narrow edit.
+- **Standard.** Start with the task row. Escalate only unresolved work.
+- **Complex.** Use critical settings for transactions, concurrency, durability and state machines.
+  Trace retries and restarts. Use complex design settings for changes to ownership, ordering or recovery.
+  Apply the same rules to reviews and simplification.
+- For unattended runs, choose for the hardest decision. Final reviewers must match or exceed the author's settings.
+- Use the task rows for `seti2-decomplect` and `seti2-feature-delivery`.
+- In Codex, set `fork_turns="none"`, `model` and `reasoning_effort`. Include the task context in the prompt.
+- In Claude Code, disable the advisor in each agent prompt.
+- Do not use `max` or fast mode. Reserve `xhigh` for measured gains.
 
-- **The continuum.** Anthropic measured cost per solved task on a SWE-bench
-  Pro subset in November 2026. Lower rows cost more and solve more. Source:
-  <https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence>.
+### Workflow execution
 
-  | Model | Effort | Tasks solved | Cost per solved task |
-  | --- | --- | --- | --- |
-  | Sonnet 5.5 | `high` | 87.6% | $0.11 |
-  | Opus 5.5 | `low` | 87.4% | $0.12 |
-  | Opus 5.5 | `medium` | 93.1% | $0.22 |
-  | Opus 5.5 | `high` | 95.5% | $0.30 |
-  | Fable 5.2 | `low` | 94.6% | $0.39 |
-  | Opus 5.5 | `xhigh` | 96.5% | $0.75 |
-  | Fable 5.2 | `high` | 96.3% | $1.39 |
-
-  Haiku 5.5 scored 85% on GPQA Diamond. Opus 5.5 and Sonnet 5.5 scored 91%.
-  Haiku 5.5 cost about a twentieth of Opus 5.5 per correct answer.
-
-- **Raise the effort before you change the model.** Opus 5.5 at `high`
-  solves more coding tasks than Fable 5.2 at `low`, for less money. Opus 5.5
-  at `xhigh` equals Fable 5.2 at `high` for about half the cost.
-- **Use Fable 5.2 only where its lead was measured:** defect search,
-  demanding reasoning, and long-horizon agentic work. On defect search,
-  Fable 5.2 lost 4 points from `high` to `low`. Opus 5.5 lost 34 points from
-  `medium` to `low`. Never run a bug hunt on Opus 5.5 or Sonnet 5.5 at `low`.
-- **Do not use Fable 5.2 for research.** On a research benchmark it cost 2.9
-  times as much as Opus 5.5 and scored 1.9 points lower. Run research agents
-  at `medium`: Opus 5.5 lost 13 points at `low` on a research benchmark.
-- **Do not use `max` effort or fast mode.** `max` has no measured gain over
-  `xhigh` and uses many more tokens. Fast mode doubles the token price for the
-  same output. Use `xhigh` only where a gain was measured: on coding, Opus 5.5
-  at `xhigh` cost 2.5 times its `high` cost for one more point.
-- **Escalate failures, not all work.** When a test or checker judges the
-  output, run at the lower effort and re-run only the failures at a higher
-  effort. Anthropic measured the same pass rate for about half the cost.
-- **Disable the advisor in every agent prompt.** The advisor tool stalls and
-  kills workflow agents; each prompt must explicitly forbid consulting it.
-- **Keep structured-output schemata trivially simple.** One of the most common
-  workflow failure modes is an agent unable to satisfy its output schema:
-  complex schemas, long strings, angle-bracket content, and tight constraints
-  make the StructuredOutput call fail and the agent die. Use flat objects with
-  a few short bounded fields (status, one-line summary, report path) and put
-  all detail in report files the agent writes to the scratchpad.
+- Keep output schemas flat and small. Put details in a scratchpad report.
+- Give each worktree a separate target directory.
+  Never set `CARGO_INCREMENTAL`. Each agent removes its worktree when done.
+- **Avoid routine Docker builds.** Reserve them for the integrated run or an explicit image check.
 
 ## Disk space
 
