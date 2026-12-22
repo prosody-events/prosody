@@ -24,7 +24,7 @@ use crate::Key;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::heartbeat::HeartbeatRegistry;
-use crate::timers::active::{Change, Insert, Listed, Outcome, TimerSnapshot};
+use crate::timers::active::{Change, Insert, Listed, Outcome, SlabRow, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::{StoredSegment, TriggerStore};
 use crate::timers::{TimerType, Trigger, TriggerId};
@@ -114,9 +114,9 @@ pub(super) enum Start<E> {
     /// Aborts a delivery, or the delivered attempt with `tag`.
     Abort { id: TriggerId, tag: i32 },
     /// Checks one coordinate after earlier changes on its lane.
-    MayHaveSlabRow {
+    SlabRow {
         id: TriggerId,
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<SlabRow>,
     },
 }
 
@@ -265,11 +265,8 @@ where
     }
 
     /// Only the owner of a slab can rule out a row.
-    pub(crate) async fn may_have_slab_row(
-        &self,
-        id: TriggerId,
-    ) -> Result<bool, TimerSchedulerError<E>> {
-        self.request(|reply| Command::Start(Start::MayHaveSlabRow { id, reply }))
+    pub(crate) async fn slab_row(&self, id: TriggerId) -> Result<SlabRow, TimerSchedulerError<E>> {
+        self.request(|reply| Command::Start(Start::SlabRow { id, reply }))
             .await
     }
 
@@ -316,7 +313,7 @@ impl<E> Start<E> {
             Self::Insert { trigger, .. } => (trigger.key.clone(), trigger.timer_type),
             Self::Unschedule { id, .. }
             | Self::Complete { id, .. }
-            | Self::MayHaveSlabRow { id, .. }
+            | Self::SlabRow { id, .. }
             | Self::Fire { id, .. }
             | Self::Abort { id, .. } => (id.key.clone(), id.timer_type),
             Self::UnscheduleAll {

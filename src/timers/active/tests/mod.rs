@@ -131,7 +131,15 @@ impl Trace {
         let mut ended = None;
         match op {
             Op::Insert(at, insert, tag, outcome, during) => {
+                let fresh = self.waiting(at).is_none()
+                    && matches!(insert, Insert::Schedule | Insert::Clear);
                 let (trigger, change, _) = self.timers.start_insert(trigger(at, tag), insert);
+                if fresh {
+                    ensure!(
+                        self.delivering[at.0][at.1] != Some(trigger.tag),
+                        "a successor reused the firing tag"
+                    );
+                }
                 self.during(during);
                 let cleared = matches!(insert, Insert::Clear).then_some(at.1);
                 for (time, row) in self.rows.iter_mut().enumerate() {

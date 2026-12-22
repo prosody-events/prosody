@@ -33,7 +33,7 @@ use crate::timers::change::apply_by_calls;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
 use crate::timers::store::TriggerStore;
-use crate::timers::{TimerChange, TimerManager, TimerRequest, TimerType, timer_span};
+use crate::timers::{TimerChange, TimerManager, TimerRequest, TimerType, Trigger, timer_span};
 use crate::{Key, Topic};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
@@ -192,6 +192,19 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         &self,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
+
+    /// Return the application timer that still waits for transfer to the queue.
+    /// Contexts without a timer manager have no pending transfer.
+    ///
+    /// # Errors
+    ///
+    /// Return the timer lookup error.
+    fn pending_application_timer(
+        &self,
+        _time: CompactDateTime,
+    ) -> impl Future<Output = Result<Option<Trigger>, Self::Error>> + Send {
+        ready(Ok(None))
+    }
 
     /// Return false only if the manager cannot own this application timer.
     /// The defer queue uses this check before it accepts a due timer.

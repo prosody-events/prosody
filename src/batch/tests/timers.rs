@@ -10,8 +10,8 @@
 //! its last commit wrote. The attempts share one session, as the retries of
 //! one event do.
 //!
-//! These calls write immediately: framework timers, calls on a cancelled
-//! context, and calls through a context after its attempt.
+//! Framework timers write immediately. A cancelled or expired handler
+//! cannot change application timers.
 
 use super::{AttemptError, attempt, commit, paused};
 use crate::Key;
@@ -194,8 +194,10 @@ async fn run(attempts: Attempts) -> Result<()> {
         if let Some(context) = leaked.take()
             && !context.should_cancel()
         {
-            issue(&context, instants, Call::Schedule(0)).await?;
-            stored.insert(0);
+            ensure!(
+                issue(&context, instants, Call::Schedule(0)).await.is_err(),
+                "an expired handler scheduled a timer"
+            );
         }
         let mut rows = manager.scheduled_times(key, TimerType::Application).await?;
         rows.sort_unstable();

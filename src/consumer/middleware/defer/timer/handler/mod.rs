@@ -20,6 +20,7 @@ use crate::{Partition, Topic};
 use std::sync::Arc;
 
 mod operations;
+mod transfer;
 
 /// The result tells the handler which hook to call after settlement.
 #[derive(Debug)]

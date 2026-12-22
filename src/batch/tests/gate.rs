@@ -196,8 +196,12 @@ async fn a_return_during_a_serve_ends_the_call_at_once() -> Result<()> {
             ),
             "the set gave {set:?}"
         );
-        outer.cancel();
         Ok::<_, Report>(())
+    };
+    let check = async {
+        let result = check.await;
+        outer.cancel();
+        result
     };
     let (result, checked) = guarded(join(handler, check)).await?;
     checked?;

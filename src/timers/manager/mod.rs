@@ -1,6 +1,7 @@
 //! Each segment has a timer manager. Its scheduler preloads slabs and
 //! delivers pending timers. Each timer type has its own permit limit.
 
+mod application;
 mod inner;
 
 use crate::consumer::partition::ShutdownPhase;
@@ -424,38 +425,6 @@ impl<T: TriggerStore> TimerManager<T> {
     pub(crate) fn abort(&self, key: &Key, time: CompactDateTime, timer_type: TimerType, tag: i32) {
         let id = TriggerId::new(key, time, timer_type);
         self.0.scheduler.abort(id, tag);
-    }
-
-    /// A partial write can leave a due timer in only one index.
-    /// On `true`, schedule it through the manager to repair both indexes.
-    pub(crate) async fn may_have_application_timer(
-        &self,
-        key: &Key,
-        time: CompactDateTime,
-    ) -> Result<bool, TimerManagerError<T::Error>> {
-        let id = TriggerId::new(key, time, TimerType::Application);
-        if self.0.scheduler.may_have_slab_row(id).await? {
-            return Ok(true);
-        }
-        Ok(self
-            .current_timer_tag(key, time, TimerType::Application)
-            .await?
-            .is_some())
-    }
-
-    /// Reads the durable tag for legacy residue and source retirement.
-    pub(crate) async fn current_timer_tag(
-        &self,
-        key: &Key,
-        time: CompactDateTime,
-        timer_type: TimerType,
-    ) -> Result<Option<i32>, TimerManagerError<T::Error>> {
-        self.0
-            .store
-            .current_trigger(key, time, timer_type)
-            .await
-            .map(|trigger| trigger.map(|trigger| trigger.tag))
-            .map_err(TimerManagerError::Store)
     }
 
     /// Retires a committed attempt and keeps the key row's replacement.

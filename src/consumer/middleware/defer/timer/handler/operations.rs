@@ -116,7 +116,7 @@ where
         };
         let now = CompactDateTime::now().inspect_err(|_| stop(context))?;
         if selected.trigger.time <= now {
-            return Ok(Some(selected));
+            return self.finish_transfer(context, selected).await.map(Some);
         }
 
         move_retry(context, selected.trigger.time)

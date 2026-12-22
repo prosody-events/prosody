@@ -75,6 +75,11 @@ impl FallibleHandler for RescheduleOnce {
                 [trigger.time],
                 "the retry lost the committed schedule"
             );
+            context
+                .schedule(trigger.time, TimerType::Application)
+                .await
+                .map_err(terminal)?;
+            context.commit().await.map_err(terminal)?;
             if matches!(self.scenario, Scenario::Manager { cancel: true, .. }) {
                 context
                     .unschedule(trigger.time, TimerType::Application)
@@ -222,11 +227,10 @@ fn transfer(order: Scenario) -> Result<()> {
                     "wrong stale timer"
                 );
                 run(reload).await?;
-                let next = queued(&fixture).await?;
-                run(application).await?;
-                next
+                check_retired(application, &shared).await?;
+                queued(&fixture).await?
             }
-            Scenario::Manager { first, cancel } => {
+            Scenario::Manager { first, .. } => {
                 ensure!(
                     queued(&fixture).await? == original,
                     "the queue lost the original"
@@ -235,17 +239,10 @@ fn transfer(order: Scenario) -> Result<()> {
                     First::Application => {
                         run(application).await?;
                         run(reload).await?;
-                        if !cancel {
-                            run(fixture.fired(stream.as_mut()).await?).await?;
-                        }
                     }
                     First::Retry => {
                         run(reload).await?;
-                        if cancel {
-                            check_cancelled(application, &shared).await?;
-                        } else {
-                            run(application).await?;
-                        }
+                        check_retired(application, &shared).await?;
                     }
                 }
                 managed
@@ -255,12 +252,8 @@ fn transfer(order: Scenario) -> Result<()> {
             successor.time == original.time && successor.tag != original.tag,
             "the two owners did not hold distinct deliveries"
         );
-        if matches!(order, Scenario::Queue) {
+        if !matches!(order, Scenario::Manager { cancel: true, .. }) {
             run(fixture.fired(stream.as_mut()).await?).await?;
-            if fixture.store.retry_slot(key).await?.is_some() {
-                // A stale manager copy can repeat after the successor.
-                run(fixture.fired(stream.as_mut()).await?).await?;
-            }
         }
 
         check_calls(order, &calls.lock(), original, successor)?;
@@ -273,7 +266,7 @@ fn transfer(order: Scenario) -> Result<()> {
     })
 }
 
-async fn check_cancelled(application: PendingTimer<Adapter>, shared: &Shared) -> Result<()> {
+async fn check_retired(application: PendingTimer<Adapter>, shared: &Shared) -> Result<()> {
     let trigger = application.trigger();
     ensure!(
         shared
@@ -281,11 +274,11 @@ async fn check_cancelled(application: PendingTimer<Adapter>, shared: &Shared) ->
             .current_timer_tag(&trigger.key, trigger.time, trigger.timer_type)
             .await?
             .is_none(),
-        "the retry left the canceled successor in the store"
+        "the retry left the pending delivery in the manager"
     );
     ensure!(
         application.fire().await.is_none(),
-        "the canceled successor could still fire"
+        "the transferred timer could still fire from the manager"
     );
     Ok(())
 }
@@ -331,7 +324,7 @@ fn check_calls(
 ) -> Result<()> {
     match order {
         Scenario::Queue => ensure!(
-            calls == [original, successor] || calls == [original, successor, original],
+            calls == [original, successor],
             "unexpected deliveries {calls:?}"
         ),
         Scenario::Manager { cancel: false, .. } => ensure!(

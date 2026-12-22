@@ -58,20 +58,18 @@ impl<C: EventContext, O> HoldingContext<C, O> {
 
     /// Holds an application timer call: `change` applies it to the held
     /// timer changes. Returns `false` when the call writes immediately.
-    fn hold<F>(&self, timer_type: TimerType, change: F) -> Result<bool, BatchAccessError>
+    fn hold<F>(&self, timer_type: TimerType, change: F) -> Result<bool, TimerError<C::Error>>
     where
         F: FnOnce(&mut TimerChange),
     {
         if !timer_type.is_application() || self.call.is_none() {
             return Ok(false);
         }
-        let cancelled = self.inner.should_cancel();
-        self.held(|held| {
-            if !cancelled {
-                held.hold_timer(change);
-            }
-        })?;
-        Ok(!cancelled)
+        if self.inner.should_cancel() {
+            return Err(TimerError::Cancelled);
+        }
+        self.held(|held| held.hold_timer(change))?;
+        Ok(true)
     }
 
     fn schedule_context(&self, timers: &TimerChange, time: CompactDateTime) -> Context {
@@ -263,6 +261,9 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
 /// A timer call can fail at the attempt gate or at the timer store.
 #[derive(Debug, Error)]
 pub enum TimerError<E> {
+    /// The handler received a cancellation before the request.
+    #[error("the handler cancelled the timer request")]
+    Cancelled,
     /// The call no longer owns the attempt.
     #[error(transparent)]
     Access(#[from] BatchAccessError),
@@ -274,6 +275,7 @@ pub enum TimerError<E> {
 impl<E: ClassifyError> ClassifyError for TimerError<E> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
+            Self::Cancelled => ErrorCategory::Transient,
             Self::Access(error) => error.classify_error(),
             Self::Inner(error) => error.classify_error(),
         }

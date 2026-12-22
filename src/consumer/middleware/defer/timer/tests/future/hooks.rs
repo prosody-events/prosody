@@ -8,6 +8,7 @@ use crate::consumer::middleware::{FallibleHandler, next_attempt};
 use crate::timers::TimerManager;
 use color_eyre::eyre::ensure;
 use parking_lot::Mutex;
+use std::future::ready;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -83,22 +84,22 @@ impl FallibleHandler for Hook {
     type Output = ();
     type Payload = Value;
 
-    async fn on_message<C: EventContext<Payload = Value>>(
+    fn on_message<C: EventContext<Payload = Value>>(
         &self,
         _: C,
         _: ConsumerMessage<Value>,
         _: DemandType,
-    ) -> Result<(), TestError> {
-        Ok(())
+    ) -> impl Future<Output = Result<(), TestError>> + Send {
+        ready(Ok(()))
     }
 
-    async fn on_excise<C: EventContext<Payload = Value>>(
+    fn on_excise<C: EventContext<Payload = Value>>(
         &self,
         _: C,
         _: ConsumerMessage<()>,
         _: DemandType,
-    ) -> Result<(), TestError> {
-        Ok(())
+    ) -> impl Future<Output = Result<(), TestError>> + Send {
+        ready(Ok(()))
     }
 
     async fn on_timer<C: EventContext<Payload = Value>>(
@@ -237,13 +238,7 @@ async fn suspended(abort: bool, pause: StoreOp) -> Result<()> {
     Box::pin(hook.run(invoke)).await?;
     assert_eq!(scope.handle().recovery_owns(), lost);
     if lost {
-        ensure!(
-            queue
-                .get_next_deferred_timer(&key)
-                .await?
-                .is_some_and(|row| row.next.is_some()),
-            "the write never reached the queue"
-        );
+        verify_successor(&queue, &key).await?;
     } else {
         assert_eq!(queue.deferred_times(&key).await?, [head, time]);
         if let Some(clear) = next {
@@ -290,6 +285,17 @@ async fn verify_clear<T: TriggerStore>(
     ensure!(
         entries.try_next().await?.is_none(),
         "a timer remained in the slab"
+    );
+    Ok(())
+}
+
+async fn verify_successor(queue: &MemoryTimerDeferStore, key: &Key) -> Result<()> {
+    ensure!(
+        queue
+            .get_next_deferred_timer(key)
+            .await?
+            .is_some_and(|row| row.next.is_some()),
+        "the write never reached the queue"
     );
     Ok(())
 }

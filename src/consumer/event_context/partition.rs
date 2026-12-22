@@ -8,8 +8,8 @@ use super::{
 };
 use crate::batch::BatchAccessError;
 use crate::otel::mark_failed;
-use crate::timers::TimerChange;
 use crate::timers::change::apply;
+use crate::timers::{TimerChange, Trigger};
 
 /// Concrete leaf [`EventContext`] constructed once per event by the
 /// partition loop.
@@ -386,6 +386,19 @@ where
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
         self.flush_timers(async |inner| apply(&inner.timers, &inner.key, change).await)
             .await
+    }
+
+    async fn pending_application_timer(
+        &self,
+        time: CompactDateTime,
+    ) -> Result<Option<Trigger>, Self::Error> {
+        self.flush_timers(async |inner| {
+            inner
+                .timers
+                .pending_application_timer(&inner.key, time)
+                .await
+        })
+        .await
     }
 
     async fn may_have_application_timer(&self, time: CompactDateTime) -> Result<bool, Self::Error> {

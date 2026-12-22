@@ -38,6 +38,14 @@ use change::Rows;
 pub(crate) use change::{Change, Insert, Outcome};
 use entry::{Coordinates, Delivery, Entry, Next, Row, get_mut, get_or_insert, retain};
 
+/// The scheduler can account for a timer even after it leaves the delay queue.
+#[derive(Debug)]
+pub(crate) enum SlabRow {
+    Absent,
+    Waiting(Trigger),
+    Unknown,
+}
+
 /// The in-memory timers of one partition.
 #[derive(Debug, Default)]
 pub(crate) struct Timers {
@@ -93,10 +101,14 @@ impl Timers {
             trigger.timer_type,
         );
         let idle = entry.next.is_none() && entry.firing.is_none();
-        if let Some(next) = &entry.next
-            && matches!(insert, Insert::Schedule | Insert::Clear)
-        {
-            trigger.tag = next.trigger.tag;
+        if matches!(insert, Insert::Schedule | Insert::Clear) {
+            if let Some(next) = &entry.next {
+                trigger.tag = next.trigger.tag;
+            } else if entry.firing.is_some_and(|active| active.tag == trigger.tag) {
+                // A transfer uses the tag to distinguish a repeat from a
+                // successor.
+                trigger.tag = trigger.tag.wrapping_add(1);
+            }
         }
         let change = Change {
             key: trigger.key.clone(),
@@ -313,8 +325,14 @@ impl Timers {
     }
 
     /// An empty entry still protects a possible row after an abort.
-    pub(crate) fn has_entry(&mut self, id: &TriggerId) -> bool {
-        get_mut(&mut self.entries, &id.key, id.time, id.timer_type).is_some()
+    pub(crate) fn slab_row(&mut self, id: &TriggerId, owned: bool) -> SlabRow {
+        match get_mut(&mut self.entries, &id.key, id.time, id.timer_type) {
+            Some(entry) => entry.next.as_ref().map_or(SlabRow::Unknown, |next| {
+                SlabRow::Waiting(next.trigger.clone())
+            }),
+            None if owned => SlabRow::Absent,
+            None => SlabRow::Unknown,
+        }
     }
 
     /// Lists the times of `key` that memory decides: the ones with a waiting

@@ -271,9 +271,9 @@ where
             timers.abort(&id, tag);
             None
         }
-        Start::MayHaveSlabRow { id, reply } => {
+        Start::SlabRow { id, reply } => {
             let slab = Slab::from_time(state.segment.slab_size, id.time);
-            let _ = reply.send(!owns_slab(state, slab.id()) || timers.has_entry(&id));
+            let _ = reply.send(timers.slab_row(&id, owns_slab(state, slab.id())));
             None
         }
     };
