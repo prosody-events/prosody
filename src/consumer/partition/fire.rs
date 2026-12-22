@@ -16,8 +16,8 @@ use std::error::Error;
 
 use tracing::{Instrument, debug};
 
+use super::Runs;
 use super::dispatch::{Services, dispatch_fired, fire, timer_event};
-use super::{Runs, ShutdownPhase};
 use crate::ProcessScope;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::run::{Again, Fire, FireHandler, Fired, abandons};
@@ -47,19 +47,7 @@ pub(crate) async fn process_fire<T, S, M, P>(
     P: Send + Sync + 'static,
 {
     let key = timer.key().clone();
-    let admit = || {
-        let admission =
-            services
-                .state_manager
-                .admit(key.clone(), services.timer_manager, services.shutdown_rx);
-        async move { admission.await == Admission::Fresh }
-    };
-    let draining = || *services.shutdown_rx.borrow() >= ShutdownPhase::Draining;
-
-    let admission = services
-        .state_manager
-        .admit(key.clone(), services.timer_manager, services.shutdown_rx)
-        .await;
+    let admission = services.admit(key.clone()).await;
     let Some(mut firing) = fire(timer, timer_spans, admission).await else {
         return;
     };
@@ -83,7 +71,7 @@ pub(crate) async fn process_fire<T, S, M, P>(
             return;
         };
         firing = next;
-        if draining() || !admit().await {
+        if services.admit(key.clone()).await == Admission::Abandoned {
             firing.abort().await;
             return;
         }

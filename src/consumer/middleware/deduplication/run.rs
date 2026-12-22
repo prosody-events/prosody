@@ -3,7 +3,8 @@
 //! The filter reads the head's id and the known ids of the source, in one
 //! wave. A seen id splits the run, so each record meets the single-event
 //! filter alone. A store read error also splits the run, and each record then
-//! meets the single-event filter, which returns the error.
+//! meets the single-event filter, which returns the error. A drain that
+//! starts before the wave returns abandons the run before the head's call.
 //!
 //! The fold calls the inner handler once for each record, in offset order,
 //! on one session. It pulls each later record from the source only after the
@@ -25,6 +26,13 @@
 //!   record whose id the store holds or cannot read, and on a record whose id
 //!   repeats an id of the run. The fold reads the store here only for an id
 //!   that is not a known id.
+//! - The read and the call transition can wait, and a drain can start during
+//!   either wait. So the fold checks for a drain again after the transition,
+//!   which is the last wait of the fold before a call.
+//!
+//! A drain never stops a call that the fold handed to the layers below it.
+//! That call finishes, also when it first waits for a scheduler permit. The
+//! fold itself abandons a run before its head call.
 //!
 //! The calls that ran before a cut settle, and the rest starts a new attempt.
 //! Each call takes the dedup id of its record, and the gate stages the ids of
@@ -109,6 +117,12 @@ where
         if seen {
             return RunOutcome::split(SplitCause::Dedup, run);
         }
+        if run.draining() {
+            return RunOutcome::Abandoned {
+                run,
+                results: Vec::new(),
+            };
+        }
         let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
             return RunOutcome::split(SplitCause::NoSession, run);
         };
@@ -157,6 +171,9 @@ where
                 break Some(Stop::Cut(cut));
             }
             next_call(&context).await;
+            if run.draining() {
+                break Some(Stop::Cut(Cut::Draining));
+            }
             let index = rest.len() + 1;
             let (halt, result) = match step::<T>(call(record, id, run.demand(index)).await) {
                 AfterCall::Next(output) => {

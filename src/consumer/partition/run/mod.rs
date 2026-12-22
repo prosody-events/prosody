@@ -8,14 +8,14 @@
 //! discards the call and settles calls 1 to k − 1, or the dispatch runs those
 //! records again as a shorter run. A split replays each record alone, in
 //! offset order, through the single-event path. A drain drops the rest of a
-//! run and the replays of a split, as the key manager drops its queue.
+//! run and the replays of a split, as the key manager drops its queue. A
+//! drain that starts during admission drops the run attempt.
 
 use std::error::Error;
 
 use tracing::{Instrument, debug, debug_span};
 use uuid::Uuid;
 
-use super::ShutdownPhase;
 use super::dispatch::{Services, process_event};
 use super::keyed::{Rest, Run, RunBuf};
 use crate::EventIdentity;
@@ -94,7 +94,6 @@ pub(crate) async fn process_run<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let draining = || *services.shutdown_rx.borrow() >= ShutdownPhase::Draining;
     let (mut pending, mut failed) = (Some(Rest::Run(run)), None);
     while let Some(rest) = pending {
         let run = match rest {
@@ -125,7 +124,7 @@ pub(crate) async fn process_run<T, S, M, P>(
                 }
                 Some(Next::Replay(records)) => {
                     for record in records {
-                        if draining() {
+                        if services.draining() {
                             return;
                         }
                         replay(record, handler, services, identity).await;
@@ -134,7 +133,7 @@ pub(crate) async fn process_run<T, S, M, P>(
                 }
             }
         };
-        if draining() {
+        if services.draining() {
             return;
         }
     }
@@ -186,11 +185,7 @@ where
         log_split(SplitCause::RepeatedId, calls.records()[0].record());
         return Some(Next::Replay(calls.into_sources()));
     }
-    let admission = services
-        .state_manager
-        .admit(key.clone(), services.timer_manager, services.shutdown_rx)
-        .await;
-    if admission == Admission::Abandoned {
+    if services.admit(key.clone()).await == Admission::Abandoned {
         for source in calls.into_sources() {
             source.abort().await;
         }
