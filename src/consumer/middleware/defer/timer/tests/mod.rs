@@ -423,9 +423,7 @@ impl TestHarness {
         &self.context
     }
 
-    /// Dispatches `trigger`, and then runs the commit hook of a successful
-    /// dispatch, as a settle that commits does. The hook removes a completed
-    /// queue entry.
+    /// Dispatch the trigger and run the hook on success.
     async fn dispatch(
         &self,
         context: MockContext,

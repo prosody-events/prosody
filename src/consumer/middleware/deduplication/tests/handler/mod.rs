@@ -265,14 +265,13 @@ async fn timer_passthrough() {
     assert_eq!(handler.inner.call_count(), 1);
 }
 
-/// A deferred timer reload has a dedup id. A store that holds it filters the
-/// reload before the handler runs, so a reload whose decision is durable
-/// never runs again.
+/// A timer can reuse an identity from an older owner. Only the timer
+/// queue determines whether that delivery can run.
 #[tokio::test]
-async fn a_recorded_timer_reload_is_filtered() -> color_eyre::Result<()> {
+async fn a_timer_reload_ignores_a_recorded_send_source() -> color_eyre::Result<()> {
     let handler = create_handler(MockHandler::success());
     let stored = TimerEventRef::new(TimerType::Application, CompactDateTime::from(1000_u32), 7);
-    let context = timer_context(Some(Reload::Timer(stored)))?;
+    let context = timer_context(Reload::Timer(stored))?;
     let segment = Uuid::from_u128(0xDD);
     handler
         .store
@@ -281,17 +280,14 @@ async fn a_recorded_timer_reload_is_filtered() -> color_eyre::Result<()> {
 
     let trigger = Trigger::for_testing("test-key".into(), stored.time, stored.timer_type);
     let result = FallibleHandler::on_timer(&handler, context, trigger, DemandType::Normal).await;
-    assert_eq!(handler.inner.call_count(), 0, "filtered before the handler");
-    assert!(
-        matches!(result, Ok(None)),
-        "a recorded timer reload is filtered"
-    );
+    assert_eq!(handler.inner.call_count(), 1, "the filter skipped a timer");
+    assert!(matches!(result, Ok(Some(_))));
     Ok(())
 }
 
 /// A timer session on `test-key` whose deferred retry loaded `reload`.
 fn timer_context(
-    reload: Option<Reload>,
+    reload: Reload,
 ) -> color_eyre::Result<MockEventContext<serde_json::Value, RecordingSession>> {
     let state_key = StateKey::new(Uuid::from_u128(0xDD), Arc::from("test-key"));
     let fired = TimerEventRef::new(TimerType::DeferredTimer, CompactDateTime::from(5000_u32), 1);
@@ -301,17 +297,14 @@ fn timer_context(
         EventRef::Timer(fired),
     );
     let context = MockEventContext::new().with_session(session);
-    if let Some(reload) = reload {
-        context.marker_identity()?.set_reload(reload);
-    }
+    context.marker_identity()?.set_reload(reload);
     Ok(context)
 }
 
-/// The dedup id of a reload is its send source. A message reload uses the
-/// message id. A timer reload uses the send source of the stored timer, so
-/// the filter, the record, and the sends name one identity.
+/// Both reloads use the original send source. Only a message carries a
+/// deduplication marker.
 #[quickcheck]
-fn a_reload_marker_is_its_send_source(
+fn a_reload_has_a_message_marker_only_for_messages(
     message: Option<u128>,
     time: u32,
     tag: i32,
@@ -327,13 +320,10 @@ fn a_reload_marker_is_its_send_source(
             timer_source(Uuid::from_u128(0xDD), "test-key", stored),
         ),
     };
-    let marker = timer_context(Some(reload))?.marker_identity()?;
+    let marker = timer_context(reload)?.marker_identity()?;
     let id = marker.message_marker().map(MessageMarker::into_uuid);
-    color_eyre::eyre::ensure!(id == Some(expected), "the marker {id:?} is not {expected}");
-    color_eyre::eyre::ensure!(
-        marker.send_source() == expected,
-        "the send source is not the marker"
-    );
+    color_eyre::eyre::ensure!(id == message.map(Uuid::from_u128), "wrong reload marker");
+    color_eyre::eyre::ensure!(marker.send_source() == expected, "wrong reload source");
     Ok(())
 }
 

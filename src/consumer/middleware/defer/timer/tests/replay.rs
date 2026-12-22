@@ -75,7 +75,7 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                     .store
                     .get_next_deferred_timer(context.key())
                     .await?
-                    .map(|(trigger, ..)| trigger.time),
+                    .map(|row| row.trigger.time),
                 Some(second)
             );
             assert_eq!(harness.store.is_deferred(context.key()).await?, Some(0));

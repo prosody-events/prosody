@@ -8,10 +8,11 @@ use crate::consumer::event_context::{EventContext, StateAccessError, Termination
 use crate::consumer::middleware::DispatchProof;
 use crate::coordinator::Transactional;
 use crate::state::descriptor::{Registered, StateDescriptor};
-use crate::state::session::LifecycleAccess;
+use crate::state::session::{LifecycleAccess, MarkerAccessExt};
 use crate::state::session::sealed::StateLifecycle;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType};
+use opentelemetry::Context;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -67,6 +68,15 @@ impl<C: EventContext, O> HoldingContext<C, O> {
                     .held_work(|held| held.hold_timer(change))
                     .is_ok()
             })
+    }
+
+    fn schedule_context(&self, timers: &TimerChange, time: CompactDateTime) -> Context {
+        if let Some(context) = timers.scheduled_context(time)
+            && self.inner.marker_identity().is_ok_and(|marker| marker.reload_time() == Some(time))
+        {
+            return context.clone();
+        }
+        Span::current().context()
     }
 
     /// Changes the held work of the attempt of this context with `change`.
@@ -134,8 +144,9 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     }
 
     async fn schedule(&self, time: CompactDateTime, timer_type: TimerType) -> Result<(), C::Error> {
-        let context = Span::current().context();
-        if self.hold(timer_type, |timers| timers.schedule(time, context.clone())) {
+        if self.hold(timer_type, |timers| {
+            timers.schedule(time, self.schedule_context(timers, time));
+        }) {
             return Ok(());
         }
         self.inner.schedule(time, timer_type).await
@@ -146,9 +157,8 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), C::Error> {
-        let context = Span::current().context();
         if self.hold(timer_type, |timers| {
-            timers.clear_and_schedule(time, context.clone());
+            timers.clear_and_schedule(time, self.schedule_context(timers, time));
         }) {
             return Ok(());
         }

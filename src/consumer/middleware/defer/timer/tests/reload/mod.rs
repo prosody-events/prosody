@@ -17,7 +17,8 @@ use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::defer::timer::context::TimerDeferContext;
 use crate::consumer::middleware::defer::timer::replacement::Replacement;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
-use crate::consumer::middleware::defer::timer::store::{Successor, TimerDeferStore};
+use crate::consumer::middleware::defer::timer::store::{Next, Selected, TimerDeferStore, TimerConflict};
+use crate::consumer::middleware::defer::timer::FinalTimer;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, RecordingSession, ScriptedHandler, TestError, recording_session,
@@ -27,9 +28,11 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::record::timer_source;
 use crate::state::manager::EventStateScope;
 use crate::state::registry::CollectionDefRegistry;
+use crate::state::session::MarkerAccessExt;
 use crate::state::tests::support::UnavailableState;
 use crate::state::{EventRef, StateKey, TimerEventRef};
 use crate::telemetry::Telemetry;
+use crate::test_util::GlobalSpans;
 use crate::timers::change::Flush;
 use crate::timers::change::tests::{Call, TIMES, hold, instants, issue};
 use crate::timers::datetime::CompactDateTime;
@@ -40,12 +43,14 @@ use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerChange, TimerManager, TimerType, Trigger};
 use color_eyre::eyre::{OptionExt, Result, ensure};
 use opentelemetry::Context;
+use opentelemetry::trace::TraceContextExt;
 use quickcheck::QuickCheck;
 use serde_json::Value;
 use std::future::ready;
 use std::sync::Arc;
 use tokio::sync::watch;
-use tracing::Span;
+use tracing::{Instrument, Span, info_span};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 const APPLICATION: TimerType = TimerType::Application;
@@ -99,16 +104,13 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
     let mut instants = instants()?;
     let first = CompactDateTime::from(1000_u32);
     instants[0] = first;
-    let (store, tag) = seed(&keys, first, queued).await?;
+    let store = seed(&keys, first, queued).await?;
+    let selected = row(&store, &keys[0]).await?;
+    let tag = selected.trigger.tag;
     let next_tag = tag.wrapping_add(1);
-    let replacement = Arc::new(Replacement::new(
-        first,
-        tag,
-        CompactDuration::new(30),
-        Successor::Empty,
-    ));
+    let replacement = Arc::new(Replacement::new(selected));
     let reload =
-        TimerDeferContext::reloading(reloaded, store.clone(), keys[0].clone(), replacement);
+        TimerDeferContext::reloading(reloaded, store.clone(), keys[0].clone(), replacement.clone());
     let after = TimerDeferContext::new(plain, store.clone(), keys[1].clone());
     ensure!(
         !reload.scheduled(APPLICATION).await?.contains(&first),
@@ -144,8 +146,8 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
                 "a clear left another time eligible for an early retry"
             );
         }
-        let (kept, successor) = row(&store, &keys[0]).await?;
-        ensure!(kept == tag, "flush {flush} changed the active tag");
+        let kept = row(&store, &keys[0]).await?;
+        ensure!(kept.trigger.tag == tag, "flush {flush} changed the active tag");
         let expected = after.scheduled(APPLICATION).await?;
         ensure!(
             reload.scheduled(APPLICATION).await? == expected,
@@ -155,7 +157,7 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
         let scheduled = expected.contains(&first).then_some(next_tag);
         let committed = if tentative { waiting } else { scheduled };
         ensure!(
-            matches_request(&successor, committed, scheduled),
+            kept.next.map(|next| next.tag) == committed,
             "wrong successor state or tag after flush {flush}"
         );
         waiting = scheduled;
@@ -168,19 +170,9 @@ async fn reload_leaves_its_row(queued: u8, held: bool, flushes: Vec<Vec<Call>>) 
         );
     }
 
-    let active = TimerEventRef::new(APPLICATION, first, tag);
-    complete(&manager, &store, &keys, id, active, waiting).await
-}
-
-/// A commit takes effect immediately. A tentative change keeps both outcomes.
-fn matches_request(next: &Successor, committed: Option<i32>, scheduled: Option<i32>) -> bool {
-    let outcomes = match next {
-        Successor::Empty => (None, None),
-        Successor::Waiting(next, _) => (Some(next.tag), Some(next.tag)),
-        Successor::Adding(next, _) => (None, Some(next.tag)),
-        Successor::Cancelling(next, _) => (Some(next.tag), None),
-    };
-    outcomes == (committed, scheduled)
+    let result = replacement.finish::<TimerConflict>(first, false)?;
+    ensure!(result.next.as_ref().map(|next| next.tag) == waiting, "wrong final successor");
+    complete(&manager, &store, &keys, result, waiting).await
 }
 
 /// Give both keys the same queue. Complete the first delivery on the plain key.
@@ -188,7 +180,7 @@ async fn seed(
     keys: &[Key; 2],
     first: CompactDateTime,
     queued: u8,
-) -> Result<(MemoryTimerDeferStore, i32)> {
+) -> Result<MemoryTimerDeferStore> {
     let store = MemoryTimerDeferStore::default();
     for key in keys {
         store
@@ -202,10 +194,9 @@ async fn seed(
             }
         }
     }
-    let tag = row(&store, &keys[0]).await?.0;
-    let other = row(&store, &keys[1]).await?.0;
-    store.complete_retry_success(&keys[1], first, other).await?;
-    Ok((store, tag))
+    let other = row(&store, &keys[1]).await?;
+    store.finish(store.prepare(&other, None, None).await?).await?;
+    Ok(store)
 }
 
 /// Repeat completion with the original tag. Only the successor can run now.
@@ -213,20 +204,20 @@ async fn complete<T: TriggerStore>(
     manager: &TimerManager<T>,
     store: &MemoryTimerDeferStore,
     keys: &[Key; 2],
-    id: Uuid,
-    active: TimerEventRef,
+    result: FinalTimer,
     expected: Option<i32>,
 ) -> Result<()> {
-    let TimerEventRef {
-        time: first, tag, ..
-    } = active;
-    store.complete_retry_success(&keys[0], first, tag).await?;
-    store.complete_retry_success(&keys[0], first, tag).await?;
+    let first = result.selected.trigger.time;
+    let tag = result.selected.trigger.tag;
+    let plan = store.prepare(&result.selected, result.next.clone(), None).await?;
+    store.finish(plan).await?;
+    let repeated = store.recover(&keys[0], first, tag, result.next, None).await?;
+    store.finish(repeated).await?;
     let actual = store
         .get_next_deferred_timer(&keys[0])
         .await?
-        .filter(|(timer, ..)| timer.time == first)
-        .map(|(timer, ..)| timer.tag);
+        .filter(|row| row.trigger.time == first)
+        .map(|row| row.trigger.tag);
     ensure!(
         actual == expected,
         "a stale completion changed the successor"
@@ -242,36 +233,47 @@ async fn complete<T: TriggerStore>(
         ends[1]
     );
     if let Some(tag) = expected {
-        let key = keys[0].clone();
-        let inner = ScriptedHandler::success();
-        let handler = defer_handler(inner.clone(), store.clone(), "reload".into(), 0)?;
-        let (scope, retry) = dispatch(&key, id, first);
-        let context = MockEventContext::new().with_session(scope.handle());
-        let result = handler
-            .on_timer(context.clone(), retry, DemandType::Normal)
-            .await?;
-        handler.after_commit(context, Ok(result)).await;
-        scope.end().await;
-        let event = TimerEventRef::new(APPLICATION, first, tag);
+        deliver(store, &keys[0], first, tag).await?;
         ensure!(
-            inner.send_sources() == [timer_source(id, &key, event)],
-            "wrong successor delivery"
-        );
-        ensure!(
-            !store.deferred_times(&key).await?.contains(&first),
+            !store.deferred_times(&keys[0]).await?.contains(&first),
             "the successor can fire twice"
         );
     }
     Ok(())
 }
 
-/// The eligible tag and the successor of the queue head.
-async fn row(store: &MemoryTimerDeferStore, key: &Key) -> Result<(i32, Successor)> {
-    let (trigger, _, next) = store
+/// Dispatch once with no timer calls and check the actual send source.
+async fn deliver(store: &MemoryTimerDeferStore, key: &Key, time: CompactDateTime, tag: i32) -> Result<()> {
+    let id = Uuid::new_v4();
+    let probe = ScriptedHandler::success();
+    let handler = defer_handler(probe.clone(), store.clone(), "reload".into(), 0)?;
+    let (scope, retry) = dispatch(key, id, time);
+    let context = MockEventContext::new().with_session(scope.handle());
+    let output = handler.on_timer(context.clone(), retry, DemandType::Normal).await?;
+    settle(store, &context).await?;
+    handler.after_commit(context, Ok(output)).await;
+    scope.end().await;
+    let source = timer_source(id, key, TimerEventRef::new(APPLICATION, time, tag));
+    ensure!(probe.send_sources() == [source], "the retry ran a different delivery");
+    Ok(())
+}
+
+/// Stand in for settlement when the handler runs without a partition.
+async fn settle(store: &MemoryTimerDeferStore, context: &impl EventContext) -> Result<()> {
+    let completion = context.marker_identity()?.take_completion().ok_or_eyre("missing timer result")?;
+    let plan = store.prepare(&completion.selected, completion.next, None).await?;
+    if !plan.drains() {
+        context.clear_and_schedule(completion.retry_time, TimerType::DeferredTimer).await?;
+    }
+    store.finish(plan).await?;
+    Ok(())
+}
+
+async fn row(store: &MemoryTimerDeferStore, key: &Key) -> Result<Selected> {
+    store
         .get_next_deferred_timer(key)
         .await?
-        .ok_or_eyre("missing row")?;
-    Ok((trigger.tag, next))
+        .ok_or_eyre("missing row")
 }
 
 /// The sorted application timers of `key` in the timer manager and in the
@@ -341,16 +343,22 @@ impl FallibleHandler for Reject {
         _: DemandType,
     ) -> Result<(), TestError> {
         let mut committed = None;
+        let mut trace = None;
         for _ in 0_u8..2 {
-            assert!(context.schedule(trigger.time, APPLICATION).await.is_ok());
+            let first = info_span!("first_schedule");
+            let first_id = first.context().span().span_context().span_id();
+            assert!(first.context().span().span_context().is_valid());
+            assert!(context.schedule(trigger.time, APPLICATION).instrument(first).await.is_ok());
+            assert!(context.schedule(trigger.time, APPLICATION).instrument(info_span!("repeat")).await.is_ok());
             assert!(context.commit().await.is_ok());
-            let Ok((tag, Successor::Waiting(next, _))) = row(&self.store, &trigger.key).await
+            let Ok(Selected { trigger: original, next: Some(next), .. }) = row(&self.store, &trigger.key).await
             else {
                 return Err(TestError(ErrorCategory::Terminal));
             };
-            assert_eq!(tag, trigger.tag);
-            assert_ne!(tag, next.tag);
+            assert_eq!(original.tag, trigger.tag);
+            assert_ne!(original.tag, next.tag);
             assert_eq!(*committed.get_or_insert(next.tag), next.tag);
+            assert_eq!(*trace.get_or_insert(first_id), next.context.span().span_context().span_id(), "a repeat changed the first trace");
             assert_eq!(
                 context
                     .scheduled(APPLICATION)
@@ -397,6 +405,7 @@ impl FallibleHandler for Reject {
 
 #[tokio::test]
 async fn a_permanent_failure_keeps_the_committed_successor() -> Result<()> {
+    let _spans = GlobalSpans::install()?;
     let key = Key::from("permanent");
     let first = CompactDateTime::from(3_u32);
     let active = Trigger::new(key.clone(), first, APPLICATION, Span::none());
@@ -415,13 +424,15 @@ async fn a_permanent_failure_keeps_the_committed_successor() -> Result<()> {
         matches!(&result, Err(error) if error.classify_error() == ErrorCategory::Permanent),
         "the handler did not reject the call"
     );
+    ensure!(row(&store, &key).await?.trigger.tag == active.tag, "a failed call advanced the queue before settlement");
+    settle(&store, &context).await?;
     ensure!(
         context.durable_scheduled(TimerType::DeferredTimer).len() == 1,
         "missing covering retry"
     );
-    let (tag, successor) = row(&store, &key).await?;
+    let installed = row(&store, &key).await?;
     ensure!(
-        tag == active.tag.wrapping_add(1) && matches!(successor, Successor::Empty),
+        installed.trigger.tag == active.tag.wrapping_add(1) && installed.next.is_none(),
         "the failed cancellation removed the committed timer"
     );
     handler.after_commit(context, result).await;

@@ -93,7 +93,7 @@ pub enum CassandraDeferStoreError {
     #[error("cassandra error: {0:#}")]
     Cassandra(#[from] CassandraStoreError),
 
-    /// The timer owner must resolve an earlier change.
+    /// The timer store cannot verify the selected delivery.
     #[error(transparent)]
     Timer(#[from] TimerConflict),
 }

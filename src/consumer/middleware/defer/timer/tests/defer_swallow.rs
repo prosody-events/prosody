@@ -173,7 +173,7 @@ fn settlement_classification_table() {
         ),
         (
             "Store rescue failure is Bypassed",
-            Err(DeferError::Store(TimerConflict::Pending)),
+            Err(DeferError::Store(TimerConflict::Stale)),
             Settlement::Bypassed,
         ),
         (

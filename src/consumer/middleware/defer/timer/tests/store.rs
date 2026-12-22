@@ -1,11 +1,10 @@
 //! Store faults for deferred-timer traces.
 
-use super::super::store::{Head, Successor, TimerDeferStore, TimerRetryCompletionResult};
+use super::super::store::{Next, Prepared, Selected, Stamp, TimerDeferStore};
 use super::capture::TimerCapture;
 use crate::Key;
 use crate::timers::{Trigger, datetime::CompactDateTime};
 use std::future::Future;
-use uuid::Uuid;
 
 use crate::consumer::middleware::tests::test_support::faults::{
     FailableStoreError, FaultKind, FaultSlot,
@@ -33,6 +32,8 @@ pub enum StoreOp {
     Append,
     /// Removes one timer.
     Remove,
+    /// Lose the reply to an explicit commit.
+    SuccessorReply,
     /// Lose the reply after the store applies the completion.
     CompletionReply,
     /// Sets the retry count.
@@ -126,10 +127,6 @@ impl<S> FailableTimerStore<S> {
 impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
     type Error = FailableStoreError<S::Error>;
 
-    fn assignment(&self) -> Uuid {
-        self.inner.assignment()
-    }
-
     async fn defer_first_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
         self.write(
             StoreOp::DeferFirst,
@@ -161,54 +158,52 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
         .await
     }
 
-    async fn pending(&self, key: &Key) -> Result<Option<(Trigger, Successor)>, Self::Error> {
-        self.inner
-            .pending(key)
-            .await
-            .map_err(FailableStoreError::Inner)
-    }
-
-    async fn has_pending(&self, key: &Key) -> Result<bool, Self::Error> {
-        self.inner
-            .has_pending(key)
-            .await
-            .map_err(FailableStoreError::Inner)
-    }
-
     async fn set_successor(
         &self,
-        key: &Key,
-        time: CompactDateTime,
-        tag: i32,
-        next: &Successor,
+        selected: &Selected,
+        next: Option<&Next>,
     ) -> Result<(), Self::Error> {
         self.inner
-            .set_successor(key, time, tag, next)
+            .set_successor(selected, next)
             .await
-            .map_err(FailableStoreError::Inner)
+            .map_err(FailableStoreError::Inner)?;
+        self.check(StoreOp::SuccessorReply)
     }
 
-    async fn complete_retry_success(
+    async fn clear_except(&self, selected: &Selected) -> Result<(), Self::Error> {
+        self.inner.clear_except(selected).await.map_err(FailableStoreError::Inner)
+    }
+
+    async fn prepare(
+        &self,
+        selected: &Selected,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> Result<Prepared, Self::Error> {
+        self.inner.prepare(selected, next, stage).await.map_err(FailableStoreError::Inner)
+    }
+
+    async fn recover(
         &self,
         key: &Key,
         time: CompactDateTime,
         tag: i32,
-    ) -> Result<TimerRetryCompletionResult, Self::Error> {
-        let result = self
-            .write(
-                StoreOp::Remove,
-                key,
-                self.inner.complete_retry_success(key, time, tag),
-            )
-            .await?;
-        self.check(StoreOp::CompletionReply)?;
-        Ok(result)
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> Result<Prepared, Self::Error> {
+        self.inner.recover(key, time, tag, next, stage).await.map_err(FailableStoreError::Inner)
     }
 
-    async fn read_head(&self, key: &Key) -> Result<Option<Head>, Self::Error> {
+    async fn finish(&self, prepared: Prepared) -> Result<(), Self::Error> {
+        let key = prepared.key().clone();
+        self.write(StoreOp::Remove, &key, self.inner.finish(prepared)).await?;
+        self.check(StoreOp::CompletionReply)
+    }
+
+    async fn get_next_deferred_timer(&self, key: &Key) -> Result<Option<Selected>, Self::Error> {
         self.check(StoreOp::GetNext)?;
         self.inner
-            .read_head(key)
+            .get_next_deferred_timer(key)
             .await
             .map_err(FailableStoreError::Inner)
     }
@@ -252,13 +247,13 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
         .await
     }
 
-    fn scan(
+    fn deferred_times(
         &self,
         key: &Key,
-    ) -> impl Future<Output = Result<(Vec<CompactDateTime>, bool), Self::Error>> + Send + 'static
+    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static
     {
         let checked = self.check(StoreOp::DeferredTimes);
-        let inner = self.inner.scan(key);
+        let inner = self.inner.deferred_times(key);
         async move {
             checked?;
             inner.await.map_err(FailableStoreError::Inner)

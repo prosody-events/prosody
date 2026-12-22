@@ -1,43 +1,9 @@
-//! Timer defer handler for processing deferred timer retries.
-//!
-//! This module provides the [`TimerDeferHandler`] which wraps an inner handler
-//! and intercepts `DeferredTimer` timer events to retry previously-failed
-//! application timers.
-//!
-//! # Handler Flow
-//!
-//! 1. **Application Timer Fails**: Transient error on `on_timer` for
-//!    `Application` type
-//! 2. **Timer Deferred**: Store trigger in `deferred_timers`, schedule
-//!    `DeferredTimer`
-//! 3. **New Timers Queue**: Subsequent timers for same key queue behind failed
-//!    one
-//! 4. **Retry Fires**: `DeferredTimer` fires, load from store, retry inner
-//!    handler
-//! 5. **Success/Failure**: On success advance the queue after the commit, on
-//!    transient re-defer, on permanent skip
-//!
-//! # Invariants
-//!
-//! 1. **Completion**: A key with a non-empty deferred queue has a scheduled
-//!    retry timer. Every queue write follows the timer write that covers it. A
-//!    failed timer write leaves the queue unchanged, and the redelivery repeats
-//!    the step.
-//!
-//! # Apply hooks
-//!
-//! The inner is invoked at most once per dispatch. [`TimerDeferOutput`]
-//! encodes the routing: `Inner` forwards the framework's chosen hook,
-//! `Deferred` always fires `after_abort` (the original timer's retry is
-//! coming even though this dispatch's own commit still advances — `Bypassed`,
-//! no message marker records), and `NoInner` suppresses both. `Reloaded`
-//! forwards the framework's chosen hook with `Ok`, and `after_commit` first
-//! completes the current tag. A successor takes the row in that same write.
+//! A deferred timer retries the earliest application timer for a key.
+//! The queue keeps the selected delivery until settlement completes it.
+//! A transient error leaves it eligible for the next retry.
 
 use super::context::TimerDeferContext;
-use super::replacement::stop;
-use super::store::{TimerConflict, TimerDeferStore};
-use crate::Key;
+use super::store::TimerDeferStore;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
@@ -46,34 +12,23 @@ use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
-use crate::error::{ClassifyError, RetryAlert};
+use crate::error::RetryAlert;
 use crate::state::session::MarkerAccessExt;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::{TimerType, Trigger};
 use crate::{Partition, Topic};
-use std::error::Error;
 use std::sync::Arc;
 
-mod completion;
 mod operations;
 
-pub use completion::Completion;
-
-/// Output of [`TimerDeferHandler`] dispatches; drives apply-hook routing.
-///
-/// See the module-level apply-hooks section.
+/// The result tells the handler which hook to call after settlement.
 #[derive(Debug)]
 pub enum TimerDeferOutput<O, E> {
-    /// Inner ran and produced an output; forward the surrounding hook.
+    /// The inner handler produced an output. Forward the hook.
     Inner(O),
-    /// A reload succeeded, and its queue entry waits for the commit.
-    Reloaded(O, Completion),
-    /// Inner did not run (orphan `DeferredTimer` or queue-append for an
-    /// already-deferred key) — suppress both apply hooks.
+    /// The inner handler did not run. Skip both hooks.
     NoInner,
-    /// Inner ran and returned a transient error captured for retry. Both
-    /// hooks fire `after_abort(Err(e))`: the `DeferredTimer` will
-    /// re-dispatch the same logical event.
+    /// A transient error deferred the delivery. Both hooks call `after_abort`.
     Deferred(E),
 }
 
@@ -126,7 +81,6 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        check_admission(&self.store, &context, message.key()).await?;
         let wrapped_context =
             TimerDeferContext::new(context, self.store.clone(), message.key().clone());
 
@@ -146,7 +100,6 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        check_admission(&self.store, &context, message.key()).await?;
         let key = message.key().clone();
         let context = TimerDeferContext::new(context, self.store.clone(), key);
         self.handler
@@ -165,7 +118,6 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        check_admission(&self.store, &context, &trigger.key).await?;
         let key = trigger.key.clone();
         let wrap = |context| TimerDeferContext::new(context, self.store.clone(), key);
 
@@ -199,10 +151,6 @@ where
     {
         let result = match result {
             Ok(TimerDeferOutput::Inner(output)) => Ok(output),
-            Ok(TimerDeferOutput::Reloaded(output, completion)) => {
-                completion.finish(self, &context).await;
-                Ok(output)
-            }
             Ok(deferred @ TimerDeferOutput::Deferred(_)) => {
                 return self.after_abort(context, Ok(deferred)).await;
             }
@@ -224,9 +172,7 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         let result = match result {
-            Ok(TimerDeferOutput::Inner(output) | TimerDeferOutput::Reloaded(output, _)) => {
-                Ok(output)
-            }
+            Ok(TimerDeferOutput::Inner(output)) => Ok(output),
             Ok(TimerDeferOutput::Deferred(error)) | Err(DeferError::Handler(error)) => Err(error),
             Ok(TimerDeferOutput::NoInner) | Err(_) => return,
         };
@@ -286,9 +232,7 @@ where
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         match result {
             // Inner ran: its result is the dispatch's outcome.
-            Ok(TimerDeferOutput::Inner(output) | TimerDeferOutput::Reloaded(output, _)) => {
-                T::settlement(Ok(output))
-            }
+            Ok(TimerDeferOutput::Inner(output)) => T::settlement(Ok(output)),
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error)) => T::settlement(Err(error)),
             // `Deferred`/`NoInner` — parked for retry / queued behind /
@@ -305,23 +249,4 @@ where
             ) => Settlement::Bypassed,
         }
     }
-}
-
-/// A later dispatch can overwrite the last marker of a committed timer.
-/// Check the queue before any call if admission skipped evidence.
-async fn check_admission<C: EventContext, S: TimerDeferStore, E: Error + ClassifyError + Send>(
-    store: &S,
-    context: &C,
-    key: &Key,
-) -> Result<(), DeferError<S::Error, E>> {
-    if !context.incomplete_admission() {
-        return Ok(());
-    }
-    let error = match store.has_pending(key).await {
-        Ok(false) => return Ok(()),
-        Ok(true) => DeferError::Timer(Box::new(TimerConflict::Pending)),
-        Err(error) => DeferError::Store(error),
-    };
-    stop(context);
-    Err(error)
 }

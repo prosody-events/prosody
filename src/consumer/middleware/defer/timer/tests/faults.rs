@@ -8,7 +8,7 @@ use super::types::{ApplicationTimerOutcome, DeferredTimerOutcome, TimerTrace, Ti
 use super::{HandlerOutcome, OutcomeHandler, TestHarness};
 use crate::Key;
 use crate::consumer::EventHandler;
-use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
+use crate::consumer::middleware::defer::timer::store::{Selected, TimerDeferStore};
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::TimerError;
 use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
@@ -164,7 +164,7 @@ pub(super) async fn execute_faulted(
                 .lock()
                 .retain(|entry| *entry != (time, TimerType::DeferredTimer));
         }
-        let position = |(trigger, ..): (Trigger, u32, _)| i64::from(i32::from(trigger.time));
+        let position = |row: Selected| i64::from(i32::from(row.trigger.time));
         passes.push(Pass {
             consumed,
             committed,
