@@ -121,6 +121,9 @@ where
     let mut cleanup = AttemptCleanup::new(view.gate(), tables);
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
     let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
+    if view.gate().publisher.get().is_some() {
+        session.wait_for_commit().await;
+    }
 
     let error = match (result, failed) {
         (Ok(output), None) => {

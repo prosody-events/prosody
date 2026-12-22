@@ -1,15 +1,23 @@
 //! A handler must keep its retry source until the send decision.
 
+use super::context;
+use crate::batch::{FlushError, Record};
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::producer::transaction::Pool;
+use crate::state::access::StateAccessError;
+use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
+use crate::state::session::{LifecycleAccess, StageStatus};
 use crate::{Key, Topic, state::EventRef};
 use color_eyre::eyre::{Result, ensure};
+use futures::poll;
 use rdkafka::ClientConfig;
+use std::pin::pin;
 use tokio::sync::watch;
+use uuid::Uuid;
 
 #[tokio::test]
 async fn timer_source_survives_until_the_send_decision() -> Result<()> {
@@ -102,6 +110,45 @@ async fn timer_source_survives_until_the_send_decision() -> Result<()> {
     ensure!(store.current_trigger(&key, past, kind).await?.is_none());
     ensure!(store.current_trigger(&key, later, kind).await?.is_some());
     shutdown.send_replace(ShutdownPhase::Cancelling);
+    worker.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn collection_commit_refuses_a_send_that_races_the_ticket() -> Result<()> {
+    let context = context(StageStatus::Ready);
+    let session = context.state(Registered::new(LifecycleAccess))?;
+    let view = session.attempt_view();
+    let gate = view.gate();
+    let pool = Pool::new(ClientConfig::new(), 1, 1024);
+    let (stop, shutdown) = watch::channel(ShutdownPhase::default());
+    let id = Uuid::new_v4();
+    let (publisher, worker) = pool.start(MemoryDeduplicationStore::new(), id, shutdown);
+    gate.publisher.get_or_init(|| {
+        (
+            publisher,
+            Key::from("k"),
+            EventRef::Message { dedup_id: id },
+        )
+    });
+    let _live = gate.start_call(&(), id).await;
+    view.held_work(|held| held.hold_timer(|_| {}))?;
+    let access = view.lock_accesses().await;
+    let permit = session.gate().lock().await;
+    let mut commit = pin!(view.flush_collection(access, &permit));
+    ensure!(poll!(&mut commit).is_pending());
+    view.held_work(|held| held.push(Record::new(Topic::from("out"), "k", None, id.into())))??;
+    let serve = gate.serve_view();
+    ensure!(
+        poll!(pin!(serve.asked())).is_pending(),
+        "collection took the send"
+    );
+    ensure!(matches!(
+        commit.await,
+        Err(StateAccessError::Flush(FlushError::HeldSends))
+    ));
+    ensure!(view.held_work(|held| held.has_sends())?);
+    stop.send_replace(ShutdownPhase::Cancelling);
     worker.await?;
     Ok(())
 }

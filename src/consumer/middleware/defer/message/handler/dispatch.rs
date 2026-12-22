@@ -247,19 +247,14 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Apply-hook routing (see module docs):
-        // - Inner(o):    inner ran and succeeded           -> after_commit(Ok)
-        // - NoInner:     no inner dispatch happened        -> suppress
-        // - Deferred(e): inner ran, transient err deferred -> after_abort(Err(e))
-        //   (retry coming)
-        // - Handler(e):  inner ran and surfaced an error   -> after_commit(Err)
-        // - Store/Timer/Loader: defer-layer rescue failed. Suppress the inner hook
-        //   regardless of whether the inner ran on this dispatch. These errors classify
-        //   as Transient (see `DeferError::classify_error`) so the outer retry layer
-        //   will redrive the whole stack; consistency lives in the failed Result, not
-        //   in the hook. Apply hooks are best-effort — see
-        //   `FallibleHandler::after_commit` docs.
         match result {
+            Ok(MessageDeferOutput::Reloaded(output, key, offset)) => {
+                // The next wakeup can finish cleanup after a failed write.
+                if let Err(error) = self.advance(&context, &key, offset).await {
+                    tracing::error!(%error, %key, offset, "The committed retry needs queue cleanup.");
+                }
+                self.handler.after_commit(context, Ok(output)).await;
+            }
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
             }
@@ -283,7 +278,7 @@ where
         //   - Store/Timer/Loader rescue-failure paths suppress the inner hook on
         //     purpose; the outer retry redrives the stack. See after_commit.
         match result {
-            Ok(MessageDeferOutput::Inner(output)) => {
+            Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, ..)) => {
                 self.handler.after_abort(context, Ok(output)).await;
             }
             Ok(MessageDeferOutput::Deferred(error)) | Err(DeferError::Handler(error)) => {

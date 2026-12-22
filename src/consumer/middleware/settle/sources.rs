@@ -161,6 +161,10 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> Option<Recorded> {
+    if let Err(error) = lifecycle.attempt_view().publish().await {
+        tracing::error!(%error, "Kafka did not confirm the transaction.");
+        return None;
+    }
     let (head, later) = (lifecycle.message_marker(), persisted.later());
     let recorded = lifecycle.attempt_view().run_view().recorded_count();
     let count = (usize::from(head.is_some()) + later.len()).saturating_sub(recorded);
@@ -168,10 +172,6 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
         let later = later.ids().map(MessageMarker::new);
         let markers = head.into_iter().chain(later).skip(recorded);
         record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?;
-    }
-    if let Err(error) = lifecycle.attempt_view().publish().await {
-        tracing::error!(%error, "Kafka did not confirm the transaction.");
-        return None;
     }
     Some(Recorded(()))
 }

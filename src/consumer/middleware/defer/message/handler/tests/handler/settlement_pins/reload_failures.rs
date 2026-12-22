@@ -110,8 +110,8 @@ async fn retry_redispatch_records_under_the_new_head_id() -> Result<()> {
     let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
-    // Poison the retry-count reset, which runs after the schedule and after
-    // the pop. Attempt 1 advances the queue durably, then fails Transient.
+    // A permanent rejection removes M1 before the retry count reset fails.
+    fx.leaf.fail_next(ErrorCategory::Permanent);
     fx.defer_store
         .next_fault
         .set(Some((StoreOp::IncrementRetryCount, FaultKind::Transient)));
@@ -270,4 +270,39 @@ fn settlement_classification_table() {
     for (label, result, expected) in rows {
         assert_eq!(Subject::settlement(result.as_ref()), expected, "{label}");
     }
+}
+
+#[tokio::test]
+async fn reload_retains_its_source_until_commit() -> Result<()> {
+    let fx = Fixture::new()?;
+    let key = Key::from(KEY);
+    let id = fx.seed_message(0);
+    fx.defer_store.defer_first_message(&key, 0).await?;
+    for duplicate in [false, true] {
+        if duplicate {
+            fx.dedup_store.insert(id).await?;
+        }
+        let (session, ..) = fx.session(timer_event())?;
+        let scope = EventStateScope::new(session);
+        let context = MockEventContext::new().with_session(scope.handle());
+        let output = FallibleHandler::on_timer(
+            &fx.handler,
+            context.clone(),
+            defer_trigger(),
+            DemandType::Normal,
+        )
+        .await?;
+        assert_eq!(
+            fx.defer_store.get_next_deferred_message(&key).await?,
+            Some((0, 0))
+        );
+        if duplicate {
+            fx.handler.after_commit(context, Ok(output)).await;
+        } else {
+            fx.handler.after_abort(context, Ok(output)).await;
+        }
+    }
+    assert_eq!(fx.leaf.processed(), vec![0]);
+    assert_eq!(fx.defer_store.get_next_deferred_message(&key).await?, None);
+    Ok(())
 }

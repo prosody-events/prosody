@@ -293,8 +293,7 @@ impl<E: ClassifyError> ClassifyError for BatchAsyncError<E> {
 impl ClassifyError for FlushError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::HeldSends => ErrorCategory::Permanent,
-            Self::Reentered => ErrorCategory::Transient,
+            Self::HeldSends | Self::Reentered => ErrorCategory::Transient,
             Self::Batch { category, .. } => *category,
         }
     }

@@ -168,12 +168,14 @@ fn prop_transaction_waits_for_every_key() -> Result<()> {
                     held.send(ack)
                         .map_err(|_| eyre!("worker lost the last key"))?;
                     acks.push(wait);
-                    try_join_all(acks).await?;
-                    ensure!(db.pending(id, None).await? == Some(Vec::new()));
+                    for retired in try_join_all(acks).await? {
+                        retired.send(()).map_err(|()| eyre!("retirement lost"))?;
+                    }
                     block_in_place(|| verify(&pool, topic, first, &expected))
                 };
                 let ((), checked) = timeout(WAIT, async { tokio::join!(worker, caller) }).await?;
                 checked?;
+                ensure!(db.pending(id, None).await? == Some(Vec::new()));
                 ensure!(pool.permits.available_permits() == 1 && pool.idle.lock().len() == 1);
             }
         }
@@ -279,7 +281,9 @@ fn transaction_rejects_only_the_oversized_member() -> Result<()> {
             ensure!(members.len() == 1 && members[0].0 == Key::from("good"));
             let (ack, wait) = oneshot::channel();
             receipt.send(ack).map_err(|_| eyre!("worker exited"))?;
-            wait.await?;
+            wait.await?
+                .send(())
+                .map_err(|()| eyre!("retirement lost"))?;
             block_in_place(|| verify(&pool, topic, 0, &[output(topic, 1, 0, None)]))
         };
         let ((), result) = timeout(WAIT, async { tokio::join!(worker, caller) }).await?;
@@ -303,6 +307,63 @@ fn transaction_fits_ten_thousand_offsets() -> Result<()> {
         block_in_place(|| producer.abort_transaction(WAIT))?;
         drop(publish);
         pool.resume(&db, id).await?;
+        block_in_place(|| verify(&pool, topic, 0, &records))
+    }))
+}
+
+/// An interrupted retirement must leave the only evidence of a clean timer.
+#[test]
+fn clean_timer_keeps_decision_until_retirement() -> Result<()> {
+    TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
+        use crate::state::TimerEventRef;
+        use crate::timers::{TimerType, datetime::CompactDateTime};
+        let pool = pool();
+        let db = MemoryDeduplicationStore::new();
+        let id = Uuid::new_v4();
+        let (_owner, shutdown) = watch::channel(ShutdownPhase::default());
+        let (client, worker) = pool.start(db.clone(), id, shutdown);
+        let timer = TimerEventRef::new(TimerType::Application, CompactDateTime::now()?, 1);
+        let source = (Key::from("timer"), None, vec![EventRef::Timer(timer)]);
+        let receipt = client
+            .decide(source.clone(), vec![output(Topic::from(name), 1, 1, None)])
+            .await?;
+        let (ack, wait) = oneshot::channel();
+        receipt.send(ack).map_err(|_| eyre!("worker exited"))?;
+        drop(wait.await?);
+        drop(client);
+        worker.await?;
+        ensure!(saved(&db, id).await?.0 == vec![source]);
+        Ok(())
+    }))
+}
+
+/// Repeated recovery can increase the width of every Kafka offset.
+#[test]
+fn long_source_key_survives_offset_growth() -> Result<()> {
+    TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
+        let db = MemoryDeduplicationStore::new();
+        let pool = pool();
+        let id = Uuid::new_v4();
+        let source = (
+            Key::from("k".repeat(65_591)),
+            None,
+            vec![EventRef::Message {
+                dedup_id: Uuid::new_v4(),
+            }],
+        );
+        let topic = Topic::from(name);
+        let records: Vec<_> = (0..128).map(|i| output(topic, 1, i, None)).collect();
+        let producer = controlled(&pool).await?;
+        let publish = pool
+            .prepare(&db, id, std::slice::from_ref(&source), &records)
+            .await?;
+        let before = saved(&db, id).await?;
+        block_in_place(|| producer.abort_transaction(WAIT))?;
+        drop(publish);
+        pool.resume(&db, id).await?;
+        let after = saved(&db, id).await?;
+        ensure!(after.0 == vec![source]);
+        ensure!(after.1.1.len() == records.len() && after.1.1[0].2 > before.1.1[127].2);
         block_in_place(|| verify(&pool, topic, 0, &records))
     }))
 }

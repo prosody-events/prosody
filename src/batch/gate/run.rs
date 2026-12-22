@@ -88,8 +88,8 @@ impl RunView<'_> {
     /// Notes that Prosody recorded the dedup ids of `returned`, so a later
     /// commit of the run records only the ids after them. The [`RecordedAll`]
     /// proof shows that a record call succeeded.
-    pub(crate) fn recorded(self, EarlierCalls { calls, .. }: EarlierCalls, _: RecordedAll) {
-        self.with_run(|run| run.recorded = calls);
+    pub(crate) fn recorded(self, earlier: &EarlierCalls, _: RecordedAll) {
+        self.with_run(|run| run.recorded = earlier.calls);
     }
 
     /// Counts one call of the run that returned `Ok`, and closes its held

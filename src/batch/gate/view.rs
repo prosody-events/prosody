@@ -5,7 +5,7 @@ use super::super::BatchAccessError;
 use super::super::held::HeldWork;
 use super::super::table::{BatchRegistration, Row};
 use super::run::RunState;
-use super::scope::Lifecycle;
+use super::scope::{Lifecycle, Request};
 use super::{Access, Accesses, AttemptGate, AttemptStatus, Emptied, HandleScope, RunView};
 use crate::producer::transaction::Transaction;
 use crate::state::access::StateAccessError;
@@ -24,18 +24,24 @@ pub struct AttemptView<'a> {
 }
 
 impl<'a> AttemptView<'a> {
-    pub(crate) fn check_collection_commit(&self) -> Result<(), StateAccessError> {
-        if self.gate.publisher.get().is_some() && self.gate.state.lock().held.has_sends() {
-            return Err(super::super::FlushError::HeldSends.into());
-        }
-        Ok(())
+    pub(crate) async fn flush_collection<'p>(
+        &self,
+        access: Accesses,
+        permit: &'p OpPermit<'_>,
+    ) -> Result<Emptied<'p>, StateAccessError> {
+        let request = if self.gate.publisher.get().is_some() {
+            Request::Collection
+        } else {
+            Request::Context
+        };
+        self.request(access, permit, request).await
     }
 
     /// Only a successful publication releases a decided checkpoint.
     pub(crate) fn blocked(&self) -> bool {
         matches!(
             &*self.gate.transaction.lock(),
-            Some(Transaction::Failed | Transaction::Decided(_))
+            Some(Transaction::Failed | Transaction::Decided(_) | Transaction::Published(_))
         )
     }
 
@@ -48,10 +54,16 @@ impl<'a> AttemptView<'a> {
             promoted
                 .send(ack)
                 .map_err(|_| StateAccessError::Terminated)?;
-            wait.await.map_err(|_| StateAccessError::Terminated)?;
-            transaction.lock().take();
+            let done = wait.await.map_err(|_| StateAccessError::Terminated)?;
+            *transaction.lock() = Some(Transaction::Published(done));
         }
         Ok(())
+    }
+
+    pub(crate) fn retire(&self) {
+        if let Some(Transaction::Published(done)) = self.gate.transaction.lock().take() {
+            let _ = done.send(());
+        }
     }
 
     /// The run view of the gate.
@@ -182,7 +194,16 @@ impl<'a> AttemptView<'a> {
     pub(crate) async fn flush<'p>(
         &self,
         access: Accesses,
+        permit: &'p OpPermit<'_>,
+    ) -> Result<Emptied<'p>, StateAccessError> {
+        self.request(access, permit, Request::Context).await
+    }
+
+    async fn request<'p>(
+        &self,
+        access: Accesses,
         _permit: &'p OpPermit<'_>,
+        request: Request,
     ) -> Result<Emptied<'p>, StateAccessError> {
         let gate = self.gate;
         let mut ticket = None;
@@ -210,11 +231,15 @@ impl<'a> AttemptView<'a> {
                     return Err(error.clone().into());
                 }
                 let ticket = *ticket.get_or_insert_with(|| {
+                    tickets.request = request;
                     if open.used != 0 || !state.held.is_empty() {
                         tickets.asked += 1;
                     }
                     tickets.asked
                 });
+                if tickets.request == Request::Refused {
+                    return Err(super::super::FlushError::HeldSends.into());
+                }
                 if tickets.done >= ticket {
                     return Ok(emptied());
                 }

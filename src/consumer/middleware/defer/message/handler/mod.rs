@@ -23,6 +23,7 @@
 //! [`MessageDeferOutput`] encodes the routing:
 //!
 //! * `Inner` — inner ran; forward the framework's chosen hook.
+//! * `Reloaded` removes the offset only after commit.
 //! * `Deferred` — inner ran and returned a transient error that we captured for
 //!   retry. Both hooks route to `after_abort(Err(..))`: a retry is coming even
 //!   though the dispatch's offset itself commits.
@@ -41,7 +42,7 @@ use crate::consumer::middleware::{
 use crate::loader::{KafkaLoader, MessageLoader};
 use crate::telemetry::Telemetry;
 use crate::telemetry::partition::TelemetryPartitionSender;
-use crate::{ConsumerGroup, Partition, Topic};
+use crate::{ConsumerGroup, Key, Offset, Partition, Topic};
 use std::sync::Arc;
 
 mod dispatch;
@@ -60,6 +61,8 @@ pub mod tests;
 pub enum MessageDeferOutput<O, E> {
     /// Inner ran and produced an output.
     Inner(O),
+    /// The retry keeps this offset in the queue until the source commits.
+    Reloaded(O, Key, Offset),
     /// Inner did not run (queue-append, orphan-timer, loader failure,
     /// key-mismatch) — suppress both apply hooks.
     NoInner,
@@ -259,7 +262,9 @@ where
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement {
         match result {
             // Inner ran: its result is the dispatch's outcome.
-            Ok(MessageDeferOutput::Inner(output)) => T::settlement(Ok(output)),
+            Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, ..)) => {
+                T::settlement(Ok(output))
+            }
             // Inner ran and its error surfaced.
             Err(DeferError::Handler(error)) => T::settlement(Err(error)),
             // `Deferred`/`NoInner` — parked for retry / queued behind /

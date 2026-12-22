@@ -32,7 +32,8 @@ type Stage = (StageId, Arc<[(StateType, StateName)]>);
 type Origin = (Key, Option<Stage>, Vec<EventRef>);
 type Offsets = (Vec<String>, Vec<(u8, i32, i64)>);
 pub(crate) type Decision = (Vec<Origin>, Offsets);
-type Promoted = oneshot::Sender<oneshot::Sender<()>>;
+type Published = oneshot::Sender<oneshot::Sender<()>>;
+type Promoted = oneshot::Sender<Published>;
 type Member = (Origin, Vec<Output>, oneshot::Sender<Promoted>);
 #[derive(Clone)]
 pub(crate) struct Publisher {
@@ -82,6 +83,7 @@ pub(crate) enum Transaction {
     Failed,
     Held(Vec<Output>),
     Decided(Promoted),
+    Published(oneshot::Sender<()>),
 }
 
 pub(crate) struct Pool {
@@ -205,11 +207,18 @@ impl Pool {
                     tokio::select! { _ = &mut cancelled => return, () = backoff(e) => {} }
                 }
             }
+            // A clean timer has no other evidence until its trigger retires.
+            let retired = acks.into_iter().map(|ack| {
+                let (done, wait) = oneshot::channel();
+                let _ = ack.send(done);
+                wait
+            });
+            tokio::select! {
+                _ = &mut cancelled => return,
+                result = try_join_all(retired) => if result.is_err() {return;},
+            }
             if separate.is_empty() && next.is_none() && queue.is_empty() {
                 save(&db, segment, &[]).await;
-            }
-            for ack in acks {
-                let _ = ack.send(());
             }
         }
     }
@@ -260,11 +269,34 @@ impl Pool {
         origins: &[Origin],
         records: &[Output],
     ) -> Result<impl Future<Output = KafkaResult<()>> + use<D>, StateAccessError> {
+        let mut topics = SmallVec::<[&str; 2]>::new();
+        let mut offsets = Vec::with_capacity(records.len());
+        for m in records {
+            let index = topics
+                .iter()
+                .position(|t| *t == m.topic.as_ref())
+                .unwrap_or_else(|| {
+                    topics.push(m.topic.as_ref());
+                    topics.len() - 1
+                });
+            if index >= 32 {
+                return Err(too_large());
+            }
+            offsets.push((index as u8, 0_i32, 0_i64));
+        }
+        // Replace the final MessagePack nil with the offsets array. Its header
+        // needs at most three bytes. Each slot needs at most 16 on every
+        // replay.
+        let mut bytes = rmp_serde::to_vec(&(origins, (topics.as_slice(), ()))).map_err(failed)?;
+        bytes.pop();
+        if bytes.len() + 3 + 16 * records.len().min(1024) > 128 * 1024 {
+            return Err(too_large());
+        }
+        bytes.reserve(3 + 16 * records.len());
         let permits = self.permits.clone();
         let permit = permits.acquire_owned().await.map_err(failed)?;
         let sender = self.begin().await.map_err(failed)?;
         let decision = async {
-            let mut topics = SmallVec::<[&str; 2]>::new();
             let mut waits = Vec::with_capacity(records.len());
             for m in records {
                 let mut send = FutureRecord::to(&m.topic).key(m.key.as_ref());
@@ -273,20 +305,9 @@ impl Pool {
                 let wait = sender
                     .send_result(send)
                     .map_err(|(e, _)| StateAccessError::store(&e))?;
-                let index = topics
-                    .iter()
-                    .position(|t| *t == m.topic.as_ref())
-                    .unwrap_or_else(|| {
-                        topics.push(m.topic.as_ref());
-                        topics.len() - 1
-                    });
-                if index >= 32 {
-                    return Err(too_large());
-                }
-                waits.push((index as u8, wait));
+                waits.push(wait);
             }
-            let mut offsets = Vec::with_capacity(records.len());
-            for (topic, wait) in waits {
+            for ((_, partition, offset), wait) in offsets.iter_mut().zip(waits) {
                 let sent = wait
                     .await
                     .map_err(failed)?
@@ -294,14 +315,10 @@ impl Pool {
                 if sent.offset < 0 || sent.partition < 0_i32 {
                     return Err(failed(KafkaError::NoMessageReceived));
                 }
-                offsets.push((topic, sent.partition, sent.offset));
+                (*partition, *offset) = (sent.partition, sent.offset);
             }
-            let bytes =
-                rmp_serde::to_vec(&(origins, (topics.as_slice(), offsets))).map_err(failed)?;
-            let extra = records.len().saturating_sub(1024);
-            (bytes.len() <= 65536 + extra * 32)
-                .then_some(bytes)
-                .ok_or_else(too_large)
+            rmp_serde::encode::write(&mut bytes, &offsets).map_err(failed)?;
+            Ok(bytes)
         }
         .await;
         let bytes = match decision {
@@ -416,6 +433,13 @@ fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Option<Ve
         .set("enable.partition.eof", "true")
         .set("auto.offset.reset", "error");
     for mode in ["read_uncommitted", "read_committed"] {
+        if mode == "read_committed" {
+            for (at, record) in outputs.iter().zip(&records) {
+                if record.is_none() {
+                    tracing::error!(?at, "Prosody skips a missing Kafka record.");
+                }
+            }
+        }
         let reader: BaseConsumer<LogContext> = config
             .set("isolation.level", mode)
             .create_with_context(LogContext)?;
@@ -466,11 +490,6 @@ fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Option<Ve
                     Err(e) => return Err(e),
                 }
             }
-        }
-    }
-    for (at, record) in outputs.iter().zip(&records) {
-        if record.is_none() {
-            tracing::error!(?at, "Prosody skips a missing Kafka record.");
         }
     }
     Ok(Some(records.into_iter().flatten().collect()))

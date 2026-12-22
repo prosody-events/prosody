@@ -6,7 +6,7 @@
 use super::super::FlushError;
 use super::super::held::Unflushed;
 use super::super::table::Used;
-use super::scope::Lifecycle;
+use super::scope::{Lifecycle, Request};
 use super::{Accesses, AttemptGate, AttemptStatus, EarlierCalls};
 use std::marker::PhantomData;
 use std::mem::take;
@@ -51,9 +51,18 @@ impl ServeView<'_> {
                 let state = &mut *guard;
                 if let AttemptStatus::Open(open) = &mut state.status
                     && open.failed.is_none()
-                    && let Lifecycle::InCall(tickets) = &state.lifecycle
+                    && let Lifecycle::InCall(tickets) = &mut state.lifecycle
                     && tickets.done < tickets.asked
                 {
+                    if tickets.request == Request::Collection && state.held.has_sends() {
+                        tickets.request = Request::Refused;
+                        tickets.done = tickets.asked;
+                        let access = take(&mut state.access);
+                        drop(guard);
+                        drop(access);
+                        self.0.changed.notify_waiters();
+                        continue;
+                    }
                     // The serve retires each current object, so no object
                     // holds work of the call after it.
                     open.call_used = 0;

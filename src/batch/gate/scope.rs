@@ -69,11 +69,21 @@ pub(crate) enum Access {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Epoch(u64);
 
+/// The serve decides a collection request under the lock that moves the work.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Request {
+    #[default]
+    Context,
+    Collection,
+    Refused,
+}
+
 /// The tickets of one call.
 #[derive(Default)]
 pub(super) struct Tickets {
     /// The last ticket that a commit took.
     pub(super) asked: u32,
+    pub(super) request: Request,
     /// The last ticket that a serve answered. It only grows.
     pub(super) done: u32,
 }

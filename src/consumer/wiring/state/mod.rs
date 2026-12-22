@@ -75,11 +75,8 @@ impl KeyedStateInputs {
         let registry = Arc::new(config.build_registry().map_err(KeyedStateInitError::from)?);
         let selected = &consumer_config.transactional_sends_from_topics;
         let subscribed = &consumer_config.subscribed_topics;
-        if selected.iter().enumerate().any(|(i, t)| {
-            t.starts_with('^') || selected[..i].contains(t) || !subscribed.contains(t)
-        }) {
-            return Err(ConsumerError::TransactionalSends);
-        }
+        crate::consumer::config::validate_selection(consumer_config)
+            .map_err(|_| ConsumerError::TransactionalSends)?;
         if !selected.is_empty()
             && registry.collections().any(|(kind, name)| {
                 let def = registry.def_for(kind, name);

@@ -380,6 +380,9 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// scope.
     fn attempt_view(&self) -> AttemptView<'_>;
 
+    /// Wait for a detached commit before the next call or flush takes its work.
+    fn wait_for_commit(&self) -> impl Future<Output = ()> + Send;
+
     /// Checkpoints the whole attempt under one mutate permit. It flushes the
     /// held work and the batch objects through both phases. Then it stages and
     /// promotes every collection that the attempt changed, under a new stage

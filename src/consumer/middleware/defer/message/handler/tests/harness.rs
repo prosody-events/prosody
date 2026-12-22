@@ -275,16 +275,18 @@ impl TestHarness {
 
         let trigger = Trigger::for_testing(key.clone(), trigger_time, TimerType::DeferredMessage);
 
-        let result = self.handler.on_timer(key_context, trigger, demand).await;
+        let result = self
+            .handler
+            .on_timer(key_context.clone(), trigger, demand)
+            .await;
 
         match &event.outcome {
             TimerOutcome::Success
             | TimerOutcome::Transient { .. }
             | TimerOutcome::LoaderPermanent
             | TimerOutcome::LoaderTransient { .. } => {
-                if let Err(e) = result {
-                    return Err(eyre!("Timer failed unexpectedly: {e}"));
-                }
+                let output = result.map_err(|e| eyre!("Timer failed unexpectedly: {e}"))?;
+                self.handler.after_commit(key_context, Ok(output)).await;
             }
             TimerOutcome::Permanent => {
                 if result.is_ok() {

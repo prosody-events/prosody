@@ -151,22 +151,23 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
     run_to_end(&session, async move {
         let checkpoint = steps.checkpoint().await?;
         let view = steps.attempt_view();
-        let Some((persisted, returned)) = checkpoint.completed else {
-            return view.publish().await;
-        };
-        let Some((markers, count)) = returned.unrecorded() else {
-            return view.publish().await;
-        };
-        // Each durability sequence has its own alert, as each settle does.
-        let alert = RetryAlert::default();
-        let shutdown = || context.is_shutdown();
-        let recorded_all = record_all(&steps, markers, count, &persisted, &alert, shutdown).await;
-        let recorded_all = recorded_all.ok_or(StateAccessError::Terminated)?;
-        steps
-            .attempt_view()
-            .run_view()
-            .recorded(returned, recorded_all);
-        view.publish().await
+        view.publish().await?;
+        if let Some((persisted, returned)) = checkpoint.completed
+            && let Some((markers, count)) = returned.unrecorded()
+        {
+            // Each durability sequence has its own alert, as each settle does.
+            let alert = RetryAlert::default();
+            let shutdown = || context.is_shutdown();
+            let recorded_all =
+                record_all(&steps, markers, count, &persisted, &alert, shutdown).await;
+            let recorded_all = recorded_all.ok_or(StateAccessError::Terminated)?;
+            steps
+                .attempt_view()
+                .run_view()
+                .recorded(&returned, recorded_all);
+        }
+        view.retire();
+        Ok(())
     })
     .await
 }
@@ -294,6 +295,7 @@ where
         return Settled::Abandoned;
     };
     let (results, discarded) = sources.commit(recorded).await;
+    lifecycle.attempt_view().retire();
     lifecycle.discard_dirty(&permit);
     drop(permit);
     fire_apply_hooks(handler, &context, results, discarded).await;

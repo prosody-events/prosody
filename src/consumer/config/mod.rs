@@ -21,6 +21,7 @@ pub(crate) mod startup;
 
 pub use assignor::{Assignor, ParseAssignorError};
 pub use builder::MockConfigurationError;
+pub(crate) use builder::validate_selection;
 pub(crate) use modes::TypedConsumerSetup;
 pub use modes::{
     CommonConfiguration, ConsumerSetup, LowLatencyMiddlewareConfiguration,
@@ -68,12 +69,12 @@ const MAX_FETCH_WAIT: Duration = Duration::from_secs(59);
 
 /// Configuration for the Kafka consumer.
 #[derive(Builder, Clone, Debug, Validate)]
+#[validate(schema(function = "validate_selection"))]
 pub struct ConsumerConfiguration {
     /// Maximum number of simultaneous Kafka transactions for this client.
-    #[builder(default = "from_env_with_fallback(\"PROSODY_MAX_CONCURRENT_TRANSACTIONS\", 2)?")]
-    #[validate(range(min = 1_usize, max = 1024_usize))]
+    #[builder(default = "builder::concurrency()?")]
+    #[validate(range(min = 1_usize, max = 65535_usize))]
     pub max_concurrent_transactions: usize,
-
     /// Maximum number of sends per selected call.
     #[builder(default = "1024")]
     #[validate(range(min = 1024_usize, max = 10000_usize))]

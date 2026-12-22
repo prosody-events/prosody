@@ -26,6 +26,7 @@ use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
 use answer::{Answers, deliver_all};
 use futures::future::{OptionFuture, join3};
+use nohash_hasher::IntMap;
 use smallvec::SmallVec;
 use std::hash::Hasher;
 use std::mem::take;
@@ -64,6 +65,7 @@ pub(crate) struct HeldWork {
 struct CallLayer {
     sends: usize,
     answers: usize,
+    topics: usize,
     bytes: usize,
     timers: Option<TimerChange>,
 }
@@ -77,12 +79,9 @@ struct CallSends {
     /// The send source of the call's event. See
     /// [`MarkerIdentity::send_source`](crate::state::session::sealed::MarkerIdentity::send_source).
     source: Uuid,
-    /// The count of records for each hash of a topic and key so far. A call
-    /// sends to few keys, so a scan finds the count. Two keys whose hashes
-    /// match share a count. Their positions still repeat on a retry, and
-    /// their identities still differ, because each identity hashes its topic
-    /// and key.
-    counts: SmallVec<[(u64, u32); 1]>,
+    /// Keep one key inline. A new call drops the index for larger fanouts.
+    first: Option<(u64, u32)>,
+    counts: IntMap<u64, u32>,
     total: usize,
     bytes: usize,
 }
@@ -97,6 +96,7 @@ struct CallSends {
 pub(crate) struct Unflushed {
     bytes: usize,
     exceeded: bool,
+    topics: SmallVec<[Topic; 1]>,
     sends: Sends,
     timers: Option<TimerChange>,
     answers: Answers,
@@ -114,7 +114,11 @@ impl HeldWork {
     /// The [`Sender`] of the next send of the call to `topic` and `key`. Each
     /// send of the call takes one, also a send whose payload has an event id.
     pub(crate) fn next_sender(&mut self, topic: Topic, key: &str) -> Sender {
-        let sends = self.call.count(topic, key);
+        let sends = if self.unflushed.exceeded {
+            0
+        } else {
+            self.call.count(topic, key)
+        };
         Sender::Handler {
             source: self.call.source,
             sends,
@@ -129,12 +133,18 @@ impl HeldWork {
             self.call.total += 1;
             self.call.bytes += size;
             work.bytes += size;
-            if self.call.total > limit
+            if !work.topics.contains(&record.topic) {
+                work.topics.push(record.topic);
+            }
+            if work.exceeded
+                || work.topics.len() > 32
+                || self.call.total > limit
                 || self.call.bytes > MAX_BYTES
                 || work.bytes > MAX_BYTES
                 || (self.layer.sends != 0 && work.sends.len() >= 1024)
             {
-                work.exceeded = true;
+                self.discard_call();
+                self.unflushed.exceeded = true;
                 return Err(BatchAccessError::TransactionLimit);
             }
         }
@@ -195,10 +205,12 @@ impl HeldWork {
         let CallLayer {
             sends,
             answers,
+            topics,
             timers,
             bytes,
         } = &mut self.layer;
         self.unflushed.sends.truncate(*sends);
+        self.unflushed.topics.truncate(*topics);
         self.unflushed.exceeded = false;
         self.unflushed.bytes = *bytes;
         self.unflushed.answers.truncate(*answers);
@@ -215,6 +227,7 @@ impl HeldWork {
         }
         self.layer.sends = self.unflushed.sends.len();
         self.layer.bytes = self.unflushed.bytes;
+        self.layer.topics = self.unflushed.topics.len();
         self.layer.answers = self.unflushed.answers.len();
     }
 }
@@ -229,12 +242,17 @@ impl CallSends {
             hasher.write(part);
         }
         let hash = hasher.finish();
-        if let Some((_, sends)) = self.counts.iter_mut().find(|(held, _)| *held == hash) {
-            *sends += 1;
-            return *sends - 1;
+        if self.counts.is_empty() {
+            let (first, count) = self.first.get_or_insert((hash, 0));
+            if *first == hash {
+                *count += 1;
+                return *count - 1;
+            }
+            self.counts.insert(*first, *count);
         }
-        self.counts.push((hash, 1));
-        0
+        let count = self.counts.entry(hash).or_default();
+        *count += 1;
+        *count - 1
     }
 }
 
@@ -300,9 +318,11 @@ impl Unflushed {
                         partition: None,
                     });
                 }
-                gate.transaction
-                    .lock()
-                    .get_or_insert(Transaction::Held(batch));
+                let mut pending = gate.transaction.lock();
+                if pending.is_some() {
+                    return Err(outbox.stopped());
+                }
+                *pending = Some(Transaction::Held(batch));
                 Ok(())
             })
         });

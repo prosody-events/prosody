@@ -103,6 +103,10 @@ where
         self.inner.attempt_gate.attempt_view(self.scope)
     }
 
+    async fn wait_for_commit(&self) {
+        drop(self.permit().await);
+    }
+
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let access = self.attempt_view().lock_accesses().await;
         let permit = self.mutate_permit().await?;

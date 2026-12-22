@@ -1,9 +1,26 @@
 //! What high-level clients read from a consumer builder before they build it.
 
-use super::{ConsumerConfigurationBuilder, PROSODY_GROUP_ID};
+use super::{ConsumerConfiguration, ConsumerConfigurationBuilder, PROSODY_GROUP_ID};
 use crate::util::from_env_with_fallback;
 use std::env::var;
+use std::num::NonZeroU16;
 use thiserror::Error;
+use validator::ValidationError;
+
+pub(super) fn concurrency() -> Result<usize, String> {
+    let limit = crate::util::from_option_env::<NonZeroU16>("PROSODY_MAX_CONCURRENT_TRANSACTIONS")?;
+    Ok(limit.map_or(2, |value| usize::from(value.get())))
+}
+
+pub(crate) fn validate_selection(config: &ConsumerConfiguration) -> Result<(), ValidationError> {
+    let selected = &config.transactional_sends_from_topics;
+    if selected.iter().enumerate().any(|(i, t)| {
+        t.starts_with('^') || selected[..i].contains(t) || !config.subscribed_topics.contains(t)
+    }) {
+        return Err(ValidationError::new("transactional_sends_from_topics"));
+    }
+    Ok(())
+}
 
 impl ConsumerConfigurationBuilder {
     /// Resolves only the configured mock mode.

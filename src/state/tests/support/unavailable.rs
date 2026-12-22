@@ -322,6 +322,10 @@ where
     }
 
     /// Flushes the held work as a real session does, and stages nothing.
+    async fn wait_for_commit(&self) {
+        drop(self.gate.lock().await);
+    }
+
     async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
         let access = self.attempt_view().lock_accesses().await;
         let permit = MutatePermit::witness(self.gate.lock().await);

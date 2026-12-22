@@ -65,12 +65,7 @@ where
         Ok(())
     }
 
-    /// Removes the message from the queue after a success, a permanent
-    /// failure, or a corrupted entry. The timer write covers the next message
-    /// before the queue advances. An empty queue clears the timer, so a
-    /// drained queue pays one timer insert and one clear. A stray retry timer
-    /// on an empty queue reloads nothing. The fire consumes it, and the
-    /// handler deletes the key.
+    /// Schedule the next retry before removal of a rejected message.
     pub(super) async fn complete_and_advance<C>(
         &self,
         context: &C,
@@ -81,7 +76,15 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         self.schedule_retry_timer(context, 0).await?;
+        self.advance(context, message_key, offset).await
+    }
 
+    pub(super) async fn advance<C: EventContext<Payload = T::Payload>>(
+        &self,
+        context: &C,
+        message_key: &Key,
+        offset: Offset,
+    ) -> DeferResult<(), M::Error, T::Error, L::Error> {
         let result = self
             .store
             .complete_retry_success(message_key, offset)
@@ -406,15 +409,8 @@ where
         Ok(MessageDeferOutput::Deferred(inner_error))
     }
 
-    /// Retries a deferred message and emits timer + message telemetry.
-    ///
-    /// On inner success: returns [`MessageDeferOutput::Inner`] (forward
-    /// `after_commit(Ok(..))` to the inner). On inner Transient failure:
-    /// the queued message is re-deferred and the inner sees
-    /// `after_abort(Err(..))` via [`MessageDeferOutput::Deferred`]. On
-    /// Permanent / Terminal failure: surfaces as
-    /// `Err(DeferError::Handler(_))` and the inner sees the wrapping
-    /// framework's chosen apply hook with that `Err`.
+    /// A successful retry keeps its offset until the commit hook runs.
+    /// A transient failure keeps the same message for the next retry.
     pub(super) async fn retry_deferred_message<H, C>(
         &self,
         context: C,
@@ -462,8 +458,7 @@ where
                     demand,
                     self.source.clone(),
                 );
-                self.complete_and_advance(&context, message_key, offset)
-                    .await?;
+                self.schedule_retry_timer(&context, 0).await?;
                 info!(
                     key = %message_key,
                     offset = offset,
@@ -472,7 +467,11 @@ where
                     partition = self.partition,
                     "A deferred message succeeded on retry"
                 );
-                Ok(MessageDeferOutput::Inner(output))
+                Ok(MessageDeferOutput::Reloaded(
+                    output,
+                    message_key.clone(),
+                    offset,
+                ))
             }
             Err(error) => {
                 let error_category = error.classify_error();
