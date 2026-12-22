@@ -24,7 +24,6 @@ use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use crate::{Key, Partition, Topic};
 use color_eyre::eyre::eyre;
-use futures::FutureExt;
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::fmt::{self, Debug};
@@ -207,9 +206,11 @@ impl EventContext for MockContext {
 type AmbientPair = (Option<Id>, Option<Id>);
 
 /// Handler that returns predetermined outcomes.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct OutcomeHandler {
     outcome: OutcomeSlot,
+    schedules: Vec<CompactDateTime>,
+    commit: bool,
     timer_calls: Arc<Mutex<Vec<(Key, DemandType)>>>,
     /// Pairs observed inside each `on_timer` call — pins that dispatch
     /// entered the trigger's span.
@@ -217,15 +218,6 @@ struct OutcomeHandler {
 }
 
 impl OutcomeHandler {
-    #[must_use]
-    fn new() -> Self {
-        Self {
-            outcome: OutcomeSlot::default(),
-            timer_calls: Arc::new(Mutex::new(Vec::new())),
-            ambient_pairs: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
     fn set_outcome(&self, outcome: HandlerOutcome) {
         self.outcome.set(outcome);
     }
@@ -253,12 +245,6 @@ impl OutcomeHandler {
 
     fn take_outcome(&self) -> HandlerOutcome {
         self.outcome.take()
-    }
-}
-
-impl Default for OutcomeHandler {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -299,22 +285,30 @@ impl FallibleHandler for OutcomeHandler {
         ready(Ok(()))
     }
 
-    fn on_timer<C>(
+    async fn on_timer<C>(
         &self,
-        _context: C,
+        context: C,
         trigger: Trigger,
         demand: DemandType,
-    ) -> impl Future<Output = Result<Self::Output, Self::Error>>
+    ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(()).map(move |()| {
-            self.timer_calls.lock().push((trigger.key.clone(), demand));
-            self.ambient_pairs
-                .lock()
-                .push((tracing::Span::current().id(), trigger.span().id()));
-            self.take_outcome().into_result()
-        })
+        use OutcomeError::Transient;
+        for &time in &self.schedules {
+            context
+                .schedule(time, TimerType::Application)
+                .await
+                .map_err(|_| Transient)?;
+        }
+        if self.commit {
+            context.commit().await.map_err(|_| Transient)?;
+        }
+        self.timer_calls.lock().push((trigger.key.clone(), demand));
+        self.ambient_pairs
+            .lock()
+            .push((tracing::Span::current().id(), trigger.span().id()));
+        self.take_outcome().into_result()
     }
 
     async fn shutdown(self) {}
@@ -371,7 +365,7 @@ impl TestHarness {
         let topic = Topic::from("test-topic");
         let partition = Partition::from(0_i32);
 
-        let inner_handler = OutcomeHandler::new();
+        let inner_handler = OutcomeHandler::default();
         let decider = TraceBasedDecider::new();
         let store = MemoryTimerDeferStore::new(SpanRelation::default());
         let context = MockContext::new();

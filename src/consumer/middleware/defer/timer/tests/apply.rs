@@ -85,6 +85,7 @@ async fn held_apply_after_cancel(deferred: bool, calls: Vec<Call>) -> Result<()>
         hold(&mut change, &instants, call, &Context::new());
     }
     held.cancel();
+    ensure!(held.schedule(instants[0], APPLICATION).await.is_err());
     held.apply_timers(&change).await?;
 
     let mut ends = Vec::with_capacity(keys.len());

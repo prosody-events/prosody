@@ -1,7 +1,7 @@
 use tracing::{Instrument, debug, error, info};
 
 use super::super::store::{TimerDeferStore, TimerRetryCompletionResult};
-use super::{TimerDeferHandler, TimerDeferOutput};
+use super::{TimerDeferContext, TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
@@ -93,7 +93,7 @@ where
     /// Handles a `DeferredTimer` retry event.
     pub(super) async fn handle_deferred_timer<C>(
         &self,
-        context: C,
+        mut context: TimerDeferContext<C, S>,
         trigger: Trigger,
         demand: DemandType,
     ) -> Result<TimerDeferOutput<T::Output, T::Error>, DeferError<S::Error, T::Error>>
@@ -151,6 +151,9 @@ where
             marker.set_reload(Reload::Timer(event));
         }
 
+        // A handler commit can replace the queue entry. Arm its retry first.
+        self.schedule_retry_timer(&context, 0).await?;
+        context.begin_retry(stored_trigger.time);
         let demand = demand.retried(retry_count.saturating_add(1));
 
         // Emit dispatched for the DeferredTimer that actually fired.
@@ -193,7 +196,7 @@ where
             self.source.clone(),
         );
 
-        self.complete_and_advance(&context, &stored_trigger).await?;
+        self.finish_retry(&context, stored_trigger.time).await?;
 
         info!(
             key = %key,
@@ -321,7 +324,7 @@ where
     /// Permanent and terminal errors propagate as `Err(DeferError::Handler)`.
     pub(super) async fn handle_retry_failure<C>(
         &self,
-        context: &C,
+        context: &TimerDeferContext<C, S>,
         deferred_trigger: &Trigger,
         stored_trigger: &Trigger,
         retry_count: u32,
@@ -376,7 +379,7 @@ where
                      Prosody removes the timer from the deferral queue."
                 );
 
-                self.complete_and_advance(context, stored_trigger).await?;
+                self.finish_retry(context, stored_trigger.time).await?;
 
                 self.sender.emit_timer(
                     TimerEventType::Failed {
@@ -410,28 +413,15 @@ where
         }
     }
 
-    /// Removes the timer from the queue after a success, a permanent failure,
-    /// or a corrupted entry. The timer write covers the next entry before the
-    /// queue advances. An empty queue clears the timer, so a drained queue
-    /// pays one timer insert and one clear. A stray retry timer on an empty
-    /// queue reloads nothing. The fire consumes it, and the handler deletes
-    /// the key.
-    pub(super) async fn complete_and_advance<C>(
+    async fn finish_retry<C>(
         &self,
-        context: &C,
-        trigger: &Trigger,
+        context: &TimerDeferContext<C, S>,
+        time: CompactDateTime,
     ) -> Result<(), DeferError<S::Error, T::Error>>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.schedule_retry_timer(context, 0).await?;
-
-        let result = self
-            .store
-            .complete_retry_success(&trigger.key, trigger.time)
-            .await
-            .map_err(DeferError::Store)?;
-
+        let result = context.complete(time).await.map_err(DeferError::Store)?;
         if matches!(result, TimerRetryCompletionResult::Completed) {
             context
                 .clear_scheduled(TimerType::DeferredTimer)
