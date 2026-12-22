@@ -314,8 +314,13 @@ Preserve the Kafka deadline. Never shorten retention or withdraw an
 unresolved stage's last collection. Stop on incomplete admission, expired
 proof, invalid data or ambiguous ownership. Never skip a failed marker read.
 
-1. Start from the V6 transaction layout. Check any existing declarations
-   in `system_schema.types` and `system_schema.columns`. Stop on a
+Transactional sends and deferred timer recovery ship in one release.
+Both use segment V6. Keep intermediate builds out of service. They can
+write the same version without the retry instruction.
+
+1. Start from the released V5 layout. Apply the migration for
+   `pending_sends` first. Check any existing timer declarations in
+   `system_schema.types` and `system_schema.columns`. Stop on a
    different name, field order, type or column kind. In particular,
    reject the older `frozen<deferred_successor>` layout. Add the missing
    definitions only after this check. Wait for schema agreement.
@@ -324,11 +329,15 @@ proof, invalid data or ambiguous ownership. Never skip a failed marker read.
 2. Refresh driver metadata before statement preparation. Read an older
    row as A alone. Persist a missing tag before dispatch. Never derive
    A from an older retry marker. Drain old work under compatible owners.
-3. Upgrade readers before activation. Require segment V7 across all
-   input topics before new writes. Exclude previous owners. An older
-   writer can erase the instruction when it rewrites a frozen slot.
-   After activation keep compatible readers and writers until all new
-   work drains.
+3. Upgrade readers before activation. Exclude previous owners. Confirm
+   the decision row before raising each input segment to V6. The same
+   version protects decided batches and deferred timer completions.
+   A V5 reader must refuse a V6 segment. After activation keep compatible
+   readers and writers until all new work drains.
+
+V5 can leave future timers behind a due queue head. Before activation,
+resolve the [upgrade of existing queues](https://github.com/prosody-events/prosody/issues/242#decision-for-the-maintainer).
+A scan of live retries cannot find queues whose retry already expired.
 
 ## Verification
 

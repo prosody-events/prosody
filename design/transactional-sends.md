@@ -389,8 +389,9 @@ the request for another delivery. Another timer can become the head
 before a crash. Retire only the original delivery.
 
 [Issue #242](https://github.com/prosody-events/prosody/issues/242)
-tracks the [V7 timer layout](deferred-timer-replacement.md#retention-and-upgrade)
-separately. Keep transactional sends off inputs that can reload deferred
+tracks the [timer changes](deferred-timer-replacement.md#retention-and-upgrade)
+separately. Both features ship together and use segment V6.
+Keep transactional sends off inputs that can reload deferred
 application timers until the candidate passes the
 [timer checks](deferred-timer-replacement.md#verification). This includes
 existing queues and calls that request no successor.
