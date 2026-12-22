@@ -86,12 +86,6 @@ impl Model {
             .collect()
     }
 
-    /// The tag and the identity of each confirmed record, in confirmation
-    /// order.
-    pub(crate) fn published(&self) -> Vec<(u8, RecordId)> {
-        self.0.lock().confirmed.clone()
-    }
-
     /// The tags of the delivered answers, in delivery order.
     pub(super) fn answered(&self) -> Vec<u8> {
         self.0.lock().answered.clone()

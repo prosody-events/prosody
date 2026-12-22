@@ -32,14 +32,12 @@ pub(crate) use coordinator::{client, coordinator};
 use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
 use crate::producer::transaction::{Factory, Ownership};
-use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::state::tests::support::Hold;
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, Topic};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
 use std::future::{Future, ready};
-use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -292,20 +290,6 @@ impl Broker {
             .collect()
     }
 
-    /// The tag and the identity of each record that a `read_committed`
-    /// reader sees, in commit order. The tag is the first payload byte.
-    pub(crate) fn published(&self) -> Vec<(u8, RecordId)> {
-        let committed = self.committed();
-        (committed.iter())
-            .filter_map(|raw| {
-                let tag = *raw.payload.as_deref()?.first()?;
-                let (_, id) = (raw.headers.iter()).find(|(name, _)| &**name == RECORD_ID_HEADER)?;
-                let id = from_utf8(id.as_deref()?).ok()?;
-                Some((tag, RecordId::from(id)))
-            })
-            .collect()
-    }
-
     /// The raw records that a `read_committed` reader sees, in commit order.
     pub(crate) fn committed(&self) -> Vec<RawRecord> {
         let entries = self.log.entries.lock();
@@ -341,11 +325,6 @@ impl Broker {
     /// Completes when a producer enqueues a record after the first poll.
     pub(crate) fn enqueued(&self) -> Notified<'_> {
         self.log.enqueued.notified()
-    }
-
-    /// The count of the transactions that ended with no record.
-    pub(crate) fn empty(&self) -> usize {
-        self.log.empty.load(Ordering::SeqCst)
     }
 
     /// Stops each commit before it applies, until the guard drops.

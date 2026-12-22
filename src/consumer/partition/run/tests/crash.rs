@@ -233,10 +233,9 @@ async fn crash_checkpoint(
     };
     let first = owner(&raw, blocking.clone(), segment)?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown_rx = shutdown.subscribe();
     let handler = stack(Leaf::new(script.clone(), None), blocking)?;
     let services = Services {
-        shutdown_rx: &shutdown_rx,
+        shutdown_rx: &shutdown.subscribe(),
         timer_manager: &timers,
         state_manager: &first,
         stop: &Stop::new("test-topic".into(), 0),

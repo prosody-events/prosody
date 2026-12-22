@@ -30,10 +30,9 @@ pub(crate) struct Emptied<'p> {
 }
 
 /// The commit that asks for a serve.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommitKind {
     /// A whole context commit. A transaction can publish its held sends.
-    #[default]
     Whole,
     /// The commit of one collection. No transaction can publish its held
     /// sends.
@@ -72,18 +71,29 @@ impl ServeView<'_> {
                 let state = &mut *guard;
                 if let AttemptStatus::Open(open) = &mut state.status
                     && open.failed.is_none()
-                    && let Lifecycle::InCall(tickets) = &state.lifecycle
+                    && let Lifecycle::InCall(tickets) = &mut state.lifecycle
                     && tickets.done < tickets.asked
+                    && let Some(kind) = tickets.kind
                 {
+                    // A send can arrive after the request. Check and take the
+                    // work under one lock. A refusal leaves the attempt open.
+                    let (_, access) = take(&mut state.access);
+                    if kind == CommitKind::Collection && state.held.has_transactional_sends() {
+                        tickets.kind = None;
+                        tickets.done = tickets.asked;
+                        drop(guard);
+                        drop(access);
+                        self.0.changed.notify_waiters();
+                        continue;
+                    }
                     // The serve retires each current object, so no object
                     // holds work of the call after it.
                     open.call_used = 0;
                     let ticket = Ticket {
                         id: tickets.asked,
-                        kind: tickets.kind,
+                        kind,
                         calls: state.run.as_ref().map_or(0, |run| run.calls),
                     };
-                    let (_, access) = take(&mut state.access);
                     return (open.used(), state.held.take_unflushed(), ticket, access);
                 }
             }
@@ -130,10 +140,7 @@ impl ServeView<'_> {
     }
 }
 
-/// The error of a whole commit whose held sends did not publish, with the
-/// category of its cause. A commit that its call left has a `Transient`
-/// error: the reset of the attempt aborts or waits for its Kafka
-/// transaction, and a retry sends again.
+/// The error of a commit that cannot publish its held sends.
 pub(crate) fn unpublished(category: ErrorCategory) -> FlushError {
     FlushError::Batch {
         batch: Arc::from(SEND),
