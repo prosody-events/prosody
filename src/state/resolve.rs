@@ -152,7 +152,10 @@ pub(crate) async fn finish_stage<S: CellStore>(
                 // The decision follows staging. Only promotion can remove that
                 // stage before a later commit replaces its marker.
                 if all_missing
-                    && markers.committed.as_ref().is_some_and(|c| c.stage != *id)
+                    && markers
+                        .committed
+                        .as_ref()
+                        .is_some_and(|c| c.stage != *id || c.touched == *names)
                     && markers.staged.as_ref().is_none_or(|m| m.stage() != *id)
                 {
                     return Ok(());

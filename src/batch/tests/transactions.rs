@@ -171,3 +171,27 @@ fn ignored_send_limit_ends_the_run() -> Result<()> {
     ensure!(work.at_send_limit(), "a later call can erase this failure");
     Ok(())
 }
+
+#[test]
+fn transaction_headers_count_across_commits() -> Result<()> {
+    use crate::batch::held::HeldWork;
+    use crate::producer::transaction::MAX_BYTES;
+    use rdkafka::message::{Header, OwnedHeaders};
+    let mut work = HeldWork::default();
+    work.limit = Some(1024);
+    let id = Uuid::new_v4();
+    work.start_call(id);
+    let record = || {
+        let payload = vec![0; MAX_BYTES / 2 - 1].into_boxed_slice();
+        let mut r = Record::new(Topic::from("out"), "k", Some(payload), id.into());
+        r.headers = Some(OwnedHeaders::new().insert(Header {
+            key: "id",
+            value: Some("source"),
+        }));
+        r
+    };
+    work.push(record())?;
+    drop(work.take_unflushed());
+    ensure!(work.push(record()).is_err());
+    Ok(())
+}

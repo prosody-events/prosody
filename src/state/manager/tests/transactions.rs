@@ -324,11 +324,16 @@ async fn supersede(
         )
         .await;
     drop(stage_one_attempt(&session).await?);
-    let marker = store
-        .marker_state(id)
-        .await?
+    let markers = store.marker_state(id).await?;
+    let previous = markers
+        .committed
+        .ok_or_else(|| eyre!("missing earlier commit"))?;
+    let marker = markers
         .staged
         .ok_or_else(|| eyre!("missing replacement stage"))?;
+    let saved = (previous.stage, previous.touched);
+    finish_stage(store, id.state_key().clone(), &saved, true).await?;
+    ensure!(store.marker_state(id).await?.staged.as_ref() == Some(&marker));
     resolve_event_marker(
         store,
         &CollectionRef::new(id.clone(), None),

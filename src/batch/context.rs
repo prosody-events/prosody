@@ -2,7 +2,7 @@
 
 use super::BatchAccessError;
 use super::gate::CallScope;
-use super::held::{HeldWork, Outbox};
+use super::held::{HeldWork, Outbox, Record};
 use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
@@ -67,6 +67,27 @@ impl<C: EventContext, O> HoldingContext<C, O> {
                     .held_work(|held| held.hold_timer(change))
                     .is_ok()
             })
+    }
+
+    /// Freeze the headers once so that each call pays for its full Kafka
+    /// records.
+    fn push(&self, mut record: Record) -> Result<(), BatchAccessError>
+    where
+        O: Outbox<C::Payload>,
+    {
+        let session = self.session().map_err(|_| BatchAccessError::Terminated)?;
+        let view = session.attempt_view();
+        if view.gate().publisher.get().is_some() {
+            record.headers = self
+                .outbox
+                .prepare(&record, &record.span())
+                .map_err(|error| {
+                    tracing::error!(%error, "Prosody could not prepare the send.");
+                    BatchAccessError::Terminated
+                })?
+                .headers;
+        }
+        view.held_work(|held| held.push(record))?
     }
 
     /// Changes the held work of the attempt of this context with `change`.
@@ -197,13 +218,13 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     fn send(&self, topic: Topic, key: &str, payload: C::Payload) -> Result<(), O::SendError> {
         let sender = self.held(|held| held.next_sender(topic, key))?;
         let record = self.outbox.hold(topic, key, sender, payload)?;
-        Ok(self.held(|held| held.push(record))??)
+        Ok(self.push(record)?)
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<(), BatchAccessError> {
         let sender = self.held(|held| held.next_sender(topic, key))?;
         let record = self.outbox.excise(topic, key, sender)?;
-        self.held(|held| held.push(record))?
+        self.push(record)
     }
 
     fn state<DESC>(

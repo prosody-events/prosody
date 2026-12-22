@@ -415,24 +415,26 @@ impl Pool {
     }
 }
 
-pub(crate) fn too_large() -> StateAccessError {
+fn too_large() -> StateAccessError {
     StateAccessError::Store {
         message: "Send decision exceeds capacity".into(),
         category: ErrorCategory::Permanent,
     }
 }
 
-pub(crate) fn weight(records: &[Output]) -> usize {
+pub(crate) fn header_bytes(headers: Option<&OwnedHeaders>) -> usize {
+    headers
+        .into_iter()
+        .flat_map(Headers::iter)
+        .map(|h| h.key.len() + h.value.map_or(0, <[u8]>::len))
+        .sum()
+}
+
+fn weight(records: &[Output]) -> usize {
     records
         .iter()
         .map(|r| {
-            let headers = r
-                .headers
-                .iter()
-                .flat_map(Headers::iter)
-                .map(|h| h.key.len() + h.value.map_or(0, <[u8]>::len))
-                .sum::<usize>();
-            r.key.len() + r.value.as_ref().map_or(0, |v| v.len()) + headers
+            r.key.len() + r.value.as_ref().map_or(0, |v| v.len()) + header_bytes(r.headers.as_ref())
         })
         .sum()
 }

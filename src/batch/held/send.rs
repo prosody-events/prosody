@@ -10,6 +10,7 @@ use crate::record::{RecordId, Sender};
 use crate::{Key, Topic};
 use futures::FutureExt;
 use opentelemetry::Context;
+use rdkafka::message::OwnedHeaders;
 use smallvec::SmallVec;
 use std::future::{Ready, ready};
 use std::pin::pin;
@@ -26,6 +27,7 @@ const QUEUE_POLL: Duration = Duration::from_millis(100);
 
 /// One held record. Its payload serialized at the call.
 pub struct Record {
+    pub(in crate::batch) headers: Option<OwnedHeaders>,
     pub(crate) topic: Topic,
     pub(crate) key: Key,
     /// `None` for an excise.
@@ -123,6 +125,7 @@ impl Record {
     /// A record with identity `id` that a call holds now.
     pub(crate) fn new(topic: Topic, key: &str, payload: Option<Box<[u8]>>, id: RecordId) -> Self {
         Self {
+            headers: None,
             topic,
             key: key.into(),
             payload,
@@ -134,7 +137,7 @@ impl Record {
     /// The span of a send or an excise, as a child of the call's trace
     /// context. It has the fields of the span of `ProsodyProducer::send_owned`.
     /// One span covers the enqueue and the delivery of the record.
-    pub(super) fn span(&self) -> Span {
+    pub(in crate::batch) fn span(&self) -> Span {
         let span = if let Some(payload) = &self.payload {
             info_span!(
                 "send",
