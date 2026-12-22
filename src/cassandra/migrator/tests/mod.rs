@@ -1,4 +1,4 @@
-//! Checks for the migration lock and schema upgrades.
+//! Tests for the migration lock and schema upgrades.
 
 mod upgrade;
 

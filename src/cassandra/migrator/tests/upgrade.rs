@@ -106,7 +106,7 @@ async fn an_interrupted_upgrade_keeps_v6_timers() -> Result<()> {
                 Option<Uuid>,
             )>()?;
         ensure!(
-            row == (200, -2, -2, None, None, None),
+            row == (200_i32, -2_i32, -2_i32, None, None, None),
             "V6 timer changed to {row:?}"
         );
 
@@ -120,8 +120,8 @@ async fn an_interrupted_upgrade_keeps_v6_timers() -> Result<()> {
             .await?
             .ok_or_else(|| eyre!("lost V6 retry"))?;
         ensure!(
-            i32::from(slot.trigger.time) == 300
-                && slot.trigger.tag == 0
+            i32::from(slot.trigger.time) == 300_i32
+                && slot.trigger.tag == 0_i32
                 && slot.completion.is_none(),
             "V6 retry changed to {slot:?}"
         );
