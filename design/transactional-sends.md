@@ -379,22 +379,15 @@ cannot undo an earlier successful commit.
 
 ### Deferred timers at their own fire time
 
-A final decision for a reload names the retry and the selected timer.
-A context commit retires neither. Keep the decision format unchanged.
-Timer changes stay outside the Kafka transaction.
+[Application timer recovery](deferred-timer-replacement.md) has its
+own release and migration. V6 describes the send decision layout.
+It gives no guarantee about conversion of legacy timers.
 
-The [application schedule](deferred-timer-replacement.md) keeps the
-selected delivery and any request for another delivery at that time.
-Follow the [recovery rule](deferred-timer-replacement.md#recovery)
-after publication. Finish the selected delivery before the decision
-clears. An earlier timer can now be first.
-
-[Issue #242](https://github.com/prosody-events/prosody/issues/242)
-tracks the [timer migration](deferred-timer-replacement.md#retention-and-upgrade).
-Both features ship together at segment V6. Keep transactional sends
-off inputs that can reload deferred application timers until the joint
-candidate passes the [timer checks](deferred-timer-replacement.md#verification).
-Include V5 queues and calls without a successor.
+When both features apply, keep the retry and selected timer in the
+final source. A context commit retires neither. Keep timer changes
+outside the Kafka transaction. Follow the [timer recovery rule](deferred-timer-replacement.md#recovery)
+before the decision clears. Verify this combination on the timer
+candidate in [#242](https://github.com/prosody-events/prosody/issues/242).
 
 ## Deduplication and ownership
 

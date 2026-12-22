@@ -10,6 +10,10 @@ idempotent.
 **The schedule for the key owns every application delivery.** Deferral
 changes when the key can run. No timer moves between stores.
 
+Optimize for **zero or one scheduled time per key**. An untouched key
+costs nothing. A single time fits in one fixed row, including a successor
+at that time. Only a second distinct time needs another row.
+
 ## Separate the decisions
 
 | Question | Answer | Owner |
@@ -20,7 +24,7 @@ changes when the key can run. No timer moves between stores.
 | What committed? | The final Kafka decision, a committed stage or the local schedule change | Settlement |
 | How does the owner find work? | A time and key in the slab index | Scheduler |
 
-A slab can contain an obsolete entry after a failed delete. If that entry
+A failed write can leave an obsolete wake in a slab. If that entry
 can run a handler, a successful clear can resurrect a cancelled timer.
 The scheduler can only ask the owner to inspect the key. A separate
 deferred queue would require another decision about who owns A after
@@ -36,13 +40,16 @@ Use one serial owner for each key in the assignment. Its lifetime covers
 selection through settlement. Cache eviction cannot create a second owner.
 Bound active work by the existing permits. Keep snapshots in a bounded
 assignment cache. Discard them on eviction, expiry, uncertain writes or
-a change of owner.
+a change of owner. Fence or drain outstanding writes before handoff.
+A cache lock cannot fence a late write from another owner. Stop the
+partition if a timed-out write can still win.
 
 Use these private Rust types at the boundaries. Keep their constructors
 with the operation that establishes each invariant.
 
 | Value | Construction and use |
 | --- | --- |
+| `Schedule::Empty \| Single(first) \| Many(first, last)` | Only `Many` permits a lookup for later times. Require last > first. |
 | `Wake(key, at)` | The scheduler supplies a hint. It has no delivery method. |
 | `Slot::One(A) \| Pair(A, B)` | One time holds both values. Require distinct tags. Each value owns its trace. |
 | `Eligibility::Ready \| Retry(R, count)` | R has its own time and tag. Only the retry policy creates R. |
@@ -60,8 +67,8 @@ that a write survived a crash. Check ownership, time and evidence at I/O.
 
 Use one pure transition for both backends. Give it the current selection,
 the affected slots, the retry policy and one command. Return the changes
-to the key and the old and new wake times. Read a neighbor only when
-the minimum can change. One executor applies the result.
+to the key and the old and new wake times. Read neighbors only to
+advance the head or bound a deletion. One executor applies the result.
 
 Fold the [timer calls](../src/timers/change/mod.rs) in order. While A runs,
 hide A from `scheduled()`. Show B once. List all other times once in
@@ -125,7 +132,8 @@ guarantees.
 ## Recovery
 
 Run [Kafka recovery](transactional-sends.md#recovery-before-dispatch)
-before [key admission](../src/state/manager/admission.rs). Resolve a
+for pending decisions even after deselection. Do this before
+[key admission](../src/state/manager/admission.rs). Resolve a
 relevant final source before a message, timer or hook can change the key.
 Use the existing admission evidence. A message without timer evidence
 or timer calls needs no schedule read.
@@ -152,49 +160,15 @@ state. After a crash the marker still names R. Recovery uses the matching
 stage to finish 10:00. C remains first. A tag alone gives neither the
 original time nor proof of this commit.
 
-## Wakeups
-
-**Every nonempty key needs a discoverable hint at or before its next
-eligible time.** Treat an overdue time as due now. Extra hints are safe.
-Use one hint per key in steady state. The slab stores no application
-payload. A change of tag at the same wake time costs no slab write.
-
-Use the [scheduler](../src/timers/scheduler/actor/mod.rs) to register a
-destination slab before use. Protect pending and active hints from slab
-cleanup and the watermark. Notify the live scheduler even when it has
-already loaded the slab. Hold dispatch through the change.
-
-| Change | Write order |
-| --- | --- |
-| Empty to live | Insert the hint. Write the key. |
-| Live to empty | Clear the key. Delete the hint. |
-| Same wake time | Write the key only. |
-| Earlier in one slab | Move the hint first. Write the key. |
-| Later in one slab | Write the key first. Move the hint. |
-| Different slabs | Insert the new hint. Write the key. Delete the old hint. |
-
-Within one slab, insert and delete in one partition mutation. The earlier
-hint covers either schedule if the owner stops between writes. Across
-slabs each intermediate schedule retains its own hint. No atomic operation
-across partitions is necessary.
-
-On wake, resolve recovery first. Inspect the current schedule. If empty,
-remove the hint. If the time differs, establish the correct hint before
-removing the stale one. Requeue due work locally. Otherwise select only
-a current, eligible delivery. Never take a tag or trace from the slab.
-Serialize repair with reuse of the same coordinate.
-
-For example, a move from 10:00 to 10:01 can stop after the key write.
-The 10:00 hint must restore 10:01 before it disappears. A blind delete
-would strand the key. If a later clear installs U, a stale hint for B
-can only lead back to U.
-
 ## Cassandra schema
 
-Extend [`timer_typed_keys`](../src/cassandra/migrations/20251023_add_timer_types.cql).
-Keep its partition `(segment_id uuid, key text)`. Use two new columns.
-The static value holds the minimum inline. Only later times use rows.
-This keeps singleton changes free of clustering row churn.
+Use one table for all application timers. Leave the existing
+[`timer_typed_keys`](../src/cassandra/migrations/20251023_add_timer_types.cql)
+to the other timer kinds after conversion. A static read there can
+cross the entire history of a different timer kind. An independent
+partition lets the last delivery delete the entire schedule safely.
+This replaces the application rows in the key index and the deferred
+queue. Never write the same schedule to both layouts.
 
 ```cql
 CREATE TYPE timer_delivery (tag int, span frozen<map<text, text>>);
@@ -206,132 +180,226 @@ CREATE TYPE timer_finish (
     original_time int, original_tag int, stage_id uuid,
     successor frozen<timer_delivery>
 );
-CREATE TYPE application_schedule (
-    first_time int, first_slot frozen<timer_slot>,
+CREATE TYPE timer_head (
+    first_time bigint, last_time bigint,
     retry frozen<timer_retry>, pending frozen<timer_finish>
 );
-ALTER TABLE timer_typed_keys ADD (
-    application frozen<application_schedule> STATIC,
-    slot frozen<timer_slot>
-);
+CREATE TABLE timer_schedule (
+    segment_id uuid, key text, position bigint,
+    head frozen<timer_head>, slot frozen<timer_slot>,
+    PRIMARY KEY ((segment_id, key), position)
+) WITH compaction = {'class':'UnifiedCompactionStrategy','scaling_parameters':'L10'};
+ALTER TABLE timer_typed_slabs ADD (wake_offset int);
 ```
 
-Qualify names with the configured keyspace. Use the existing table name
-mapping. Reserve storage discriminator 4 for schedule rows and hints.
-Keep it private to storage. Keep the [timer kinds](../src/timers/mod.rs)
-and the Kafka codec unchanged.
+Apply the configured keyspace and table names. Store unsigned epoch
+seconds as nonnegative `bigint` values for ordering. Reserve position
+−1 for the first time. Use the existing seconds codec for the two
+`int` references. Check all times and counts against the unsigned
+32-bit range. Preserve signed tags, including zero. Use an empty map for
+an empty trace.
 
-- Use the existing seconds codec for the header and slab time. For tail
-  clustering only, flip the high bit of unsigned seconds before binding
-  `time int`. Signed ascending order then matches application order.
-  A single `LIMIT 1` finds the next slot across 2038.
-  Never apply this transformation to a slab time.
-- A present slot requires a current delivery. Use an empty map for an
-  empty trace. Accept all signed tags, including zero. Check the retry
-  count against the unsigned 32-bit range.
-- Null retry means ready. Freeze the current retry during preparation.
-  It supplies R for a pending reload. Null pending means no instruction.
-  In an instruction, null stage selects Kafka. Null successor means remove.
-  Keep the explicit successor separate from the tentative result.
-- Write the header and affected tail rows in one partition batch. Move
-  the whole slot when the minimum changes. Clear only discriminator 4
-  and its static value. Exclude retained rows from range deletes.
-  Never delete another timer kind or rely on an insert to win a tie
-  against a tombstone. Bound large flushes by the store limit. Each
-  batch must preserve the minimum and its wake coverage.
-- Leave `deferred_timers` read-only for conversion. Add no timer data to
-  keyed state, `pending_sends` or the decision. There is no second queue,
-  applied-stage column, durable head hint or timer deduplication request.
+### Zero or one time
+
+Skip the store for a message without timer calls or relevant evidence.
+On a cache miss, use one point read.
+
+```cql
+SELECT head, slot FROM timer_schedule
+WHERE segment_id = ? AND key = ? AND position = -1;
+```
+
+| Result | Meaning | Work |
+| --- | --- | --- |
+| No row | Empty | Return no times. Skip an empty clear. |
+| First equals last | Single | Answer, replace or drain from this row alone. |
+| First precedes last | Many | Read other rows only as the operation requires. |
+
+A cache miss never proves absence. A head without its first slot
+requires expiry or corruption checks. Cache all three results under the
+same ownership rules. A repeated schedule or an absent cancellation
+needs no mutation. Create or replace a singleton with one `UPDATE`.
+Overwrite its slot in place. Never delete and reinsert it to change
+the time or tag. On drain, delete the partition once.
+
+The first row holds the first slot and the two bounds. Every later row
+holds only its slot at the actual time. Omit unused cells. Use `UPDATE`
+with the remaining TTL. Write only changed cells unless the deadline
+changes. A retry can change `head` alone. A new B can change `slot` alone.
+The first time and payload must change together when the head moves.
+
+A null retry means ready. Freeze R in the head during preparation.
+A null pending field means no instruction. Within an instruction, a
+null stage selects Kafka. A null successor means remove. Validate
+the source before changing a slot. Keep nulls inside frozen values.
+
+### More than one time
+
+Update both bounds and affected slots in one partition mutation.
+Use an unlogged batch for multiple statements. Bound each flush by
+the store limit. Preserve the minimum and wake coverage at each step.
+
+- On an earlier insert, move the old first slot to its actual time.
+  On an append above the last time, update the upper bound. Neither
+  operation needs a search. Check a possible duplicate inside the
+  bounds with an exact read. Preserve any existing pair.
+- To advance, read the next two times in one request. The first
+  supplies the new head. The second bounds the dead gap after it.
+
+```cql
+SELECT position, slot FROM timer_schedule
+WHERE segment_id = ? AND key = ? AND position > ? AND position <= ?
+LIMIT 2;
+```
+
+Bind the previous first and last times. On cold reads, request the
+remaining TTL with each value that can move. Promote the entire first
+result. For a second result at C, delete `position >= 0 AND position < C`.
+Without C, delete the full tail with `position >= 0`. This preserves
+the fixed row. Missing expected rows require reconciliation.
+
+- For an interior cancellation, find the nearest surviving time on
+  each side. Exclude the fixed row. Use two bounded reads at most
+  for the neighbors. An endpoint or cached neighbor can save a read.
+  For a displaced selection, also verify its exact tag.
+- Delete the entire gap between survivors. Leave the range open
+  on a missing side, except for the fixed row. Update the last time
+  when it changes. Exclude every retained or newly written slot.
+  A delete of a single position can leave earlier tombstones visible.
+- To clear a key, delete the partition. To replace all times with
+  one, overwrite the fixed row and clear any tail in the same batch.
+  Protect the active selection during a handler call.
+
+Reuse the [gap rule](../src/timers/store/cassandra/mutators.rs) from the
+current store. A later insertion below an earlier deletion can split
+a gap. Cover that entire gap on the next deletion. Do not rely on
+compaction or a query limit to bound the tombstone count.
+
+## Wakeups
+
+**Every nonempty key needs a discoverable hint at or before its next
+eligible time.** Treat overdue work as due now. Keep one active hint
+per key in steady state. Only the schedule authorizes delivery.
+
+Reuse the [slab table](../src/cassandra/migrations/20251023_add_timer_types.cql).
+Reserve storage kind 4 and clustering time 0 for a fixed row per key
+in each slab. Write only `wake_offset`. Decode the unsigned bits as
+seconds from the slab start. Reserve all one bits for `Inactive`.
+Reject other offsets outside the slab. Check time arithmetic.
+
+Move a wake within the slab by overwriting the offset. Deactivate a
+wake by writing the live value −1. Never delete an individual hint.
+Even one deletion per key can overwhelm a slab with many keys.
+Discard inactive rows before constructing triggers or reading keys. Stream pages with bounded memory. Count inactive rows and bytes
+as load costs.
+
+Register the destination before use. Protect active and pending writes
+from [cleanup](../src/timers/scheduler/actor/load.rs) and the watermark.
+Notify the scheduler even for an already loaded slab. Hold dispatch
+through the change.
+
+| Change | Write order |
+| --- | --- |
+| Empty to live | Set the wake. Write the key. |
+| Live to empty | Delete the key. Deactivate the wake. |
+| Same time | Write the key only. |
+| Earlier in one slab | Set the wake. Write the key. |
+| Later in one slab | Write the key. Set the wake. |
+| Different slabs | Set the new wake. Write the key. Deactivate the old wake. |
+
+The earlier wake covers either schedule during a move within one slab.
+On wake, resolve recovery first. If empty, deactivate the hint.
+Otherwise restore the correct wake before retiring any stale hint.
+Within one slab, overwrite the same row once. A second clear would
+erase the repair. Requeue due work. Serialize repair with reuse.
+
+Once every kind has finished, exclude new registrations during cleanup.
+Clear the complete slab partition before removing its registration.
+Reuse the [partition delete](../src/timers/store/cassandra/queries.rs).
+The current metadata delete alone leaves the rows behind. Count one
+extra request per completed slab. A restart can repeat cleanup.
+Align hint expiry with the registration deadline. Do not load an
+expired slab.
 
 ## Request budget
 
-Count Cassandra requests through physical retirement. One partition
-batch counts as one write. These are targets for a warm key. Exclude
-slab registration, Kafka, state promotion and unrelated application
-work. Report them separately.
+These are warm targets for application timers. Count one request per
+partition batch. Add one point read for a cold schedule. Count each
+explicit commit separately. Include physical retirement.
 
-| Change | Reads | Key writes | Slab writes |
+| Local operation | Reads | Key writes | Slab writes |
 | --- | ---: | ---: | ---: |
-| Repeat a known request | 0 | 0 | 0 |
-| Change B at a checkpoint or append a known new tail | 0 | 1 | 0 |
-| First deferral or local replacement | 0 | 1 | 0 unchanged, 1 same slab, 2 across |
-| Replacement with a final decision or staged state | 0 | 2 | 0 unchanged, 1 same slab, 2 across |
-| Known singleton drain | 0 | 1 local, 2 with proof | 1 |
-| Advance without a cached neighbor | 1 | 1 local, 2 with proof | 0 to 2 |
+| No timer work | 0 even on a cold key | 0 | 0 |
+| List zero or one time, repeat or clear empty | 0 | 0 | 0 |
+| Schedule the first timer | 0 | 1 | 1 |
+| Change B at a checkpoint | 0 | 1 | 0 |
+| Replace with unchanged wake | 0 | 1 | 0 |
+| Move within one slab | 0 | 1 | 1 |
+| Move across slabs | 0 | 1 | 2 |
+| Drain | 0 | 1 | 1 |
+| Append above the last time | 0 | 1 | 0 |
+| Advance without a cached neighbor | 1 | 1 | 0 to 2 |
 
-Count a checkpoint separately from the final result. A local replacement
-needs one key write. An external commit needs a durable result before
-the commit and a key change after it. Each affected slab partition
-needs one mutation.
-
-Read the static value once on a cold key. Replace the old deferred lookup
-on normal dispatch. Cache a proven singleton or a known upper bound
-for tail times. Learn these facts from writes or bounded probes.
-Probe a possible duplicate at its exact time. Reuse a known neighbor
-under uninterrupted ownership. Count recovery, repairs,
-cold reads, large changes and listing separately. Page large results.
-Keep unrelated paths free of extra requests.
+Add one preparation write for a final Kafka decision or staged state.
+Keep ordinary sends, Kafka operations and state promotion separate.
+Count registration, slab cleanup, pages, repairs and recovery explicitly.
+A cold wake can add a read where dispatch previously trusted a slab.
+Check latency as well as counts. Ordered writes can increase latency.
 
 ## Retention and upgrade
 
-Preserve each original expiry when a slot moves. Keep time, trace and
-successor together. Use the remaining TTL for each slot. Never renew
-a deadline on a rewrite. Use separate TTLs within a partition batch.
-Expiry can discard that time. Keep outages and retry delays within
-configured retention. An expired last hint can hide a
-later timer. No routine startup scan repairs an outage beyond retention.
+Use one retention policy per segment. Preserve original slot deadlines.
+Keep the bounds through the last slot.
+Use separate TTLs in the same batch when the deadlines differ. Never infer completion from TTL.
+If the first slot expires, check for unresolved work before repair.
+Seek beyond the expired prefix using the known retention cutoff.
+Keep live later times. Remove the obsolete gap with the promotion.
+Stop when the cutoff, coverage or outcome is uncertain. Retention
+changes require a separate compatibility check.
 
-Cover the entire recovery interval with the key, selected slot, hints,
-registration and proof. Check remaining lifetimes after a wait or batch
-change and before commitment. Include clock margin. For state alone,
-freeze sufficient [marker retention](../src/state/session/stage.rs)
-before staging. Cover the remaining life of A plus clock margin.
-Preserve the Kafka deadline. Stop before commitment if
-coverage cannot hold. Never interpret expired evidence as an abort.
+Verify slot, wake and proof coverage after waits and before commitment.
+Include clock margin. Preserve the Kafka deadline. For state alone,
+freeze [marker retention](../src/state/session/stage.rs) through the
+remaining lifetime of A plus margin. Reject unrepresentable TTLs.
+An outage beyond retention can lose the only wake. There is no routine
+startup scan for expired queues.
 
-Require exclusive ownership and consistent reads after acknowledged
-writes. Drain or fence outstanding writes before handoff. A timeout
-cannot prove a write failed. Invalidate the snapshot and resolve the
-outcome before reuse. Stop the partition if a late writer can still win.
+Transactional sends can ship independently. V6 protects `pending_sends`.
+Use a later segment version for the incompatible timer layout.
+Require older readers to refuse that version. Keep intermediate timer
+builds out of service.
 
-Ship one V6 release with separate migrations for sends and timers.
-Exclude intermediate V6 builds. The new layout requires a one-time
-conversion of live application schedules.
-
-1. Start from released V5. Apply the send migration. Check timer types,
-   field order and column kinds before the timer migration. Reject
-   incompatible draft layouts. Wait for agreement and refresh metadata.
-2. Stop V5 writers. Resolve old work with compatible readers. Stream
-   registered live application and retry hints once under exclusive
-   ownership. Read the V5 key and any deferred rows for each such key.
-   Skip expired work. Never infer the original delivery from R alone.
-3. Merge live times in unsigned order. Preserve tags, traces, retry
-   counts and remaining lifetimes. Persist missing tags. Stop on an
-   ambiguous collision. Stage bounded tail pages and a hint under the
-   new discriminator. Write the header last. Restart from the frozen V5
-   input after interruption. Ignore new rows during this scan. Verify each
-   completed key before skipping it.
-4. Verify coverage and the send decision layout before raising the
-   segment version. Keep V5 data intact through verification. Before
-   activation, discard staged V6 data before returning to V5. After
-   activation, refuse older owners and use only compatible V6 builds.
-   Retire legacy rows separately after verification.
+1. Check names, field order and column kinds before migration. Reject
+   incompatible drafts. Wait for schema agreement and refresh metadata.
+2. Stop old writers. Resolve pending work with compatible owners.
+   Stream registered live application and retry hints once under
+   exclusive ownership. Read each legacy key and its deferred timers.
+3. Merge live times in unsigned order. Preserve tags, traces, counts
+   and deadlines. Persist missing tags. Stop on ambiguous collisions.
+   Stage bounded tail pages and the wake. Write the fixed row last.
+   Keep old inputs unchanged. Verify completed keys before skipping
+   them on restart. Exclude new hints from the legacy scan.
+4. Verify coverage before switching versions. Roll back before the
+   switch by removing staged data. Afterwards use compatible owners
+   only. Retire legacy rows separately. Never downgrade a segment.
 
 ## Verification
 
-Run the same command histories against memory and Cassandra. Compare
-actual deliveries, tags, traces, eligibility and visible times against
-an independent model. Preserve the regression cases from
-[#245](https://github.com/prosody-events/prosody/pull/245).
+Run [the key history property](../src/timers/store/cassandra/tests/tombstones.rs)
+against the new operations. Include reinsertion below a previous delete,
+a full tail drain, middle cancellation, expiry and another timer kind.
+Trace actual store queries across flushes. Require point reads to avoid
+the tail. Bound each crossed gap independently of prior mutations.
 
-Interrupt each wake change, key write, promotion and publication. Lose
-replies. Restart twice with empty caches. Admit a message first. Repeat
-a clear after a failed delete. Exercise same-time reuse, earlier C,
-multiple pairs, checkpoint cancellation, a late hook and a changed batch.
-Inject a blind cleanup and retirement of the minimum. Require both to
-fail. Check expiry, legacy conversion, signed boundaries and rollback.
+Compare both stores with an independent history of deliveries, tags,
+traces and visible times. Preserve [the regressions](https://github.com/prosody-events/prosody/pull/245).
+Interrupt every key and wake change. Lose replies and restart twice.
+Include a stale clear, early C, reused tags, a message first, a late
+hook and interrupted conversion. Verify ordinary operation without
+transactional sends. Verify the optional Kafka path separately.
 
-Measure requests, bytes, tombstones and p99 latency on the same machine
-against the send baseline and the paused draft. Include a hot singleton,
-large tails, cold dispatch, repairs and startup conversion. Verify the
-joint release before activation.
+Measure empty and singleton workloads first. Include repeated single
+replacements and drain followed by reuse. Include cold and warm
+reads, bytes, writes, tombstone counts and p99 latency. Compare one hot
+key with many cancellations across distinct keys. Count pages and
+peak memory on reload. Include mixed timer kinds and slab reuse.
