@@ -39,13 +39,14 @@ async fn a_replay_preserves_the_other_waiting_pair() -> Result<()> {
         context: Context::new(),
     };
     for time in [late, early] {
-        store
-            .append_deferred_timer(&create_test_trigger(&key, time, 0))
-            .await?;
+        // The test cluster cannot expire cells after 2038. Seed both
+        // coordinates with a short TTL and keep the V6 hint on the late row.
+        store.seed_timer(&key, time, Some(0_i32), 600_i32).await?;
         let selected = store
             .get_next_deferred_timer(&key)
             .await?
             .ok_or_eyre("missing head")?;
+        assert_eq!(selected.trigger.time, time, "V6 kept the signed minimum");
         store.set_successor(&selected, Some(&next)).await?;
         store.evict(&key);
     }
@@ -85,16 +86,13 @@ async fn a_replay_preserves_the_other_waiting_pair() -> Result<()> {
         "the advance lost the other request"
     );
 
-    store
-        .append_deferred_timer(&create_test_trigger(&key, early, 0))
-        .await?;
-    store.evict(&key);
-    let stale = store.recover(&key, early, 0, None, stage).await?;
+    store.seed_timer(&key, early, Some(0_i32), 600_i32).await?;
+    let replay = store.recover(&key, early, 0, None, stage).await?;
     assert!(
-        !stale.matches(),
+        !replay.matches(),
         "the applied stage selected the reused tag"
     );
-    store.finish(stale).await?;
+    store.finish(replay).await?;
     assert_eq!(
         store.deferred_times(&key).await?,
         [early, late],

@@ -251,7 +251,7 @@ async fn a_delayed_successor_expires_before_its_wakeup() -> color_eyre::Result<(
         .single_row::<(Option<i32>, Option<i32>)>()?;
     assert_eq!(ttl, hint, "the row and its hint have different lifetimes");
     assert!(
-        ttl.is_some_and(|seconds| (1_i32..=180).contains(&seconds)),
+        ttl.is_some_and(|seconds| (1_i32..=180_i32).contains(&seconds)),
         "the successor outlived its retry"
     );
 

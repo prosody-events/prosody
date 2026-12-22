@@ -44,10 +44,13 @@ pub(super) struct Case {
 
 impl Arbitrary for Case {
     fn arbitrary(g: &mut Gen) -> Self {
-        let time = match u8::arbitrary(g) % 3 {
-            0 => 100_u32,
-            1 => i32::MAX.cast_unsigned(),
-            _ => i32::MIN.cast_unsigned(),
+        // Exercise both signed ranges without a Cassandra expiry after
+        // 2038. The upper range exceeds the TTL limit and has no expiry.
+        let offset = u32::from(u16::arbitrary(g)) + 1;
+        let time = if bool::arbitrary(g) {
+            offset
+        } else {
+            u32::MAX - offset
         };
         Self {
             time,
@@ -229,9 +232,9 @@ impl Case {
                 .append_deferred_timer(&create_test_trigger(key, time, self.tag))
                 .await?;
             store.evict(key);
-            let stale = store.recover(key, time, self.tag, requested, stage).await?;
-            assert!(!stale.matches(), "an applied stage matched a reused tag");
-            store.finish(stale).await?;
+            let reused = store.recover(key, time, self.tag, requested, stage).await?;
+            assert!(!reused.matches(), "an applied stage matched a reused tag");
+            store.finish(reused).await?;
             assert_eq!(
                 head(store, key).await?.trigger.tag,
                 self.tag,

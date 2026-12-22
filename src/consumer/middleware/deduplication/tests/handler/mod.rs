@@ -281,7 +281,7 @@ async fn a_timer_reload_ignores_a_recorded_send_source() -> color_eyre::Result<(
     let trigger = Trigger::for_testing("test-key".into(), stored.time, stored.timer_type);
     let result = FallibleHandler::on_timer(&handler, context, trigger, DemandType::Normal).await;
     assert_eq!(handler.inner.call_count(), 1, "the filter skipped a timer");
-    assert!(matches!(result, Ok(Some(_))));
+    assert!(matches!(result, Ok(Some(()))));
     Ok(())
 }
 

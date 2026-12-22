@@ -12,14 +12,14 @@ async fn a_tagged_hint_cannot_revive_an_expired_row() -> color_eyre::Result<()> 
     let segment = store.segment_id().await?;
     let head = LegacyHint {
         time: CompactDateTime::from(10_u32),
-        tag: Some(31),
+        tag: Some(31_i32),
         span: HashMap::new(),
     };
     let mut span = store.span_map_from_context(&sampled_remote_context());
     span.insert("vendor".to_owned(), "opaque".to_owned());
     let tail = LegacyHint {
         time: CompactDateTime::from(11_u32),
-        tag: Some(32),
+        tag: Some(32_i32),
         span,
     };
     let ttl = 180_i32;
@@ -94,7 +94,7 @@ async fn a_tagged_hint_cannot_revive_an_expired_row() -> color_eyre::Result<()> 
         .first_row::<(LegacyHint, i32)>()?;
     assert_eq!(repaired, tail, "the repair changed the live delivery");
     assert!(
-        (ttl - 60..=ttl).contains(&seconds),
+        (ttl - 60_i32..=ttl).contains(&seconds),
         "the repair changed the expiry"
     );
     store.delete_key(&key).await?;

@@ -73,6 +73,36 @@ impl CassandraTimerDeferStore {
         Ok((has_clustering, next_set, rc_set))
     }
 
+    /// Insert a row without a hint. V6 can leave an older hint in place.
+    async fn seed_timer(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+        tag: Option<i32>,
+        ttl: i32,
+    ) -> color_eyre::Result<()> {
+        let segment = self.segment_id().await?;
+        let span = HashMap::<String, String>::new();
+        self.session()
+            .execute_unpaged(
+                &self.queries.put,
+                (
+                    segment,
+                    key.as_ref(),
+                    time,
+                    &span,
+                    tag,
+                    Unset,
+                    Unset,
+                    Unset,
+                    ttl,
+                ),
+            )
+            .await?;
+        self.cache.remove(key);
+        Ok(())
+    }
+
     /// Seeds a pre-migration legacy partition for tests: inserts clustering
     /// rows without touching `next_timer`, and optionally sets a static
     /// `retry_count`. Invalidates the cache so subsequent reads hit the DB
@@ -90,23 +120,7 @@ impl CassandraTimerDeferStore {
         let base_ttl = self.store.base_ttl();
 
         for &time in clustering_times {
-            let ttl = self.store.calculate_ttl(time);
-            let span_map: HashMap<String, String> = HashMap::new();
-            self.session()
-                .execute_unpaged(
-                    &self.queries.put,
-                    (
-                        &segment_id,
-                        key.as_ref(),
-                        time,
-                        &span_map,
-                        None::<i32>,
-                        Unset,
-                        Unset,
-                        Unset,
-                        ttl,
-                    ),
-                )
+            self.seed_timer(key, time, None, self.store.calculate_ttl(time))
                 .await?;
         }
 

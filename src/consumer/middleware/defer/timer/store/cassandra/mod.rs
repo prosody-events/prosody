@@ -189,14 +189,9 @@ impl CassandraTimerDeferStore {
                 (row.decode(self, start, tail_ttl)?, tail_ttl)
             }
             hint => {
-                let mut candidate = match &hint {
-                    Some(hint) => self.lookup(*segment_id, key, hint.time).await?,
-                    None => None,
-                };
-                if candidate.is_none() {
-                    candidate = self.first(*segment_id, key, None, bound).await?;
-                }
-                let Some((raw, ttl)) = candidate else {
+                // V6 could save the signed minimum. Read the live minimum in
+                // application order before we trust a hint on another row.
+                let Some((raw, ttl)) = self.first(*segment_id, key, None, bound).await? else {
                     return Ok(Cached::lasting(None));
                 };
                 let mut row = raw.decode(self, start, ttl)?;

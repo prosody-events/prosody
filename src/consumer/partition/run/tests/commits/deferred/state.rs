@@ -23,6 +23,7 @@ use crate::timers::retry::{Authority, RetryWrite};
 use color_eyre::eyre::bail;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::future::ready;
 
 /// Simulate a remaining queue lifetime longer than the test manager's dedup
 /// TTL.
@@ -93,16 +94,16 @@ impl FallibleHandler for Earlier {
         Ok(())
     }
 
-    async fn on_excise<C>(
+    fn on_excise<C>(
         &self,
         _: C,
         _: ConsumerMessage<()>,
         _: DemandType,
-    ) -> Result<(), TestError>
+    ) -> impl Future<Output = Result<(), TestError>> + Send
     where
         C: EventContext<Payload = Value>,
     {
-        Err(terminal(()))
+        ready(Err(terminal(())))
     }
 
     async fn shutdown(self) {}

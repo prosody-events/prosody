@@ -10,6 +10,13 @@ use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::state::descriptor::value_state;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
 
+const IDENTITY: DedupIdentity<'static> = DedupIdentity {
+    version: "1",
+    group_id: "test",
+    topic: "test-topic",
+    partition: 0,
+};
+
 /// A failed marker read preserves uncertified sibling stages. An ordinary
 /// dispatch must wait for the next owner to complete admission.
 async fn repaired_dispatch(poisoned: bool) -> Result<()> {
@@ -61,13 +68,7 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
         )));
     }
 
-    let identity = DedupIdentity {
-        version: "1",
-        group_id: "test",
-        topic: "test-topic",
-        partition: 0,
-    };
-    let id = dedup_uuid_for_message(identity, &message);
+    let id = dedup_uuid_for_message(IDENTITY, &message);
     let message = message.into_uncommitted(tracker.take(0).await?);
     let probe = ProbeHandler::ok(0);
     let log = probe.log.clone();
@@ -81,7 +82,7 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
             state_manager: &manager,
             stop: &Stop::new("test-topic".into(), 0),
         },
-        identity,
+        IDENTITY,
         SpanRelation::default(),
     ))
     .await;
