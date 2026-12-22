@@ -225,7 +225,6 @@ async fn replay(case: Case) -> Result<()> {
                 &(),
                 &broker,
                 Duration::ZERO,
-                false,
                 context,
                 |holding| async move { send_all(&holding, sent) },
             )
@@ -279,8 +278,7 @@ async fn run(
         .await;
         if called.is_err() {
             if index > 0 && discard_call(&context).await.is_some() {
-                let end =
-                    end_run::<_, _, _, _, Report>(&(), broker, Duration::ZERO, false, context, ());
+                let end = end_run::<_, _, _, _, Report>(&(), broker, Duration::ZERO, context, ());
                 return Ok(if end.await.is_ok() { index } else { completed });
             }
             abort_run(&(), &context).await;
@@ -290,7 +288,7 @@ async fn run(
             completed = index;
         }
     }
-    let ended = end_run::<_, _, _, _, Report>(&(), broker, Duration::ZERO, false, context, ());
+    let ended = end_run::<_, _, _, _, Report>(&(), broker, Duration::ZERO, context, ());
     drop(ended.await);
     Ok(completed)
 }

@@ -297,7 +297,6 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
                 &(),
                 &(),
                 Duration::ZERO,
-                false,
                 context.clone(),
                 |holding| async move { calling.call((a, 0), &holding, true).await },
             )
@@ -317,7 +316,6 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
             &(),
             &(),
             Duration::ZERO,
-            false,
             context.clone(),
             |holding| async move { calling.call((last, 0), &holding, false).await },
         )
@@ -339,15 +337,9 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
             ensure!(result.is_ok(), "call {k} of the run failed");
             model.at(Point::AfterReturn(last, k)).await?;
         }
-        let ended = end_run::<_, _, _, (), Option<Report>>(
-            &(),
-            &(),
-            Duration::ZERO,
-            false,
-            context.clone(),
-            (),
-        )
-        .await;
+        let ended =
+            end_run::<_, _, _, (), Option<Report>>(&(), &(), Duration::ZERO, context.clone(), ())
+                .await;
         ensure!(ended.is_ok(), "the end of the run failed");
     }
     model.at(Point::AfterClose).await?;

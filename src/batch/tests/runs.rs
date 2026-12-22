@@ -192,15 +192,8 @@ async fn run<S: Subject>(script: Script) -> Result<()> {
 
     match script.close {
         Close::End => {
-            let flushed = end_run::<_, _, _, (), ProbeError>(
-                &tables,
-                &(),
-                Duration::ZERO,
-                false,
-                context,
-                (),
-            )
-            .await;
+            let flushed =
+                end_run::<_, _, _, (), ProbeError>(&tables, &(), Duration::ZERO, context, ()).await;
             let Ok(flushed) = flushed else {
                 bail!("the end failed");
             };

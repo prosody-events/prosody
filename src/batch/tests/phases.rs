@@ -427,7 +427,7 @@ where
         abort_run(tables, &context).await;
         return Err(error);
     }
-    end_run(tables, &(), Duration::ZERO, false, context, ()).await
+    end_run(tables, &(), Duration::ZERO, context, ()).await
 }
 
 /// The model calls that subject `S` makes. The result omits calls to absent

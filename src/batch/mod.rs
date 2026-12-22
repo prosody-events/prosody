@@ -45,9 +45,9 @@
 //! member flushes alone.
 //!
 //! When the group fails, each member flushes its own object alone. The
-//! failure of one key never fails another key. An attempt with failure
-//! demand never joins a group. The wait for a group is part of the phases at
-//! the end of an attempt, so it never counts as handler time.
+//! failure of one key never fails another key. A retry joins a group by the
+//! same rule as a first attempt. The wait for a group is part of the phases
+//! at the end of an attempt, so it never counts as handler time.
 //!
 //! # Commits and key runs
 //!
@@ -134,7 +134,7 @@ pub(crate) mod tests;
 
 pub use access::AsyncAccess;
 pub(crate) use access::holds_object;
-pub(crate) use attempt::{attempt, may_join};
+pub(crate) use attempt::attempt;
 pub(crate) use calls::{CallDiscarded, abort_run, clear_run, discard_call, end_run, run_call};
 pub(crate) use context::HoldingContext;
 use entry::Entry;

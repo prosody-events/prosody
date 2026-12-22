@@ -245,8 +245,7 @@ where
     }
 
     /// Call 1 has the demand of a single reload of the head. Each later call
-    /// has the demand of a queued message that did not fail. Failure demand
-    /// keeps a reload out of group flushes.
+    /// has the demand of a queued message that did not fail.
     fn demand(&self, call: usize) -> DemandType {
         let retry = match call {
             0 => self.head.retry_count.saturating_add(1),

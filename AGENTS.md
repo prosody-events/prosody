@@ -536,7 +536,7 @@ A merger never merges a group past the `max_size` or the `max_messages` of the d
 
 One canceller covers each group of a merger: the factory, the merges, each group step, and the group abort.
 A group failure never fails a member. The member gets its object back and runs its steps alone.
-A member starts phase 2 only after each group of its pre-flushed objects answered. Failure demand and a checkpoint never join a group.
+A member starts phase 2 only after each group of its pre-flushed objects answered. A checkpoint never joins a group.
 "Merger" is an internal name. Public docs, errors, logs, and spans say "group".
 
 **Phase time.** Handler time ends when the handler call returns. The handler timeout cancels only a handler call.

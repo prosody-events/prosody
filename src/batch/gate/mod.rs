@@ -59,11 +59,13 @@ pub struct AttemptGate {
 /// Whether the objects of the phases of one attempt may join a group, and the
 /// count of messages of the attempt.
 ///
-/// Only the end of an attempt may join. An attempt with failure demand never
-/// joins, and neither does a commit. A failing key then does not fail each
-/// group. An answer never waits for another key, because it flushes beside
-/// the group wait. Do not exclude a key with a backlog. Under load most keys
-/// have one, and their attempts gain most from a group flush.
+/// Only the end of an attempt may join, and a commit never joins. A failed
+/// group never fails a member, because each member then flushes alone. An
+/// answer never waits for another key, because it flushes beside the group
+/// wait.
+///
+/// Do not exclude a key with a backlog or a retry. Under load most keys have
+/// one, and their attempts gain most from a group flush.
 ///
 /// The default never joins. Only [`AttemptGate::take_attempt`] makes a
 /// `JoinFacts` that may join. A wait for a group then occurs only in the
@@ -306,13 +308,6 @@ impl OpenAttempt {
 }
 
 impl JoinFacts {
-    /// These facts, which join only when `join` also lets them.
-    pub(super) fn only_if(self, join: bool) -> Self {
-        Self {
-            messages: self.messages.filter(|_| join),
-        }
-    }
-
     /// The count of messages of facts that may join a group, or `None`.
     pub(super) fn messages(self) -> Option<usize> {
         self.messages

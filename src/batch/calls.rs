@@ -89,13 +89,11 @@ pub(crate) async fn discard_call<C: EventContext>(context: &C) -> Option<CallDis
 
 /// Ends a run whose first call returned `output`: flushes the held work of
 /// every call once, and stages keyed state with the later ids that the gate
-/// collected. The end never opens the gate. `join` is whether its objects may
-/// join groups.
+/// collected. The end never opens the gate.
 pub(crate) async fn end_run<T, O, C, Out, E>(
     tables: &T,
     outbox: &O,
     floor: Duration,
-    join: bool,
     context: C,
     output: Out,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
@@ -110,7 +108,7 @@ where
     let view = session.attempt_view();
     let list = view.run_view().later();
     let cleanup = AttemptCleanup::new(view.gate(), tables);
-    finish(cleanup, output, join, &context, outbox, floor, list).await
+    finish(cleanup, output, &context, outbox, floor, list).await
 }
 
 /// Aborts each current object of a run that splits before its end, drops
