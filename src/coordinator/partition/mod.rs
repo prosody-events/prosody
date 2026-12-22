@@ -50,16 +50,16 @@ use error::PartitionError;
 /// batch can send while the earlier batch retires. It writes its decision
 /// only after the earlier batch retired fully.
 ///
-/// **Invariant:** a publish that gives up is the last transactional work of
-/// the assignment. A batch that releases the slot lock without the writer
-/// stops the partition. So does a member that gives up its decision.
-/// The coordinator normally stops the partition before it reports failure.
-/// Shutdown can interrupt a dedup write or timer retirement first. The batch
-/// task then stops the partition at the end of the batch. The stop persists.
-/// Each later prepare fails `Terminal` before it sends, and the next call of
-/// `Recovering::recover` fails. The partition then admits no event, so no
-/// later event of a key runs before an abandoned event of that key. The next
-/// owner recovers the batch before its first admission.
+/// **Invariant:** a later event of a key must wait for an abandoned event
+/// of that key. The coordinator stops the partition before it returns a
+/// `Terminal` prepare error or gives up a decision. A batch that releases
+/// the slot lock without the writer also stops the partition. If shutdown
+/// interrupts dedup or timer retirement, the batch task stops the partition
+/// at the end of the batch.
+///
+/// The stop lasts until reassignment. Each new prepare fails before it
+/// sends. The next call of `Recovering::recover` fails before admission.
+/// The next owner recovers any decision before it admits events.
 ///
 /// **Lock order:** a batch task takes the request lock of its lease, then
 /// the slot lock.
@@ -399,7 +399,12 @@ where
             let prepared = self
                 .inner
                 .join_until_sent(Arc::new(sends), planned, cancel.on_cancel())
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    if error.classify_error() == ErrorCategory::Terminal {
+                        self.inner.stopped.store(true, Ordering::Release);
+                    }
+                })?;
             if cancel.should_cancel() {
                 self.abort(prepared).await;
                 return Err(PartitionError::Cancelled);
