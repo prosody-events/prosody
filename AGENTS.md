@@ -875,12 +875,12 @@ Choose the reviewer’s settings independently of the author’s settings.
 ### Escalate only the unresolved question
 
 Start with the matching row. Keep routine checks at the listed settings.
-For Astra high, name the unresolved question or specific failure to investigate in the prompt.
+For Astra or Fable, name the unresolved question or specific failure to investigate in the prompt.
 
 If a subagent finds a new risk, collect the evidence and reassess that question separately.
 
-For example, use Sol medium to verify that a test detects a lost timer.
-Use Astra high to determine whether an outage can leave a live timer without a wakeup.
+For example, use Sol or Opus medium to verify that a test detects a lost timer.
+Use Astra or Fable to determine whether an outage can leave a live timer without a wakeup.
 
 ### Launch, reuse and archive
 
