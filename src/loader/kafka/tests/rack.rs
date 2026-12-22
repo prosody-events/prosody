@@ -1,5 +1,4 @@
-//! The loader's librdkafka configuration keeps the base settings, with the
-//! consumer's cluster and idle limit, and fetches with the consumer's rack.
+//! The loader reads committed records from the consumer's cluster.
 
 use crate::KafkaCluster;
 use crate::consumer::ConsumerConfiguration;
@@ -11,15 +10,10 @@ use color_eyre::Result;
 use quickcheck_macros::quickcheck;
 use std::time::Duration;
 
-/// The loader keeps every base setting, with the consumer's idle limit. It
-/// reads the cluster of the consumer: the mock cluster when the consumer is a
-/// mock. It takes the consumer's rack and sends it as `client.rack` exactly
-/// when the consumer has one.
-///
-/// Falsify: omit the consumer's servers, rack or idle limit from the loader's
-/// client configuration.
+/// Both real and mock clients keep the consumer's cluster, idle limit and rack.
+/// Omit one setting from the loader to check that the property detects it.
 #[quickcheck]
-fn loader_keeps_the_base_and_sends_the_rack(
+fn loader_keeps_the_base_reads_committed_and_sends_the_rack(
     rack: Option<String>,
     idle: Option<Duration>,
     mock: bool,
@@ -49,6 +43,7 @@ fn loader_keeps_the_base_and_sends_the_rack(
     let client = client_config(&loader, "loader");
     assert!(extends_base(&client, idle));
     assert_eq!(client.get("bootstrap.servers"), Some(bootstrap.as_str()));
+    assert_eq!(client.get("isolation.level"), Some("read_committed"));
     assert_eq!(client.get("client.rack"), expected.as_deref());
     Ok(())
 }
