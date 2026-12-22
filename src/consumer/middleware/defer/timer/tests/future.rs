@@ -227,13 +227,13 @@ async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
     let mut segment = test_segment("repeat-due", 300_u32);
     segment.version = SegmentVersion::V6;
     let time = CompactDateTime::from(CompactDateTime::now()?.epoch_seconds() - 600);
-    let head = CompactDateTime::from(time.epoch_seconds() - 20);
+    let first = CompactDateTime::from(time.epoch_seconds() - 20);
     let wake = CompactDateTime::from(time.epoch_seconds() - 10);
     let slab = Slab::from_time(segment.slab_size, time);
     for index in [Index::Both, Index::Key, Index::Slab] {
         let queue = MemoryTimerDeferStore::default();
         queue
-            .defer_first_timer(&Trigger::for_testing(key.clone(), head, APPLICATION))
+            .defer_first_timer(&Trigger::for_testing(key.clone(), first, APPLICATION))
             .await?;
         let store = memory_store(segment.clone()).with_queue(queue.clone());
         store.insert_segment().await?;
@@ -246,7 +246,7 @@ async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
                 store
                     .operations()
                     .insert_slab_trigger(slab.clone(), original)
-                    .await?
+                    .await?;
             }
         }
         let (_stream, manager, shutdown) = setup_timer_manager_with_store(
@@ -265,19 +265,19 @@ async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
         let wrapped = TimerDeferContext::new(context, queue.clone(), key.clone());
         if matches!(index, Index::Both) {
             SCHEDULE_TIME
-                .scope(head, wrapped.schedule(time, APPLICATION))
+                .scope(first, wrapped.schedule(time, APPLICATION))
                 .await?;
             assert_eq!(manager.scheduled_times(&key, APPLICATION).await?, [time]);
         }
         if held {
             let mut change = TimerChange::default();
             change.schedule(time, Context::new());
-            change.unschedule(head);
+            change.unschedule(first);
             wrapped.cancel();
             wrapped.apply_timers(&change).await?;
         } else {
             wrapped.schedule(time, APPLICATION).await?;
-            wrapped.unschedule(head, APPLICATION).await?;
+            wrapped.unschedule(first, APPLICATION).await?;
         }
 
         // Dispatch the durable slab entries and the retry in either order.
