@@ -62,7 +62,7 @@ pub mod tests;
 ///
 /// Acquisition rejects unknown versions. It starts new segments at V5
 /// and upgrades older segments to V5. Recovery raises every segment to
-/// V7 after it confirms the `pending_sends` row. Neither step lowers a version.
+/// V6 after it confirms the `pending_sends` row. Neither step lowers a version.
 #[repr(i8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SegmentVersion {
@@ -78,12 +78,9 @@ pub enum SegmentVersion {
     /// run. A release that does not know V5 refuses the partition, because
     /// it would see only the first message of a run as saved.
     V5 = 5,
-    /// The segment has a `pending_sends` row. A release that does not know
-    /// V6 refuses the partition, because it would ignore a decided batch.
+    /// The segment has a `pending_sends` row. A retry can carry a deferred
+    /// timer completion. Older owners must refuse both kinds of work.
     V6 = 6,
-    /// A deferred timer can have a successor. Its retry slot can hold
-    /// a completion. An older writer could erase it.
-    V7 = 7,
 }
 
 impl From<SegmentVersion> for i8 {
@@ -103,7 +100,6 @@ impl TryFrom<i8> for SegmentVersion {
             4 => Ok(Self::V4),
             5 => Ok(Self::V5),
             6 => Ok(Self::V6),
-            7 => Ok(Self::V7),
             _ => Err(InvalidSegmentVersionError(value)),
         }
     }
@@ -118,7 +114,7 @@ impl fmt::Display for InvalidSegmentVersionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the partition has timer segment version {}, and this release knows versions 1 to 7. \
+            "the partition has timer segment version {}, and this release knows versions 1 to 6. \
              A newer release of Prosody wrote it, or the row is corrupt. Upgrade this consumer to \
              the release that the other consumers of its group run",
             self.0
@@ -130,7 +126,7 @@ impl Error for InvalidSegmentVersionError {}
 
 impl ClassifyError for InvalidSegmentVersionError {
     fn classify_error(&self) -> ErrorCategory {
-        // A value outside 1 to 7 comes from corrupt data or from a newer
+        // A value outside 1 to 6 comes from corrupt data or from a newer
         // release. A retry cannot fix it.
         ErrorCategory::Terminal
     }

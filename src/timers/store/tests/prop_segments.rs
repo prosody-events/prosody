@@ -74,11 +74,8 @@ impl Arbitrary for SegmentTestInput {
                 // No segment to hold a watermark or a version: emit a Get
                 // instead.
                 _ if !inserted => SegmentOperation::Get,
-                3 => SegmentOperation::SetVersion(match u8::arbitrary(g) % 3 {
-                    0 => SegmentVersion::V5,
-                    1 => SegmentVersion::V6,
-                    _ => SegmentVersion::V7,
-                }),
+                3 if bool::arbitrary(g) => SegmentOperation::SetVersion(SegmentVersion::V6),
+                3 => SegmentOperation::SetVersion(SegmentVersion::V5),
                 _ => SegmentOperation::SetWatermark(
                     Slab::from_time(slab_size, CompactDateTime::arbitrary(g)).id(),
                 ),
@@ -235,7 +232,7 @@ where
     let prefix = [
         SegmentOperation::Insert,
         SegmentOperation::Get,
-        SegmentOperation::SetVersion(SegmentVersion::V7),
+        SegmentOperation::SetVersion(SegmentVersion::V6),
         SegmentOperation::Get,
     ];
     // The trailing `Get` checks the final state.
@@ -312,7 +309,7 @@ where
 #[test]
 fn prop_segment_versions_round_trip() {
     for value in i8::MIN..=i8::MAX {
-        let known = (1..=7).contains(&value);
+        let known = (1..=6).contains(&value);
         match SegmentVersion::try_from(value) {
             Ok(version) => {
                 assert!(known, "accepted unknown version {value}");

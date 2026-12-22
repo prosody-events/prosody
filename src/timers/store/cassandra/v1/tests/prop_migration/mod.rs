@@ -71,14 +71,13 @@ impl Arbitrary for MigrationTestInput {
         let segment_name = format!("segment-{}", u8::arbitrary(g) % 100);
 
         // Each stored version is equally likely.
-        let initial_version = match u8::arbitrary(g) % 7 {
+        let initial_version = match u8::arbitrary(g) % 6 {
             0 => SegmentVersion::V1,
             1 => SegmentVersion::V2,
             2 => SegmentVersion::V3,
             3 => SegmentVersion::V4,
             4 => SegmentVersion::V5,
-            5 => SegmentVersion::V6,
-            _ => SegmentVersion::V7,
+            _ => SegmentVersion::V6,
         };
 
         // Slab sizes run from 1 second to 7 days, which avoids TTL overflow.
@@ -164,7 +163,7 @@ impl MigrationModel {
     /// Applies migration transformation rules:
     /// - V1→V2: All triggers become Application type
     /// - V2→V3: Timer types preserved
-    /// - Acquisition raises versions below V5 and keeps all later versions
+    /// - Every version ends at V5, except V6, which stays
     #[must_use]
     pub fn from_input(input: &MigrationTestInput) -> Self {
         let expected_version = input.initial_version.max(SegmentVersion::V5);
@@ -179,10 +178,15 @@ impl MigrationModel {
         let mut triggers = HashSet::default();
 
         for trigger_data in &input.triggers {
-            let timer_type = if input.initial_version == SegmentVersion::V1 {
-                TimerType::Application
-            } else {
-                trigger_data.timer_type
+            // Apply timer type transformation based on initial version
+            let timer_type = match input.initial_version {
+                SegmentVersion::V1 => TimerType::Application, // V1 has no timer_type
+                // Every version after V1 keeps `timer_type`.
+                SegmentVersion::V2
+                | SegmentVersion::V3
+                | SegmentVersion::V4
+                | SegmentVersion::V5
+                | SegmentVersion::V6 => trigger_data.timer_type,
             };
 
             triggers.insert((trigger_data.key.clone(), trigger_data.time, timer_type));
@@ -399,7 +403,10 @@ pub async fn prop_migration_invariants(
                     .await?;
             setup_v2_state(&cassandra_store, &input).await?;
         }
-        version => {
+        version @ (SegmentVersion::V3
+        | SegmentVersion::V4
+        | SegmentVersion::V5
+        | SegmentVersion::V6) => {
             // V3 and later share one timer layout: triggers go through the
             // full state-aware path.
             let config = test_cassandra_config(TEST_KEYSPACE);

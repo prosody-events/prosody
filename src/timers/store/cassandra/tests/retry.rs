@@ -45,7 +45,7 @@ struct Snapshot {
 #[tokio::test]
 async fn retry_slot_rejects_corrupt_completion() -> Result<()> {
     let (store, segment) =
-        setup_test_store_with_version("corrupt-retry", SegmentVersion::V7).await?;
+        setup_test_store_with_version("corrupt-retry", SegmentVersion::V6).await?;
     let time = CompactDateTime::from(120_u32);
     let stage = Some(Uuid::new_v4());
     for (key, tag, stage_id, next) in [

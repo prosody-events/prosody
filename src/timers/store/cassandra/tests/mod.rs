@@ -85,13 +85,15 @@ trigger_store_tests!(
     integration_test_count(25)
 );
 
-/// Acquisition raises V3 and V4 to V5. It preserves each later known
-/// version and rejects an unknown version before the owner can write.
+/// Acquisition raises a V3 or V4 segment to V5 durably, keeps a V5 or V6
+/// segment, and never lowers a version on a repeat acquisition. Acquisition
+/// rejects an unknown later version, as a release that does not know V6
+/// rejects V6.
 #[test]
 fn prop_segment_layout_fence() {
     async fn run(slab_size: u16, start: u8) -> Result<bool> {
         use crate::error::{ClassifyError, ErrorCategory};
-        let start = SegmentVersion::try_from(3 + (start % 5).cast_signed())?;
+        let start = SegmentVersion::try_from(3 + (start % 4).cast_signed())?;
         let expected = start.max(SegmentVersion::V5);
         let (store, id) = setup_test_store_with_version("layout-fence", start).await?;
         let slab_size = CompactDuration::new(u32::from(slab_size).max(1));
@@ -116,7 +118,7 @@ fn prop_segment_layout_fence() {
         }
         store
             .session()
-            .execute_unpaged(&store.queries().update_segment_version, (8_i8, id))
+            .execute_unpaged(&store.queries().update_segment_version, (7_i8, id))
             .await?;
         let error = store
             .get_segment()

@@ -1,4 +1,7 @@
-//! Recovery confirms a decision row before the upgrade to V7.
+//! The upgrade of a segment to version 6 in the read of its row. Before V6,
+//! a missing row is new: recovery writes it idle, keeps any row that
+//! exists, and then raises the segment to V6. On V6, a missing row is lost
+//! evidence, so recovery stops and writes nothing.
 
 use super::super::broker::{Broker, Owner};
 use super::super::dispatch::{Dispatch, Setup};
@@ -24,9 +27,13 @@ enum Row {
     Decided,
 }
 
-/// Each assignment reads its row once. Recovery creates a missing row
-/// only before V6. Otherwise it must stop without a version change.
-/// A client without a producer must preserve a decision.
+/// Each assignment reads its row once, even for a new segment.
+/// A missing row on V6 stops recovery without a write.
+/// Every case ends with the segment on V6.
+/// A missing row before V6 becomes idle with one write. An idle row stays
+/// with no write. A decided row stays for a client without a producer, and
+/// any other client finishes it. A row that an interrupted upgrade wrote is
+/// an idle row before V6.
 #[test]
 fn recovery_upgrades_the_segment_in_its_read() -> Result<()> {
     init_test_logging();
@@ -51,7 +58,6 @@ fn recovery_upgrades_the_segment_in_its_read() -> Result<()> {
             Some(SegmentVersion::V4),
             Some(SegmentVersion::V5),
             Some(SegmentVersion::V6),
-            Some(SegmentVersion::V7),
         ];
         for version in versions {
             let start = version.map_or(0, i8::from);
@@ -109,9 +115,7 @@ async fn upgrade(
     let never = pending::<Result<()>>();
     let recovered = recover(dispatch, owner, &store, case, VERSION, never).await;
     let stops = match (version, row, mode) {
-        (Some(SegmentVersion::V6 | SegmentVersion::V7), Row::Missing, _) => {
-            Some("the segment row is missing")
-        }
+        (Some(SegmentVersion::V6), Row::Missing, _) => Some("the segment row is missing"),
         (_, Row::Decided, Mode::NoProducer) => Some("Run a client with a producer"),
         _ => None,
     };
@@ -149,10 +153,7 @@ async fn upgrade(
             }
         }
     }
-    let expected = match (version, row) {
-        (Some(SegmentVersion::V6), Row::Missing) => Some(SegmentVersion::V6),
-        _ => Some(SegmentVersion::V7),
-    };
+    let expected = Some(SegmentVersion::V6);
     ensure!(
         raised == expected,
         "the segment has version {raised:?}, not {expected:?}"

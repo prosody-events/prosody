@@ -91,7 +91,7 @@ impl TimerPlan {
             _ => window,
         };
         let coverage = if change.drains() {
-            // V6 can write the retry seconds before the queue row.
+            // V5 can write the retry seconds before the queue row.
             let Ok(left) = slot.expires.compact_duration_from_now() else {
                 return None;
             };

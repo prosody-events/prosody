@@ -1,4 +1,4 @@
-//! A V6 retry can expire before the queue row it must cover.
+//! A V5 retry can expire before the queue row it must cover.
 
 use super::*;
 use crate::Key;
@@ -17,7 +17,7 @@ use color_eyre::eyre::{OptionExt, Result};
 use tracing::Span;
 
 #[tokio::test]
-async fn a_short_v6_retry_covers_the_state_drain() -> Result<()> {
+async fn a_short_v5_retry_covers_the_state_drain() -> Result<()> {
     let key = Key::from("short-retry");
     let queue = build_test_store().await?;
     let time = CompactDateTime::from(120_u32);
@@ -30,7 +30,7 @@ async fn a_short_v6_retry_covers_the_state_drain() -> Result<()> {
     let db = test_cassandra_store().await?;
     let provider = CassandraTriggerStoreProvider::with_store(db.clone(), TEST_KEYSPACE).await?;
     let mut segment = test_segment("short-retry", 60_u32);
-    segment.version = SegmentVersion::V7;
+    segment.version = SegmentVersion::V6;
     let store = provider
         .create_store(segment.clone())
         .with_queue(queue.clone());

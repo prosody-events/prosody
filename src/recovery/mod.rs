@@ -66,7 +66,7 @@ const VERIFY: Step<'static> = Step {
 
 /// The step that raises the segment version after the row exists.
 const RAISE: Step<'static> = Step {
-    action: "raise the timer segment version to V7",
+    action: "raise the timer segment version of a partition to version 6",
     key: None,
     collection: None,
     on_rejection: "Prosody tries again.",
@@ -136,7 +136,8 @@ pub(crate) struct Recovery<'a, F: Factory, O, P, C, D, T: TriggerStore> {
     /// names dedup ids that the consumer does not derive, and a decision over
     /// the limits cannot be read.
     pub(crate) settings: &'a Settings,
-    /// The segment version at acquisition.
+    /// The segment version: the one that the assignment read, or V6 after
+    /// an earlier recovery of the assignment raised it.
     pub(crate) version: SegmentVersion,
     /// The keyed state of the partition.
     pub(crate) keyed: Keyed<'a, C, D, T>,
@@ -158,9 +159,10 @@ where
     /// batch. Returns the writer of the idle row, so the partition can decide
     /// its next batch.
     ///
-    /// On every input, confirm the decision row before the upgrade to V7.
-    /// Only a segment before V6 can lack a row. V7 excludes owners that
-    /// could overwrite a deferred timer completion.
+    /// The read is also the upgrade to V6. Before V6, a missing row is new:
+    /// recovery writes it idle, and keeps any row that exists. It then raises
+    /// the segment to V6, and repeats until the write succeeds. On V6, a
+    /// missing row stops recovery.
     ///
     /// # Errors
     ///
@@ -176,10 +178,13 @@ where
         let alert = RetryAlert::default();
         let lost = || !self.owner.owned();
         let limits = self.settings.limits;
+        // A segment before V6 has never decided a batch. Its missing row is
+        // new, so recovery writes it idle. Any row that exists stays.
+        let upgrade = self.version < SegmentVersion::V6;
         // Only a store failure retries. Missing or unreadable evidence stays
         // so on a retry, so it stops recovery at once.
         let open = || async {
-            let opened = if self.version < SegmentVersion::V6 {
+            let opened = if upgrade {
                 DecisionWriter::initialize(store.clone(), segment, limits, &alert, lost).await
             } else {
                 DecisionWriter::open(store.clone(), segment, limits).await
@@ -194,9 +199,10 @@ where
             StepOutcome::Skip(error) => return Err(RecoveryError::Open(OpenError::Store(error))),
             StepOutcome::Abandon => return Err(RecoveryError::Revoked),
         };
-
-        if self.version < SegmentVersion::V7 {
-            let raise = || self.keyed.timers.raise_version(SegmentVersion::V7);
+        // The row exists now, so the segment can name V6. A V6 segment
+        // whose row is missing stopped above.
+        if upgrade {
+            let raise = || self.keyed.timers.raise_version(SegmentVersion::V6);
             if !retry_until_done(&alert, lost, RAISE, raise).await {
                 return Err(RecoveryError::Revoked);
             }
