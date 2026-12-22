@@ -108,21 +108,23 @@ impl TimerPlan {
                 },
             ) = instruction
             {
-                timers.keep_retry(&slot, work).await
+                timers.keep_retry(&slot, work).await.map(|()| slot.expires)
             } else {
-                Ok(())
+                Ok(slot.expires)
             }
         } else {
             timers
                 .replace_retry(&fired.key, Some(&slot), retry_time, instruction)
                 .await
-                .map(drop)
+                .map(|retry| retry.expires)
         };
-        if let Err(error) = result {
-            error!(%error, "Cannot confirm the deferred retry");
-            return None;
+        match result {
+            Ok(deadline) => Some(change.covered_by(deadline)),
+            Err(error) => {
+                error!(%error, "Cannot confirm the deferred retry");
+                None
+            }
         }
-        Some(change.covered_by(coverage))
     }
 }
 
