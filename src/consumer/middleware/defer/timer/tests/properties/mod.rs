@@ -162,59 +162,6 @@ fn test_key(idx: usize) -> Key {
     Arc::from(format!("timer-test-key-{idx}"))
 }
 
-// ============================================================================
-// Property Tests
-// ============================================================================
-
-/// Property: FIFO order is maintained for deferred timers.
-///
-/// **Invariant**: When a `DeferredTimer` fires, it processes the timer with the
-/// earliest `original_time` for that key.
-#[quickcheck]
-fn prop_fifo_order(trace: TimerTrace) -> color_eyre::Result<()> {
-    init_test_logging();
-    let TimerTrace { events, key_count } = trace;
-
-    TEST_RUNTIME.block_on(async {
-        let harness = TestHarness::new()?;
-        let mut model = TraceModel::default();
-
-        for event in &events {
-            // For DeferredTimer events, verify FIFO before execution
-            if let TimerTraceEvent::DeferredTimer(deferred_event) = event {
-                let key = test_key(deferred_event.key_idx);
-                if model
-                    .get_head(&key)
-                    .is_some_and(|(expected_time, _)| expected_time != deferred_event.expected_time)
-                {
-                    return Err(color_eyre::eyre::eyre!(
-                        "FIFO violation: expected {:?} but trace has {:?}",
-                        model.get_head(&key),
-                        deferred_event.expected_time
-                    ));
-                }
-            }
-
-            // Execute and update model, ignoring expected permanent errors
-            let result = execute_event(&harness, event).await;
-            if let Err(e) = &result
-                && !is_expected_error(e)
-            {
-                return result;
-            }
-
-            update_model(&mut model, event);
-        }
-
-        let _ = key_count; // Used by trace validation
-        Ok(())
-    })
-}
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
 async fn execute_event(harness: &TestHarness, event: &TimerTraceEvent) -> color_eyre::Result<()> {
     match event {
         TimerTraceEvent::ApplicationTimer(app_event) => {
@@ -395,6 +342,21 @@ async fn check_event(
     execute_event(harness, event)
         .await
         .wrap_err_with(|| format!("Timer event: {event:?}"))?;
+    let calls = harness.inner_handler.take_timer_calls();
+    if matches!(
+        event,
+        TimerTraceEvent::ApplicationTimer(ApplicationTimerEvent {
+            outcome: ApplicationTimerOutcome::Queued,
+            ..
+        })
+    ) {
+        assert!(calls.is_empty(), "the handler ran before the queue drained");
+    } else {
+        assert!(
+            matches!(calls.as_slice(), [(called, _)] if called == &key),
+            "{event:?} made the wrong handler call"
+        );
+    }
     update_model(model, event);
     let actual = harness
         .store
@@ -412,10 +374,4 @@ async fn check_event(
         .map(|(time, row)| (time, row.current, row.next));
     assert_eq!(actual, expected, "{event:?}");
     Ok(())
-}
-
-fn is_expected_error(error: &color_eyre::Report) -> bool {
-    // Permanent errors propagate - this is expected
-    let msg = format!("{error:?}");
-    msg.contains("permanent") || msg.contains("Permanent")
 }

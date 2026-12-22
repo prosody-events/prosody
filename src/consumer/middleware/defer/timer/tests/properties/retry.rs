@@ -107,8 +107,8 @@ fn prop_processing_order(trace: TimerTrace) -> color_eyre::Result<()> {
         let harness = TestHarness::new()?;
         let mut model = TraceModel::default();
 
-        for event in &trace.events {
-            check_event(&harness, &mut model, event).await?;
+        for event in trace.events {
+            check_event(&harness, &mut model, &event).await?;
         }
         Ok(())
     })
@@ -130,8 +130,12 @@ fn same_time_successor_keeps_key_deferred() -> color_eyre::Result<()> {
             })
         };
         for event in [
-            application(time, 0, ApplicationTimerOutcome::Transient { defer: true }),
-            application(time, 1, ApplicationTimerOutcome::Queued),
+            application(
+                time,
+                0_i32,
+                ApplicationTimerOutcome::Transient { defer: true },
+            ),
+            application(time, 1_i32, ApplicationTimerOutcome::Queued),
             TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
                 key_idx: 0,
                 expected_time: time,
@@ -140,11 +144,10 @@ fn same_time_successor_keeps_key_deferred() -> color_eyre::Result<()> {
         ] {
             check_event(&harness, &mut model, &event).await?;
         }
-        let _ = harness.inner_handler.take_timer_calls();
         harness.decider.set_next(false);
         for (time, tag, outcome) in [
-            (5631_u32, 3, HandlerOutcome::Permanent),
-            (10183_u32, 4, HandlerOutcome::Transient),
+            (5631_u32, 3_i32, HandlerOutcome::Permanent),
+            (10183_u32, 4_i32, HandlerOutcome::Transient),
         ] {
             harness.inner_handler.set_outcome(outcome);
             let event = application(
@@ -153,75 +156,7 @@ fn same_time_successor_keeps_key_deferred() -> color_eyre::Result<()> {
                 ApplicationTimerOutcome::Queued,
             );
             check_event(&harness, &mut model, &event).await?;
-            assert!(
-                harness.inner_handler.take_timer_calls().is_empty(),
-                "The handler ran before the queue drained"
-            );
         }
-        Ok(())
-    })
-}
-
-// ============================================================================
-// Span Context Property Tests
-// ============================================================================
-
-/// Property: Span context is preserved across defer/retry cycles.
-///
-/// **Invariant**: When a timer is deferred, its span context is stored and
-/// restored when the `DeferredTimer` fires for retry. The restored span must
-/// link to the original parent context, maintaining distributed trace
-/// continuity.
-///
-/// This test verifies that:
-/// 1. Span context is captured during deferral via `Span::current().context()`
-/// 2. On retry, a fresh span is created and linked to the stored context
-/// 3. The trace ID is preserved across the defer/retry cycle
-///
-/// Note: This property test operates at the model level, verifying that the
-/// span storage/retrieval contract is maintained. The integration test
-/// `span_restored_on_retry` provides concrete verification with real spans.
-#[quickcheck]
-fn prop_span_restored(trace: TimerTrace) -> color_eyre::Result<()> {
-    init_test_logging();
-    let TimerTrace { events, key_count } = trace;
-
-    TEST_RUNTIME.block_on(async {
-        let harness = TestHarness::new()?;
-        let mut model = TraceModel::default();
-
-        for event in &events {
-            // Execute and update model
-            let result = execute_event(&harness, event).await;
-            if let Err(e) = &result
-                && !is_expected_error(e)
-            {
-                return result;
-            }
-
-            update_model(&mut model, event);
-
-            // For deferred timer retries, verify the handler was called with a
-            // valid trigger (span context was restored)
-            if let TimerTraceEvent::DeferredTimer(def_event) = event {
-                let key = test_key(def_event.key_idx);
-
-                // Verify the inner handler was actually called (meaning the
-                // trigger was successfully loaded with its span context)
-                let calls = harness.inner_handler.timer_calls();
-                let key_called = calls.iter().any(|k| k.as_ref() == key.as_ref());
-
-                // Handler should have been called for non-empty queues
-                // (If queue was empty, we wouldn't have a DeferredTimerEvent in
-                // the trace)
-                assert!(
-                    key_called,
-                    "Handler should be called with restored trigger for key={key}"
-                );
-            }
-        }
-
-        let _ = key_count; // Used by trace validation
         Ok(())
     })
 }

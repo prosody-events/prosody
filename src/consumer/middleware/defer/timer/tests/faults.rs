@@ -93,22 +93,19 @@ pub(super) async fn execute_faulted(
     harness.failable_store.next_fault.set(None);
     context.next_fault.set(None);
 
-    let (time, kind) = match event {
-        TimerTraceEvent::ApplicationTimer(e) => (e.time, TimerType::Application),
+    let trigger = match event {
+        TimerTraceEvent::ApplicationTimer(event) => {
+            context
+                .active_timers
+                .lock()
+                .push((event.time, TimerType::Application));
+            event.trigger(context.key().clone())
+        }
         TimerTraceEvent::DeferredTimer(_) => {
             let Some(time) = context.active_deferred_timers().first().copied() else {
                 return Ok(Vec::new());
             };
-            (time, TimerType::DeferredTimer)
-        }
-    };
-    if kind == TimerType::Application {
-        context.active_timers.lock().push((time, kind));
-    }
-    let trigger = match event {
-        TimerTraceEvent::ApplicationTimer(event) => event.trigger(context.key().clone()),
-        TimerTraceEvent::DeferredTimer(_) => {
-            Trigger::for_testing(context.key().clone(), time, kind)
+            Trigger::for_testing(context.key().clone(), time, TimerType::DeferredTimer)
         }
     };
     match fault {
@@ -126,7 +123,7 @@ pub(super) async fn execute_faulted(
 
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
-        phase.fire((kind == TimerType::DeferredTimer).then_some(time));
+        phase.fire((trigger.timer_type == TimerType::DeferredTimer).then_some(trigger.time));
         let before = harness.store.get_next_deferred_timer(context.key()).await?;
         let outcome = match event {
             TimerTraceEvent::ApplicationTimer(e) => match e.outcome {
