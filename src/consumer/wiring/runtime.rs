@@ -248,6 +248,9 @@ async fn release_probe(probe_server: Option<ProbeServer>, error: ConsumerError) 
 /// configured interval, and each partition fetches ahead at most
 /// [`partition_prefetch`](ConsumerConfiguration::partition_prefetch).
 ///
+/// The consumer reads ordinary records and committed transactional records
+/// only. An open transaction holds back the later records of its partition.
+///
 /// The group uses the broker-side consumer protocol (KIP-848). The broker
 /// assigns partitions and sends each member only its own changes, so a
 /// rebalance never pauses the whole group. The group asks for the
@@ -275,6 +278,7 @@ pub(super) fn client_config(
     config
         .set("client.id", hostname()?)
         .set("group.id", &consumer_config.group_id)
+        .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "true")
         .set(
             "auto.commit.interval.ms",
