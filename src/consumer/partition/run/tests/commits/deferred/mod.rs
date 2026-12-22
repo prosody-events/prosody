@@ -32,7 +32,9 @@ use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::message::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
-use crate::consumer::middleware::defer::timer::store::MemoryTimerDeferStore;
+use crate::consumer::middleware::defer::timer::store::{
+    MemoryTimerDeferStore, MemoryTimerDeferStoreProvider, TimerDeferStoreProvider,
+};
 use crate::consumer::middleware::defer::timer::{TimerDeferHandler, TimerDeferStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
@@ -46,9 +48,9 @@ use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::EventSession;
 use crate::telemetry::Telemetry;
-use crate::timers::store::TriggerStore;
-use crate::timers::store::memory::memory_store;
-use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
+use crate::timers::store::memory::InMemoryTriggerStoreProvider;
+use crate::timers::store::{Segment, TriggerStore, TriggerStoreProvider};
+use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store};
 use crate::timers::{PendingTimer, TimerType, Trigger};
 use crate::{Key, Topic};
 
@@ -63,6 +65,8 @@ enum Traffic {
 
 /// The rows and observations that survive a restart.
 struct Fixture {
+    triggers: InMemoryTriggerStoreProvider,
+    deferred: MemoryTimerDeferStoreProvider,
     store: Adapter,
     queue: MemoryTimerDeferStore,
     messages: MemoryMessageDeferStore,
@@ -124,7 +128,14 @@ fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
 
 impl Fixture {
     async fn new(kind: TimerType) -> Result<Self> {
-        let store = memory_store(test_segment("deferred", 300_u32));
+        let triggers = InMemoryTriggerStoreProvider::new();
+        let deferred = MemoryTimerDeferStoreProvider::new();
+        let store = triggers.create_store(Segment::for_partition(
+            IDENTITY.group_id,
+            IDENTITY.topic.into(),
+            IDENTITY.partition,
+            300_u32.into(),
+        ));
         let past = own_past_slabs(&store).await?;
         let key = Key::from(KEY);
         let original = Trigger::new(key.clone(), past, TimerType::Application, Span::current());
@@ -134,7 +145,7 @@ impl Fixture {
             kind,
             Span::current(),
         );
-        let queue = MemoryTimerDeferStore::default();
+        let queue = assign(&deferred);
         let messages = MemoryMessageDeferStore::new();
         if kind == TimerType::DeferredTimer {
             queue.defer_first_timer(&original).await?;
@@ -146,6 +157,8 @@ impl Fixture {
         let tally = Tally::default();
         let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
         Ok(Self {
+            triggers,
+            deferred,
             store,
             queue,
             messages,
@@ -167,7 +180,7 @@ impl Fixture {
         Shared,
         watch::Sender<ShutdownPhase>,
     )> {
-        self.start_with(self.queue.reassigned()).await
+        self.start_with(assign(&self.deferred)).await
     }
 
     async fn start_with(
@@ -178,7 +191,10 @@ impl Fixture {
         Shared,
         watch::Sender<ShutdownPhase>,
     )> {
-        let store = self.store.clone().with_queue(queue);
+        let store = self
+            .triggers
+            .create_store(self.store.segment())
+            .with_queue(queue);
         let (stream, timers, shutdown) =
             setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new())
                 .await?;
@@ -390,6 +406,10 @@ impl Fixture {
         )
         .await
     }
+}
+
+fn assign(provider: &MemoryTimerDeferStoreProvider) -> MemoryTimerDeferStore {
+    provider.create_store(IDENTITY.topic.into(), IDENTITY.partition, IDENTITY.group_id)
 }
 
 fn identity(trigger: &Trigger) -> TimerEventRef {

@@ -141,7 +141,7 @@ pub(super) async fn incomplete(fixture: &Fixture, publisher: &Publisher) -> Resu
 pub(super) async fn lose_reply(fixture: &Fixture) -> Result<()> {
     let gate = Arc::new(Hold::default());
     gate.arm(1);
-    let queue = fixture.queue.reassigned().with_reply(gate.clone());
+    let queue = assign(&fixture.deferred).with_reply(gate.clone());
     let (_stream, shared, _shutdown) = fixture.start_with(queue).await?;
     let broker = restart(fixture);
     let owner = selected::owner(

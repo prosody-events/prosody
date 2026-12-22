@@ -8,11 +8,12 @@ use super::{
 };
 use crate::otel::SpanRelation;
 use crate::related_span;
+use crate::segment::partition_segment_id;
 #[cfg(test)]
 use crate::state::tests::support::Hold;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
-use crate::{Key, Partition, Topic};
+use crate::{Key, Partition, SegmentId, Topic};
 use ahash::RandomState;
 use educe::Educe;
 use opentelemetry::Context;
@@ -67,12 +68,16 @@ struct Queue {
     applied: Option<Uuid>,
 }
 
-/// One store per segment. The last removal drops the queue for that key.
+/// The last removal drops the queue for that key and segment.
+type Queues = HashMap<(SegmentId, Key), Queue, RandomState>;
+
+/// A view of the queues of one segment for one assignment.
 #[derive(Clone, Educe)]
 #[educe(Debug)]
 pub struct MemoryTimerDeferStore {
     assignment: Uuid,
-    queues: Arc<HashMap<Key, Queue, RandomState>>,
+    segment: SegmentId,
+    queues: Arc<Queues>,
     timer_spans: SpanRelation,
     #[cfg(test)]
     #[educe(Debug(ignore))]
@@ -80,10 +85,14 @@ pub struct MemoryTimerDeferStore {
 }
 
 impl MemoryTimerDeferStore {
+    fn address(&self, key: &Key) -> (SegmentId, Key) {
+        (self.segment, key.clone())
+    }
+
     async fn insert(&self, trigger: &Trigger, retry: Retry) -> Result<(), TimerConflict> {
         let mut entry = self
             .queues
-            .entry_async(trigger.key.clone())
+            .entry_async(self.address(&trigger.key))
             .await
             .or_default();
         let queue = entry.get_mut();
@@ -103,17 +112,6 @@ impl MemoryTimerDeferStore {
         Ok(())
     }
 
-    /// Give a new assignment access to the same stored rows.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn reassigned(&self) -> Self {
-        Self {
-            assignment: Uuid::new_v4(),
-            reply: None,
-            ..self.clone()
-        }
-    }
-
     /// Pause the completion reply after the mutation releases the key.
     #[cfg(test)]
     #[must_use]
@@ -125,13 +123,7 @@ impl MemoryTimerDeferStore {
     /// Creates an empty store with the given span relation.
     #[must_use]
     pub fn new(timer_spans: SpanRelation) -> Self {
-        Self {
-            assignment: Uuid::new_v4(),
-            queues: Arc::new(HashMap::with_hasher(RandomState::new())),
-            timer_spans,
-            #[cfg(test)]
-            reply: None,
-        }
+        MemoryTimerDeferStoreProvider::with_linking(timer_spans).assign(SegmentId::nil())
     }
 }
 
@@ -158,7 +150,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         validate(trigger.tag, next)?;
         let mut entry = self
             .queues
-            .get_async(trigger.key.as_ref())
+            .get_async(&self.address(&trigger.key))
             .await
             .ok_or(TimerConflict::Stale)?;
         let row = entry
@@ -178,7 +170,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         let trigger = &selected.trigger;
         let mut entry = self
             .queues
-            .get_async(trigger.key.as_ref())
+            .get_async(&self.address(&trigger.key))
             .await
             .ok_or(TimerConflict::Stale)?;
         let timers = &mut entry.get_mut().timers;
@@ -218,7 +210,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         stage: Option<Stamp>,
     ) -> Result<Prepared, Self::Error> {
         validate(tag, next.as_ref())?;
-        let entry = self.queues.get_async(key.as_ref()).await;
+        let entry = self.queues.get_async(&self.address(key)).await;
         let queue = entry.as_ref().map(OccupiedEntry::get);
         let matches = queue.is_some_and(|queue| {
             stage.is_none_or(|(id, _)| Some(id) != queue.applied)
@@ -234,6 +226,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
                 tag,
                 next,
                 stage,
+                wakeup: None,
                 read: None,
             }),
         })
@@ -247,7 +240,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
             return Err(TimerConflict::Stale);
         }
         {
-            let Some(mut entry) = self.queues.get_async(prepared.key.as_ref()).await else {
+            let Some(mut entry) = self.queues.get_async(&self.address(&prepared.key)).await else {
                 return Ok(());
             };
             let queue = entry.get_mut();
@@ -287,7 +280,8 @@ impl TimerDeferStore for MemoryTimerDeferStore {
     }
 
     async fn get_next_deferred_timer(&self, key: &Key) -> Result<Option<Selected>, Self::Error> {
-        Ok(self.queues.get_async(key.as_ref()).await.and_then(|entry| {
+        let entry = self.queues.get_async(&self.address(key)).await;
+        Ok(entry.and_then(|entry| {
             let queue = entry.get();
             let (_, row) = queue.timers.first_key_value()?;
             Some(Selected {
@@ -306,10 +300,10 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         key: &Key,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static {
         let queues = Arc::clone(&self.queues);
-        let key = key.clone();
+        let address = self.address(key);
         async move {
             Ok(queues
-                .get_async(key.as_ref())
+                .get_async(&address)
                 .await
                 .map_or_default(|entry| entry.get().timers.keys().copied().collect()))
         }
@@ -324,7 +318,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         key: &Key,
         time: CompactDateTime,
     ) -> Result<(), Self::Error> {
-        if let Some(mut entry) = self.queues.get_async(key.as_ref()).await {
+        if let Some(mut entry) = self.queues.get_async(&self.address(key)).await {
             let queue = entry.get_mut();
             queue.timers.remove(&time);
             if queue.timers.is_empty() {
@@ -335,23 +329,25 @@ impl TimerDeferStore for MemoryTimerDeferStore {
     }
 
     async fn set_retry_count(&self, key: &Key, retry_count: u32) -> Result<(), Self::Error> {
-        if let Some(mut entry) = self.queues.get_async(key.as_ref()).await {
+        if let Some(mut entry) = self.queues.get_async(&self.address(key)).await {
             entry.get_mut().retry_count = retry_count;
         }
         Ok(())
     }
 
     async fn delete_key(&self, key: &Key) -> Result<(), Self::Error> {
-        if let Some(entry) = self.queues.get_async(key.as_ref()).await {
+        if let Some(entry) = self.queues.get_async(&self.address(key)).await {
             let _ = entry.remove();
         }
         Ok(())
     }
 }
 
-/// Creates isolated in-memory stores per partition.
-#[derive(Clone, Copy, Debug, Default)]
+/// The provider and its clones keep each segment's rows across assignments.
+/// A new owner must read the row again before it can complete a delivery.
+#[derive(Clone, Debug, Default)]
 pub struct MemoryTimerDeferStoreProvider {
+    queues: Arc<Queues>,
     timer_spans: SpanRelation,
 }
 
@@ -365,7 +361,21 @@ impl MemoryTimerDeferStoreProvider {
     /// Creates a provider with a specific span linking strategy.
     #[must_use]
     pub fn with_linking(timer_spans: SpanRelation) -> Self {
-        Self { timer_spans }
+        Self {
+            queues: Arc::default(),
+            timer_spans,
+        }
+    }
+
+    fn assign(&self, segment: SegmentId) -> MemoryTimerDeferStore {
+        MemoryTimerDeferStore {
+            assignment: Uuid::new_v4(),
+            segment,
+            queues: Arc::clone(&self.queues),
+            timer_spans: self.timer_spans,
+            #[cfg(test)]
+            reply: None,
+        }
     }
 }
 
@@ -374,11 +384,11 @@ impl TimerDeferStoreProvider for MemoryTimerDeferStoreProvider {
 
     fn create_store(
         &self,
-        _topic: Topic,
-        _partition: Partition,
-        _consumer_group: &str,
+        topic: Topic,
+        partition: Partition,
+        consumer_group: &str,
     ) -> Self::Store {
-        MemoryTimerDeferStore::new(self.timer_spans)
+        self.assign(partition_segment_id(topic, partition, consumer_group))
     }
 }
 

@@ -1,8 +1,11 @@
 use super::*;
+use crate::consumer::middleware::tests::test_support::paused;
 use crate::test_util::{assert_span_relation, captured_spans, sampled_remote_context};
 use color_eyre::Result;
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::{OptionExt, ensure, eyre};
 use opentelemetry::trace::TraceContextExt as _;
+use quickcheck_macros::quickcheck;
+use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 /// [`StoredTimer::to_trigger`] reconstructs a `"timer_defer.load"` span that
@@ -43,4 +46,96 @@ fn to_trigger_links_reconstructed_span_to_stored_context() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Only the same client and segment inherit a queue. A new assignment
+/// must recover the row before it can finish the previous owner's work.
+#[quickcheck]
+fn prop_reassignment_preserves_only_its_segment(
+    partition: u16,
+    time: u32,
+    tag: i32,
+    count: u32,
+) -> Result<()> {
+    paused(async {
+        let provider = MemoryTimerDeferStoreProvider::new();
+        let topic = Topic::from("orders");
+        let partition = Partition::from(partition);
+        let key = Key::from("shared");
+        let trigger = Trigger::with_tag(
+            key.clone(),
+            time.into(),
+            TimerType::Application,
+            tag,
+            Span::none(),
+        );
+        let next = Next {
+            tag: tag.wrapping_add(1),
+            context: sampled_remote_context(),
+        };
+        let first = provider.create_store(topic, partition, "alpha");
+        first.defer_first_timer(&trigger).await?;
+        first.set_retry_count(&key, count).await?;
+        let selected = first
+            .get_next_deferred_timer(&key)
+            .await?
+            .ok_or_eyre("missing initial timer")?;
+        first.set_successor(&selected, Some(&next)).await?;
+        let pending = first.prepare(&selected, Some(next.clone()), None).await?;
+        drop(first);
+
+        for other in [
+            provider.create_store("returns".into(), partition, "alpha"),
+            provider.create_store(topic, partition + 1_i32, "alpha"),
+            provider.create_store(topic, partition, "beta"),
+            MemoryTimerDeferStoreProvider::new().create_store(topic, partition, "alpha"),
+        ] {
+            ensure!(
+                other.get_next_deferred_timer(&key).await?.is_none(),
+                "a different client or segment inherited the timer"
+            );
+            other.defer_first_timer(&trigger).await?;
+            other.delete_key(&key).await?;
+        }
+
+        let client = provider.clone();
+        drop(provider);
+        let owner = client.create_store(topic, partition, "alpha");
+        let row = owner
+            .get_next_deferred_timer(&key)
+            .await?
+            .ok_or_eyre("reassignment lost the timer")?;
+        ensure!(
+            row.trigger.time == trigger.time
+                && row.trigger.tag == tag
+                && row.retry_count == count
+                && row.next.as_ref().is_some_and(|saved| saved.tag == next.tag),
+            "reassignment changed the delivery"
+        );
+        ensure!(
+            matches!(owner.finish(pending).await, Err(TimerConflict::Stale))
+                && matches!(
+                    owner.set_successor(&selected, None).await,
+                    Err(TimerConflict::Stale)
+                ),
+            "a new owner accepted the old assignment"
+        );
+
+        let change = owner.prepare(&row, row.next.clone(), None).await?;
+        owner.finish(change).await?;
+        let last = client.create_store(topic, partition, "alpha");
+        let installed = last
+            .get_next_deferred_timer(&key)
+            .await?
+            .ok_or_eyre("reassignment lost the successor")?;
+        ensure!(
+            installed.trigger.tag == next.tag
+                && installed.retry_count == 0
+                && installed.next.is_none(),
+            "reassignment changed the successor"
+        );
+        last.remove_deferred_timer(&key, trigger.time).await?;
+        ensure!(client.queues.is_empty(), "a drained key still has a queue");
+        Ok(())
+    })
 }
