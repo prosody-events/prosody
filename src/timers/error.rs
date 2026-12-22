@@ -38,6 +38,10 @@ where
     #[error("Time must be in the future: {0:#}")]
     PastTime(#[from] OutOfRangeError),
 
+    /// The retry no longer protects the selected delivery.
+    #[error("The retry slot is invalid or expired. Stop the partition before another dispatch.")]
+    InvalidRetry,
+
     /// The partition has been shut down and cannot process operations.
     #[error("Partition has been shutdown")]
     Shutdown,
@@ -80,7 +84,7 @@ where
 
             // Partition has been shut down. System is shutting down - cannot process operations.
             // Terminal to crash and signal that partition is no longer operational.
-            TimerManagerError::Shutdown => ErrorCategory::Terminal,
+            TimerManagerError::Shutdown | TimerManagerError::InvalidRetry => ErrorCategory::Terminal,
 
             // Message processing was cancelled due to timeout or graceful shutdown. Transient
             // allows retry after system recovers - cancellation was due to external constraint,

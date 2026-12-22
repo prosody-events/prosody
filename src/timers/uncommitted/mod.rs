@@ -33,6 +33,7 @@ use crate::timers::TriggerTrace;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
 use crate::timers::manager::TimerManager;
+use crate::timers::retry::RetrySlot;
 use crate::timers::scheduler::TimerSchedulerError;
 use crate::timers::store::TriggerStore;
 use crate::{Key, ProcessScope};
@@ -141,7 +142,10 @@ where
     tag: i32,
 
     /// Manager coordinating persistent and in-memory state.
-    manager: TimerManager<T>,
+    pub(crate) manager: TimerManager<T>,
+
+    /// The slot that authorized this deferred retry, until its next write.
+    pub(crate) retry: Option<RetrySlot>,
 
     /// Indicates if this timer has already been committed or aborted.
     completed: bool,
@@ -173,6 +177,7 @@ where
                 timer_type: trigger.timer_type,
                 tag: trigger.tag,
                 manager,
+                retry: None,
                 completed: false,
                 _permit: permit,
             },

@@ -78,7 +78,7 @@ impl Timers {
         insert: Insert,
     ) -> (Trigger, Change, bool) {
         let restore = match insert {
-            Insert::Clear => self.take_all(&trigger.key, trigger.timer_type, |time| {
+            Insert::Clear | Insert::Replace => self.take_all(&trigger.key, trigger.timer_type, |time| {
                 time != trigger.time
             }),
             Insert::Schedule | Insert::Repair => SmallVec::new(),
@@ -91,7 +91,7 @@ impl Timers {
         );
         let idle = entry.next.is_none() && entry.firing.is_none();
         if let Some(next) = &entry.next
-            && !matches!(insert, Insert::Repair)
+            && matches!(insert, Insert::Schedule | Insert::Clear)
         {
             trigger.tag = next.trigger.tag;
         }
@@ -217,7 +217,7 @@ impl Timers {
             match &rows {
                 Rows::Write {
                     trigger,
-                    insert: Insert::Clear,
+                    insert: Insert::Clear | Insert::Replace,
                     ..
                 } => self.drop_rows(&key, timer_type, |time, _| time != trigger.time),
                 Rows::Write { .. } => {}

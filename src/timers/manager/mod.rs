@@ -17,6 +17,7 @@
 //! and provides at-least-once delivery semantics for timer events.
 
 mod inner;
+mod retry;
 
 use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::HeartbeatRegistry;
@@ -364,7 +365,13 @@ where
         let id = TriggerId::new(key, time, timer_type);
         if let Some(ticket) = self.0.scheduler.complete(id, tag).await? {
             ticket
-                .run(self.0.store.remove_trigger(key, time, timer_type))
+                .run(async {
+                    if timer_type == TimerType::DeferredTimer {
+                        self.0.store.remove_retry(key, time).await
+                    } else {
+                        self.0.store.remove_trigger(key, time, timer_type).await
+                    }
+                })
                 .await
                 .map_err(TimerManagerError::Store)?;
         }
@@ -385,6 +392,11 @@ where
     /// Returns the topic and partition that own these timers.
     pub(crate) fn partition(&self) -> (Topic, Partition) {
         self.0.telemetry.source()
+    }
+
+    /// The store of this assignment. Its clones share cached state.
+    pub(crate) fn store(&self) -> &T {
+        &self.0.store
     }
 
     /// The segment version that the acquisition of the partition read.

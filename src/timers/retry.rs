@@ -40,3 +40,11 @@ pub enum RetryWrite {
     /// Restore the slot's wakeup before discarding this stale slab entry.
     Repair(CompactDateTime),
 }
+
+impl RetrySlot {
+    pub(crate) fn matches(&self, retry: TimerEventRef) -> bool {
+        self.trigger.timer_type == retry.timer_type
+            && self.trigger.time == retry.time
+            && self.trigger.tag == retry.tag
+    }
+}
