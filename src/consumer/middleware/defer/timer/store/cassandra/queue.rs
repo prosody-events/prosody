@@ -175,7 +175,10 @@ impl<'a> Queue<'a> {
         {
             return self.plan(row, next, stage).await;
         }
-        Ok(Prepared::unchanged(self.key.clone(), self.entry().is_none()))
+        Ok(Prepared::unchanged(
+            self.key.clone(),
+            self.entry().is_none(),
+        ))
     }
 
     pub(super) async fn plan(
