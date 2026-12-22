@@ -1,10 +1,5 @@
-//! The timer calls of a reload leave the reloaded row to its completion.
-//!
-//! Each case runs the same calls on two keys with the same defer queue. The
-//! first key runs them in the context of a reload of its queue head. The
-//! second key loses its head first, and then runs them in a plain context.
-//! Until the completion, the reloaded row keeps its tag. After the
-//! completion, the two keys have the same timers.
+//! A reload keeps its row until settlement. Compare its final timers with
+//! a key that first removes its head and then applies the same requests.
 
 mod recovery;
 

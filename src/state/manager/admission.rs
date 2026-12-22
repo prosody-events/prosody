@@ -1,8 +1,7 @@
 //! Admission resolves durable residue and retires committed sources before a
 //! key dispatches.
 
-mod sources;
-
+use super::sources::{Origin, retain_sources, same_timer_coordinate};
 use super::{Admission, StateManager};
 use crate::Key;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
@@ -10,7 +9,7 @@ use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, RetryAlert};
 use crate::recovery::deferred::Committed;
 use crate::state::CommitDecision;
-use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion};
+use crate::state::marker::{EventMarker, MarkerState, MarkerVersion};
 use crate::state::resolve::resolve_event_marker;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
@@ -24,7 +23,6 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Counter;
 use smallvec::SmallVec;
-use sources::{retain_sources, same_timer_coordinate};
 use std::error::Error;
 use std::future::Future;
 use std::sync::LazyLock;
@@ -62,10 +60,6 @@ pub(super) struct AdmissionScope<'a> {
 
 /// A missing read can hide the only commit evidence for a sibling.
 type Markers = SmallVec<[(CollectionRef, Option<MarkerState>); 8]>;
-
-/// The sources that one marker names: its event, its dedup id, and its later
-/// ids.
-type Origin<'a> = (EventRef, Option<Uuid>, &'a LaterIds);
 
 impl<'a> AdmissionScope<'a> {
     pub(super) fn new(shutdown: &'a watch::Receiver<ShutdownPhase>) -> Self {
@@ -160,28 +154,7 @@ where
         scope: &AdmissionScope<'_>,
     ) -> Result<(), Admission> {
         let states = self.load_markers(key, scope).await?;
-        let mut legacy_events: SmallVec<[EventRef; 8]> = SmallVec::with_capacity(states.len());
-        for marker in known(&states).filter_map(|(_, state)| state.staged.as_ref()) {
-            if marker.version() == MarkerVersion::V1 && !legacy_events.contains(&marker.event()) {
-                legacy_events.push(marker.event());
-            }
-        }
-        let decisions = SmallVec::<[_; 8]>::with_capacity(legacy_events.len());
-        let legacy = stream::iter(legacy_events)
-            .map(|event| {
-                cooperative(async move {
-                    Ok::<_, Admission>((
-                        event,
-                        self.legacy_committed(key, event, timers, scope).await?,
-                    ))
-                })
-            })
-            .buffer_unordered(STATE_FANOUT_CONCURRENCY)
-            .try_fold(decisions, |mut decisions, entry| async move {
-                decisions.push(entry);
-                Ok(decisions)
-            })
-            .await?;
+        let legacy = self.legacy_decisions(key, timers, scope, &states).await?;
 
         // Freeze decisions before any resolve changes the durable evidence.
         // The markers of one run repeat the same sources, so admission sizes
@@ -389,6 +362,37 @@ where
             }
         }
         Ok(())
+    }
+
+    async fn legacy_decisions<T: TriggerStore>(
+        &self,
+        key: &Key,
+        timers: &TimerManager<T>,
+        scope: &AdmissionScope<'_>,
+        states: &Markers,
+    ) -> Result<SmallVec<[(EventRef, Option<bool>); 8]>, Admission> {
+        let mut legacy_events: SmallVec<[EventRef; 8]> = SmallVec::with_capacity(states.len());
+        for marker in known(states).filter_map(|(_, state)| state.staged.as_ref()) {
+            if marker.version() == MarkerVersion::V1 && !legacy_events.contains(&marker.event()) {
+                legacy_events.push(marker.event());
+            }
+        }
+        let decisions = SmallVec::<[_; 8]>::with_capacity(legacy_events.len());
+        stream::iter(legacy_events)
+            .map(|event| {
+                cooperative(async move {
+                    Ok::<_, Admission>((
+                        event,
+                        self.legacy_committed(key, event, timers, scope).await?,
+                    ))
+                })
+            })
+            .buffer_unordered(STATE_FANOUT_CONCURRENCY)
+            .try_fold(decisions, |mut decisions, entry| async move {
+                decisions.push(entry);
+                Ok(decisions)
+            })
+            .await
     }
 
     /// Reads the old commit point for residue staged before the V4 layout.

@@ -15,6 +15,7 @@ use crate::state::overlay::Overlay;
 use crate::state::registry::CollectionDef;
 use crate::state::store::{Answers, CellRead, ReadBatch};
 use crate::state::{StateBackend, StateName, StateType, StoreOutcome};
+use crate::timers::duration::CompactDuration;
 use async_stream::try_stream;
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
@@ -103,7 +104,7 @@ where
             routes,
             termination,
             reload: SyncMutex::new(None),
-            remaining: SyncMutex::new(crate::timers::duration::CompactDuration::MIN),
+            remaining: SyncMutex::new(CompactDuration::MIN),
             completion: SyncMutex::new(None),
             gate: SessionGate::new(),
             attempt_gate,

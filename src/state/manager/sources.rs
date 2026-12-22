@@ -1,9 +1,14 @@
 //! Select the sources that generic admission can retire.
 
-use super::Origin;
 use crate::state::EventRef;
+use crate::state::marker::LaterIds;
 use crate::timers::TimerType;
 use smallvec::SmallVec;
+use uuid::Uuid;
+
+/// The sources that one marker names: its event, its dedup id, and its later
+/// ids.
+pub(super) type Origin<'a> = (EventRef, Option<Uuid>, &'a LaterIds);
 
 /// Compares durable timer coordinates within one admitted key.
 pub(super) fn same_timer_coordinate(left: EventRef, right: EventRef) -> bool {
