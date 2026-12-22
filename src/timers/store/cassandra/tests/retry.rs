@@ -50,8 +50,8 @@ async fn retry_slot_rejects_corrupt_completion() -> Result<()> {
     let stage = Some(Uuid::new_v4());
     for (key, tag, stage_id, next) in [
         ("retained-kafka", 0_i32, None, None),
-        ("retained-successor", 0, stage, Some(0_i32)),
-        ("reused-tag", 1, stage, Some(-1)),
+        ("retained-successor", 0_i32, stage, Some(0_i32)),
+        ("reused-tag", 1_i32, stage, Some(-1_i32)),
     ] {
         let raw = RawTimerState {
             inline: Some(true),
