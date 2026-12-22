@@ -2,12 +2,13 @@
 //! helpers that its operations share.
 
 use crate::Key;
+use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::active::Insert;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
 use crate::timers::retry::{Completion, RetrySlot, RetryWrite};
-use crate::timers::scheduler::TriggerScheduler;
+use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::store::SegmentVersion;
 use crate::timers::store::TriggerStore;
 use crate::timers::{TimerType, Trigger, TriggerId};
@@ -57,6 +58,31 @@ impl<T: TriggerStore> TimerManagerInner<T> {
             .await
             .map_err(TimerManagerError::Store)?;
         Ok(true)
+    }
+
+    pub(super) async fn retire_committed(
+        &self,
+        key: &Key,
+        timer: TimerEventRef,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        let current = self
+            .store
+            .current_trigger(key, timer.time, timer.timer_type)
+            .await
+            .map_err(TimerManagerError::Store)?;
+        if let Some(replacement) = current.filter(|trigger| trigger.tag != timer.tag) {
+            let Inserted {
+                trigger, ticket, ..
+            } = self.scheduler.insert(replacement, Insert::Repair).await?;
+            ticket
+                .run(self.store.insert_slab_trigger(trigger))
+                .await
+                .map_err(TimerManagerError::Store)?;
+            return Ok(());
+        }
+        self.remove(key, timer.time, timer.timer_type)
+            .await
+            .map(drop)
     }
 
     /// Move the retry and record the instruction for the preceding delivery.

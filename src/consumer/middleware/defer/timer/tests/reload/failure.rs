@@ -1,6 +1,7 @@
 //! A rejected handler can keep only the changes it committed.
 
 use super::*;
+use std::task::Poll;
 
 /// The second commit repeats the schedule. The failed call cannot cancel it.
 #[derive(Clone)]
@@ -88,7 +89,7 @@ impl FallibleHandler for Reject {
         let result = futures::poll!(std::pin::pin!(cancelled));
         context.uncancel();
         assert!(
-            matches!(result, std::task::Poll::Ready(Err(_))),
+            matches!(result, Poll::Ready(Err(_))),
             "the cancelled call started a write"
         );
         Err(TestError(ErrorCategory::Permanent))

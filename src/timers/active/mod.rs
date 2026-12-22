@@ -111,7 +111,7 @@ impl Timers {
             {
                 // A transfer uses the tag to distinguish a repeat from a
                 // successor.
-                trigger.tag ^= 1;
+                trigger.tag ^= 1_i32;
             }
         }
         let change = Change {

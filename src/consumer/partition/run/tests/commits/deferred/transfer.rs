@@ -10,6 +10,7 @@ use crate::consumer::{DemandType, EventContext, Uncommitted};
 use crate::error::ErrorCategory;
 use crate::state::manager::test_manager;
 use crate::state::session::MarkerAccessExt;
+use crate::timers::store::operations::TriggerOperations;
 use parking_lot::Mutex;
 use std::future::ready;
 
@@ -221,6 +222,26 @@ fn seed(order: Scenario) -> Result<Fixture> {
 
 fn transfer(order: Scenario) -> Result<()> {
     let fixture = seed(order)?;
+    dispatch_transfer(order, &fixture)
+}
+
+#[test]
+fn a_retry_retires_the_slab_after_an_interrupted_transfer() -> Result<()> {
+    let fixture = seed(Scenario::Queue)?;
+    let timer = &fixture.original;
+    // Stop after the key delete. Only the slab can reveal this pending copy.
+    paused(async {
+        fixture
+            .store
+            .operations()
+            .delete_key_trigger(timer.timer_type, &timer.key, timer.time)
+            .await?;
+        Ok(())
+    })?;
+    dispatch_transfer(Scenario::Queue, &fixture)
+}
+
+fn dispatch_transfer(order: Scenario, fixture: &Fixture) -> Result<()> {
     paused(async {
         let (stream, shared, _shutdown) = fixture.start().await?;
         let mut stream = pin!(stream);
@@ -277,11 +298,11 @@ fn transfer(order: Scenario) -> Result<()> {
                 );
                 run(reload).await?;
                 check_retired(application, &shared).await?;
-                queued(&fixture).await?
+                queued(fixture).await?
             }
             Scenario::Manager { first, .. } | Scenario::Cancelled { first, .. } => {
                 ensure!(
-                    queued(&fixture).await? == original,
+                    queued(fixture).await? == original,
                     "the queue lost the original"
                 );
                 match first {
