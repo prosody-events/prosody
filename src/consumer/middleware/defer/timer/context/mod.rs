@@ -57,8 +57,7 @@ where
     pub fn new(inner: C, store: S, key: Key) -> Self {
         let scope = inner
             .state(Registered::new(LifecycleAccess))
-            .map(|session| session.attempt_view().timer_scope())
-            .unwrap_or_default();
+            .map_or_default(|session| session.attempt_view().timer_scope());
         Self {
             scope,
             inner,
@@ -312,7 +311,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        self.direct(timer_type, Mutation::Schedule(time)).await
+        Mutation::Schedule(time).execute(self, timer_type).await
     }
 
     async fn clear_and_schedule(
@@ -320,7 +319,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        self.direct(timer_type, Mutation::Replace(time)).await
+        Mutation::Replace(time).execute(self, timer_type).await
     }
 
     async fn unschedule(
@@ -328,11 +327,11 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        self.direct(timer_type, Mutation::Remove(time)).await
+        Mutation::Remove(time).execute(self, timer_type).await
     }
 
     async fn clear_scheduled(&self, timer_type: TimerType) -> Result<(), Self::Error> {
-        self.direct(timer_type, Mutation::Clear).await
+        Mutation::Clear.execute(self, timer_type).await
     }
 
     /// Apply held calls after the message cancel. A clear outside a reload

@@ -32,35 +32,33 @@ impl Mutation {
             Self::Clear => context.clear_scheduled(kind).await,
         }
     }
-}
 
-impl<C: EventContext, S: TimerDeferStore> TimerDeferContext<C, S> {
     /// Admission and task creation run in one poll. The caller owns only
     /// the wait for the result, even if it keeps that wait past the callback.
-    pub(super) async fn direct(
-        &self,
+    pub(super) async fn execute<C: EventContext, S: TimerDeferStore>(
+        self,
+        context: &TimerDeferContext<C, S>,
         kind: TimerType,
-        mutation: Mutation,
     ) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
         if !kind.is_application() {
-            self.check_recovery()?;
-            return mutation.apply(&self.inner, kind).await.map_err(Context);
+            context.check_recovery()?;
+            return self.apply(&context.inner, kind).await.map_err(Context);
         }
-        let session = self
+        let session = context
             .inner
             .state(Registered::new(LifecycleAccess))
             .map_err(|_| Terminated)?;
-        let writer = self.scope.writer(session).await.ok_or(Terminated)?;
+        let writer = context.scope.writer(session).await.ok_or(Terminated)?;
         if writer.session().recovery_owns() {
             return Err(Replacement(Uncertain));
         }
 
-        let context = self.clone();
+        let context = context.clone();
         let write = async move {
             tokio::select! {
                 biased;
                 () = writer.session().ended() => Err(Terminated),
-                result = context.write(mutation) => {
+                result = self.write(&context) => {
                     if matches!(result, Err(Replacement(_))) {
                         writer.session().give_to_recovery();
                     }
@@ -87,83 +85,88 @@ impl<C: EventContext, S: TimerDeferStore> TimerDeferContext<C, S> {
         }
     }
 
-    async fn write(
-        &self,
-        mutation: Mutation,
+    async fn write<C: EventContext, S: TimerDeferStore>(
+        self,
+        context: &TimerDeferContext<C, S>,
     ) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
         const APPLICATION: TimerType = TimerType::Application;
-        self.check_recovery()?;
-        if self.inner.should_cancel() {
-            return mutation
-                .apply(&self.inner, APPLICATION)
+        context.check_recovery()?;
+        if context.inner.should_cancel() {
+            return self
+                .apply(&context.inner, APPLICATION)
                 .await
                 .map_err(Context);
         }
-        if let Some(row) = &self.replacement
-            && matches!(mutation, Mutation::Replace(_) | Mutation::Clear)
+        if let Some(row) = &context.replacement
+            && matches!(self, Self::Replace(_) | Self::Clear)
         {
             let mut change = TimerChange::default();
-            if let Mutation::Replace(time) = mutation {
+            if let Self::Replace(time) = self {
                 change.clear_and_schedule(time, Span::current().context());
             } else {
                 change.clear();
             }
-            return self.clear_reload(&change, row).await;
+            return context.clear_reload(&change, row).await;
         }
 
-        let head = self.head().await?;
-        self.check_recovery()?;
+        let head = context.head().await?;
+        context.check_recovery()?;
         let Some(head) = head else {
-            return mutation
-                .apply(&self.inner, APPLICATION)
+            return self
+                .apply(&context.inner, APPLICATION)
                 .await
                 .map_err(Context);
         };
-        match mutation {
-            Mutation::Schedule(time) => {
-                let route = self.route(head, time).await?;
-                self.check_recovery()?;
+        match self {
+            Self::Schedule(time) => {
+                let route = context.route(head, time).await?;
+                context.check_recovery()?;
                 match route {
                     Schedule::Append => {
-                        self.append(time, Span::current().context(), Flush::Commit)
+                        context
+                            .append(time, Span::current().context(), Flush::Commit)
                             .await
                     }
                     Schedule::Waiting => Ok(()),
-                    Schedule::Manager => self
+                    Schedule::Manager => context
                         .inner
                         .schedule(time, APPLICATION)
                         .await
                         .map_err(Context),
                 }
             }
-            Mutation::Remove(time) => {
-                if self.replacement_at(time).is_some() {
-                    return self.remove(time, Flush::Commit).await;
+            Self::Remove(time) => {
+                if context.replacement_at(time).is_some() {
+                    return context.remove(time, Flush::Commit).await;
                 }
                 let (queue, manager) = tokio::join!(
-                    self.remove(time, Flush::Commit),
-                    self.inner.unschedule(time, APPLICATION),
+                    context.remove(time, Flush::Commit),
+                    context.inner.unschedule(time, APPLICATION),
                 );
                 queue?;
                 manager.map_err(Context)
             }
-            Mutation::Replace(_) | Mutation::Clear => {
-                if matches!(mutation, Mutation::Clear) {
+            Self::Replace(_) | Self::Clear => {
+                if matches!(self, Self::Clear) {
                     let (queue, manager) = tokio::join!(
-                        self.store.delete_key(&self.key),
-                        self.inner.clear_scheduled(APPLICATION),
+                        context.store.delete_key(&context.key),
+                        context.inner.clear_scheduled(APPLICATION),
                     );
                     queue.map_err(Store)?;
                     manager.map_err(Context)?;
                 } else {
                     // Write the new timer first, so a crash never loses it.
-                    mutation
-                        .apply(&self.inner, APPLICATION)
+                    self.apply(&context.inner, APPLICATION)
                         .await
                         .map_err(Context)?;
-                    self.store.delete_key(&self.key).await.map_err(Store)?;
+                    context
+                        .store
+                        .delete_key(&context.key)
+                        .await
+                        .map_err(Store)?;
                 }
-                self.inner
+                context
+                    .inner
                     .clear_scheduled(TimerType::DeferredTimer)
                     .await
                     .map_err(Context)

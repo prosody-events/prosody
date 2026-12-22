@@ -6,6 +6,7 @@ use super::super::table::{BatchRegistration, Row};
 use super::super::{BatchAccessError, FlushError};
 use super::run::RunState;
 use super::scope::Lifecycle;
+use super::timers::{TimerCallback, TimerScope};
 use super::{
     Access, Accesses, AttemptGate, AttemptStatus, CommitKind, Emptied, HandleScope, RunView,
 };
@@ -32,6 +33,14 @@ impl<'a> AttemptView<'a> {
     /// The gate itself, for the cleanup of an attempt or a run.
     pub(in crate::batch) fn gate(&self) -> &'a AttemptGate {
         self.gate
+    }
+
+    pub(crate) fn timer_scope(&self) -> TimerScope {
+        self.gate.state.lock().timer_scope
+    }
+
+    pub(crate) fn timer_callback(&self) -> TimerCallback<'a> {
+        TimerCallback(self.gate)
     }
 
     /// Reads one slot of the open attempt's row with `slot`, under the gate

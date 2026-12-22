@@ -1,7 +1,7 @@
 //! One application timer writer per event, independent of the state permit
 //! that a commit holds while it flushes timers.
 
-use super::{AttemptGate, AttemptView, Epoch, Lifecycle};
+use super::{AttemptGate, Epoch, Lifecycle};
 use crate::state::session::sealed::StateLifecycle;
 
 /// A callback and its clones share this scope. A retry can call the abort
@@ -9,21 +9,11 @@ use crate::state::session::sealed::StateLifecycle;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TimerScope(Epoch);
 
-pub(crate) struct TimerCallback<'a>(&'a AttemptGate);
+pub(crate) struct TimerCallback<'a>(pub(super) &'a AttemptGate);
 
 /// Only the task that applies the change holds the writer. A suspended
 /// caller can neither reserve the next turn nor block the end of a callback.
 pub(crate) struct TimerWriter<S: StateLifecycle>(S);
-
-impl<'a> AttemptView<'a> {
-    pub(crate) fn timer_scope(&self) -> TimerScope {
-        self.gate.state.lock().timer_scope
-    }
-
-    pub(crate) fn timer_callback(&self) -> TimerCallback<'a> {
-        TimerCallback(self.gate)
-    }
-}
 
 impl TimerCallback<'_> {
     /// Close admission before the wait. The next callback can then use
