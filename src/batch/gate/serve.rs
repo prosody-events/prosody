@@ -116,21 +116,15 @@ impl ServeView<'_> {
         self.0.changed.notify_waiters();
     }
 
-    /// Ends the serves of a call that returned. A call that returns while a
-    /// whole commit is `publishing` fails the attempt: the transaction of the
-    /// commit has not yet passed its decision. Returns the error of a failed
-    /// commit of the attempt.
-    ///
-    /// A failed serve ends the serves with its own error, so the error here
-    /// is never the error of a serve.
-    pub(in crate::batch) fn left(self, publishing: bool) -> Option<FlushError> {
+    /// Record a commit that the caller left before its decision or that
+    /// recovery must finish. A failed commit prevents discard of this call.
+    pub(in crate::batch) fn left(self, failure: Option<ErrorCategory>) -> Option<FlushError> {
         let mut state = self.0.state.lock();
         let AttemptStatus::Open(open) = &mut state.status else {
             return None;
         };
-        if publishing {
-            open.failed
-                .get_or_insert_with(|| unpublished(ErrorCategory::Transient));
+        if let Some(category) = failure {
+            open.failed.get_or_insert_with(|| unpublished(category));
         }
         open.failed.clone()
     }

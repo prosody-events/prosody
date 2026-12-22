@@ -13,7 +13,7 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
 use crate::coordinator::Plan;
-use crate::error::ClassifyError;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
@@ -121,7 +121,15 @@ where
     let live = view.gate().start_call(tables, session.send_source()).await;
     let mut cleanup = AttemptCleanup::new(view.gate(), tables);
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
-    let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
+    let (result, failed) = serve(
+        live,
+        tables,
+        &context,
+        &session,
+        outbox,
+        pin!(call(holding)),
+    )
+    .await;
 
     let error = match (result, failed) {
         (Ok(output), None) => {
@@ -206,6 +214,7 @@ pub(super) async fn serve<T, C, O, F>(
     live: LiveCall<'_>,
     tables: &T,
     context: &C,
+    session: &C::State,
     outbox: &O,
     mut call: Pin<&mut F>,
 ) -> (F::Output, Option<PhaseFailure<T::Error>>)
@@ -216,12 +225,16 @@ where
     F: Future,
 {
     let serves = live.gate.serve_view();
-    loop {
+    let mut checkpoint = None;
+    let output = loop {
         let (used, unflushed, ticket, access) = select! {
             biased;
-            output = &mut call => return (output, left(serves, context)),
+            output = &mut call => break output,
             asked = serves.asked() => asked,
         };
+        if unflushed.transactional(context) {
+            checkpoint = Some(session);
+        }
         let mut flush = pin!(async move {
             let mut held = used.map_or_else(T::Entries::default, |used| tables.take(used));
             drop(access);
@@ -249,23 +262,35 @@ where
             output = &mut call => {
                 drop(live);
                 let failure = flush.await;
-                return (output, failure.or_else(|| left(serves, context)));
+                return (output, failure.or(left(serves, checkpoint).await));
             }
         };
         if failure.is_some() {
             return (call.await, failure);
         }
-    }
+    };
+    drop(live);
+    (output, left(serves, checkpoint).await)
 }
 
-/// Ends the serves of a call that returned. Returns the failure of its
-/// attempt when a commit failed after its serve, or when the call left a
-/// whole commit before its decision: the held sends of the serve did not
-/// publish.
-fn left<C: EventContext, F>(serves: ServeView<'_>, context: &C) -> Option<PhaseFailure<F>> {
-    let publishing = (context.state(Registered::new(LifecycleAccess)))
-        .is_ok_and(|lifecycle| lifecycle.publishing());
-    let error = serves.left(publishing)?;
+/// A call can leave a commit before Kafka reports its outcome. Close the
+/// call scope first so no new commit can start. Check the last decision
+/// before the next call or the final flush.
+async fn left<F>(
+    serves: ServeView<'_>,
+    checkpoint: Option<&impl StateLifecycle>,
+) -> Option<PhaseFailure<F>> {
+    let session = checkpoint?;
+    // Remember a return before the decision. A later decision can still
+    // transfer the event to recovery while the call waits for the gate.
+    let publishing = session.publishing();
+    session.wait_for_checkpoint().await;
+    let failure = if session.recovery_owns() {
+        Some(ErrorCategory::Terminal)
+    } else {
+        publishing.then_some(ErrorCategory::Transient)
+    };
+    let error = serves.left(failure)?;
     Some(PhaseFailure::HeldWork {
         batch: SEND,
         category: error.classify_error(),

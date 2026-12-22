@@ -18,7 +18,6 @@
 //! current message. The record of one completed id can stall. Admission then
 //! records it from the Committed row.
 
-use std::collections::VecDeque;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,14 +32,11 @@ use uuid::Uuid;
 use super::leaf::fire_time;
 use super::shutdown::Signal;
 use super::{
-    Adapter, COUNT, Event, IDENTITY, Leaf, Script, Step, drain, events, one_run, registry, stack,
-    tracker,
+    Adapter, COUNT, IDENTITY, Leaf, Script, Step, drain, events, one_run, registry, stack, tracker,
 };
 use crate::Key;
-use crate::consumer::EventHandler;
-use crate::consumer::message::{ConsumerMessage, UncommittedEvent};
+use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
-use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::Stop;
@@ -170,8 +166,7 @@ async fn crash(
         stop: &Stop::new("test-topic".into(), 0),
     };
     let limit = Runs::new(length).filter(|_| runs);
-    let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
-    redeliver(&script, limit, &handler, services).await?;
+    redeliver(&script, limit, &dedup, services).await?;
     check_ids(&dedup, &ids, |index| index < length, "the next owner").await?;
     let count = committed_json_value(&raw, state, COUNT).await?;
     ensure!(
@@ -225,16 +220,23 @@ async fn crash_checkpoint(
     let script = Arc::new(Script::one_key(&steps, length));
     let tracker = tracker(length);
     let ([queue, ..], ids) = events(&script, &tracker).await?;
-    let clones = messages(&queue);
+    let clones: Vec<_> = queue
+        .iter()
+        .filter_map(|event| match event {
+            UncommittedEvent::Message(message) => Some(message.message().clone()),
+            _ => None,
+        })
+        .collect();
     let blocking = Stalled {
         inner: dedup.clone(),
         blocked: if runs { ids[stalled] } else { Uuid::nil() },
     };
     let first = owner(&raw, blocking.clone(), segment)?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
+    let shutdown_rx = shutdown.subscribe();
     let handler = stack(Leaf::new(script.clone(), None), blocking)?;
     let services = Services {
-        shutdown_rx: &shutdown.subscribe(),
+        shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &first,
         stop: &Stop::new("test-topic".into(), 0),
@@ -304,8 +306,7 @@ async fn crash_checkpoint(
     };
     let counting = Arc::new(Script::one_key(&vec![Step::Count; length], length));
     let limit = Runs::new(length).filter(|_| runs);
-    let handler = stack(Leaf::new(counting.clone(), None), dedup.clone())?;
-    redeliver(&counting, limit, &handler, services).await?;
+    redeliver(&counting, limit, &dedup, services).await?;
     check_ids(&dedup, &ids, |index| index < length, "the next owner").await?;
     // The next owner processes again each message without a record, on the
     // checkpointed writes. With records, only the crashed message counts
@@ -324,7 +325,7 @@ async fn crash_checkpoint(
 
 /// The state manager of one owner of the partition `segment`, over the cells
 /// of `raw`, which outlive each owner.
-pub(super) fn owner<D: DeduplicationStore>(
+fn owner<D: DeduplicationStore>(
     raw: &MemoryCellStore,
     dedup: D,
     segment: Uuid,
@@ -341,18 +342,6 @@ pub(super) fn owner<D: DeduplicationStore>(
     ))
 }
 
-/// A clone of the message of each message event of `queue`. A clone shares
-/// the permit of its event, so it shows when the event released it.
-fn messages(queue: &VecDeque<Event>) -> Vec<ConsumerMessage<Value>> {
-    queue
-        .iter()
-        .filter_map(|event| match event {
-            UncommittedEvent::Message(message) => Some(message.message().clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The sorted indices that the count of `state` lists.
 async fn listed(raw: &MemoryCellStore, state: &StateKey) -> Result<Vec<usize>> {
     let count = committed_json_value(raw, state.clone(), COUNT).await?;
@@ -361,24 +350,24 @@ async fn listed(raw: &MemoryCellStore, state: &StateKey) -> Result<Vec<usize>> {
     Ok(listed)
 }
 
-/// Delivers every message of `script` again through `handler` to the owner
-/// of `services`, as after a crash before any offset commit. It processes
-/// them alone, or in runs up to `runs`, so a run can be the key's first
-/// dispatch. Checks that every offset commits.
-async fn redeliver<T, M>(
+/// Delivers every message of `script` again to the owner of `services`, as
+/// after a crash before any offset commit. It processes them alone, or in
+/// runs up to `runs`, so a run can be the key's first dispatch. Checks that
+/// every offset commits.
+async fn redeliver<M>(
     script: &Arc<Script>,
     runs: Option<Runs>,
-    handler: &T,
+    dedup: &MemoryDeduplicationStore,
     services: Services<'_, Adapter, M>,
 ) -> Result<()>
 where
-    T: RunHandler<Payload = Value> + EventHandler<Payload = Value>,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
 {
+    let handler = stack(Leaf::new(script.clone(), None), dedup.clone())?;
     let total = script.messages.len();
     let tracker = tracker(total);
     let ([queue, ..], _ids) = events(script, &tracker).await?;
-    drain(queue, runs, handler, services).await;
+    drain(queue, runs, &handler, services).await;
     ensure!(
         tracker.shutdown().await == Some(i64::try_from(total)? - 1),
         "the next owner left an offset uncommitted"

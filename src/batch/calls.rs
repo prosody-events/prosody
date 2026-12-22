@@ -54,7 +54,15 @@ where
     let view = session.attempt_view();
     let live = view.gate().start_call(tables, session.send_source()).await;
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
-    let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
+    let (result, failed) = serve(
+        live,
+        tables,
+        &context,
+        &session,
+        outbox,
+        pin!(call(holding)),
+    )
+    .await;
     let output = result.map_err(AttemptError::Handler)?;
     if let Some(failure) = failed.or_else(|| view.gate().refusal()) {
         return Err(AttemptError::Phase { output, failure });

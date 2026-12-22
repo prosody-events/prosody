@@ -167,7 +167,12 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
         let shutdown = || context.is_shutdown();
         let completed = checkpoint.completed.take();
         let recorded = record_completed(&steps, completed, &alert, shutdown).await;
-        let recorded = recorded.ok_or(StateAccessError::Terminated)?;
+        let Some(recorded) = recorded else {
+            if checkpoint.batch.is_some() {
+                steps.give_to_recovery();
+            }
+            return Err(StateAccessError::Terminated);
+        };
         // The decision clears only after the records of the calls that it
         // completes. A stopped record keeps it for recovery.
         if let Some(batch) = checkpoint.batch.take() {
@@ -224,9 +229,7 @@ where
     // A terminal error abandons the sources, and the events run again after
     // redelivery. This check comes before the settlement, so a terminal error
     // abandons also when a wrapper classifies it `Bypassed`.
-    // An event that recovery owns abandons too, so no handler call runs for
-    // it again.
-    if category == Some(ErrorCategory::Terminal) || recovery_owns(&context) {
+    if category == Some(ErrorCategory::Terminal) {
         abandon(handler, context, sources.abort()).await;
         return Settled::Abandoned;
     }
@@ -245,6 +248,12 @@ where
     // Hold the session-gate permit after the close until the sources commit,
     // so a queued read sees the settled state.
     let permit = lifecycle.close_state().await;
+    // A detached commit can transfer ownership while settlement waits for the
+    // gate.
+    if lifecycle.recovery_owns() {
+        abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
+        return Settled::Abandoned;
+    }
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
     let stage = lifecycle.take_stage(&permit);

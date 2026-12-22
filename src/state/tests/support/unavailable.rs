@@ -330,6 +330,10 @@ where
         false
     }
 
+    async fn wait_for_checkpoint(&self) {
+        drop(self.gate.lock().await);
+    }
+
     fn give_to_recovery(&self) {}
 
     fn recovery_owns(&self) -> bool {

@@ -57,9 +57,6 @@ impl Producer {
         async move {
             sleep(log.delay).await;
             log.deliveries.park().await;
-            if let Some(error) = log.failing_delivery.lock().take() {
-                return Err(error.into());
-            }
             Ok((partition, offset))
         }
     }

@@ -3,11 +3,11 @@
 //! lease waits for queue space. A cancelled batch returns its capacity
 //! even when it still waits for a producer.
 
+use super::REQUIRED;
 use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, Setup, sent};
 use super::fixture::GUARD;
 use super::oracle::Op;
-use super::workload::REQUIRED;
 use crate::decision::limits::{Limits, TRANSACTION};
 use crate::decision::store::Pending;
 use crate::producer::transaction::{TransactionConfiguration, Transactions};

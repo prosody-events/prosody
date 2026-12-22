@@ -83,6 +83,10 @@ where
         self.inner.prepared.lock().open()
     }
 
+    async fn wait_for_checkpoint(&self) {
+        drop(self.permit().await);
+    }
+
     fn give_to_recovery(&self) {
         self.inner.recovery.store(true, Ordering::Release);
     }

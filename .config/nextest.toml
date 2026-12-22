@@ -9,9 +9,3 @@ status-level = "pass"
 # name and output. No test may run longer than five minutes, so ten minutes
 # leaves room for a slow runner.
 slow-timeout = { period = "60s", terminate-after = 10 }
-
-# The large-call workload writes one line of measurements on stdout for each
-# case. Show it for passing tests too, so CI logs keep the numbers.
-[[profile.default.overrides]]
-filter = 'test(/tests::transactional::workload::/)'
-success-output = "immediate"

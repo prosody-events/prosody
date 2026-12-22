@@ -3,13 +3,13 @@ use tracing::debug;
 use super::{MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
-use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
+use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
@@ -54,7 +54,7 @@ where
             Err(error) => error,
         };
 
-        if !matches!(error.classify_error(), ErrorCategory::Transient) {
+        if error.classify_error() != ErrorCategory::Transient || recovery_owns(&context) {
             return Err(DeferError::Handler(error));
         }
 

@@ -170,6 +170,10 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// attempt.
     fn publishing(&self) -> bool;
 
+    /// Wait for the last context commit after the call scope closes.
+    /// Only the session owner can continue the run or flush the remaining work.
+    fn wait_for_checkpoint(&self) -> impl Future<Output = ()> + Send + use<'_, Self>;
+
     /// Gives the event to recovery: a batch of the event failed after its
     /// decision write. Retry, the run dispatch and settle then abandon the
     /// event, so no handler call runs for it again.
