@@ -849,6 +849,8 @@ Set both explicitly when you launch a Codex or Claude Code subagent.
 Before you reuse a subagent, check that its model, effort and context fit
 the new task. Otherwise, start a new subagent with the required settings.
 Apply the same acceptance criteria to both clients. Verify each delegated result before approval.
+Archive a subagent’s thread after you verify its work and finish all follow-up tasks.
+Check that all its subagents have finished first.
 
 | Task | Codex | Claude Code |
 | --- | --- | --- |
