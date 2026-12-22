@@ -1,11 +1,15 @@
 //! Admission resolves durable residue and retires committed sources before a
 //! key dispatches.
 
+mod sources;
+
+use sources::{retain_sources, same_timer_coordinate};
 use super::{Admission, StateManager};
 use crate::Key;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, RetryAlert};
+use crate::recovery::deferred::Committed;
 use crate::state::CommitDecision;
 use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion};
 use crate::state::resolve::resolve_event_marker;
@@ -15,7 +19,7 @@ use crate::state::{
     CollectionId, CollectionRef, EventRef, STATE_FANOUT_CONCURRENCY, StateBackend, StateKey,
     StateName, StateType,
 };
-use crate::timers::TimerManager;
+use crate::timers::{TimerManager, TimerType};
 use crate::timers::store::TriggerStore;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use opentelemetry::global::meter;
@@ -240,6 +244,13 @@ where
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
             .try_collect::<()>()
             .await?;
+        if scope.incomplete() {
+            return Err(Admission::Incomplete);
+        }
+        let retries = Committed::collect(known(&states).map(|(_, state)| state)).ok_or(Admission::Incomplete)?;
+        if !retries.resolve(timers, key).await {
+            return Err(Admission::Incomplete);
+        }
         let independent = (0..sources.len()).filter(|&index| {
             !sources[..index]
                 .iter()
@@ -298,6 +309,9 @@ where
         )
         .await?;
         if resolved.is_none() && decision == CommitDecision::Committed {
+            if matches!(marker.event(), EventRef::Timer(timer) if timer.timer_type == TimerType::DeferredTimer) {
+                return Err(Admission::Incomplete);
+            }
             ADMISSION_TORN.add(1, &[]);
             admission_step(
                 scope,
@@ -425,44 +439,6 @@ fn missing_sibling(states: &Markers, marker: &EventMarker) -> bool {
                 sibling.id().state_type() == *kind && sibling.id().name() == name
             })
     })
-}
-
-/// Compares durable timer coordinates within one admitted key.
-fn same_timer_coordinate(left: EventRef, right: EventRef) -> bool {
-    match (left, right) {
-        (EventRef::Timer(left), EventRef::Timer(right)) => {
-            left.time == right.time && left.timer_type == right.timer_type
-        }
-        _ => false,
-    }
-}
-
-/// Retains each dedup id and timer attempt of `origin` once for this
-/// admission. Run ids follow the head id. A repeated origin retains nothing
-/// new, so `retained` skips it.
-fn retain_sources<'a>(
-    sources: &mut SmallVec<[EventRef; 32]>,
-    retained: &mut SmallVec<[Origin<'a>; 16]>,
-    origin: Origin<'a>,
-) {
-    if retained.contains(&origin) {
-        return;
-    }
-    retained.push(origin);
-    let (event, dedup, run) = origin;
-    let timer = match event {
-        EventRef::Timer(_) => Some(event),
-        EventRef::Message { .. } => None,
-    };
-    let messages = dedup.into_iter().chain(run.ids());
-    for source in messages
-        .map(|dedup_id| EventRef::Message { dedup_id })
-        .chain(timer)
-    {
-        if !sources.contains(&source) {
-            sources.push(source);
-        }
-    }
 }
 
 /// Retries one admission store operation. Its log events name the `step`

@@ -222,9 +222,10 @@ where
     };
     match admission {
         Admission::Fresh => {}
-        // Timer defer checks each event for an unresolved row.
-        Admission::Incomplete => return Some(Next::Replay(calls.into_sources())),
-        Admission::Abandoned => {
+        Admission::Incomplete | Admission::Abandoned => {
+            if admission == Admission::Incomplete {
+                services.stop.set(&"key admission needs recovery");
+            }
             for source in calls.into_sources() {
                 source.abort().await;
             }

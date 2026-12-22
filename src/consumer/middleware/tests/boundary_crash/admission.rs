@@ -11,7 +11,7 @@ use crate::state::descriptor::value_state;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison, value_cell};
 
 /// A failed marker read preserves uncertified sibling stages. An ordinary
-/// dispatch can continue, but the next event must repeat admission.
+/// dispatch must wait for the next owner to complete admission.
 async fn repaired_dispatch(poisoned: bool) -> Result<()> {
     let cell =
         FailingCellStore::with_handle(MemoryCellStore::new(MemoryCells::new()), Arc::default());
@@ -85,8 +85,8 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
         SpanRelation::default(),
     ))
     .await;
-    ensure!(log.lock().len() == 2, "admission blocked the next event");
-    ensure!(dedup.exists(id).await?);
+    ensure!(log.lock().len() == if poisoned { 0 } else { 2 }, "dispatch must wait for complete admission");
+    ensure!(dedup.exists(id).await? != poisoned);
     ensure!(
         checks.contains(&key).await? != poisoned,
         "the admission proof disagrees with the marker reads"
@@ -107,8 +107,8 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
         "a complete admission must restore the proof"
     );
     ensure!(
-        tracker.shutdown().await.is_some(),
-        "admission did not commit the source"
+        tracker.shutdown().await.is_some() != poisoned,
+        "a source can commit only after complete admission"
     );
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())

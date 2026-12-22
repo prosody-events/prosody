@@ -45,6 +45,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, warn};
 
+pub(crate) mod deferred;
 mod keyed;
 mod partition;
 
@@ -372,6 +373,10 @@ pub(crate) enum RecoveryError<E: Error + 'static, C: Error + 'static> {
     /// A write of the segment row stopped with an unknown outcome.
     #[error(transparent)]
     Unresolved(#[from] Unresolved),
+
+    /// The deferred queue or retry slot contradicts the decision.
+    #[error("cannot confirm completion of a decided deferred timer")]
+    Deferred,
 
     /// The client lost the partition.
     #[error("the client lost the partition during recovery")]

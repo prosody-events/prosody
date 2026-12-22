@@ -11,6 +11,8 @@ use tokio::task::coop::cooperative;
 
 use super::{abort, record_required};
 use crate::batch::EarlierCalls;
+use crate::consumer::middleware::TimerPlan;
+use crate::consumer::middleware::defer::timer::store::Prepared;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::error::RetryAlert;
@@ -37,6 +39,18 @@ pub struct Recorded(());
 /// [`One`] contains a single event, and [`Many`] contains a run that ended.
 /// Each dispatch strategy builds only the shapes that it dispatches.
 pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
+    /// Prepare a deferred delivery before its decision or promotion.
+    #[doc(hidden)]
+    fn prepare_timer(&mut self, _: TimerPlan) -> impl Future<Output = Option<Prepared>> + Send {
+        ready(None)
+    }
+
+    /// Apply the prepared change before source retirement.
+    #[doc(hidden)]
+    fn finish_timer(&mut self, _: Prepared) -> impl Future<Output = bool> + Send {
+        ready(false)
+    }
+
     /// The result of each call, in offset order.
     type Results: DoubleEndedIterator<Item = Result<O, E>> + Send;
 
@@ -94,6 +108,14 @@ where
     E: Send,
 {
     type Results = Once<Result<O, E>>;
+
+    fn prepare_timer(&mut self, plan: TimerPlan) -> impl Future<Output = Option<Prepared>> + Send {
+        self.0.prepare_timer(plan)
+    }
+
+    fn finish_timer(&mut self, timer: Prepared) -> impl Future<Output = bool> + Send {
+        self.0.finish_timer(timer)
+    }
 
     fn result(&self) -> Result<&O, &E> {
         self.1.as_ref()

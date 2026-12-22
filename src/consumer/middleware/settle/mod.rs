@@ -34,13 +34,15 @@ use crate::state::session::sealed::{
 };
 use crate::state::session::{LifecycleAccess, OpPermit, StageResult, StageStatus, run_to_end};
 
+mod timer;
+pub(crate) use timer::TimerPlan;
 mod publish;
 mod sources;
 
 use crate::coordinator::Transactional;
-use crate::coordinator::Unpublished;
+
 use futures::future::join;
-use publish::publish;
+
 pub(crate) use sources::{Many, One, Recorded, RecordedAll};
 use sources::{Sources, record, record_completed, settle_lifecycle};
 
@@ -249,31 +251,9 @@ where
     let shutdown = || context.is_shutdown();
     let stage = lifecycle.take_stage(&permit);
     let prepared = lifecycle.take_prepared(&permit);
-    // Hold the source guards and session permit until the batch retires.
-    let recorded = match (settlement, category, stage, prepared) {
-        (
-            Settlement::Final,
-            None,
-            Some(stage @ (StageResult::Staged(_) | StageResult::Clean(_))),
-            Some(prepared),
-        ) => match publish(&lifecycle, prepared, stage, &mut sources, &alert, shutdown).await {
-            Ok(recorded) => Some(recorded),
-            // The event runs again after redelivery: admission or recovery
-            // first resolves what it left. The coordinator stopped the
-            // partition, so no later event of the key runs first.
-            Err(Unpublished::Restored) => None,
-            Err(Unpublished::Stopped) => {
-                lifecycle.give_to_recovery();
-                None
-            }
-        },
-        // Any other result aborts an open transaction beside the restore.
-        (settlement, category, stage, prepared) => {
-            let resolved = resolve(&lifecycle, settlement, category, stage, &alert, shutdown);
-            let abort = lifecycle.transactional().abort_open(prepared);
-            join(abort, resolved).await.1
-        }
-    };
+    let recorded = timer::resolve_attempt(
+        &lifecycle, &mut sources, (settlement, category), stage, prepared, &alert, shutdown,
+    ).await;
 
     let Some(recorded) = recorded else {
         // Admission completes any residue after source redelivery.

@@ -19,6 +19,7 @@
 //! state for the next attempt. A deferred reload retains its last message
 //! identity across that reset.
 
+use crate::consumer::middleware::defer::timer::FinalTimer;
 use crate::batch::AttemptGate;
 use crate::consumer::partition::ShutdownPhase;
 use crate::coordinator::Transactional;
@@ -181,6 +182,9 @@ where
     /// the commit decision lives in the settle boundary's typed
     /// classification, never in this cell's occupancy.
     reload: SyncMutex<Option<Reload>>,
+    // A checkpoint never consumes the final timer request.
+    remaining: SyncMutex<CompactDuration>,
+    completion: SyncMutex<Option<FinalTimer>>,
     /// The per-event session operation gate (KV4) — see [`SessionGate`].
     gate: SessionGate,
     /// The attempt gate of the session: its batch objects and the lifecycle

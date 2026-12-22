@@ -213,8 +213,7 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
 pub enum Admission {
     /// The key can dispatch an event.
     Fresh,
-    /// Dispatch a single event. Stop if the key has a deferred successor.
-    /// The next dispatch must repeat admission.
+    /// A missing step can hide a committed timer. Stop before dispatch.
     Incomplete,
     /// Shutdown stopped admission.
     Abandoned,

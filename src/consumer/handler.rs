@@ -1,6 +1,8 @@
 //! The contract an application implements to receive events, and the types
 //! handed to it.
 
+use crate::consumer::middleware::TimerPlan;
+use crate::consumer::middleware::defer::timer::store::Prepared;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::UncommittedMessage;
 use crate::consumer::middleware::Recorded;
@@ -94,6 +96,18 @@ pub trait Keyed {
 /// - **Fault tolerance**: Uncommitted events survive application crashes
 /// - **Graceful shutdown**: Uncommitted events are handled during shutdown
 pub trait Uncommitted {
+    /// Prepare a deferred delivery before its decision or promotion.
+    #[doc(hidden)]
+    fn prepare_timer(&mut self, _: TimerPlan) -> impl Future<Output = Option<Prepared>> + Send {
+        ready(None)
+    }
+
+    /// Apply the prepared change before source retirement.
+    #[doc(hidden)]
+    fn finish_timer(&mut self, _: Prepared) -> impl Future<Output = bool> + Send {
+        ready(false)
+    }
+
     /// Retire the fired tag before the coordinator can clear its decision.
     /// Only a timer needs this step. Return false if shutdown prevents it.
     #[doc(hidden)]

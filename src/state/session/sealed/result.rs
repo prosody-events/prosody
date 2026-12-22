@@ -7,7 +7,7 @@ use crate::error::RetryAlert;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::fanout::CollectionBudget;
-use crate::state::marker::LaterIds;
+use crate::state::marker::{StageId,LaterIds};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::SessionInner;
 use crate::state::session::stage::{abort_collections, abort_stages, resolve_collections};
@@ -144,6 +144,11 @@ impl<S: CellStore> Rejection<S> {
 }
 
 impl<S: CellStore, K: AdmissionChecks> Staged<S, K> {
+    /// All collections of this attempt carry the same stage.
+    pub(crate) fn id(&self) -> Option<StageId> {
+        self.collections.first().map(|c| c.stage.marker().stage())
+    }
+
     /// Commits every staged collection. Promote writes only framework evidence
     /// and the cells that the stage wrote, so it repeats each failure until
     /// the store accepts it. Returns a [`Persisted`] value. Returns `None` when

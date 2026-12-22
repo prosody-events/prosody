@@ -32,6 +32,7 @@
 //! to recovery. The partition then processes no more events in this
 //! assignment. The next owner recovers the batch before its first admission.
 
+use crate::timers::duration::CompactDuration;
 use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::error::ClassifyError;
@@ -120,6 +121,9 @@ pub trait Transactional: Clone + Send + Sync + 'static {
 
     /// The failure of a prepare.
     type Error: ClassifyError + Error + Send + Sync + 'static;
+
+    /// Minimum coverage for a deferred delivery with a pending decision.
+    fn recovery_window(&self) -> CompactDuration;
 
     /// The collection work that all keys of this partition share.
     fn budget(&self) -> CollectionBudget;
@@ -222,6 +226,8 @@ impl Transactional for () {
     fn budget(&self) -> CollectionBudget {
         CollectionBudget::default()
     }
+
+    fn recovery_window(&self) -> CompactDuration { CompactDuration::MIN }
 
     fn call_limit(&self) -> Option<Weight> {
         None

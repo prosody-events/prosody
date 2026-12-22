@@ -11,14 +11,13 @@ use crate::state::fanout::CollectionBudget;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::resume::{DecidedStage, ResumeError};
 use crate::state::retry::{Step, StepOutcome, retry_step, retry_until_done};
-use crate::state::session::sealed::MessageMarker;
+use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
-use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::error::Error;
-use std::future::{Future, ready};
+use std::future::Future;
 use tokio::task::coop::cooperative;
 
 /// The step that finishes a decided stage.
@@ -132,21 +131,19 @@ where
         alert: &'r RetryAlert,
         lost: impl Fn() -> bool + Copy + Send + Sync + 'r,
     ) -> impl Future<Output = Result<(), RecoveryError<E, C::Error>>> + Send + 'r {
-        let retired = stream::iter(runs)
+        stream::iter(runs)
             .map(move |run: &'r Run| cooperative(self.retire_run(run, alert, lost)))
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
-            .all(ready);
-        retired.map(|retired| retired.then_some(()).ok_or(RecoveryError::Revoked))
+            .try_collect()
     }
 
-    /// Retires the sources of `run`. Returns `false` when the client loses
-    /// the partition.
-    async fn retire_run(
+    /// Retires the sources only after publication.
+    async fn retire_run<E: Error + 'static>(
         &self,
         run: &Run,
         alert: &RetryAlert,
         lost: impl Fn() -> bool + Copy,
-    ) -> bool {
+    ) -> Result<(), RecoveryError<E, C::Error>> {
         let record = |marker: MessageMarker| {
             let step = Step {
                 key: Some(&run.key),
@@ -160,10 +157,17 @@ where
             Source::Messages(markers) => {
                 for &marker in markers {
                     if !record(marker).await {
-                        return false;
+                        return Err(RecoveryError::Revoked);
                     }
                 }
-                true
+                Ok(())
+            }
+            Source::Timer { fired, reload: Some(Reload::Timer(original)) } => {
+                if lost() {
+                    return Err(RecoveryError::Revoked);
+                }
+                super::deferred::kafka(self.timers, &run.key, *fired, *original)
+                    .await.then_some(()).ok_or(RecoveryError::Deferred)
             }
             Source::Timer { fired, reload } => {
                 let step = Step {
@@ -172,12 +176,13 @@ where
                 };
                 let retire = || self.timers.retire_committed(&run.key, *fired);
                 if !retry_until_done(alert, lost, step, retire).await {
-                    return false;
+                    return Err(RecoveryError::Revoked);
                 }
-                match reload {
-                    Some(reload) => record(reload.marker(self.segment, &run.key)).await,
-                    None => true,
+                if let Some(Reload::Message(marker)) = reload
+                    && !record(*marker).await {
+                    return Err(RecoveryError::Revoked);
                 }
+                Ok(())
             }
         }
     }

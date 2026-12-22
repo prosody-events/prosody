@@ -181,6 +181,7 @@ pub use boundary::FallibleEventHandler;
 pub use composition::{ComposedMiddleware, FallibleHandlerProvider, HandlerMiddleware};
 pub use handler::FallibleHandler;
 pub use providers::{CloneProvider, FallibleCloneProvider, LeafHandler};
+pub(crate) use settle::TimerPlan;
 pub(crate) use settle::{
     Many, MarkerWrite, One, Recorded, RecordedAll, Settled, Settlement, SettlementHandler, abandon,
     abort, checkpoint, end_attempt, next_attempt, next_call, recovery_owns, settle, split,

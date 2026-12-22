@@ -18,7 +18,6 @@ use crate::batch::{
 use crate::codec::ErasedStateCodec;
 use crate::consumer::kafka_state::{message_deque_state, message_map_state, message_state};
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::deduplication::TimerMiss;
 use crate::consumer::middleware::{DispatchProof, checkpoint};
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::ClassifyError;
@@ -193,29 +192,6 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         &self,
         timer_type: TimerType,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
-
-    /// Whether admission skipped evidence before this dispatch.
-    #[doc(hidden)]
-    fn incomplete_admission(&self) -> bool {
-        false
-    }
-
-    /// Preserve a deferred timer when the dedup lookup fails.
-    #[doc(hidden)]
-    fn timer_lookup_failed(&self) {}
-
-    /// Restores a deferred timer before its handler runs again.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the previous attempt cannot resolve.
-    #[doc(hidden)]
-    fn retry_timer(
-        &self,
-        _miss: TimerMiss,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        ready(Ok(()))
-    }
 
     /// Applies held application timer calls. Prosody calls this method at each
     /// `commit()` and at the end of the attempt. It passes the

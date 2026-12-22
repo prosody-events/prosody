@@ -166,18 +166,16 @@ heads and remove them through ordinary covered completion. Never infer a
 removal bound from a Kafka output offset. Retain the IDs until the queue
 drains. Queue cleanup needs no second decision or durable removal cursor.
 
-A deferred timer keeps its original tag until settlement. When its handler
-requests another delivery at the same time, the queue row holds one
-successor with a new tag. After a crash, the next owner checks the original
-dedup ID before it retries or completes the delivery. A completion can
-replace only the original tag.
+A deferred application timer keeps its original tag through settlement.
+An explicit commit can save one successor at the same time. The retry
+slot can hold an instruction for the final result. The next owner must
+match the time and tag of the retry and the original delivery against
+the Kafka decision. For state alone, match the retry and the committed
+stage UUID. Without either commit, the queue write decides the outcome.
 
-A missing ID proves an abort only while the ID must still exist. Within
-one assignment, use the shorter of the stored and configured retention
-times. A previous owner could have recovered with a shorter retention
-time. After reassignment, accept a miss only in the first minute after
-the request. Allow the clock margin in the minimum retention time. Stop
-the partition on a late miss. A recorded ID still proves completion.
+Keep transactional sends off inputs that can reload deferred application
+timers until [the recovery checks](https://github.com/prosody-events/prosody/issues/242)
+pass. This includes existing queues and handlers that request no successor.
 
 ### Commit inside a call
 

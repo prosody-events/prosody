@@ -103,6 +103,8 @@ where
             routes,
             termination,
             reload: SyncMutex::new(None),
+            remaining: SyncMutex::new(crate::timers::duration::CompactDuration::MIN),
+            completion: SyncMutex::new(None),
             gate: SessionGate::new(),
             attempt_gate,
         });

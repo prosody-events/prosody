@@ -1,19 +1,19 @@
+use crate::consumer::middleware::defer::timer::FinalTimer;
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::duration::CompactDuration;
 use crate::Key;
-use crate::SegmentId;
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::coordinator::Completes;
 use crate::coordinator::{Plan, Transactional};
 use crate::decision::Run;
-use crate::record::timer_source;
 use crate::state::TimerEventRef;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, LaterIds};
 use crate::state::store::CellStore;
-use crate::timers::duration::CompactDuration;
-use std::future::{Future, ready};
+use std::future::Future;
 use uuid::Uuid;
 
 mod gate;
@@ -24,37 +24,21 @@ pub(crate) use result::restore;
 pub(super) use result::unmark;
 pub use result::{Rejection, StageResult, StageStatus, Staged};
 
-/// The dedup id that settlement records and the duplicate filter reads.
-/// Message sessions use their event id. A deferred reload supplies an
-/// override through [`MarkerIdentity::set_reload`].
+/// The message dedup id that settlement records and the duplicate filter
+/// reads. Message sessions use their event id. A deferred message reload
+/// supplies an override through [`MarkerIdentity::set_reload`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MessageMarker(Uuid);
 
 /// The event that a deferred retry loads and runs on a timer session, in
 /// place of the retry timer that fired. The session keeps the last one.
-///
-/// **Invariant:** a reload has a dedup id, which is also its send source.
-/// The dedup filter reads it, settle records it, and recovery records it
-/// from a decided batch. So a reload whose decision is durable never runs
-/// its handler again, also when its queue entry stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reload {
     /// A deferred message, by its dedup id.
     Message(MessageMarker),
-    /// A deferred application timer, as it fired first.
+    /// A deferred application timer, as it fired first. A timer has no dedup
+    /// id, so it only gives the source of the sends.
     Timer(TimerEventRef),
-}
-
-impl Reload {
-    /// The dedup id of this reload on the timer `segment` of `key`. A timer
-    /// reload uses the [`timer_source`] of the stored timer.
-    #[must_use]
-    pub(crate) fn marker(self, segment: SegmentId, key: &str) -> MessageMarker {
-        match self {
-            Self::Message(marker) => marker,
-            Self::Timer(timer) => MessageMarker::new(timer_source(segment, key, timer)),
-        }
-    }
 }
 
 impl MessageMarker {
@@ -190,9 +174,9 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// attempt.
     fn publishing(&self) -> bool;
 
-    /// Stop this assignment when a transaction or a deferred timer has
-    /// an uncertain outcome. Retry and settle abandon the event. Only a
-    /// new owner can resume after recovery.
+    /// Gives the event to recovery: a batch of the event failed after its
+    /// decision write. Retry, the run dispatch and settle then abandon the
+    /// event, so no handler call runs for it again.
     fn give_to_recovery(&self);
 
     /// Whether recovery owns the event. See [`Self::give_to_recovery`].
@@ -338,28 +322,23 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
 /// [`MarkerHandle`](super::MarkerHandle). The settle boundary reads it on its
 /// lifecycle session.
 pub trait MarkerIdentity {
-    /// The partition key lets hooks use the same timer queue as their call.
-    fn timer_key(&self) -> Option<Key> {
-        None
-    }
+    /// The key of the active timer, including its failure hooks.
+    fn timer_key(&self) -> Option<Key> { None }
 
-    /// Read the record of another timer without changing this event's identity.
-    fn recorded_timer(
-        &self,
-        _timer: TimerEventRef,
-    ) -> impl Future<Output = Result<bool, StateAccessError>> + Send {
-        ready(Err(StateAccessError::Terminated))
-    }
+    /// The original time of a deferred application timer.
+    fn reload_time(&self) -> Option<CompactDateTime> { None }
 
-    /// The retention of the dedup record that certifies a timer reload.
-    fn dedup_ttl(&self) -> CompactDuration {
-        CompactDuration::MIN
-    }
+    /// Freeze the remaining queue lifetime before the attempt stages.
+    fn set_remaining(&self, _remaining: CompactDuration) {}
 
-    /// Whether the store rejected the stage of this attempt.
-    fn rejected(&self) -> bool {
-        false
-    }
+    /// The final timer request stays tentative until settlement.
+    fn set_completion(&self, _completion: FinalTimer) {}
+
+    /// Take the request once under the session gate.
+    fn take_completion(&self) -> Option<FinalTimer> { None }
+
+    /// A rejected stage discards the tentative change.
+    fn rejected(&self) -> bool { false }
 
     /// Sets the reload override: the event that the current dispatch loaded
     /// from a defer queue. Only the defer reloads call it, after the load and
@@ -374,13 +353,14 @@ pub trait MarkerIdentity {
     fn set_reload(&self, reload: Reload);
 
     /// The dedup id of this event. It is the id of a message session or the
-    /// [`Reload::marker`] of a timer session. A timer without a reload has
-    /// `None`, because its trigger commit is its dedup. A message session
-    /// never reads the override.
+    /// message reload override of a timer session. A timer without a message
+    /// reload has `None`, because its trigger commit is its dedup. A message
+    /// session never reads the override.
     fn message_marker(&self) -> Option<MessageMarker>;
 
     /// The source from which the handler's sends derive their identities.
     /// It is the [`Self::message_marker`] when there is one. Otherwise it is
-    /// the [`timer_source`] of the timer that fired.
+    /// the [`timer_source`](crate::record::timer_source) of the timer that a
+    /// [`Reload::Timer`] loaded, else of the timer that fired.
     fn send_source(&self) -> Uuid;
 }

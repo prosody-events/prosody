@@ -13,6 +13,7 @@ use crate::consumer::event_context::PartitionEventContext;
 use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
 };
+use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
@@ -23,7 +24,7 @@ use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
-use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
+use crate::timers::{FiringTimer, PendingTimer, TimerManager, TimerType, UncommittedTimer};
 use crate::{EventIdentity, EventType, Key, ProcessScope};
 
 /// The shutdown signal, the timer manager, the state manager, and the stop of
@@ -116,7 +117,15 @@ pub(crate) async fn process_event<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    if !services.recover().await {
+    let admission = if services.recover().await {
+        services.state_manager.admit(event.key().clone(), services.timer_manager, services.shutdown_rx).await
+    } else {
+        Admission::Abandoned
+    };
+    if admission != Admission::Fresh {
+        if admission == Admission::Incomplete {
+            services.stop.set(&"key admission needs recovery");
+        }
         match event {
             UncommittedEvent::Message(message) => message.abort().await,
             UncommittedEvent::Excise(message) => message.abort().await,
@@ -124,11 +133,6 @@ pub(crate) async fn process_event<T, S, M, P>(
         }
         return;
     }
-    let key = event.key().clone();
-    let admission = services
-        .state_manager
-        .admit(key, services.timer_manager, services.shutdown_rx)
-        .await;
     match event {
         UncommittedEvent::Message(message) => {
             process_record(
@@ -136,7 +140,6 @@ pub(crate) async fn process_event<T, S, M, P>(
                 |context, message| handler.on_message(context, message, DemandType::Normal),
                 services,
                 dedup_identity,
-                admission,
             )
             .await;
         }
@@ -146,12 +149,11 @@ pub(crate) async fn process_event<T, S, M, P>(
                 |context, message| handler.on_excise(context, message, DemandType::Normal),
                 services,
                 dedup_identity,
-                admission,
             )
             .await;
         }
         UncommittedEvent::Timer(timer) => {
-            process_timer(timer, handler, services, timer_spans, admission).await;
+            process_timer(timer, handler, services, timer_spans).await;
         }
     }
 }
@@ -161,7 +163,6 @@ async fn process_record<S, M, Q, F, Fut>(
     dispatch: F,
     services: Services<'_, S, M>,
     dedup_identity: DedupIdentity<'_>,
-    admission: Admission,
 ) where
     S: TriggerStore,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader>>,
@@ -169,10 +170,6 @@ async fn process_record<S, M, Q, F, Fut>(
     F: FnOnce(PartitionEventContext<S, M::Session>, UncommittedMessage<Q>) -> Fut,
     Fut: Future<Output = ()>,
 {
-    if admission == Admission::Abandoned {
-        message.abort().await;
-        return;
-    }
     // Derive the dedup id for every message — even when no descriptors are
     // registered — because the EventRef must exist before state access. This
     // derivation matches the marker that the settle boundary records.
@@ -185,7 +182,7 @@ async fn process_record<S, M, Q, F, Fut>(
     let receive_span = message.span();
     services
         .dispatch(message.key().clone(), event, |context| {
-            dispatch(context.with_admission(admission), message).instrument(receive_span)
+            dispatch(context, message).instrument(receive_span)
         })
         .await;
 }
@@ -195,18 +192,13 @@ async fn process_timer<T, S, M, P>(
     handler: &T,
     services: Services<'_, S, M>,
     timer_spans: SpanRelation,
-    admission: Admission,
 ) where
     T: EventHandler<Payload = P>,
     S: TriggerStore,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static,
 {
-    if admission == Admission::Abandoned && timer.timer_type() != TimerType::StateRecovery {
-        timer.abandon();
-        return;
-    }
-    let Some(firing) = timer.fire().await else {
+    let Some(mut firing) = timer.fire().await else {
         return;
     };
     firing.set_dispatch_span(timer_spans);
@@ -217,24 +209,64 @@ async fn process_timer<T, S, M, P>(
     }
 
     let trigger = firing.trigger();
-    let event = EventRef::Timer(TimerEventRef::new(
-        trigger.timer_type,
-        trigger.time,
-        trigger.tag,
-    ));
+    let fired = TimerEventRef::new(trigger.timer_type, trigger.time, trigger.tag);
+    if fired.timer_type == TimerType::DeferredTimer {
+        match current_retry(&mut firing, fired, services.timer_manager, services.stop).await {
+            Retry::Fire => {}
+            Retry::Orphan => return firing.commit().await,
+            Retry::Release => return firing.abort().await,
+        }
+    }
+    let event = EventRef::Timer(fired);
     let _guard = firing.process_scope();
     let dispatch_span = firing.trigger().span();
     services
         .dispatch(firing.key().clone(), event, |context| {
             handler
                 .on_timer(
-                    context.with_admission(admission),
+                    context,
                     firing,
                     DemandType::Normal,
                 )
                 .instrument(dispatch_span)
         })
         .await;
+}
+
+enum Retry {
+    Fire,
+    Orphan,
+    Release,
+}
+
+/// A stale slab row can repair the wakeup. Only the slot can authorize dispatch.
+async fn current_retry<T: TriggerStore>(
+    firing: &mut FiringTimer<T>,
+    fired: TimerEventRef,
+    timers: &TimerManager<T>,
+    stop: &Stop,
+) -> Retry {
+    let Some(queue) = timers.store().queue() else {
+        return Retry::Fire;
+    };
+    match timers.retry_slot(firing.key()).await {
+        Ok(Some(slot)) if slot.matches(fired) => {
+            firing.set_retry(slot);
+            return Retry::Fire;
+        }
+        Ok(Some(slot)) => {
+            if let Err(error) = timers.repair_retry(firing.trigger(), &slot).await {
+                stop.set(&error);
+            }
+        }
+        Ok(None) => match queue.get_next_deferred_timer(firing.key()).await {
+            Ok(None) => return Retry::Orphan,
+            Ok(Some(_)) => stop.set(&"a deferred queue has no retry"),
+            Err(error) => stop.set(&error),
+        },
+        Err(error) => stop.set(&error),
+    }
+    Retry::Release
 }
 
 /// Builds a message processing stream with filtering over `records`, which

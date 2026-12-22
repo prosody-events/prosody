@@ -1,6 +1,7 @@
 //! The transactional sends of a partition, before and after its recovery.
 
 use super::{Keyed, Prove, Recovery, RecoveryError};
+use crate::timers::duration::CompactDuration;
 use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::Recorded;
@@ -194,6 +195,8 @@ where
     fn budget(&self) -> CollectionBudget {
         self.coordinator().map_or_default(Transactional::budget)
     }
+
+    fn recovery_window(&self) -> CompactDuration { self.parts.settings.window }
 
     fn call_limit(&self) -> Option<Weight> {
         self.coordinator()?.call_limit()

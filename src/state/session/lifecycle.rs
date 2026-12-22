@@ -1,5 +1,11 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
+use crate::consumer::middleware::defer::timer::FinalTimer;
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::duration::CompactDuration;
+use crate::Key;
+use crate::cassandra::MAX_CASSANDRA_TTL_SECS;
+use crate::consumer::startup::CLOCK_MARGIN;
 use super::KeyedStateSession;
 use super::checkpoint::{Extent, Publish, checkpoint, publish, refuse_after_recovery};
 use super::sealed::DecisionRun;
@@ -8,7 +14,6 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
-use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
@@ -21,8 +26,7 @@ use crate::state::access::StateAccessError;
 use crate::state::identity::CollectionId;
 use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
-use crate::state::{EventRef, StateBackend, StateKey, TimerEventRef};
-use crate::timers::duration::CompactDuration;
+use crate::state::{EventRef, StateBackend, StateKey};
 use futures::future::join;
 use smallvec::SmallVec;
 use std::future::Future;
@@ -114,7 +118,7 @@ where
     ) -> Option<DecisionRun> {
         let (stage, later) = match stage {
             StageResult::Staged(staged) => {
-                let id = staged.collections.first()?.stage.marker().stage();
+                let id = staged.id()?;
                 let collections = (staged.collections.iter())
                     .map(|staged| {
                         let id = staged.collection.id();
@@ -199,7 +203,22 @@ where
         if names.is_empty() {
             return store(self, StageResult::Clean(Clean(run)));
         }
-        let evidence = new_evidence(inner, &names, self.message_marker(), run);
+        let mut evidence = new_evidence(inner, &names, self.message_marker(), run);
+        // Sends can still change. Protect the state-only outcome before staging.
+        if matches!(inner.event, EventRef::Timer(_)) {
+            let remaining = *inner.remaining.lock();
+            if !remaining.is_zero() {
+                let seconds = u64::from(remaining.seconds()) + CLOCK_MARGIN.as_secs();
+                if seconds > MAX_CASSANDRA_TTL_SECS.cast_unsigned() {
+                    error!("Deferred timer retention exceeds the marker limit");
+                    return store(self, StageResult::Abandoned);
+                }
+                let Ok(ttl) = u32::try_from(seconds) else {
+                    return store(self, StageResult::Abandoned);
+                };
+                evidence.evidence_ttl = inner.dedup_ttl.max(CompactDuration::new(ttl));
+            }
+        }
         let result = stage(
             inner,
             inner.event,
@@ -297,6 +316,7 @@ where
         });
         let _ = join(abort, restore).await;
         self.discard_dirty(&permit);
+        drop(self.take_completion());
         self.inner.attempt_gate.reset(&permit);
     }
 
@@ -333,47 +353,44 @@ impl<B, L> MarkerIdentity for KeyedStateSession<B, L>
 where
     B: StateBackend,
 {
-    fn timer_key(&self) -> Option<Key> {
-        Some(self.inner.state_key.key.clone())
+    fn timer_key(&self) -> Option<Key> { Some(self.inner.state_key.key.clone()) }
+    fn reload_time(&self) -> Option<CompactDateTime> {
+        match *self.inner.reload.lock() {
+            Some(Reload::Timer(timer)) => Some(timer.time),
+            _ => None,
+        }
     }
-
-    fn recorded_timer(
-        &self,
-        timer: TimerEventRef,
-    ) -> impl Future<Output = Result<bool, StateAccessError>> + Send {
-        let StateKey { segment_id, key } = &self.inner.state_key;
-        let marker = Reload::Timer(timer).marker(*segment_id, key);
-        let read = self.inner.dedup.exists(marker.into_uuid());
-        async move { read.await.map_err(|e| StateAccessError::store(&e)) }
+    fn set_remaining(&self, remaining: CompactDuration) { *self.inner.remaining.lock() = remaining; }
+    fn set_completion(&self, completion: FinalTimer) { *self.inner.completion.lock() = Some(completion); }
+    fn take_completion(&self) -> Option<FinalTimer> {
+        if matches!(self.inner.event, EventRef::Timer(_)) {
+            self.inner.completion.lock().take()
+        } else { None }
     }
-
-    fn dedup_ttl(&self) -> CompactDuration {
-        self.inner.dedup_ttl
-    }
-
-    fn rejected(&self) -> bool {
-        matches!(*self.inner.stage.lock(), Some(StageResult::Rejected(_)))
-    }
+    fn rejected(&self) -> bool { matches!(*self.inner.stage.lock(), Some(StageResult::Rejected(_))) }
 
     fn set_reload(&self, reload: Reload) {
         *self.inner.reload.lock() = Some(reload);
     }
 
     fn message_marker(&self) -> Option<MessageMarker> {
-        let StateKey { segment_id, key } = &self.inner.state_key;
         match (self.inner.event, *self.inner.reload.lock()) {
             (EventRef::Message { dedup_id }, _) => Some(MessageMarker::new(dedup_id)),
-            (EventRef::Timer(_), reload) => reload.map(|reload| reload.marker(*segment_id, key)),
+            (EventRef::Timer(_), Some(Reload::Message(marker))) => Some(marker),
+            (EventRef::Timer(_), Some(Reload::Timer(_)) | None) => None,
         }
     }
 
     fn send_source(&self) -> Uuid {
+        let timer = match (self.inner.event, *self.inner.reload.lock()) {
+            (EventRef::Message { dedup_id }, _) => return dedup_id,
+            (EventRef::Timer(_), Some(Reload::Message(marker))) => return marker.into_uuid(),
+            (EventRef::Timer(_), Some(Reload::Timer(timer))) | (EventRef::Timer(timer), None) => {
+                timer
+            }
+        };
         let StateKey { segment_id, key } = &self.inner.state_key;
-        match (self.inner.event, *self.inner.reload.lock()) {
-            (EventRef::Message { dedup_id }, _) => dedup_id,
-            (EventRef::Timer(_), Some(reload)) => reload.marker(*segment_id, key).into_uuid(),
-            (EventRef::Timer(fired), None) => timer_source(*segment_id, key, fired),
-        }
+        timer_source(*segment_id, key, timer)
     }
 }
 

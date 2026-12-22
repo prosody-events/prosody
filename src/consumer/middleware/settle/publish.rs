@@ -1,6 +1,7 @@
 //! The settlement of a final success whose held sends wait in an open Kafka
 //! transaction.
 
+use crate::consumer::middleware::defer::timer::store::Prepared as TimerChange;
 use super::sources::{Recorded, Sources, record};
 use crate::coordinator::{Completes, Transactional, Unpublished, decide_and_promote};
 use crate::error::RetryAlert;
@@ -22,6 +23,7 @@ pub(super) async fn publish<L, O, E>(
     prepared: Prepared<L>,
     stage: StageResult<L::Cell, L::Checks>,
     sources: &mut impl Sources<O, E>,
+    timer: Option<TimerChange>,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> Result<Recorded, Unpublished>
@@ -58,6 +60,9 @@ where
         return Err(Unpublished::Stopped);
     };
 
+    if let Some(change) = timer && !sources.finish_timer(change).await {
+        return Err(Unpublished::Stopped);
+    }
     // A timer with no reload or state change has no other replay protection.
     // Drop the committed member on shutdown so recovery keeps its decision.
     if !sources.retire_timer(&recorded).await {
