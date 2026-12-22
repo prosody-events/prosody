@@ -31,7 +31,9 @@ pub struct LoaderConfiguration {
     /// [`ConsumerConfiguration::connections_max_idle`].
     pub connections_max_idle: Option<Duration>,
 
-    /// Maximum number of loaded messages retained by callers.
+    /// Maximum number of loaded messages that hold a permit. A dispatch
+    /// returns the permits of its messages when it ends. Another caller
+    /// holds its permit until its message drops.
     ///
     /// Controls the semaphore and request-channel capacity.
     pub max_permits: usize,

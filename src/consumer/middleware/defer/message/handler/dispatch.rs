@@ -205,6 +205,9 @@ where
         };
 
         self.set_reload(&context, &message);
+        // The reload releases the span and the loader permit of the message
+        // when it ends, so a clone that the handler keeps holds no permit.
+        let _scope = message.process_scope();
 
         debug!(
             key = %message_key,

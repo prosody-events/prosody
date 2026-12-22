@@ -8,6 +8,11 @@
 //! refused load ends the run before its entry, which is then the head of the
 //! next fire. The end of the run consumes the source, so every pending load
 //! and every record that no call took drops with it.
+//!
+//! The source holds the process scope of each record that it gives. The end
+//! of the run releases these scopes, and with them the spans and the loader
+//! permits. This holds when a handler keeps a clone of its record. The clone
+//! keeps its payload.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -22,7 +27,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::batch::CallDiscarded;
-use crate::consumer::message::ConsumerRecord;
+use crate::consumer::message::{ConsumerRecord, MessageProcessGuard};
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::run::{Fire, Outputs, RunSource};
@@ -90,6 +95,9 @@ where
     offsets: RunBuf<Offset>,
     /// The records that the source gave, the head included.
     given: usize,
+    /// The process scope of each record that the source gave. `start` sizes
+    /// it once to the records that the run can give.
+    scopes: RunBuf<MessageProcessGuard>,
     /// The pending loads. `None` before the first pull. Only `&mut self`
     /// reaches them, so the lock is never taken. It makes the source `Sync`,
     /// because a load future is only `Send`.
@@ -115,6 +123,7 @@ where
             shutdown,
         } = fire;
         let offsets = smallvec![head.record.offset()];
+        let scopes = smallvec![head.record.process_scope()];
         Self {
             key: &trigger.key,
             store,
@@ -127,6 +136,7 @@ where
             shutdown,
             offsets,
             given: 1,
+            scopes,
             loads: Mutex::new(None),
         }
     }
@@ -221,6 +231,7 @@ where
             .map(|&offset| cooperative((self.load)(offset)))
             .collect();
         self.limit = 1 + loads.len();
+        self.scopes.reserve_exact(loads.len());
         *self.loads.get_mut() = Some(loads);
     }
 }
@@ -286,6 +297,7 @@ where
             }
         };
         self.given += 1;
+        self.scopes.push(record.process_scope());
         let id = dedup_uuid_for_record(self.identity, &record);
         Some((record, id))
     }
