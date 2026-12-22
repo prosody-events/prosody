@@ -42,6 +42,7 @@ mod context;
 mod defer_swallow;
 mod errors;
 mod faults;
+mod future;
 mod integration;
 mod properties;
 /// A reload leaves its row to its completion.

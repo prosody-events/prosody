@@ -4,7 +4,7 @@ use tracing::{Instrument, debug, error, info};
 
 use super::super::context::TimerDeferContext;
 use super::super::replacement::{Replacement, ReplacementError, stop};
-use super::super::store::TimerDeferStore;
+use super::super::store::{Selected, TimerDeferStore};
 use super::{TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
 use crate::consumer::DemandType;
@@ -92,6 +92,41 @@ where
         Err(DeferError::Handler(error))
     }
 
+    /// V6 could append a future timer behind a deferred timer. An early
+    /// retry moves only the wakeup. The delivery and its count stay intact.
+    async fn due<C: EventContext>(
+        &self,
+        context: &C,
+        key: &Key,
+    ) -> Result<Option<Selected>, DeferError<S::Error, T::Error>> {
+        let selected = self
+            .store
+            .get_next_deferred_timer(key)
+            .await
+            .map_err(|error| {
+                if error.classify_error() == ErrorCategory::Transient {
+                    return DeferError::Store(error);
+                }
+                stop(context);
+                DeferError::Timer(Box::new(ReplacementError::Store(error)))
+            })?;
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let now = CompactDateTime::now().inspect_err(|_| stop(context))?;
+        if selected.trigger.time <= now {
+            return Ok(Some(selected));
+        }
+
+        let mut pending = RetryMove(Some(context));
+        context
+            .clear_and_schedule(selected.trigger.time, TimerType::DeferredTimer)
+            .await
+            .map_err(|error| DeferError::Timer(Box::new(error)))?;
+        pending.0 = None;
+        Ok(None)
+    }
+
     /// Handles a `DeferredTimer` retry event.
     pub(super) async fn handle_deferred_timer<C>(
         &self,
@@ -104,18 +139,7 @@ where
     {
         let key = &trigger.key;
 
-        let selected = self
-            .store
-            .get_next_deferred_timer(key)
-            .await
-            .map_err(|error| {
-                if error.classify_error() == ErrorCategory::Transient {
-                    return DeferError::Store(error);
-                }
-                stop(&context);
-                DeferError::Timer(Box::new(ReplacementError::Store(error)))
-            })?;
-        let Some(selected) = selected else {
+        let Some(selected) = self.due(&context, key).await? else {
             return Ok(TimerDeferOutput::NoInner);
         };
 
