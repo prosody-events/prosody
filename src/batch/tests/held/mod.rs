@@ -12,6 +12,7 @@ use super::{
     paused, subscribe, within,
 };
 use crate::batch::attempt as batch_attempt;
+use crate::batch::context::TimerError;
 use crate::batch::{
     AttemptError, BatchAccessError, Flushed, Handle, HoldingContext, PhaseFailure, SendError,
 };
@@ -250,6 +251,13 @@ impl Harness<'_> {
             sent,
             Err(SendError::Access(BatchAccessError::Terminated))
         ));
+        let timer = late
+            .schedule(CompactDateTime::from(42_u32), TimerType::Application)
+            .await;
+        ensure!(
+            matches!(timer, Err(TimerError::Access(BatchAccessError::Terminated))),
+            "a late timer call gave {timer:?}"
+        );
         let answer = commit(late).await;
         ensure!(
             matches!(answer, Err(StateAccessError::Terminated)),

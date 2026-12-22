@@ -7,12 +7,14 @@ use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
 use crate::coordinator::Transactional;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, MarkerAccessExt};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType};
 use opentelemetry::Context;
+use thiserror::Error;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -23,8 +25,8 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 ///
 /// The context holds an application timer call while the attempt's handler
 /// call runs. A timer call on a cancelled context goes to the inner context.
-/// Other timer types write immediately, and so do timer calls from a hook or
-/// a leaked task. A send from a hook or a leaked task fails `Terminated`.
+/// Other timer types and hooks write immediately. A retained handler
+/// context cannot write an application timer after its call returns.
 #[derive(Clone)]
 pub struct HoldingContext<C, O> {
     inner: C,
@@ -56,18 +58,20 @@ impl<C: EventContext, O> HoldingContext<C, O> {
 
     /// Holds an application timer call: `change` applies it to the held
     /// timer changes. Returns `false` when the call writes immediately.
-    fn hold<F>(&self, timer_type: TimerType, change: F) -> bool
+    fn hold<F>(&self, timer_type: TimerType, change: F) -> Result<bool, BatchAccessError>
     where
         F: FnOnce(&mut TimerChange),
     {
-        timer_type.is_application()
-            && !self.inner.should_cancel()
-            && self.session().is_ok_and(|session| {
-                session
-                    .attempt_view()
-                    .held_work(|held| held.hold_timer(change))
-                    .is_ok()
-            })
+        if !timer_type.is_application() || self.call.is_none() {
+            return Ok(false);
+        }
+        let cancelled = self.inner.should_cancel();
+        self.held(|held| {
+            if !cancelled {
+                held.hold_timer(change);
+            }
+        })?;
+        Ok(!cancelled)
     }
 
     fn schedule_context(&self, timers: &TimerChange, time: CompactDateTime) -> Context {
@@ -125,7 +129,7 @@ impl<C: TerminationSignals, O> TerminationSignals for HoldingContext<C, O> {
 }
 
 impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, O> {
-    type Error = C::Error;
+    type Error = TimerError<C::Error>;
     type Payload = C::Payload;
     type SendError = O::SendError;
     type State = C::State;
@@ -146,44 +150,60 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
         self.inner.uncancel();
     }
 
-    async fn schedule(&self, time: CompactDateTime, timer_type: TimerType) -> Result<(), C::Error> {
+    async fn schedule(
+        &self,
+        time: CompactDateTime,
+        timer_type: TimerType,
+    ) -> Result<(), Self::Error> {
         if self.hold(timer_type, |timers| {
             timers.schedule(time, self.schedule_context(timers, time));
-        }) {
+        })? {
             return Ok(());
         }
-        self.inner.schedule(time, timer_type).await
+        self.inner
+            .schedule(time, timer_type)
+            .await
+            .map_err(TimerError::Inner)
     }
 
     async fn clear_and_schedule(
         &self,
         time: CompactDateTime,
         timer_type: TimerType,
-    ) -> Result<(), C::Error> {
+    ) -> Result<(), Self::Error> {
         if self.hold(timer_type, |timers| {
             timers.clear_and_schedule(time, self.schedule_context(timers, time));
-        }) {
+        })? {
             return Ok(());
         }
-        self.inner.clear_and_schedule(time, timer_type).await
+        self.inner
+            .clear_and_schedule(time, timer_type)
+            .await
+            .map_err(TimerError::Inner)
     }
 
     async fn unschedule(
         &self,
         time: CompactDateTime,
         timer_type: TimerType,
-    ) -> Result<(), C::Error> {
-        if self.hold(timer_type, |timers| timers.unschedule(time)) {
+    ) -> Result<(), Self::Error> {
+        if self.hold(timer_type, |timers| timers.unschedule(time))? {
             return Ok(());
         }
-        self.inner.unschedule(time, timer_type).await
+        self.inner
+            .unschedule(time, timer_type)
+            .await
+            .map_err(TimerError::Inner)
     }
 
-    async fn clear_scheduled(&self, timer_type: TimerType) -> Result<(), C::Error> {
-        if self.hold(timer_type, TimerChange::clear) {
+    async fn clear_scheduled(&self, timer_type: TimerType) -> Result<(), Self::Error> {
+        if self.hold(timer_type, TimerChange::clear)? {
             return Ok(());
         }
-        self.inner.clear_scheduled(timer_type).await
+        self.inner
+            .clear_scheduled(timer_type)
+            .await
+            .map_err(TimerError::Inner)
     }
 
     /// Reads the timers, then applies every held call of the attempt under
@@ -192,11 +212,11 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     fn scheduled(
         &self,
         timer_type: TimerType,
-    ) -> impl Future<Output = Result<Vec<CompactDateTime>, C::Error>> + Send + 'static {
+    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static {
         let read = self.inner.scheduled(timer_type);
         let session = timer_type.is_application().then(|| self.session());
         async move {
-            let mut times = read.await?;
+            let mut times = read.await.map_err(TimerError::Inner)?;
             if let Some(Ok(session)) = session {
                 let _closed = session
                     .attempt_view()
@@ -206,11 +226,11 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
         }
     }
 
-    fn apply_timers(
-        &self,
-        change: &TimerChange,
-    ) -> impl Future<Output = Result<(), C::Error>> + Send {
-        self.inner.apply_timers(change)
+    async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
+        self.inner
+            .apply_timers(change)
+            .await
+            .map_err(TimerError::Inner)
     }
 
     fn send(&self, topic: Topic, key: &str, payload: C::Payload) -> Result<(), O::SendError> {
@@ -237,5 +257,25 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
 
     fn redispatch(&self, proof: DispatchProof) -> Self {
         Self::new(self.inner.redispatch(proof), self.outbox.clone(), self.call)
+    }
+}
+
+/// A timer call can fail at the attempt gate or at the timer store.
+#[derive(Debug, Error)]
+pub enum TimerError<E> {
+    /// The call no longer owns the attempt.
+    #[error(transparent)]
+    Access(#[from] BatchAccessError),
+    /// A direct operation failed.
+    #[error(transparent)]
+    Inner(E),
+}
+
+impl<E: ClassifyError> ClassifyError for TimerError<E> {
+    fn classify_error(&self) -> ErrorCategory {
+        match self {
+            Self::Access(error) => error.classify_error(),
+            Self::Inner(error) => error.classify_error(),
+        }
     }
 }

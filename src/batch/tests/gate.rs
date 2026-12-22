@@ -7,6 +7,7 @@ use super::{
     Call, Context, Fault, Log, Make, OBJECTS, PLAIN, ProbeError, SCRIPTS, attempt, context,
     guarded, output, subscribe,
 };
+use crate::batch::context::TimerError;
 use crate::batch::{
     AttemptError, AttemptGate, BatchAccessError, BatchAsyncError, BatchSettings, Factory,
     FlushError, HoldingContext, PhaseFailure, batch_async, register,
@@ -24,6 +25,7 @@ use crate::state::memory::MemoryCellStore;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::session::StageStatus;
 use crate::state::{EventRef, StateKey};
+use crate::timers::{TimerType, datetime::CompactDateTime};
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
 use futures::future::join;
 use quickcheck::QuickCheck;
@@ -165,6 +167,22 @@ async fn a_return_during_a_serve_ends_the_call_at_once() -> Result<()> {
             ),
             "the commit gave {committed:?}"
         );
+        let time = CompactDateTime::from(42_u32);
+        let kind = TimerType::Application;
+        for change in [
+            kept.schedule(time, kind).await,
+            kept.clear_and_schedule(time, kind).await,
+            kept.unschedule(time, kind).await,
+            kept.clear_scheduled(kind).await,
+        ] {
+            ensure!(
+                matches!(
+                    change,
+                    Err(TimerError::Access(BatchAccessError::Terminated))
+                ),
+                "the ended call changed a timer: {change:?}"
+            );
+        }
         let used = kept.batch(a, |_| ());
         ensure!(
             used == Err(BatchAccessError::Terminated),
