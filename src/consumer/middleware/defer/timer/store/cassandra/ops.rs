@@ -36,7 +36,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             Some(entry) => entry,
             None => self.resolve_cache_or_read(key).await?.1,
         };
-        let Some(mut entry) = value.value.clone() else {
+        let Some(entry) = value.value.clone() else {
             return Ok(None);
         };
         if entry.head.legacy {
@@ -44,7 +44,8 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             let segment = self.segment_id().await?;
             let mut repaired = entry.clone();
             repaired.head.legacy = false;
-            let write = self.repair(segment, key, &mut entry.head, ttl);
+            let hint = entry.head.encode(self);
+            let write = self.repair(segment, key, hint, ttl);
             self.cache
                 .write(key, value.then(Some(repaired), ttl), write)
                 .await?;

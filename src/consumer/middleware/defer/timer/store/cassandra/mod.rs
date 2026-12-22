@@ -55,6 +55,8 @@ struct CachedTimerEntry {
     revision: u64,
 }
 
+type StoredRow = (DeferredNextTimer, Option<i32>);
+
 /// A clustering row. A static row can have a null original time.
 type ProbedRow = (
     Option<CompactDateTime>,
@@ -191,11 +193,13 @@ impl CassandraTimerDeferStore {
                 if candidate.is_none() {
                     candidate = self.first(*segment_id, key, None, bound).await?;
                 }
-                let Some(mut row) = candidate else {
+                let Some((raw, ttl)) = candidate else {
                     return Ok(Cached::lasting(None));
                 };
+                let mut row = raw.decode(self, start, ttl)?;
                 let ttl = row.ttl()?;
-                self.repair(*segment_id, key, &mut row, ttl).await?;
+                self.repair(*segment_id, key, raw, ttl).await?;
+                row.legacy = false;
                 (row, Some(ttl))
             }
         };
@@ -217,31 +221,30 @@ impl CassandraTimerDeferStore {
         segment: Uuid,
         key: &Key,
         time: CompactDateTime,
-    ) -> Result<Option<Row>, CassandraDeferStoreError> {
-        let start = Instant::now();
+    ) -> Result<Option<StoredRow>, CassandraDeferStoreError> {
         let result = self
             .session()
             .execute_unpaged(&self.queries.probe_time, (segment, key.as_ref(), time))
             .await
             .map_err(CassandraStoreError::from)?;
-        Ok(probed(result)?
-            .map(|(row, ttl)| row.decode(self, start, ttl))
-            .transpose()?)
+        Ok(probed(result)?)
     }
 
     async fn repair(
         &self,
         segment: Uuid,
         key: &Key,
-        row: &mut Row,
+        mut hint: DeferredNextTimer,
         ttl: i32,
     ) -> Result<(), CassandraDeferStoreError> {
-        let tag = MaybeUnset::from_option(row.legacy.then_some(row.tag));
-        row.legacy = false;
+        let tag = MaybeUnset::from_option(hint.tag.is_none().then_some(0_i32));
+        // Copy the original trace fields. Propagation can add an empty tracestate.
+        hint.tag.get_or_insert_default();
+        let time = hint.time;
         self.store
             .execute_unpaged_discard(
                 &self.queries.repair_next_timer,
-                (ttl, row.encode(self), tag, segment, key.as_ref(), row.time),
+                (ttl, hint, tag, segment, key.as_ref(), time),
             )
             .await?;
         Ok(())
@@ -255,11 +258,10 @@ impl CassandraTimerDeferStore {
         key: &Key,
         after: Option<CompactDateTime>,
         bound: Bound,
-    ) -> Result<Option<Row>, CassandraDeferStoreError> {
+    ) -> Result<Option<StoredRow>, CassandraDeferStoreError> {
         let Bound::AtMost(last) = bound else {
             return Ok(None);
         };
-        let start = Instant::now();
         let q = &self.queries;
         let key = key.as_ref();
         let result = match after {
@@ -295,9 +297,7 @@ impl CassandraTimerDeferStore {
         } else {
             result
         };
-        Ok(row
-            .map(|(row, ttl)| row.decode(self, start, ttl))
-            .transpose()?)
+        Ok(row)
     }
 
     /// Resolves cache entry; falls back to a static-column DB read on miss.
@@ -314,7 +314,7 @@ impl CassandraTimerDeferStore {
 
 fn probed(
     result: QueryResult,
-) -> Result<Option<(DeferredNextTimer, Option<i32>)>, CassandraStoreError> {
+) -> Result<Option<StoredRow>, CassandraStoreError> {
     let row = result.into_rows_result()?.maybe_first_row::<ProbedRow>()?;
     Ok(row.and_then(|(time, span, tag, successor, ttl)| {
         time.map(|time| {

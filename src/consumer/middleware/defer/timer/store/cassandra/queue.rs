@@ -79,7 +79,27 @@ impl<'a> Queue<'a> {
         {
             return Ok(None);
         }
-        self.store.lookup(self.segment, self.key, time).await
+        let start = Instant::now();
+        Ok(self
+            .store
+            .lookup(self.segment, self.key, time)
+            .await?
+            .map(|(row, ttl)| row.decode(self.store, start, ttl))
+            .transpose()?)
+    }
+
+    async fn later(
+        &self,
+        time: CompactDateTime,
+        bound: Bound,
+    ) -> Result<Option<Row>, CassandraDeferStoreError> {
+        let start = Instant::now();
+        Ok(self
+            .store
+            .first(self.segment, self.key, Some(time), bound)
+            .await?
+            .map(|(row, ttl)| row.decode(self.store, start, ttl))
+            .transpose()?)
     }
 
     pub(super) async fn selected(
@@ -178,9 +198,7 @@ impl<'a> Queue<'a> {
         row.ttl()?;
         let advance = next.is_none() && row.time == entry.head.time;
         let later = if advance {
-            self.store
-                .first(self.segment, self.key, Some(row.time), entry.bound)
-                .await?
+            self.later(row.time, entry.bound).await?
         } else {
             None
         };
@@ -362,9 +380,7 @@ impl<'a> Queue<'a> {
             return Ok(());
         };
         let later = if time == entry.head.time {
-            self.store
-                .first(self.segment, self.key, Some(time), entry.bound)
-                .await?
+            self.later(time, entry.bound).await?
         } else {
             None
         };
