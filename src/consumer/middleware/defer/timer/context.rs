@@ -1,13 +1,13 @@
 //! Application timer operations across the timer manager and the defer queue.
 
 pub use super::super::error::TimerDeferContextError;
-use super::replacement::{Replacement, ReplacementError, timer_access};
+use super::replacement::{Replacement, ReplacementError::Uncertain, timer_access};
 use super::store::TimerDeferStore;
 use crate::Key;
 use crate::batch::BatchAccessError;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
-use crate::consumer::middleware::DispatchProof;
+use crate::consumer::middleware::{DispatchProof, recovery_owns};
 use crate::otel::{context_with_parent, mark_failed};
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::session::LifecycleAccess;
@@ -135,8 +135,8 @@ where
             return Ok(Schedule::Waiting);
         }
 
-        let now = CompactDateTime::now()
-            .map_err(|_| TimerDeferContextError::Replacement(ReplacementError::Uncertain))?;
+        let now =
+            CompactDateTime::now().map_err(|_| TimerDeferContextError::Replacement(Uncertain))?;
         #[cfg(test)]
         let now = SCHEDULE_TIME.try_with(|time| *time).unwrap_or(now);
         if time.max(head) <= now
@@ -464,8 +464,10 @@ where
         let replacement = self.replacement.clone();
 
         async move {
-            let session = inner.state(Registered::new(LifecycleAccess));
-            let _guard = timer_access(&session, timer_type).await?;
+            // A handler can keep this read pending while it awaits a commit.
+            if recovery_owns(&inner) {
+                return Err(TimerDeferContextError::Replacement(Uncertain));
+            }
             if timer_type != TimerType::Application {
                 return inner
                     .scheduled(timer_type)

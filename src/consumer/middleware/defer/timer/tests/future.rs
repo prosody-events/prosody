@@ -1,5 +1,7 @@
 //! V5 could leave a future timer at the head after a prior delivery.
 
+mod concurrent;
+
 use super::store::StoreOp;
 use super::{FailableTimerStore, OutcomeHandler, TimerCapture, defer_handler};
 use crate::Key;
@@ -141,8 +143,7 @@ async fn a_future_queue_head_moves_only_the_retry() -> Result<()> {
     Ok(())
 }
 
-/// Repeat a future schedule at the head and behind it. A different
-/// application timer lets the test dispatch both orders on every run.
+/// Repeat a schedule with each owner and in both dispatch orders.
 #[tokio::test]
 async fn a_repeated_future_schedule_delivers_once() -> Result<()> {
     for held in [false, true] {
@@ -150,7 +151,7 @@ async fn a_repeated_future_schedule_delivers_once() -> Result<()> {
             for behind in [false, true] {
                 repeated_schedule(held, behind, order).await?;
             }
-            repeat_after_due(held, order).await?;
+            Box::pin(repeat_after_due(held, order)).await?;
         }
     }
     Ok(())
@@ -270,35 +271,14 @@ async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
         delayed.probe = Some(probe.clone());
         let wrapped = TimerDeferContext::new(context, delayed, key.clone());
         if matches!(index, Index::Both) {
-            // Delay the negative queue reply across the due time. A clone
-            // of the same hook context then tries to schedule the same time.
-            probe.arm(1);
-            let early = SCHEDULE_TIME.scope(first, wrapped.schedule(time, APPLICATION));
-            pin_mut!(early);
-            tokio::select! {
-                entered = timeout(Duration::from_secs(10), probe.entered()) => entered?,
-                _ = &mut early => bail!("the schedule skipped the probe"),
-            }
-
-            let clone = wrapped.clone();
-            let due = SCHEDULE_TIME.scope(time, clone.schedule(time, APPLICATION));
-            pin_mut!(due);
-            assert!(
-                futures::poll!(due.as_mut()).is_pending(),
-                "the repeat ran early"
-            );
-            // The actor answers any earlier ownership check before this list.
-            assert_eq!(manager.scheduled_times(&key, APPLICATION).await?, []);
-            probe.release();
-            tokio::try_join!(biased; due, early)?;
+            concurrent::overlap(&wrapped, &probe, first, time, &manager, &key).await?;
             assert_eq!(manager.scheduled_times(&key, APPLICATION).await?, [time]);
         }
         if held {
             let mut change = TimerChange::default();
             change.schedule(time, Context::new());
             change.unschedule(first);
-            wrapped.cancel();
-            wrapped.apply_timers(&change).await?;
+            concurrent::with_pending_read(&wrapped, &change).await?;
         } else {
             wrapped.schedule(time, APPLICATION).await?;
             wrapped.unschedule(first, APPLICATION).await?;
