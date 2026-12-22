@@ -227,6 +227,11 @@ impl<T> FiringTimer<T>
 where
     T: TriggerStore,
 {
+    /// Retain the slot that dispatch checked for settlement.
+    pub(crate) fn set_retry(&mut self, retry: RetrySlot) {
+        self.uncommitted.retry = Some(retry);
+    }
+
     /// Returns a reference to the underlying [`Trigger`].
     ///
     /// See [`PendingTimer::fire`] for what the trigger's `tag` field means
