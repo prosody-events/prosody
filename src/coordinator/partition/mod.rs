@@ -301,6 +301,12 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 Outcome::Again(again) => run = again,
             }
             link = self.rejoin(&sends, planned).await?;
+            if let Completes::Attempt(Some(limit)) = completes
+                && !self.inner.can_rejoin(limit)
+            {
+                link.abort(sends).await;
+                return Err(Undecided::Aborted);
+            }
         }
     }
 }

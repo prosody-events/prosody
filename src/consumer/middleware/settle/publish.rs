@@ -31,7 +31,7 @@ where
     L: StateLifecycle + MarkerIdentity,
 {
     let transactional = lifecycle.transactional();
-    let completes = Completes::Attempt;
+    let completes = Completes::Attempt(timer.as_ref().and_then(|timer| timer.rejoin_until));
     let decided = decide_and_promote(
         transactional,
         lifecycle,

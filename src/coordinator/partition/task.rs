@@ -47,6 +47,26 @@ where
     O: Ownership,
     S: DecisionStore,
 {
+    /// The new batch started its recovery window before it sent the records.
+    /// Check after the send so that the wait for a producer also counts.
+    pub(super) fn can_rejoin(&self, limit: CompactDateTime) -> bool {
+        let now = CompactDateTime::now();
+        #[cfg(test)]
+        let now = self.probe.clock.lock().map_or(now, Ok);
+        if matches!(now, Ok(time) if time <= limit) {
+            return true;
+        }
+        self.stopped.store(true, Ordering::Release);
+        error!(
+            segment = ?self.segment,
+            %limit,
+            ?now,
+            "A deferred timer cannot cover another recovery window. Prosody stops the \
+             partition and aborts the batch. Check timer retention."
+        );
+        false
+    }
+
     /// Runs `batch` to its end. The first reservation starts checkout.
     /// Then, as the last task of the partition, clears a retired row.
     pub(super) async fn run(

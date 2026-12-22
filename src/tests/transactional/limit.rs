@@ -238,7 +238,7 @@ async fn recovery_shares_one_collection_budget() -> Result<()> {
         let staged = StageResult::Staged(fixture.stage(&call, event, ()).await?);
         let session = fixture.session(&call.key, event, ());
         let run = session
-            .decision_run(&staged, Completes::Attempt)
+            .decision_run(&staged, Completes::Attempt(None))
             .ok_or_eyre("missing stage")?;
         runs.push(run.0);
     }

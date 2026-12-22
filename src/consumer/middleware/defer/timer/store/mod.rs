@@ -111,6 +111,25 @@ impl Selected {
             })
     }
 
+    /// The original row and the confirmed retry must cover each new Kafka
+    /// window, including its clock margin. Reserve one second for TTL rounding.
+    pub(crate) fn rejoin_until(
+        &self,
+        retry: CompactDateTime,
+        window: CompactDuration,
+    ) -> Option<CompactDateTime> {
+        let mut expiry = retry.epoch_seconds();
+        if let Some(end) = self.snapshot.and_then(|snapshot| snapshot.expiry) {
+            let Ok(now) = CompactDateTime::now() else {
+                return None;
+            };
+            let left = end.saturating_duration_since(Instant::now()).as_secs();
+            let seconds = u32::try_from(left).unwrap_or(u32::MAX).checked_sub(1)?;
+            expiry = expiry.min(now.epoch_seconds().saturating_add(seconds));
+        }
+        Some(expiry.checked_sub(window.seconds())?.into())
+    }
+
     /// Check ownership before a write.
     ///
     /// # Errors
@@ -131,6 +150,7 @@ pub type Stamp = (Uuid, CompactDuration);
 /// [`TimerDeferStore::recover`] to check the durable state again.
 #[derive(Debug)]
 pub struct Prepared {
+    pub(crate) rejoin_until: Option<CompactDateTime>,
     key: Key,
     drains: bool,
     change: Option<Change>,
@@ -158,6 +178,7 @@ impl Prepared {
     #[must_use]
     pub fn unchanged(key: Key, empty: bool) -> Self {
         Self {
+            rejoin_until: None,
             key,
             drains: empty,
             change: None,
@@ -183,6 +204,7 @@ impl Prepared {
             return Err(TimerConflict::Invalid);
         }
         Ok(Self {
+            rejoin_until: None,
             key,
             drains,
             change: Some(Change {
