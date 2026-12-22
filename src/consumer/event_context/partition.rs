@@ -91,6 +91,23 @@ where
         Self { inner }
     }
 
+    /// A timeout can cancel the message before its held timer calls flush.
+    /// Only shutdown can interrupt the lookup and the write.
+    async fn flush_timers<R>(
+        &self,
+        operation: impl AsyncFnOnce(Arc<Inner<T, S>>) -> Result<R, TimerManagerError<T::Error>>,
+    ) -> Result<R, TimerManagerError<T::Error>> {
+        let Some(inner) = self.inner.load_full() else {
+            return Err(TimerManagerError::InvalidContext);
+        };
+        let mut shutdown_rx = inner.shutdown_rx.clone();
+        select! {
+            biased;
+            _ = shutdown_rx.wait_for(|v| *v >= ShutdownPhase::Cancelling) => Err(TimerManagerError::Shutdown),
+            result = operation(inner) => result,
+        }
+    }
+
     /// Run a cancellable operation, short-circuiting if already shutdown or
     /// cancelled.
     ///
@@ -366,19 +383,19 @@ where
         .await
     }
 
-    /// Applies the change under the shutdown watch only. The timeout cancels
-    /// an attempt whose handler call overran, and the held timers of that call
-    /// must still apply.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
-        let Some(inner) = self.inner.load_full() else {
-            return Err(TimerManagerError::InvalidContext);
-        };
-        let mut shutdown_rx = inner.shutdown_rx.clone();
-        select! {
-            biased;
-            _ = shutdown_rx.wait_for(|v| *v >= ShutdownPhase::Cancelling) => Err(TimerManagerError::Shutdown),
-            result = apply(&inner.timers, &inner.key, change) => result,
-        }
+        self.flush_timers(async |inner| apply(&inner.timers, &inner.key, change).await)
+            .await
+    }
+
+    async fn may_have_application_timer(&self, time: CompactDateTime) -> Result<bool, Self::Error> {
+        self.flush_timers(async |inner| {
+            inner
+                .timers
+                .may_have_application_timer(&inner.key, time)
+                .await
+        })
+        .await
     }
 
     fn scheduled(

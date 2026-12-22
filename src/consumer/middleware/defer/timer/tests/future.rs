@@ -25,11 +25,12 @@ use crate::test_util::{init_global_test_tracing, sampled_remote_context};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::store::memory::memory_store;
-use crate::timers::store::{SegmentVersion, TriggerStore};
+use crate::timers::store::operations::TriggerOperations;
+use crate::timers::store::{SegmentVersion, Slab, TriggerStore};
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerChange, TimerType, Trigger};
 use color_eyre::eyre::{OptionExt, Result};
-use futures::{StreamExt, pin_mut};
+use futures::{StreamExt, TryStreamExt, pin_mut};
 use opentelemetry::Context;
 use opentelemetry::trace::TraceContextExt;
 use serde_json::Value;
@@ -42,6 +43,12 @@ use uuid::Uuid;
 const APPLICATION: TimerType = TimerType::Application;
 const RETRY: TimerType = TimerType::DeferredTimer;
 const THIRTY_DAYS: CompactDuration = CompactDuration::new(30 * 24 * 60 * 60);
+
+enum Index {
+    Both,
+    Key,
+    Slab,
+}
 
 #[derive(Clone, Copy)]
 enum Arrival {
@@ -138,10 +145,11 @@ async fn a_future_queue_head_moves_only_the_retry() -> Result<()> {
 #[tokio::test]
 async fn a_repeated_future_schedule_delivers_once() -> Result<()> {
     for held in [false, true] {
-        for behind in [false, true] {
-            for order in [[RETRY, APPLICATION], [APPLICATION, RETRY]] {
+        for order in [[RETRY, APPLICATION], [APPLICATION, RETRY]] {
+            for behind in [false, true] {
                 repeated_schedule(held, behind, order).await?;
             }
+            repeat_after_due(held, order).await?;
         }
     }
     Ok(())
@@ -200,6 +208,113 @@ async fn repeated_schedule(held: bool, behind: bool, order: [TimerType; 2]) -> R
 
     // The application timer can join the queue before the retry fires.
     // In that order a second retry delivers the other timer.
+    let calls = deliver(&context, queue, &key, order).await?;
+    assert_eq!(calls, 2, "a repeated schedule changed the delivery count");
+    assert_eq!(
+        applications,
+        [other],
+        "the manager also owned the queued time"
+    );
+    assert_eq!(wrapped.scheduled(APPLICATION).await?, []);
+    assert_eq!(context.durable_scheduled(RETRY), []);
+    Ok(())
+}
+
+/// A message holds the key while the retry and the application timer
+/// become due. A repeat must leave the application timer with one owner.
+async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
+    let key = Key::from("repeat-due");
+    let mut segment = test_segment("repeat-due", 300_u32);
+    segment.version = SegmentVersion::V6;
+    let time = CompactDateTime::from(CompactDateTime::now()?.epoch_seconds() - 600);
+    let head = CompactDateTime::from(time.epoch_seconds() - 20);
+    let wake = CompactDateTime::from(time.epoch_seconds() - 10);
+    let slab = Slab::from_time(segment.slab_size, time);
+    for index in [Index::Both, Index::Key, Index::Slab] {
+        let queue = MemoryTimerDeferStore::default();
+        queue
+            .defer_first_timer(&Trigger::for_testing(key.clone(), head, APPLICATION))
+            .await?;
+        let store = memory_store(segment.clone()).with_queue(queue.clone());
+        store.insert_segment().await?;
+        store.insert_slab(slab.clone()).await?;
+        let original = Trigger::for_testing(key.clone(), time, APPLICATION);
+        match index {
+            Index::Both => {}
+            Index::Key => store.operations().upsert_key_trigger(original).await?,
+            Index::Slab => {
+                store
+                    .operations()
+                    .insert_slab_trigger(slab.clone(), original)
+                    .await?
+            }
+        }
+        let (_stream, manager, shutdown) = setup_timer_manager_with_store(
+            store.clone(),
+            ShutdownPhase::default(),
+            &Telemetry::new(),
+        )
+        .await?;
+        let context = PartitionEventContext::new(
+            key.clone(),
+            shutdown.subscribe(),
+            watch::channel(false),
+            manager.clone(),
+            UnavailableState::<Value>::new(),
+        );
+        let wrapped = TimerDeferContext::new(context, queue.clone(), key.clone());
+        if matches!(index, Index::Both) {
+            SCHEDULE_TIME
+                .scope(head, wrapped.schedule(time, APPLICATION))
+                .await?;
+            assert_eq!(manager.scheduled_times(&key, APPLICATION).await?, [time]);
+        }
+        if held {
+            let mut change = TimerChange::default();
+            change.schedule(time, Context::new());
+            change.unschedule(head);
+            wrapped.cancel();
+            wrapped.apply_timers(&change).await?;
+        } else {
+            wrapped.schedule(time, APPLICATION).await?;
+            wrapped.unschedule(head, APPLICATION).await?;
+        }
+
+        // Dispatch the durable slab entries and the retry in either order.
+        let recorded = MockEventContext::<Value>::new();
+        recorded.clear_and_schedule(wake, RETRY).await?;
+        let entries = store
+            .get_slab_triggers_all_types(slab.id())
+            .try_collect::<Vec<_>>()
+            .await?;
+        for trigger in &entries {
+            recorded.schedule(trigger.time, trigger.timer_type).await?;
+        }
+        let rows = queue.deferred_times(&key).await?;
+        let calls = deliver(&recorded, queue, &key, order).await?;
+        assert_eq!(
+            calls, 1,
+            "the repeat changed the delivery count after its due time"
+        );
+        assert!(rows.is_empty(), "the queue copied a managed timer");
+        let [entry] = entries.as_slice() else {
+            return Err(color_eyre::eyre::eyre!("the repeat lost the slab entry"));
+        };
+        assert_eq!((entry.time, entry.timer_type), (time, APPLICATION));
+        assert_eq!(
+            manager.current_timer_tag(&key, time, APPLICATION).await?,
+            Some(entry.tag)
+        );
+    }
+    Ok(())
+}
+
+async fn deliver(
+    context: &MockEventContext<Value>,
+    queue: MemoryTimerDeferStore,
+    key: &Key,
+    order: [TimerType; 2],
+) -> Result<usize> {
     let probe = OutcomeHandler::new();
     let handler = retry(defer_handler(probe.clone(), queue, "repeat".into(), 0)?)?;
     for kind in order.into_iter().chain([RETRY]) {
@@ -211,19 +326,7 @@ async fn repeated_schedule(held: bool, behind: bool, order: [TimerType; 2]) -> R
             context.unschedule(at, kind).await?;
         }
     }
-    assert_eq!(
-        probe.timer_calls().len(),
-        2,
-        "a repeated schedule changed the delivery count"
-    );
-    assert_eq!(
-        applications,
-        [other],
-        "the manager also owned the queued time"
-    );
-    assert_eq!(wrapped.scheduled(APPLICATION).await?, []);
-    assert_eq!(context.durable_scheduled(RETRY), []);
-    Ok(())
+    Ok(probe.timer_calls().len())
 }
 
 /// A retry in thirty days cannot cover a new row with seven days of retention.

@@ -157,8 +157,8 @@ impl CassandraTimerDeferStore {
     }
 
     /// A V5 hint can outlive its row. The reverse read confirms a hint
-    /// at the tail. Check any other hint at its exact time. Use the
-    /// live row's TTL in both cases.
+    /// at the tail. Otherwise find the unsigned minimum across the
+    /// signed ranges. Use the live row's TTL in both cases.
     async fn read_next_static(
         &self,
         segment_id: &Uuid,

@@ -113,6 +113,11 @@ pub(super) enum Start<E> {
     },
     /// Aborts a delivery, or the delivered attempt with `tag`.
     Abort { id: TriggerId, tag: i32 },
+    /// Checks one coordinate after earlier changes on its lane.
+    MayHaveSlabRow {
+        id: TriggerId,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 /// An insert that the actor started.
@@ -259,6 +264,15 @@ where
             .await
     }
 
+    /// Only the owner of a slab can rule out a row.
+    pub(crate) async fn may_have_slab_row(
+        &self,
+        id: TriggerId,
+    ) -> Result<bool, TimerSchedulerError<E>> {
+        self.request(|reply| Command::Start(Start::MayHaveSlabRow { id, reply }))
+            .await
+    }
+
     /// Lists the times of a key that memory decides.
     pub(crate) async fn list(
         &self,
@@ -302,6 +316,7 @@ impl<E> Start<E> {
             Self::Insert { trigger, .. } => (trigger.key.clone(), trigger.timer_type),
             Self::Unschedule { id, .. }
             | Self::Complete { id, .. }
+            | Self::MayHaveSlabRow { id, .. }
             | Self::Fire { id, .. }
             | Self::Abort { id, .. } => (id.key.clone(), id.timer_type),
             Self::UnscheduleAll {

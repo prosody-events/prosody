@@ -1,15 +1,13 @@
 //! Application timer operations across the timer manager and the defer queue.
 
 pub use super::super::error::TimerDeferContextError;
+use super::replacement::{Replacement, ReplacementError, check_access};
+use super::store::TimerDeferStore;
 use crate::Key;
 use crate::batch::BatchAccessError;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
-use crate::consumer::middleware::defer::timer::replacement::{
-    Replacement, ReplacementError, check_access,
-};
-use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::otel::{context_with_parent, mark_failed};
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::timers::change::{Entry, Flush};
@@ -122,9 +120,8 @@ where
             .map_err(TimerDeferContextError::Store)
     }
 
-    /// Only one store can own a waiting time. V5 could queue future timers.
-    /// The manager handles new arrivals before a future head so they can
-    /// advance the retry when they fire.
+    /// A timer keeps its owner when it becomes due. The manager can still
+    /// have a due timer while its key is busy. V5 could queue future timers.
     async fn route(
         &self,
         head: CompactDateTime,
@@ -137,19 +134,25 @@ where
             if row.cleared.load(Ordering::Acquire) {
                 return Ok(Schedule::Manager);
             }
+        } else if time == head {
+            return Ok(Schedule::Waiting);
         }
+
         let now = CompactDateTime::now()
             .map_err(|_| TimerDeferContextError::Replacement(ReplacementError::Uncertain))?;
         #[cfg(test)]
         let now = SCHEDULE_TIME.try_with(|time| *time).unwrap_or(now);
-        if time.max(head) <= now {
+        if time.max(head) <= now
+            && !self
+                .inner
+                .may_have_application_timer(time)
+                .await
+                .map_err(TimerDeferContextError::Context)?
+        {
             return Ok(Schedule::Append);
         }
-        if time < head {
-            return Ok(Schedule::Manager);
-        }
-        if time == head
-            || self
+        if time > head
+            && self
                 .store
                 .has_time(&self.key, time)
                 .await
@@ -310,23 +313,19 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        if self.pass_through(timer_type)? {
-            return self
-                .inner
-                .clear_and_schedule(time, timer_type)
-                .await
-                .map_err(TimerDeferContextError::Context);
-        }
-
-        if let Some(replacement) = &self.replacement {
+        let deferred = if self.pass_through(timer_type)? {
+            false
+        } else if let Some(replacement) = &self.replacement {
             let mut change = TimerChange::default();
             change.clear_and_schedule(time, Span::current().context());
             return self.clear_reload(&change, replacement).await;
-        }
-        let deferred = self.head().await?.is_some();
+        } else {
+            self.head().await?.is_some()
+        };
+
         // Write the new timer first, so a crash never loses it.
         self.inner
-            .clear_and_schedule(time, TimerType::Application)
+            .clear_and_schedule(time, timer_type)
             .await
             .map_err(TimerDeferContextError::Context)?;
         if deferred {

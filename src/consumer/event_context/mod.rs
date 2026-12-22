@@ -193,6 +193,24 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
 
+    /// Return false only if the manager cannot own this application timer.
+    /// The defer queue uses this check before it accepts a due timer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the timer lookup error.
+    fn may_have_application_timer(
+        &self,
+        time: CompactDateTime,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        async move {
+            Ok(self
+                .scheduled(TimerType::Application)
+                .await?
+                .contains(&time))
+        }
+    }
+
     /// Applies held application timer calls. Prosody calls this method at each
     /// `commit()` and at the end of the attempt. It passes the
     /// calls that no earlier flush applied. The default replays the change

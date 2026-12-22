@@ -271,6 +271,11 @@ where
             timers.abort(&id, tag);
             None
         }
+        Start::MayHaveSlabRow { id, reply } => {
+            let slab = Slab::from_time(state.segment.slab_size, id.time);
+            let _ = reply.send(!owns_slab(state, slab.id()) || timers.has_entry(&id));
+            None
+        }
     };
     if let Some(change) = returned.and_then(Ticket::into_change) {
         end(state, timers, change, Outcome::Unchanged);

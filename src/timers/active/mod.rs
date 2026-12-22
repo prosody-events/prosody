@@ -312,6 +312,11 @@ impl Timers {
         Poll::Ready(Some(trigger))
     }
 
+    /// An empty entry still protects a possible row after an abort.
+    pub(crate) fn has_entry(&mut self, id: &TriggerId) -> bool {
+        get_mut(&mut self.entries, &id.key, id.time, id.timer_type).is_some()
+    }
+
     /// Lists the times of `key` that memory decides: the ones with a waiting
     /// attempt, and the ones that fire with no attempt waiting.
     pub(crate) fn list(
