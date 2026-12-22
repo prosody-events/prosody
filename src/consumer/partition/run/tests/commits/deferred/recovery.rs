@@ -11,7 +11,8 @@ use crate::state::session::Reload;
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::tests::support::Hold;
 use crate::tests::transactional::broker::Broker;
-use crate::timers::retry::Authority;
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::retry::{Authority, Completion, RetryWrite};
 use color_eyre::eyre::bail;
 use parking_lot::Mutex;
 
@@ -156,8 +157,52 @@ impl Fixture {
         self.check_crash(Stall::Clearing).await
     }
 
+    /// A conflicting instruction must leave the decision for repair.
+    async fn conflicts(&self) -> Result<()> {
+        let slot = self
+            .store
+            .retry_slot(&self.original.key)
+            .await?
+            .ok_or_eyre("missing retry after publication")?;
+        let changes: [fn(&mut Completion); 4] = [
+            |work| work.retry.tag ^= 1_i32,
+            |work| work.retry.time = CompactDateTime::MIN,
+            |work| work.original.tag ^= 1_i32,
+            |work| work.original.time = CompactDateTime::MIN,
+        ];
+        for change in changes {
+            let mut damaged = slot.clone();
+            let work = damaged
+                .completion
+                .as_mut()
+                .ok_or_eyre("missing instruction")?;
+            change(work);
+            self.store.write_retry(&damaged, RetryWrite::Keep).await?;
+
+            let broker = self.restart();
+            let owner = selected::owner(
+                &self.cells,
+                self.dedup.clone(),
+                self.store.segment_id(),
+                &broker,
+                self.decisions.clone(),
+            )?;
+            let (_stream, shared, _shutdown) = self.start().await?;
+            ensure!(
+                timeout(GUARD, owner.recover(&shared.timers)).await?.is_err(),
+                "recovery accepted a conflicting instruction {damaged:?}"
+            );
+            self.check_crash(Stall::Clearing).await?;
+        }
+        self.store.write_retry(&slot, RetryWrite::Keep).await?;
+        Ok(())
+    }
+
     /// Stop after the recovery owner clears the decision but before it sees the reply.
     pub(super) async fn interrupt(&self) -> Result<()> {
+        if self.wakeup.timer_type == TimerType::DeferredTimer {
+            self.conflicts().await?;
+        }
         let crashed = &self.tally.crashed;
         let broker = self.restart();
         let partial = selected::owner(

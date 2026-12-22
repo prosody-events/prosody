@@ -19,7 +19,7 @@ use crate::state::tests::support::HoldingCellStore;
 use crate::state::{CollectionId, EventRef, StateKey, StateName, StateType};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
-use crate::timers::retry::Authority;
+use crate::timers::retry::{Authority, RetryWrite};
 use color_eyre::eyre::bail;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -271,10 +271,7 @@ impl Fixture {
         Ok(())
     }
 
-    /// A later append can reuse both the original time and tag.
-    async fn reuse(&self, retry: TimerEventRef) -> Result<()> {
-        let key = &self.original.key;
-        self.queue.append_deferred_timer(&self.original).await?;
+    async fn admit_again(&self) -> Result<Admission> {
         let manager = test_manager(
             self.raw.clone(),
             self.dedup.clone(),
@@ -284,13 +281,49 @@ impl Fixture {
             MemoryLoader::<Value>::new(),
         );
         let (_stream, shared, _shutdown) = self.start().await?;
-        let admitted = timeout(
+        Ok(timeout(
             GUARD,
-            manager.admit(key.clone(), &shared.timers, &shared.shutdown_rx),
+            manager.admit(self.original.key.clone(), &shared.timers, &shared.shutdown_rx),
         )
-        .await?;
+        .await?)
+    }
+
+    /// A later append can reuse both the original time and tag. Even then
+    /// the committed stage must match both parts of the retry identity.
+    async fn reuse(&self, retry: TimerEventRef) -> Result<()> {
+        let key = &self.original.key;
+        self.queue.append_deferred_timer(&self.original).await?;
+        let slot = self
+            .store
+            .retry_slot(key)
+            .await?
+            .ok_or_eyre("missing retry after admission")?;
+        let mut damaged = slot.clone();
+        for changed in [
+            TimerEventRef {
+                time: CompactDateTime::MIN,
+                ..identity(&self.wakeup)
+            },
+            TimerEventRef {
+                tag: self.wakeup.tag ^ 1_i32,
+                ..identity(&self.wakeup)
+            },
+        ] {
+            damaged
+                .completion
+                .as_mut()
+                .ok_or_eyre("missing instruction")?
+                .retry = changed;
+            self.store.write_retry(&damaged, RetryWrite::Keep).await?;
+            ensure!(
+                self.admit_again().await? == Admission::Incomplete,
+                "admission accepted a conflicting retry {changed:?}"
+            );
+        }
+
+        self.store.write_retry(&slot, RetryWrite::Keep).await?;
         ensure!(
-            admitted == Admission::Fresh
+            self.admit_again().await? == Admission::Fresh
                 && self
                     .queue
                     .recover(key, self.original.time, self.original.tag, None, None)
