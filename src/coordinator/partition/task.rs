@@ -90,8 +90,10 @@ where
 
         // The clock read comes before the first enqueue, so the deadline
         // never counts from a later time than the oldest record.
-        let deadline =
-            CompactDateTime::now().and_then(|now| now.add_duration(self.settings.window));
+        let now = CompactDateTime::now();
+        #[cfg(test)]
+        let now = self.probe.clock.lock().map_or(now, Ok);
+        let deadline = now.and_then(|now| now.add_duration(self.settings.window));
         let deadline = match deadline {
             Ok(deadline) => deadline,
             Err(clock) => {
@@ -126,8 +128,8 @@ where
             guard,
             stopped: self.stopped.clone(),
         };
-        let decision = match self.decision(batch, &members, &outputs, deadline) {
-            Ok(decision) => decision,
+        let update = match self.decision(batch, &members, &outputs, deadline) {
+            Ok(update) => update,
             Err(end) => {
                 drop(slot);
                 confirm(lease.abort().await);
@@ -140,7 +142,7 @@ where
         };
         // From this write on, the batch belongs to recovery until it retires.
         let alert = RetryAlert::default();
-        let decide = writer.write(Update::decide(&decision), &alert, || self.revoked());
+        let decide = writer.write(update, &alert, || self.revoked());
         let Ok(writer) = decide.await else {
             warn!(
                 segment = ?self.segment,
@@ -259,8 +261,12 @@ where
         members: &Members,
         outputs: &[Output],
         deadline: CompactDateTime,
-    ) -> Result<Decision, End> {
+    ) -> Result<Update, End> {
         let aborted = || End::Undecided(Undecided::Aborted);
+        if self.stopped() {
+            return Err(aborted());
+        }
+
         let runs = batch.with(|entries| {
             if departed(entries, members) {
                 return Err(End::Again);
@@ -285,7 +291,7 @@ where
             version, limits, ..
         } = &self.settings;
         let decision = Decision::new(BatchId::new(), version.clone(), deadline, runs, *limits);
-        decision
+        let decision = decision
             .inspect_err(|invalid| {
                 error!(
                     segment = ?self.segment,
@@ -295,7 +301,29 @@ where
                      keyed state of each run, and abandons its events. Report this defect."
                 );
             })
-            .map_err(|_| aborted())
+            .map_err(|_| aborted())?;
+        let update = Update::decide(&decision);
+        drop(decision);
+
+        // Check the deadline only before the first write. The store can
+        // apply a write and lose its acknowledgment. Each retry must send
+        // the same bytes even after the deadline.
+        let now = CompactDateTime::now();
+        #[cfg(test)]
+        let now = self.probe.clock.lock().map_or(now, Ok);
+        if !matches!(now, Ok(time) if time < deadline) {
+            self.stopped.store(true, Ordering::Release);
+            error!(
+                segment = ?self.segment,
+                %deadline,
+                ?now,
+                "Prosody cannot verify that the recovery deadline is in the future. It stops \
+                 the partition and aborts the batch. Check the clock and the delay before \
+                 the decision write."
+            );
+            return Err(aborted());
+        }
+        Ok(update)
     }
 
     /// Commits the Kafka transaction of a decided batch after every member
