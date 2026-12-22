@@ -14,7 +14,7 @@ pub(crate) struct StoredSuccessor {
 }
 
 /// The minimum hint mirrors the whole delivery, including its explicit request.
-#[derive(Clone, Debug, DeserializeValue, SerializeValue)]
+#[derive(Clone, Debug, PartialEq, Eq, DeserializeValue, SerializeValue)]
 pub(super) struct DeferredNextTimer {
     pub time: CompactDateTime,
     pub span: HashMap<String, String>,
@@ -27,7 +27,7 @@ cassandra_queries! {
     pub struct Queries {
         /// The last signed time bounds the queue. A stamp alone has no time.
         get_next_static: (
-            "SELECT next_timer, retry_count, TTL(next_timer), TTL(retry_count), original_time, applied_stage_id, TTL(applied_stage_id) FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
+            "SELECT next_timer, retry_count, TTL(span), TTL(retry_count), original_time, applied_stage_id, TTL(applied_stage_id) FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
             TABLE_DEFERRED_TIMERS
         ),
 

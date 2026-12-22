@@ -31,7 +31,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
     async fn get_next_deferred_timer(&self, key: &Key) -> Result<Option<Selected>, Self::Error> {
         let cached = self.cache.get(key);
-        let hit = cached.is_some();
+        let from_cache = cached.is_some();
         let value = match cached {
             Some(entry) => entry,
             None => self.resolve_cache_or_read(key).await?.1,
@@ -51,7 +51,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                 .await?;
         }
         Ok(Some(Selected {
-            trigger: self.reconstruct_trigger(key, &entry.head, hit),
+            trigger: self.reconstruct_trigger(key, &entry.head, from_cache),
             retry_count: entry.retry_count,
             next: entry.head.next,
             context: entry.head.context,

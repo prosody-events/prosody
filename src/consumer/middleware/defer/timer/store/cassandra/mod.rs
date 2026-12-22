@@ -66,7 +66,7 @@ type ProbedRow = (
     Option<i32>,
 );
 
-/// Head, count, their TTLs, largest signed time, stage and stamp TTL.
+/// Hint, count, tail TTL, count TTL, largest signed time, stage and stamp TTL.
 type StaticRow = (
     Option<DeferredNextTimer>,
     Option<i32>,
@@ -156,8 +156,9 @@ impl CassandraTimerDeferStore {
         trigger
     }
 
-    /// Read the tail with the static hint. A live tail without a hint
-    /// requires repair, even when the retry count also expired.
+    /// A V6 hint can outlive its row. The reverse read confirms a hint
+    /// at the tail. Check any other hint at its exact time. Use the
+    /// live row's TTL in both cases.
     async fn read_next_static(
         &self,
         segment_id: &Uuid,
@@ -176,7 +177,7 @@ impl CassandraTimerDeferStore {
             .maybe_first_row::<StaticRow>()
             .map_err(CassandraStoreError::from)?;
 
-        let Some((hint, count, next_ttl, retry_ttl, Some(last), applied, stamp_ttl)) = row_opt
+        let Some((hint, count, tail_ttl, retry_ttl, Some(last), applied, stamp_ttl)) = row_opt
         else {
             return Ok(Cached::lasting(None));
         };
@@ -184,9 +185,11 @@ impl CassandraTimerDeferStore {
             u32::try_from(count.unwrap_or_default()).map_err(|_| TimerConflict::Invalid)?;
         let bound = Bound::AtMost(i32::from(last));
         let (head, ttl) = match hint {
-            Some(row) if row.tag.is_some() => (row.decode(self, start, next_ttl)?, next_ttl),
+            Some(row) if row.time == last && row.tag.is_some() => {
+                (row.decode(self, start, tail_ttl)?, tail_ttl)
+            }
             hint => {
-                let mut candidate = match hint {
+                let mut candidate = match &hint {
                     Some(hint) => self.lookup(*segment_id, key, hint.time).await?,
                     None => None,
                 };
@@ -197,10 +200,11 @@ impl CassandraTimerDeferStore {
                     return Ok(Cached::lasting(None));
                 };
                 let mut row = raw.decode(self, start, ttl)?;
-                let ttl = row.ttl()?;
-                self.repair(*segment_id, key, raw, ttl).await?;
-                row.legacy = false;
-                (row, Some(ttl))
+                if row.legacy || hint.as_ref() != Some(&raw) {
+                    self.repair(*segment_id, key, raw, row.ttl()?).await?;
+                    row.legacy = false;
+                }
+                (row, ttl)
             }
         };
         Ok(Cached::read(
@@ -312,9 +316,7 @@ impl CassandraTimerDeferStore {
     }
 }
 
-fn probed(
-    result: QueryResult,
-) -> Result<Option<StoredRow>, CassandraStoreError> {
+fn probed(result: QueryResult) -> Result<Option<StoredRow>, CassandraStoreError> {
     let row = result.into_rows_result()?.maybe_first_row::<ProbedRow>()?;
     Ok(row.and_then(|(time, span, tag, successor, ttl)| {
         time.map(|time| {

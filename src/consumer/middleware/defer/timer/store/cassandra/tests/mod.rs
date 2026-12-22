@@ -1,3 +1,4 @@
+mod expiry;
 mod invariant;
 mod legacy_repair;
 mod overlap;
@@ -13,6 +14,15 @@ use crate::test_util::{TEST_KEYSPACE, integration_test_count};
 use crate::{ConsumerGroup, Partition, Topic};
 use chrono::Utc;
 use scylla::value::Unset;
+use scylla::{DeserializeValue, SerializeValue};
+
+/// The minimum hint before the successor migration.
+#[derive(Debug, DeserializeValue, PartialEq, Eq, SerializeValue)]
+struct LegacyHint {
+    time: CompactDateTime,
+    span: HashMap<String, String>,
+    tag: Option<i32>,
+}
 
 /// Test helper methods on the store. The test modules use them to read raw
 /// Cassandra partition state and to seed legacy fixtures.

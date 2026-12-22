@@ -4,15 +4,6 @@ use crate::consumer::middleware::defer::timer::store::Next;
 use crate::test_util::sampled_remote_context;
 use color_eyre::eyre::eyre;
 use opentelemetry::trace::TraceContextExt;
-use scylla::{DeserializeValue, SerializeValue};
-
-/// The minimum hint before the successor migration.
-#[derive(Debug, DeserializeValue, PartialEq, Eq, SerializeValue)]
-struct LegacyHint {
-    time: CompactDateTime,
-    span: HashMap<String, String>,
-    tag: Option<i32>,
-}
 
 /// Asserts the persisted static `next_timer` anchor for `k` has the
 /// expected time (or is absent). `None` handles the unrepaired/empty case.
