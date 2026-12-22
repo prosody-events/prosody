@@ -196,7 +196,7 @@ async fn start_client<T, P, SP, C, D>(
     providers: PartitionProviders<P, SP, D>,
     reader: Reader<C>,
     watermark_version: Arc<WatermarkVersion>,
-    handles: ContextHandles,
+    context: ContextHandles,
     version: Arc<str>,
 ) -> Result<Arc<BaseConsumer<impl ConsumerContext + use<T, P, SP, C, D>>>, ConsumerError>
 where
@@ -218,7 +218,7 @@ where
             providers,
             reader,
             watermark_version,
-            handles,
+            context,
             version,
         )?
         .into_client(&client_config(&consumer_config)?)?;
