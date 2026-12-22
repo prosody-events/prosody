@@ -379,25 +379,21 @@ cannot undo an earlier successful commit.
 
 ### Deferred timers at their own fire time
 
-A handler can request another delivery at the original time of a deferred
-application timer. A retry can occur much later. Compare the requested
-time with the original fire time.
+The final decision names both the retry that fired and the application
+timer it loaded. A context commit retires neither. Keep the decision
+format unchanged. Timer changes stay outside the Kafka transaction.
 
-Recover committed sends and keyed state before retrying the timer.
-Use the original tag for deduplication. A context commit leaves the
-current delivery eligible. Only final settlement retires that delivery.
-
-The [timer store](deferred-timer-replacement.md) owns the successor.
-Keep the original row and tag until settlement. Record at most one
-successor there. On success, replace the tag in place or remove the
-completed timer. Never add the successor to `pending_sends`. The same
-rule must work when the handler sends nothing.
+Follow the [timer recovery rule](deferred-timer-replacement.md#recovery)
+after publication and before clearing the decision. The timer store owns
+the request for another delivery. Another timer can become the head
+before a crash. Retire only the original delivery.
 
 [Issue #242](https://github.com/prosody-events/prosody/issues/242)
-tracks this fix in parallel. A crash after the decision can still lose
-a successor held only in memory. Until the candidate passes the
-[timer checks](deferred-timer-replacement.md#verification), exclude
-workloads that rely on that successor from activation.
+tracks the [V7 timer layout](deferred-timer-replacement.md#retention-and-upgrade)
+separately. Keep transactional sends off inputs that can reload deferred
+application timers until the candidate passes the
+[timer checks](deferred-timer-replacement.md#verification). This includes
+existing queues and calls that request no successor.
 
 ## Deduplication and ownership
 
