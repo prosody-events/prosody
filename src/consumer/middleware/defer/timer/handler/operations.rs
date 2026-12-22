@@ -20,6 +20,18 @@ use crate::telemetry::event::TimerEventType;
 use crate::timers::datetime::{CompactDateTime, CompactDateTimeError};
 use crate::timers::{TimerType, Trigger};
 
+/// Once the move starts, the fired retry can be stale. A failed or
+/// cancelled write must stop dispatch until recovery reads the slot.
+struct RetryMove<'a, C: EventContext>(Option<&'a C>);
+
+impl<C: EventContext> Drop for RetryMove<'_, C> {
+    fn drop(&mut self) {
+        if let Some(context) = self.0 {
+            stop(context);
+        }
+    }
+}
+
 impl<T, S, D> TimerDeferHandler<T, S, D>
 where
     T: FallibleHandler,
@@ -282,8 +294,7 @@ where
         Ok(TimerDeferOutput::NoInner)
     }
 
-    /// Schedules the next retry, then records the attempt.
-    /// Timer first, then store: the timer still fires on a partial failure.
+    /// Move the retry before the count write so the queue keeps its wakeup.
     async fn re_defer<C>(
         &self,
         context: &C,
@@ -293,12 +304,15 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
+        let mut pending = RetryMove(Some(context));
         self.schedule_retry_timer(context, retry_count.saturating_add(1))
             .await?;
-        self.store
+        let count = self.store
             .increment_retry_count(key, retry_count)
             .await
-            .map_err(DeferError::Store)
+            .map_err(DeferError::Store)?;
+        pending.0 = None;
+        Ok(count)
     }
 
     /// A transient error keeps the delivery. A permanent error ends it.

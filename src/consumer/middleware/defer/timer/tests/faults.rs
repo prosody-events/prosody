@@ -8,6 +8,8 @@ use super::types::{ApplicationTimerOutcome, DeferredTimerOutcome, TimerTrace, Ti
 use super::{HandlerOutcome, OutcomeHandler, TestHarness};
 use crate::Key;
 use crate::consumer::EventHandler;
+use crate::consumer::event_context::EventContext;
+use crate::error::ErrorCategory;
 use crate::consumer::middleware::defer::timer::store::{Selected, TimerDeferStore};
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::TimerError;
@@ -283,6 +285,53 @@ async fn an_unreadable_queue_stops_the_owner() -> color_eyre::Result<()> {
         assert_eq!(aborted.load(Ordering::SeqCst), 1);
         assert_eq!(harness.inner_handler.timer_calls(), [] as [Key; 0]);
         assert_eq!(harness.store.deferred_times(key).await?, [time]);
+        scope.end().await;
+    }
+    Ok(())
+}
+
+/// The outer retry loop must never invoke the handler again with the old
+/// retry after the slot move or the count write fails.
+#[tokio::test(start_paused = true)]
+async fn a_failed_retry_move_stops_dispatch() -> color_eyre::Result<()> {
+    for fail_count in [true, false] {
+        let harness = TestHarness::new()?;
+        let key = harness.contexts[0].key();
+        let time = CompactDateTime::from(1000_u32);
+        let active = Trigger::for_testing(key.clone(), time, TimerType::Application);
+        harness.store.defer_first_timer(&active).await?;
+        harness.inner_handler.set_outcome(HandlerOutcome::Transient);
+
+        let fired = CompactDateTime::from(1001_u32);
+        let (scope, trigger) = dispatch(key, Uuid::new_v4(), fired);
+        let context = MockEventContext::new().with_session(scope.handle());
+        context.clear_and_schedule(fired, TimerType::DeferredTimer).await?;
+        let fault = &harness.failable_store.next_fault;
+        let context = if fail_count {
+            fault.set(Some((StoreOp::IncrementRetryCount, FaultKind::Transient)));
+            context
+        } else {
+            context.with_timer_failures(1, ErrorCategory::Transient)
+        };
+
+        let (timer, committed, aborted) = RecordingTimer::new(trigger);
+        let handler = retry(harness.handler.clone())?;
+        EventHandler::on_timer(&handler, context.clone(), timer, DemandType::Normal).await;
+        assert_eq!(harness.inner_handler.timer_calls(), std::slice::from_ref(key), "the stale retry ran the handler again");
+        assert!(scope.handle().recovery_owns(), "an uncertain retry stayed with the handler");
+        assert_eq!(committed.load(Ordering::SeqCst), 0);
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.store.deferred_times(key).await?, [time]);
+        assert_eq!(harness.store.is_deferred(key).await?, Some(0));
+
+        let retries = context.durable_scheduled(TimerType::DeferredTimer);
+        assert_eq!(retries.len(), 1);
+        if fail_count {
+            assert_eq!(fault.phase().take_consumed(), Some(FaultKind::Transient));
+            assert_ne!(retries, [fired], "the count write failed before the retry moved");
+        } else {
+            assert_eq!(retries, [fired]);
+        }
         scope.end().await;
     }
     Ok(())
