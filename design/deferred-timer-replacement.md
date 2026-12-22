@@ -1,354 +1,337 @@
-# Preserve the next delivery of a deferred timer
+# One schedule for application timers
 
-**Proposal** · [Implementation and verification](https://github.com/prosody-events/prosody/issues/242) · [Transactional sends](transactional-sends.md#deferred-timers-at-their-own-fire-time)
+**Proposal** · [Timer defect](https://github.com/prosody-events/prosody/issues/242) · [Transactional sends](transactional-sends.md#deferred-timers-at-their-own-fire-time)
 
-The handler of deferred timer A can request delivery B at the same time T.
-A crash must preserve B after success and leave A available after an abort.
+A handler runs timer A at time T. It can request another delivery B at T.
+A successful commit must preserve B until it runs, expires or the application
+cancels it. An interruption can repeat an uncommitted call. Keep handlers
+idempotent.
 
-**Keep A until the outcome is durable. Finish A before another event can
-use the key.** A commit inside the handler leaves A eligible.
+**The schedule for the key owns every application delivery.** Deferral
+changes when the key can run. No timer moves between stores.
+
+## Separate the decisions
+
+| Question | Answer | Owner |
+| --- | --- | --- |
+| What exists? | An ordered set of times, each with one delivery and at most one successor | Schedule |
+| When can it run? | The later of the first time and the retry deadline | Retry policy |
+| Which call ran? | The selected delivery and, for a retry, the retry identity | Selection |
+| What committed? | The final Kafka decision, a committed stage or the local schedule change | Settlement |
+| How does the owner find work? | A time and key in the slab index | Scheduler |
+
+A slab can contain an obsolete entry after a failed delete. If that entry
+can run a handler, a successful clear can resurrect a cancelled timer.
+The scheduler can only ask the owner to inspect the key. A separate
+deferred queue would require another decision about who owns A after
+each partial transfer. Remove that decision and the transfer.
+
+Keep deferred messages and state recovery independent. Use the same
+schedule for normal timers, retries, commits and direct calls from hooks.
+A change in the clock must never change the destination of a write.
 
 ## Identity and ownership
 
-The retry R wakes the key. The [reload](../src/consumer/middleware/defer/timer/handler/operations.rs)
-selects A when R fires. Use the [tag](../src/timers/mod.rs) to check a
-delivery at a known time. R and A have independent times and tags.
-Read the current retry slot before the handler starts. Reuse that
-snapshot for the next write. Only the current time and tag can dispatch.
-A stale wakeup can repair the index but cannot run the handler.
+Use one serial owner for each key in the assignment. Its lifetime covers
+selection through settlement. Cache eviction cannot create a second owner.
+Bound active work by the existing permits. Keep snapshots in a bounded
+assignment cache. Discard them on eviction, expiry, uncertain writes or
+a change of owner.
 
-Suppose R loads A at 10:00. The handler adds C at 09:00 and commits
-state without a send. Recovery must finish 10:00 and leave C first.
-Neither the current minimum nor the tag of R identifies A.
+Use these private Rust types at the boundaries. Keep their constructors
+with the operation that establishes each invariant.
 
-| Timer store | What it keeps |
+| Value | Construction and use |
 | --- | --- |
-| `deferred_timers`, at T | A and at most one waiting successor from an explicit commit |
-| [`timer_typed_keys`](../src/timers/store/cassandra/state.rs), inline retry slot | The wakeup and an optional instruction to finish the preceding delivery |
-| Slab index | Wakeups only |
+| `Wake(key, at)` | The scheduler supplies a hint. It has no delivery method. |
+| `Slot::One(A) \| Pair(A, B)` | One time holds both values. Require distinct tags. Each value owns its trace. |
+| `Eligibility::Ready \| Retry(R, count)` | R has its own time and tag. Only the retry policy creates R. |
+| `Source::Direct(A) \| Reload { retry: R, selected: A }` | Keep application and retry references distinct. Each reference has a time and tag. |
+| `Selected` | Only the key owner can select a due source. Consume this value once. Do not implement `Clone` or `Copy`. |
+| `ResultAtTime::Remove \| Install(B)` | Derive the result from the selected slot and the final request. |
+| `Pending::Kafka(source, result) \| State(stage, source, result)` | A state instruction always has a stage UUID. A checkpoint cannot produce either instruction. |
+| `Authorized` | Only a matching final proof can authorize a pending result. The local path consumes `Selected` directly. |
 
-Several times can each have a waiting successor. Only one call per key
-can await a final outcome. One instruction per key therefore suffices.
+Decode storage values once. Reject malformed pairs, incomplete identities
+and incompatible evidence. Types cannot prove that a read is current or
+that a write survived a crash. Check ownership, time and evidence at I/O.
 
 ## Apply timer calls
 
-Fold [timer calls](../src/timers/change/mod.rs) at T separately. Hide A
-in `scheduled()`. Show B once. Assign B a fresh tag distinct from A.
-Preserve its tag and trace on repeated schedules. Never register B twice.
+Use one pure transition for both backends. Give it the current selection,
+the affected slots, the retry policy and one command. Return the changes
+to the key and the old and new wake times. Read a neighbor only when
+the minimum can change. One executor applies the result.
 
-An explicit commit writes or cancels B on A's row. Skip unchanged writes.
-The change takes effect at the timer write, even if a later step fails.
-The final flush computes its result in memory and leaves that row alone.
+Fold the [timer calls](../src/timers/change/mod.rs) in order. While A runs,
+hide A from `scheduled()`. Show B once. List all other times once in
+application order. Keep the tag and trace of B on a repeated schedule.
+A cancel followed by a new schedule creates a new request.
 
-| Explicit request | Final request at T | Success | Retry | Permanent failure |
+An explicit [commit](../src/state/session/checkpoint.rs) saves or cancels
+B on A's slot. Protect A through both forms of clear. Apply changes at
+other times under the existing flush rules. A clear can discard the
+whole tail except protected slots. A second clear also removes intervening
+requests. Outside the call, a clear can remove A and B together.
+
+Keep the final request at T tentative until settlement.
+
+| Request at the last explicit commit | Final request | Success | Transient failure | Permanent failure |
 | --- | --- | --- | --- | --- |
-| None | None or cancel | Remove A | Keep A | Remove A |
-| None | Schedule B | Install B | Keep A | Remove A |
-| Waiting B | None or repeat | Install B | Keep A eligible and B waiting | Install B |
-| Waiting B | Cancel | Remove A | Keep A eligible and B waiting | Install B |
+| None | None or cancel | Remove | A | Remove |
+| None | Schedule B | B | A | Remove |
+| B | None or repeat | B | A then B | B |
+| B | Cancel | Remove | A then B | B |
 
-Discard the final request on rejection or abort. Apply the failure policy
-after abort. A permanent failure hook can cancel a surviving successor.
-Block all such hooks while recovery owns the call. On a permanent
-failure, use the queue mutation to commit the failure policy. Never
-publish a success instruction for that path.
+A rejected final request has no effect. Apply the failure policy to the
+last committed slot. Run failure hooks after settlement. A hook can cancel
+a surviving B. Never run hooks while recovery owns the key.
 
-Protect A and R during both forms of clear. Write new schedules first.
-Delete only gaps between protected times. A clear that spares only T
-needs at most two ranges and no scan. Update the minimum in that batch.
-Preserve the existing rules at other times. Never deliver a future timer
-early. A second clear must also remove intervening schedules.
+On the first deferral, leave A in place. Set the retry deadline and
+count on the key. On another failure, advance the backoff once.
+Keep the gate when an earlier C arrives. At the deadline select the
+earliest due delivery. Preserve the entire pair when C displaces A.
+Several times can each have a pair.
+
+On success or permanent removal, reset the count. For a retry with due
+work left, use the initial retry delay and a fresh R. Release the gate
+for future work. A normal completion leaves normal scheduling in effect.
+A clear outside a call resets the gate. An empty schedule has no retry.
+Never run a future timer early.
+
+Serialize direct mutations through the same owner. Close admission when
+the callback ends. Reject a retained context. Let the framework finish
+each admitted write before another event uses the key. Never wait for
+the caller to poll again. Reuse the owner task where possible. Bound
+any separate task by admission. Keep list reads outside the write gate.
 
 ## Final settlement
 
-Use the actual [stage](../src/state/session/lifecycle.rs) and prepared
-sends after the flush. Topic selection alone cannot identify a transaction.
+Determine the authority from the actual sends and staged state.
+A topic setting cannot establish the outcome.
 
-| Final call | Commit authority | Instruction if work remains | Instruction on drain |
-| --- | --- | --- | --- |
-| Transactional sends, with or without state | Final Kafka decision, after publication | `Kafka(R, A, result)` | None. The decision names A. |
-| Staged state without transactional sends | First Committed marker for this stage | `State(stage, R, A, result)` | `State(stage, R, A, Remove)` |
-| Neither | Queue mutation | None | None |
+| Final work | Before a durable outcome | Authority to finish |
+| --- | --- | --- |
+| Transactional sends, with or without state | Save the Kafka instruction | Publish the matching final decision and complete its promotions |
+| Staged state alone | Save the state instruction before the first promotion | Match the committed stage and finish its promotions |
+| Neither | Keep the result local | Apply one mutation to the key |
 
-Each reference holds a time and tag. The segment and key are implicit.
-The result is `Remove` or `Install(B)`. Only installation needs a tag
-and trace for B. See the [Cassandra schema](#cassandra-schema).
-
-A [context commit](../src/state/session/checkpoint.rs) never creates an
-instruction. Ordinary sends and direct state writes retain their existing
-delivery guarantees.
-
-1. Determine whether work will remain. B or an earlier head guarantees it.
-   Otherwise use the [successor search](#queue-reads). Keep its result.
-2. For more work, include any instruction in the next retry’s existing
-   [key write](../src/timers/store/cassandra/trigger_store/write.rs).
-   Keep the backoff. Give the next retry a distinct identity.
-3. If A stands alone and the result removes A, keep R.
-   Update its inline slot only for a state instruction.
-4. Confirm the required writes before the decision or first promotion.
-   Hold dispatch for the key. A failed preparation leaves A eligible.
-   The instruction alone proves nothing.
-5. Finish A under the same owner after all required promotions and Kafka
-   publication. For a call with neither, this write commits the result.
-6. Retire only R. A completed move already retired its slab entry.
-   Release its local permit without another delete. Preserve the new
-   wakeup. Clear the Kafka decision last.
-
-Before an independent queue commit, a crash can repeat the call. After
-that write, a leftover wakeup sees the next timer or an empty queue.
+Only one call can await a decision for this key. Save one instruction
+inside the schedule. Keep the selected slot, retry and wake intact.
+The instruction names A even if a checkpoint made C the first timer.
+A context commit never retires A. Ordinary sends retain their existing
+guarantees.
 
 ## Recovery
 
 Run [Kafka recovery](transactional-sends.md#recovery-before-dispatch)
-before [key admission](../src/state/manager/admission.rs). Group the
-committed deferred retries for a key. Reuse the [slot read](../src/timers/store/cassandra/queries.rs)
-from [timer retirement](../src/timers/manager/mod.rs) for the group.
-Inspect the slot even if the time changed. A message without a relevant
-decision or committed retry needs no timer read.
+before [key admission](../src/state/manager/admission.rs). Resolve a
+relevant final source before a message, timer or hook can change the key.
+Use the existing admission evidence. A message without timer evidence
+or timer calls needs no schedule read.
 
-- **Kafka.** Finish publication. Match R and A from the final decision.
-  If R remains current, verify that A alone remains or the queue is empty.
-  Only a drain retains R. Ignore R's instruction for the previous call.
-  A different retry must carry the matching Kafka instruction.
-  An empty queue after retirement needs no work. Stop on any conflict.
-- **State.** Resolve all collections. Retain the stage UUID alongside R
-  during admission. Require both to match the state instruction. Ignore
-  older stages. Stop if one stage names two retries. A Staged row alone
-  proves nothing. A collection cannot authorize a Kafka instruction.
-  Never pass a deferred retry marker to generic timer retirement.
-  It could delete a later retry.
-- **No matching commit.** Keep the queue as written by explicit commits.
-  The next retry write supersedes the instruction. No rollback write
-  is necessary.
+1. For Kafka, match the final source, including R on reload. Finish
+   publication and promotions. Keep the key closed until the decision
+   clears or a later decision replaces it.
+2. For state alone, match the stage UUID and the fired source from the
+   committed markers. A retry marker identifies R. The instruction maps
+   R to A. A staged row alone cannot authorize completion.
+3. With proof, locate A by its original time. Check its tag. Replace
+   or remove only A. Clear the instruction and update eligibility in
+   that same key mutation. Use this operation for live completion too.
+4. With no instruction, a replay has nothing to apply. Even reuse of
+   the time and tag cannot revive the old instruction. Never route
+   these markers through generic trigger retirement.
+5. After a definite abort, retain the explicit changes. Discard the
+   uncommitted instruction before another selection or in the next key
+   write. Ignore historical markers for other stages. Stop on conflicting
+   current evidence, failed reads or an unknown outcome.
 
-Resolve the instruction before admission marks the key ready, even if a
-message arrives first. After a stop, block the key or force fresh admission.
-Never reuse a cached admission result across an unresolved completion.
+For example, R loads A at 10:00. A schedules C at 09:00 and commits
+state. After a crash the marker still names R. Recovery uses the matching
+stage to finish 10:00. C remains first. A tag alone gives neither the
+original time nor proof of this commit.
 
-### Finish once
+## Wakeups
 
-Use one operation in both stores for live settlement and recovery.
-Reuse the selected row and next row only under uninterrupted ownership
-and within their lifetime. After an uncertain write, invalidate the cache.
-On recovery, read the head and completion stamp together. If the head
-precedes T, read T directly. Verify A's tag before any mutation.
-A missing or replaced A needs no change. Never recreate A from an old
-callback.
+**Every nonempty key needs a discoverable hint at or before its next
+eligible time.** Treat an overdue time as due now. Extra hints are safe.
+Use one hint per key in steady state. The slab stores no application
+payload. A change of tag at the same wake time costs no slab write.
 
-Install B in place or remove A. Clear the waiting request and reset the
-retry count. Change `next_timer` only if A held the minimum. Keep an
-earlier head. Write the row and static fields in one partition mutation.
-Delete the partition on drain.
+Use the [scheduler](../src/timers/scheduler/actor/mod.rs) to register a
+destination slab before use. Protect pending and active hints from slab
+cleanup and the watermark. Notify the live scheduler even when it has
+already loaded the slab. Hold dispatch through the change.
 
-A later append can reuse both T and the 32-bit tag. Match the state
-instruction against `applied_stage_id` before the lookup at T. A match
-stops replay. Replace the retry before the first insert of a fresh queue.
-Kafka needs no stamp because the decision blocks later dispatch until
-retirement.
+| Change | Write order |
+| --- | --- |
+| Empty to live | Insert the hint. Write the key. |
+| Live to empty | Clear the key. Delete the hint. |
+| Same wake time | Write the key only. |
+| Earlier in one slab | Move the hint first. Write the key. |
+| Later in one slab | Write the key first. Move the hint. |
+| Different slabs | Insert the new hint. Write the key. Delete the old hint. |
 
-### Retry coverage
+Within one slab, insert and delete in one partition mutation. The earlier
+hint covers either schedule if the owner stops between writes. Across
+slabs each intermediate schedule retains its own hint. No atomic operation
+across partitions is necessary.
 
-The [slab partition](../src/cassandra/migrations/20251023_add_timer_types.cql)
-is `(segment_id, slab_size, id)`. Keep a durable wakeup throughout.
+On wake, resolve recovery first. Inspect the current schedule. If empty,
+remove the hint. If the time differs, establish the correct hint before
+removing the stale one. Requeue due work locally. Otherwise select only
+a current, eligible delivery. Never take a tag or trace from the slab.
+Serialize repair with reuse of the same coordinate.
 
-- Within one slab, write the key slot first. Move the slab entry in one
-  unlogged partition batch. For equal fire times, overwrite the entry in place.
-- Across slabs, write the new key and slab entries together. Wait for both
-  before deleting the old slab entry. Never batch across partitions.
-
-An interruption before both writes succeed cannot leave a new decision
-or promotion. If the slot points to a new retry, restore its slab entry
-before discarding the old wakeup. Otherwise preserve R and discard the
-unconfirmed duplicate. At the same time coordinate, repair by overwrite.
-Never delete the replacement. Retire an orphan only after a confirmed drain.
+For example, a move from 10:00 to 10:01 can stop after the key write.
+The 10:00 hint must restore 10:01 before it disappears. A blind delete
+would strand the key. If a later clear installs U, a stale hint for B
+can only lead back to U.
 
 ## Cassandra schema
 
-Use the existing partition keys, clustering order and timer indexes.
-The [queue](../src/cassandra/migrations/20251223_create_deferred_timers.cql)
-owns each explicit request. The [retry slot](../src/cassandra/migrations/20260217_add_singleton_slots.cql)
-owns the instruction for the current attempt. The slab needs neither.
+Extend [`timer_typed_keys`](../src/cassandra/migrations/20251023_add_timer_types.cql).
+Keep its partition `(segment_id uuid, key text)`. Use two new columns.
+The static value holds the minimum inline. Only later times use rows.
+This keeps singleton changes free of clustering row churn.
 
 ```cql
-CREATE TYPE IF NOT EXISTS {{KEYSPACE}}.deferred_timer_successor (
-    tag int,
-    span frozen<map<text, text>>
+CREATE TYPE timer_delivery (tag int, span frozen<map<text, text>>);
+CREATE TYPE timer_slot (
+    current frozen<timer_delivery>, successor frozen<timer_delivery>
 );
-
-CREATE TYPE IF NOT EXISTS {{KEYSPACE}}.deferred_timer_completion (
-    retry_time int,
-    retry_tag int,
-    original_time int,
-    original_tag int,
-    stage_id uuid,
-    successor frozen<deferred_timer_successor>
+CREATE TYPE timer_retry (at_time int, tag int, attempts bigint);
+CREATE TYPE timer_finish (
+    original_time int, original_tag int, stage_id uuid,
+    successor frozen<timer_delivery>
 );
-
-ALTER TABLE {{KEYSPACE}}.{{TABLE_DEFERRED_TIMERS}} ADD IF NOT EXISTS (
-    successor frozen<deferred_timer_successor>,
-    applied_stage_id uuid static
+CREATE TYPE application_schedule (
+    first_time int, first_slot frozen<timer_slot>,
+    retry frozen<timer_retry>, pending frozen<timer_finish>
 );
-
-ALTER TYPE {{KEYSPACE}}.deferred_next_timer
-    ADD IF NOT EXISTS successor frozen<deferred_timer_successor>;
-
-ALTER TYPE {{KEYSPACE}}.key_timer_state
-    ADD IF NOT EXISTS completion frozen<deferred_timer_completion>;
+ALTER TABLE timer_typed_keys ADD (
+    application frozen<application_schedule> STATIC,
+    slot frozen<timer_slot>
+);
 ```
 
-The queue row and its [head hint](../src/cassandra/migrations/20260409_add_deferred_next_hints.cql)
-store the same successor. The row supplies its time. Keep the tag and
-trace together in one frozen value. Use an empty map for an empty trace.
-Write the completion only inside `state[DeferredTimer]` on
-`timer_typed_keys`. Its outer time and tag identify the current wakeup.
+Qualify names with the configured keyspace. Use the existing table name
+mapping. Reserve storage discriminator 4 for schedule rows and hints.
+Keep it private to storage. Keep the [timer kinds](../src/timers/mod.rs)
+and the Kafka codec unchanged.
 
-| Field in `deferred_timer_completion` | Meaning |
-| --- | --- |
-| `retry_time`, `retry_tag` | The retry R that fired, even after another retry replaces it |
-| `original_time`, `original_tag` | The delivery A that R selected |
-| `stage_id` | UUID of the stage that must commit. Null requires a final Kafka decision. |
-| `successor` | Install this delivery. Null means remove A. |
-
-A null completion gives no instruction. Require all four identity
-fields in a present completion. Reject a missing successor tag or
-a tag equal to A's. Decode into the settlement variants above.
-Use the existing [time codec](../src/cassandra/value.rs), signed
-32-bit tags and the [stage UUID](../src/state/marker/mod.rs).
-Preserve zero and negative tags. Never use a tag as a null sentinel.
-
-### Write rules
-
-- Write the row, its successor and any changed hint in one partition
-  mutation. Give them one expiry. Use an insert for a new delivery so
-  the row and its cells expire together. Omit unchanged columns or
-  bind `UNSET`. Write null only to clear a previous successor.
-- Set `applied_stage_id` with the state completion that leaves work.
-  Keep its expiry at least as late as the instruction's expiry.
-  Omit the column from unrelated writes. Delete the partition on drain.
-- Overwrite the frozen retry slot in full. A later retry drops the
-  previous instruction in that write. A repair must preserve both
-  the instruction and its original deadline.
-- Use separate TTLs in one unlogged batch if the head, retry count
-  and stamp have different deadlines. Read the remaining TTL with
-  each row probe. Never renew a timer when it becomes the head.
-
-### Queue reads
-
-Extend the [reverse read](../src/consumer/middleware/defer/timer/store/cassandra/queries.rs)
-with `original_time` and `applied_stage_id`. Keep `LIMIT 1`.
-A static row alone can have a null clustering column. Never infer a
-live timer from a stamp. Repair an expired hint from live rows.
-
-The assignment cache holds `OnlyHead` or `AtMost(i32)` for a live queue.
-Only a write that proves a singleton can establish `OnlyHead`.
-A reverse read gives `AtMost` the largest **signed** clustering value.
-On append at another time, take the signed maximum of the old bound
-and the new time. For `OnlyHead`, use the old head as the bound.
-Deletions can leave it high. Discard the entry on eviction, uncertain
-writes or loss of ownership.
-
-Compare times in application order to check the head. An append before
-the head, at the head or above the signed bound needs no probe.
-Protect a waiting pair at the head. For any other possible duplicate,
-read the exact row before replacing it. Preserve a waiting pair.
-A queue with only the head needs no duplicate probe.
-
-[Timer seconds](../src/timers/datetime/mod.rs) are unsigned. CQL sorts
-`int` as signed. Seconds 2147483647 and 2147483648 sort in reverse order.
-Equal head and signed maximum cannot prove that the queue has one row.
-
-When removal needs the next delivery, use this order.
-
-1. Skip the search if the cache proves that only A exists.
-2. Search above T in its signed half with `LIMIT 1`. Skip this query
-   if T equals the signed bound. For negative T, also require
-   `original_time < 0`.
-3. If nonnegative T has no later nonnegative row, probe
-   `original_time < 0 LIMIT 1`. A negative T has no second range.
-
-Use the same order for a minimum repair. Search nonnegative times
-first. Split logical delete ranges at the sign boundary. For a clear
-that protects only T, the two physical ranges around T still suffice.
+- Use the existing seconds codec for the header and slab time. For tail
+  clustering only, flip the high bit of unsigned seconds before binding
+  `time int`. Signed ascending order then matches application order.
+  A single `LIMIT 1` finds the next slot across 2038.
+  Never apply this transformation to a slab time.
+- A present slot requires a current delivery. Use an empty map for an
+  empty trace. Accept all signed tags, including zero. Check the retry
+  count against the unsigned 32-bit range.
+- Null retry means ready. Freeze the current retry during preparation.
+  It supplies R for a pending reload. Null pending means no instruction.
+  In an instruction, null stage selects Kafka. Null successor means remove.
+  Keep the explicit successor separate from the tentative result.
+- Write the header and affected tail rows in one partition batch. Move
+  the whole slot when the minimum changes. Clear only discriminator 4
+  and its static value. Exclude retained rows from range deletes.
+  Never delete another timer kind or rely on an insert to win a tie
+  against a tombstone. Bound large flushes by the store limit. Each
+  batch must preserve the minimum and its wake coverage.
+- Leave `deferred_timers` read-only for conversion. Add no timer data to
+  keyed state, `pending_sends` or the decision. There is no second queue,
+  applied-stage column, durable head hint or timer deduplication request.
 
 ## Request budget
 
-The [current reload](../src/consumer/middleware/defer/timer/handler/operations.rs)
-always schedules a retry before the queue write. On drain it then clears
-that retry. Keep R to avoid the new retry and its removal.
+Count Cassandra requests through physical retirement. One partition
+batch counts as one write. These are targets for a warm key. Exclude
+slab registration, Kafka, state promotion and unrelated application
+work. Report them separately.
 
-These targets assume a warm key and one inline retry. Count one request
-per partition batch. Exclude application work, slab metadata, promotion
-and Kafka operations. No path adds a timer deduplication request.
-
-| Successful path | Queue reads | Queue writes | Index writes |
+| Change | Reads | Key writes | Slab writes |
 | --- | ---: | ---: | ---: |
-| Install B or remove A behind C | 0 | 1 | 2 within one slab, 3 across slabs |
-| Advance to a later head | 1–2 | 1 | 2 within one slab, 3 across slabs |
-| Drain with a state instruction | 0–2 | 1 | 3 |
-| Other drain | 0–2 | 1 | 2 |
-| Change the explicit request at T | 0 | 1 | 0 |
-| Repeat an unchanged explicit request | 0 | 0 | 0 |
+| Repeat a known request | 0 | 0 | 0 |
+| Change B at a checkpoint or append a known new tail | 0 | 1 | 0 |
+| First deferral or local replacement | 0 | 1 | 0 unchanged, 1 same slab, 2 across |
+| Replacement with a final decision or staged state | 0 | 2 | 0 unchanged, 1 same slab, 2 across |
+| Known singleton drain | 0 | 1 local, 2 with proof | 1 |
+| Advance without a cached neighbor | 1 | 1 local, 2 with proof | 0 to 2 |
 
-A known singleton needs no queue read. The usual advance needs one.
-A stale upper bound can require both ranges. Drain removes both old
-index entries. Only a state instruction adds a key update on drain.
-Count cold reads, non-head probes, repairs and recovery separately. Reuse one queue store and cache per assignment for admission,
-recovery and dispatch. Add no table, transaction, decision field or
-keyed-state field.
+Count a checkpoint separately from the final result. A local replacement
+needs one key write. An external commit needs a durable result before
+the commit and a key change after it. Each affected slab partition
+needs one mutation.
+
+Read the static value once on a cold key. Replace the old deferred lookup
+on normal dispatch. Cache a proven singleton or a known upper bound
+for tail times. Learn these facts from writes or bounded probes.
+Probe a possible duplicate at its exact time. Reuse a known neighbor
+under uninterrupted ownership. Count recovery, repairs,
+cold reads, large changes and listing separately. Page large results.
+Keep unrelated paths free of extra requests.
 
 ## Retention and upgrade
 
-The [marker TTL](../src/state/marker/mod.rs) can be shorter than
-[timer retention](../src/cassandra/config.rs). A state instruction needs
-proof through A's remaining lifetime plus clock margin. Freeze the
-greater of that duration and the configured TTL in the existing
-[stage evidence](../src/state/session/stage.rs). Do this before staging.
-If sends can still change, cover the state-only outcome. Keep the
-frozen TTL on recovery. Never extend A during final flush. Reject an
-unrepresentable bound before commit.
+Preserve each original expiry when a slot moves. Keep time, trace and
+successor together. Use the remaining TTL for each slot. Never renew
+a deadline on a rewrite. Use separate TTLs within a partition batch.
+Expiry can discard that time. Keep outages and retry delays within
+configured retention. An expired last hint can hide a
+later timer. No routine startup scan repairs an outage beyond retention.
 
-Keep the instruction, queue and wakeup through the recovery window.
-Check the actual remaining lifetime before preparation. Refresh short
-coverage or stop before commit. Count any refresh as a repair.
-Preserve the Kafka deadline. Never shorten retention or withdraw an
-unresolved stage's last collection. Stop on incomplete admission, expired
-proof, invalid data or ambiguous ownership. Never skip a failed marker read.
+Cover the entire recovery interval with the key, selected slot, hints,
+registration and proof. Check remaining lifetimes after a wait or batch
+change and before commitment. Include clock margin. For state alone,
+freeze sufficient [marker retention](../src/state/session/stage.rs)
+before staging. Cover the remaining life of A plus clock margin.
+Preserve the Kafka deadline. Stop before commitment if
+coverage cannot hold. Never interpret expired evidence as an abort.
 
-Transactional sends and deferred timer recovery ship in one release.
-Both use segment V6. Keep intermediate builds out of service. They can
-write the same version without the retry instruction.
+Require exclusive ownership and consistent reads after acknowledged
+writes. Drain or fence outstanding writes before handoff. A timeout
+cannot prove a write failed. Invalidate the snapshot and resolve the
+outcome before reuse. Stop the partition if a late writer can still win.
 
-1. Start from the released V5 layout. Apply the migration for
-   `pending_sends` first. Check any existing timer declarations in
-   `system_schema.types` and `system_schema.columns`. Stop on a
-   different name, field order, type or column kind. In particular,
-   reject the older `frozen<deferred_successor>` layout. Add the missing
-   definitions only after this check. Wait for schema agreement.
-   Verify the full layout.
-   `IF NOT EXISTS` alone accepts an incompatible declaration.
-2. Refresh driver metadata before statement preparation. Read an older
-   row as A alone. Persist a missing tag before dispatch. Never derive
-   A from an older retry marker. Drain old work under compatible owners.
-3. Upgrade readers before activation. Exclude previous owners. Confirm
-   the decision row before raising each input segment to V6. The same
-   version protects decided batches and deferred timer completions.
-   A V5 reader must refuse a V6 segment. After activation keep compatible
-   readers and writers until all new work drains.
+Ship one V6 release with separate migrations for sends and timers.
+Exclude intermediate V6 builds. The new layout requires a one-time
+conversion of live application schedules.
 
-V5 can leave future timers behind a due queue head. Before activation,
-resolve the [upgrade of existing queues](https://github.com/prosody-events/prosody/issues/242#decision-for-the-maintainer).
-A scan of live retries cannot find queues whose retry already expired.
+1. Start from released V5. Apply the send migration. Check timer types,
+   field order and column kinds before the timer migration. Reject
+   incompatible draft layouts. Wait for agreement and refresh metadata.
+2. Stop V5 writers. Resolve old work with compatible readers. Stream
+   registered live application and retry hints once under exclusive
+   ownership. Read the V5 key and any deferred rows for each such key.
+   Skip expired work. Never infer the original delivery from R alone.
+3. Merge live times in unsigned order. Preserve tags, traces, retry
+   counts and remaining lifetimes. Persist missing tags. Stop on an
+   ambiguous collision. Stage bounded tail pages and a hint under the
+   new discriminator. Write the header last. Restart from the frozen V5
+   input after interruption. Ignore new rows during this scan. Verify each
+   completed key before skipping it.
+4. Verify coverage and the send decision layout before raising the
+   segment version. Keep V5 data intact through verification. Before
+   activation, discard staged V6 data before returning to V5. After
+   activation, refuse older owners and use only compatible V6 builds.
+   Retire legacy rows separately after verification.
 
 ## Verification
 
-Compare memory and Cassandra against the same history of explicit writes
-and final outcomes. Interrupt each index write, decision, promotion,
-queue mutation and retirement. Lose replies and restart twice with cold
-caches. Check actual deliveries, tags, traces and coverage.
+Run the same command histories against memory and Cassandra. Compare
+actual deliveries, tags, traces, eligibility and visible times against
+an independent model. Preserve the regression cases from
+[#245](https://github.com/prosody-events/prosody/pull/245).
 
-Exercise earlier and later timers, several waiting requests, a retry
-without timer calls, repeated clears and cancellation from a failure hook.
-Test tag reuse, short retention, stale proofs, changed ownership and old
-records. Include a queue across the signed time boundary.
-Measure requests, bytes and p99 latency through physical retirement
-against the same workload without timer deduplication.
+Interrupt each wake change, key write, promotion and publication. Lose
+replies. Restart twice with empty caches. Admit a message first. Repeat
+a clear after a failed delete. Exercise same-time reuse, earlier C,
+multiple pairs, checkpoint cancellation, a late hook and a changed batch.
+Inject a blind cleanup and retirement of the minimum. Require both to
+fail. Check expiry, legacy conversion, signed boundaries and rollback.
+
+Measure requests, bytes, tombstones and p99 latency on the same machine
+against the send baseline and the paused draft. Include a hot singleton,
+large tails, cold dispatch, repairs and startup conversion. Verify the
+joint release before activation.
