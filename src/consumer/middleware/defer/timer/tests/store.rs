@@ -69,7 +69,7 @@ pub struct FailableTimerStore<S> {
     inner: S,
     capture: TimerCapture,
     pub(super) next_fault: FaultSlot<StoreOp>,
-    pub(super) probe: Option<Arc<Hold>>,
+    pub(super) pause: Option<(StoreOp, Arc<Hold>)>,
 }
 
 impl<S> FailableTimerStore<S> {
@@ -78,7 +78,7 @@ impl<S> FailableTimerStore<S> {
     pub fn new(inner: S, capture: TimerCapture) -> Self {
         Self {
             next_fault: FaultSlot::sharing(capture.phase()),
-            probe: None,
+            pause: None,
             inner,
             capture,
         }
@@ -116,6 +116,14 @@ impl<S> FailableTimerStore<S> {
         }
 
         Ok(value)
+    }
+
+    async fn delay_reply(&self, op: StoreOp) {
+        if let Some((call, hold)) = &self.pause
+            && *call == op
+        {
+            hold.park().await;
+        }
     }
 
     fn check<E>(&self, op: StoreOp) -> Result<(), FailableStoreError<E>> {
@@ -173,6 +181,7 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
             .set_successor(selected, next)
             .await
             .map_err(FailableStoreError::Inner)?;
+        self.delay_reply(StoreOp::SuccessorReply).await;
         self.check(StoreOp::SuccessorReply)
     }
 
@@ -226,10 +235,13 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
 
     async fn head(&self, key: &Key) -> Result<Option<(CompactDateTime, u32)>, Self::Error> {
         self.check(StoreOp::IsDeferred)?;
-        self.inner
+        let head = self
+            .inner
             .head(key)
             .await
-            .map_err(FailableStoreError::Inner)
+            .map_err(FailableStoreError::Inner)?;
+        self.delay_reply(StoreOp::IsDeferred).await;
+        Ok(head)
     }
 
     async fn append_deferred_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
@@ -238,7 +250,9 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
             &trigger.key,
             self.inner.append_deferred_timer(trigger),
         )
-        .await
+        .await?;
+        self.delay_reply(StoreOp::Append).await;
+        Ok(())
     }
 
     async fn remove_deferred_timer(
@@ -270,8 +284,8 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
             .has_time(key, time)
             .await
             .map_err(FailableStoreError::Inner)?;
-        if !found && let Some(probe) = &self.probe {
-            probe.park().await;
+        if !found {
+            self.delay_reply(StoreOp::HasTime).await;
         }
         Ok(found)
     }

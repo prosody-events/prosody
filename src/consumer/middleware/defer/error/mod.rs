@@ -143,6 +143,10 @@ mod tests;
 /// Errors from timer defer context operations.
 #[derive(Debug, Error)]
 pub enum TimerDeferContextError<CE, SE> {
+    /// The callback or event ended before the timer call could start.
+    #[error("the timer context has ended")]
+    Terminated,
+
     /// The reload cannot determine the next eligible tag.
     #[error(transparent)]
     Replacement(ReplacementError<SE>),
@@ -163,6 +167,7 @@ where
 {
     fn classify_error(&self) -> ErrorCategory {
         match self {
+            Self::Terminated => ErrorCategory::Permanent,
             Self::Replacement(_) => ErrorCategory::Terminal,
             Self::Context(e) => e.classify_error(),
             Self::Store(e) => e.classify_error(),

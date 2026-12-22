@@ -84,8 +84,8 @@ where
         let wrapped_context =
             TimerDeferContext::new(context, self.store.clone(), message.key().clone());
 
-        self.handler
-            .on_message(wrapped_context, message, demand_type)
+        wrapped_context
+            .run(|context| self.handler.on_message(context, message, demand_type))
             .await
             .map(TimerDeferOutput::Inner)
             .map_err(DeferError::Handler)
@@ -102,8 +102,8 @@ where
     {
         let key = message.key().clone();
         let context = TimerDeferContext::new(context, self.store.clone(), key);
-        self.handler
-            .on_excise(context, message, demand_type)
+        context
+            .run(|context| self.handler.on_excise(context, message, demand_type))
             .await
             .map(TimerDeferOutput::Inner)
             .map_err(DeferError::Handler)
@@ -118,16 +118,13 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let key = trigger.key.clone();
-        let wrap = |context| TimerDeferContext::new(context, self.store.clone(), key);
-
         match trigger.timer_type {
             TimerType::DeferredTimer => {
                 self.handle_deferred_timer(context, trigger, demand_type)
                     .await
             }
             TimerType::Application => {
-                self.handle_application_timer(wrap(context), trigger, demand_type)
+                self.handle_application_timer(context, trigger, demand_type)
                     .await
             }
             // `DeferredMessage` is owned by the message-defer middleware:
@@ -136,12 +133,13 @@ where
             // trigger reaches the middleware stack, so it does not normally
             // arrive here; it is matched alongside only as a defensive
             // pass-through.
-            TimerType::DeferredMessage | TimerType::StateRecovery => self
-                .handler
-                .on_timer(wrap(context), trigger, demand_type)
-                .await
-                .map(TimerDeferOutput::Inner)
-                .map_err(DeferError::Handler),
+            TimerType::DeferredMessage | TimerType::StateRecovery => {
+                TimerDeferContext::new(context, self.store.clone(), trigger.key.clone())
+                    .run(|context| self.handler.on_timer(context, trigger, demand_type))
+                    .await
+                    .map(TimerDeferOutput::Inner)
+                    .map_err(DeferError::Handler)
+            }
         }
     }
 
@@ -161,7 +159,9 @@ where
             && let Some(key) = marker.timer_key()
         {
             let context = TimerDeferContext::new(context, self.store.clone(), key);
-            self.handler.after_commit(context, result).await;
+            context
+                .run(|context| self.handler.after_commit(context, result))
+                .await;
         } else {
             self.handler.after_commit(context, result).await;
         }
@@ -180,7 +180,9 @@ where
             && let Some(key) = marker.timer_key()
         {
             let context = TimerDeferContext::new(context, self.store.clone(), key);
-            self.handler.after_abort(context, result).await;
+            context
+                .run(|context| self.handler.after_abort(context, result))
+                .await;
         } else {
             self.handler.after_abort(context, result).await;
         }
@@ -211,7 +213,9 @@ where
             Ok(None) => {
                 let context =
                     TimerDeferContext::new(context, self.store.clone(), run.key().clone());
-                let ran = self.handler.on_run(context, run).await;
+                let ran = context
+                    .run(|context| self.handler.on_run(context, run))
+                    .await;
                 ran.map(TimerDeferOutput::Inner, DeferError::Handler)
             }
             _ => RunOutcome::split(SplitCause::Deferred, run),

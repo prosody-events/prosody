@@ -1,6 +1,7 @@
 //! V5 could leave a future timer at the head after a prior delivery.
 
 mod concurrent;
+mod hooks;
 
 use super::store::StoreOp;
 use super::{FailableTimerStore, OutcomeHandler, TimerCapture, defer_handler};
@@ -268,7 +269,7 @@ async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
         );
         let probe = Arc::new(Hold::default());
         let mut delayed = FailableTimerStore::new(queue.clone(), TimerCapture::default());
-        delayed.probe = Some(probe.clone());
+        delayed.pause = Some((StoreOp::HasTime, probe.clone()));
         let wrapped = TimerDeferContext::new(context, delayed, key.clone());
         if matches!(index, Index::Both) {
             concurrent::overlap(&wrapped, &probe, first, time, &manager, &key).await?;

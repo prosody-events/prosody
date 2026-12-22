@@ -16,7 +16,7 @@ use run::RunState;
 use scope::{Epoch, Lifecycle, MiddlewareScope, Tickets};
 use std::mem::take;
 use std::pin::pin;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -51,9 +51,6 @@ use uuid::Uuid;
 #[derive(Default)]
 pub struct AttemptGate {
     state: Mutex<State>,
-    /// A commit holds the session gate while it flushes application timers.
-    /// Timer calls need a separate lock so the flush can also take it.
-    timers: AsyncMutex<()>,
     asked: Notify,
     /// Wakes the waiters of a serve and of a lifecycle change.
     changed: Notify,
@@ -99,7 +96,9 @@ pub(super) struct OpenAttempt {
 struct State {
     /// The lifecycle of the event's state. See [`Lifecycle`].
     lifecycle: Lifecycle,
-    /// The one counter of the gate. See [`Epoch`].
+    timer_scope: TimerScope,
+    timer_writer: bool,
+    /// The state counter of the gate. See [`Epoch`].
     epoch: Epoch,
     /// The value of `epoch` when the current attempt opened.
     opened: Epoch,
@@ -350,6 +349,7 @@ mod locks;
 mod run;
 mod scope;
 mod serve;
+mod timers;
 mod view;
 
 pub(crate) use locks::{AccessLocks, Accesses};
@@ -357,4 +357,5 @@ pub(crate) use run::{EarlierCalls, RunView, with_run_view};
 pub(crate) use scope::{Access, CallScope, HandleScope, LiveCall};
 pub(in crate::batch) use serve::ServeView;
 pub(crate) use serve::{CommitKind, Emptied, unpublished};
+pub(crate) use timers::TimerScope;
 pub(crate) use view::AttemptView;

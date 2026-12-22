@@ -60,16 +60,17 @@ where
                 .await;
         }
 
-        let error = match self
-            .handler
-            .on_timer(context.clone(), trigger.clone(), demand_type)
+        let wrapped =
+            TimerDeferContext::new(context.clone(), self.store.clone(), trigger.key.clone());
+        let error = match wrapped
+            .run(|context| self.handler.on_timer(context, trigger.clone(), demand_type))
             .await
         {
             Ok(output) => return Ok(TimerDeferOutput::Inner(output)),
             Err(error) => error,
         };
 
-        if !matches!(error.classify_error(), ErrorCategory::Transient) {
+        if recovery_owns(&context) || !matches!(error.classify_error(), ErrorCategory::Transient) {
             return Err(DeferError::Handler(error));
         }
 
@@ -175,9 +176,9 @@ where
 
         let original_time = stored_trigger.time;
         let span = stored_trigger.span();
-        let result = self
-            .handler
-            .on_timer(context.clone(), stored_trigger, demand)
+        let result = context
+            .clone()
+            .run(|context| self.handler.on_timer(context, stored_trigger, demand))
             .instrument(span)
             .await;
         if recovery_owns(&context) {

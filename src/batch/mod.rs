@@ -145,7 +145,7 @@ pub use error::{
 };
 pub(crate) use gate::{
     Access, AttemptGate, AttemptView, CallScope, CommitKind, EarlierCalls, Emptied, HandleScope,
-    RunView, phase_start, unpublished, with_run_view,
+    RunView, TimerScope, phase_start, unpublished, with_run_view,
 };
 pub use held::CallLimitError;
 pub(crate) use held::{Admission, Size, admit, check_call};

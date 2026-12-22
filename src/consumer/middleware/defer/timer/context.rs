@@ -1,26 +1,29 @@
 //! Application timer operations across the timer manager and the defer queue.
 
+mod direct;
+
 pub use super::super::error::TimerDeferContextError;
-use super::replacement::{Replacement, ReplacementError::Uncertain, timer_access};
+use super::replacement::{Replacement, ReplacementError::Uncertain};
 use super::store::TimerDeferStore;
 use crate::Key;
-use crate::batch::BatchAccessError;
+use crate::batch::{BatchAccessError, TimerScope};
 use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::{DispatchProof, recovery_owns};
 use crate::otel::{context_with_parent, mark_failed};
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::session::LifecycleAccess;
+use crate::state::session::sealed::StateLifecycle;
 use crate::timers::change::{Entry, Flush};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType, Trigger};
+use direct::Mutation;
 use futures::TryFutureExt;
 use opentelemetry::Context;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tracing::{Instrument, Span, info_span};
-use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing::{Instrument, info_span};
 
 #[cfg(test)]
 tokio::task_local! {
@@ -38,6 +41,7 @@ enum Schedule {
 #[derive(Clone)]
 pub struct TimerDeferContext<C, S> {
     inner: C,
+    scope: TimerScope,
     store: S,
     key: Key,
     replacement: Option<Arc<Replacement>>,
@@ -51,7 +55,12 @@ where
     /// Creates a new timer defer context wrapping the inner context.
     #[must_use]
     pub fn new(inner: C, store: S, key: Key) -> Self {
+        let scope = inner
+            .state(Registered::new(LifecycleAccess))
+            .map(|session| session.attempt_view().timer_scope())
+            .unwrap_or_default();
         Self {
+            scope,
             inner,
             store,
             key,
@@ -100,8 +109,24 @@ where
         Ok(())
     }
 
-    fn pass_through(&self, timer_type: TimerType) -> bool {
-        !timer_type.is_application() || self.inner.should_cancel()
+    /// The next callback must see every write that this callback started.
+    pub(super) async fn run<F: Future>(self, call: impl FnOnce(Self) -> F) -> F::Output {
+        let session = self.inner.state(Registered::new(LifecycleAccess));
+        let callback = session
+            .as_ref()
+            .map(|session| session.attempt_view().timer_callback());
+        let result = call(self).await;
+        if let Ok(callback) = callback {
+            callback.finish().await;
+        }
+        result
+    }
+
+    fn check_recovery(&self) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
+        if recovery_owns(&self.inner) {
+            return Err(TimerDeferContextError::Replacement(Uncertain));
+        }
+        Ok(())
     }
 
     async fn head(
@@ -259,6 +284,7 @@ where
     fn redispatch(&self, proof: DispatchProof) -> Self {
         Self {
             inner: self.inner.redispatch(proof),
+            scope: self.scope,
             store: self.store.clone(),
             key: self.key.clone(),
             replacement: self.replacement.clone(),
@@ -286,25 +312,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        let session = self.inner.state(Registered::new(LifecycleAccess));
-        let _guard = timer_access(&session, timer_type).await?;
-        if !self.pass_through(timer_type)
-            && let Some(head) = self.head().await?
-        {
-            match self.route(head, time).await? {
-                Schedule::Append => {
-                    return self
-                        .append(time, Span::current().context(), Flush::Commit)
-                        .await;
-                }
-                Schedule::Waiting => return Ok(()),
-                Schedule::Manager => {}
-            }
-        }
-        self.inner
-            .schedule(time, timer_type)
-            .await
-            .map_err(TimerDeferContextError::Context)
+        self.direct(timer_type, Mutation::Schedule(time)).await
     }
 
     async fn clear_and_schedule(
@@ -312,34 +320,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        let session = self.inner.state(Registered::new(LifecycleAccess));
-        let _guard = timer_access(&session, timer_type).await?;
-        let deferred = if self.pass_through(timer_type) {
-            false
-        } else if let Some(replacement) = &self.replacement {
-            let mut change = TimerChange::default();
-            change.clear_and_schedule(time, Span::current().context());
-            return self.clear_reload(&change, replacement).await;
-        } else {
-            self.head().await?.is_some()
-        };
-
-        // Write the new timer first, so a crash never loses it.
-        self.inner
-            .clear_and_schedule(time, timer_type)
-            .await
-            .map_err(TimerDeferContextError::Context)?;
-        if deferred {
-            self.store
-                .delete_key(&self.key)
-                .await
-                .map_err(TimerDeferContextError::Store)?;
-            self.inner
-                .clear_scheduled(TimerType::DeferredTimer)
-                .await
-                .map_err(TimerDeferContextError::Context)?;
-        }
-        Ok(())
+        self.direct(timer_type, Mutation::Replace(time)).await
     }
 
     async fn unschedule(
@@ -347,62 +328,29 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        let session = self.inner.state(Registered::new(LifecycleAccess));
-        let _guard = timer_access(&session, timer_type).await?;
-        if !self.pass_through(timer_type) && self.head().await?.is_some() {
-            if self.replacement_at(time).is_some() {
-                return self.remove(time, Flush::Commit).await;
-            }
-            tokio::try_join!(
-                self.remove(time, Flush::Commit),
-                self.inner
-                    .unschedule(time, TimerType::Application)
-                    .map_err(TimerDeferContextError::Context),
-            )?;
-            Ok(())
-        } else {
-            self.inner
-                .unschedule(time, timer_type)
-                .await
-                .map_err(TimerDeferContextError::Context)
-        }
+        self.direct(timer_type, Mutation::Remove(time)).await
     }
 
     async fn clear_scheduled(&self, timer_type: TimerType) -> Result<(), Self::Error> {
-        let session = self.inner.state(Registered::new(LifecycleAccess));
-        let _guard = timer_access(&session, timer_type).await?;
-        let deferred = !self.pass_through(timer_type);
-        if deferred && let Some(replacement) = &self.replacement {
-            let mut change = TimerChange::default();
-            change.clear();
-            return self.clear_reload(&change, replacement).await;
-        }
-        if deferred && self.head().await?.is_some() {
-            tokio::try_join!(
-                self.store
-                    .delete_key(&self.key)
-                    .map_err(TimerDeferContextError::Store),
-                self.inner
-                    .clear_scheduled(TimerType::Application)
-                    .map_err(TimerDeferContextError::Context),
-            )?;
-            self.inner
-                .clear_scheduled(TimerType::DeferredTimer)
-                .await
-                .map_err(TimerDeferContextError::Context)
-        } else {
-            self.inner
-                .clear_scheduled(timer_type)
-                .await
-                .map_err(TimerDeferContextError::Context)
-        }
+        self.direct(timer_type, Mutation::Clear).await
     }
 
     /// Apply held calls after the message cancel. A clear outside a reload
     /// leaves the retry timer to consume itself if the queue stays empty.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
-        let session = self.inner.state(Registered::new(LifecycleAccess));
-        let _guard = timer_access(&session, TimerType::Application).await?;
+        if change.entries().is_some_and(<[_]>::is_empty) {
+            return self.check_recovery();
+        }
+        let session = self
+            .inner
+            .state(Registered::new(LifecycleAccess))
+            .map_err(|_| TimerDeferContextError::Terminated)?;
+        let _writer = self
+            .scope
+            .writer(session)
+            .await
+            .ok_or(TimerDeferContextError::Terminated)?;
+        self.check_recovery()?;
         if let Some(replacement) = &self.replacement
             && (change.entries().is_none() || replacement.cleared.load(Ordering::Acquire))
         {
