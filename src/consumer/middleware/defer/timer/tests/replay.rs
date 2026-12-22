@@ -56,7 +56,6 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                     &TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
                         key_idx: 0,
                         expected_time: first,
-                        tag: 0,
                         outcome: DeferredTimerOutcome::Success,
                     }),
                     Some(Fault::Timer(operation, kind)),
