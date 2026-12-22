@@ -96,11 +96,8 @@ impl MemoryTimerDeferStore {
             .await
             .or_default();
         let queue = entry.get_mut();
-        if queue
-            .timers
-            .get(&trigger.time)
-            .is_some_and(|row| insert.preserves(row.successor.as_ref()))
-        {
+        if let Some(row) = queue.timers.get_mut(&trigger.time) {
+            insert.transfer(row.tag, &mut row.successor, trigger);
             return Ok(());
         }
         queue

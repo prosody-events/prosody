@@ -42,7 +42,7 @@ pub struct Selected {
     pub trigger: Trigger,
     /// Number of failed attempts.
     pub retry_count: u32,
-    /// Request from the last explicit commit.
+    /// The next delivery at this time, if one waits.
     pub next: Option<Next>,
     context: Context,
     assignment: Uuid,
@@ -254,8 +254,7 @@ fn validate(tag: i32, next: Option<&Next>) -> Result<(), TimerConflict> {
     Ok(())
 }
 
-/// A manager transfer may repeat after a crash. The queue can already
-/// hold a committed successor at the same time.
+/// The source of a delivery that arrives at the queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Insert {
     First,
@@ -264,8 +263,18 @@ enum Insert {
 }
 
 impl Insert {
-    fn preserves(self, successor: Option<&Next>) -> bool {
-        self == Self::Transfer || successor.is_some()
+    /// Either the manager or the queue can hold the newer delivery after
+    /// an interrupted transfer. Keep the queue order even if this repeats
+    /// a delivery. A repeated schedule keeps the existing tag and trace.
+    fn transfer(self, tag: i32, next: &mut Option<Next>, trigger: &Trigger) -> bool {
+        if self != Self::Transfer || tag == trigger.tag || next.is_some() {
+            return false;
+        }
+        *next = Some(Next {
+            tag: trigger.tag,
+            context: trigger.context(),
+        });
+        true
     }
 
     fn retry(self) -> Retry {
@@ -313,18 +322,12 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Transfer a fired timer from the manager to a deferred key.
-    /// Keep any queued delivery at that time and the retry count.
+    /// Preserve the queue and retry count. At an occupied time, save a
+    /// distinct tag as the successor unless a successor already waits.
     fn defer_additional_timer(
         &self,
         trigger: &Trigger,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            if self.has_time(&trigger.key, trigger.time).await? {
-                return Ok(());
-            }
-            self.append_deferred_timer(trigger).await
-        }
-    }
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Persist an explicit request. Keep the selected row eligible.
     fn set_successor(
@@ -333,7 +336,7 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         next: Option<&Next>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Remove every row except the selected delivery and its explicit request.
+    /// Remove every row except the selected delivery and its successor.
     fn clear_except(
         &self,
         selected: &Selected,
@@ -374,7 +377,7 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         }
     }
 
-    /// Read the earliest delivery and its explicit request.
+    /// Read the earliest delivery and its successor.
     fn get_next_deferred_timer(
         &self,
         key: &Key,
@@ -414,8 +417,8 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         key: &Key,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
 
-    /// Append without a retry reset. A repeated schedule preserves both
-    /// tags and the trace of a waiting successor.
+    /// Append without a retry reset. A repeated schedule keeps all tags
+    /// and traces at that time.
     fn append_deferred_timer(
         &self,
         trigger: &Trigger,

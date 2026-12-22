@@ -1,9 +1,11 @@
-//! Protect waiting pairs on both sides of the signed time boundary.
+//! Protect deliveries that wait behind an earlier head.
 
 use super::*;
 use crate::consumer::middleware::defer::timer::store::Next;
+use crate::test_util::sampled_remote_context;
 use crate::timers::duration::CompactDuration;
 use color_eyre::eyre::{OptionExt, Result};
+use opentelemetry::trace::TraceContextExt;
 use quickcheck_macros::quickcheck;
 
 /// The signed bound can overestimate the tail after a delete.
@@ -97,6 +99,49 @@ async fn a_replay_preserves_the_other_waiting_pair() -> Result<()> {
         store.deferred_times(&key).await?,
         [early, late],
         "the replay deleted a later timer"
+    );
+    store.delete_key(&key).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_transfer_preserves_a_legacy_delivery_behind_the_head() -> Result<()> {
+    let store = build_test_store().await?;
+    let key = key("legacy-transfer");
+    let earlier = future_time(30);
+    let time = earlier.add_duration(30_u32.into())?;
+    store
+        .seed_legacy_for_test(&key, &[earlier, time], Some(2))
+        .await?;
+
+    let trace = sampled_remote_context();
+    let transfer = Trigger::restored(key.clone(), time, TimerType::Application, -1, trace.clone());
+    store.defer_additional_timer(&transfer).await?;
+    store.evict(&key);
+    store
+        .defer_additional_timer(&create_test_trigger(&key, time, -1))
+        .await?;
+    store.remove_deferred_timer(&key, earlier).await?;
+    store.evict(&key);
+
+    let row = store
+        .get_next_deferred_timer(&key)
+        .await?
+        .ok_or_eyre("the legacy delivery disappeared")?;
+    assert_eq!(
+        (row.trigger.time, row.trigger.tag, row.retry_count),
+        (time, 0_i32, 2_u32),
+        "the transfer changed the legacy row"
+    );
+    let next = row.next.ok_or_eyre("the transfer lost the successor")?;
+    assert_eq!(
+        next.tag, transfer.tag,
+        "the transfer changed the successor tag"
+    );
+    assert_eq!(
+        next.context.span().span_context(),
+        trace.span().span_context(),
+        "the duplicate replaced the successor trace"
     );
     store.delete_key(&key).await?;
     Ok(())

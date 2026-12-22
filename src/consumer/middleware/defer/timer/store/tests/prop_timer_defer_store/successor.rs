@@ -219,8 +219,10 @@ impl Case {
         };
         store.finish(plan).await?;
         if installed {
-            // A manager copy can arrive after the retry installed the
-            // successor.
+            // A repeat can arrive behind an earlier head. Keep the installed
+            // tag even if an interrupted transfer follows the schedule.
+            store.append_deferred_timer(&selected.trigger).await?;
+            store.defer_additional_timer(&selected.trigger).await?;
             store.defer_additional_timer(&selected.trigger).await?;
         }
         store.evict(key);
@@ -241,9 +243,14 @@ impl Case {
         }
         self.replay(store, &selected, &next, installed).await?;
         if (installed || self.later) && !matches!(self.outcome, Outcome::Abort) {
-            store
-                .append_deferred_timer(&create_test_trigger(key, time, self.tag))
-                .await?;
+            // Keep the stamp live while the application cancels the old
+            // delivery and schedules a new one with the original tag.
+            if !self.later {
+                let later = create_test_trigger(key, CompactDateTime::from(self.time + 1), 7);
+                store.append_deferred_timer(&later).await?;
+            }
+            store.remove_deferred_timer(key, time).await?;
+            store.append_deferred_timer(&selected.trigger).await?;
             store.evict(key);
             let reused = store.recover(key, time, self.tag, requested, stage).await?;
             assert!(!reused.matches(), "an applied stage matched a reused tag");
@@ -308,9 +315,13 @@ impl Case {
                     "the completion lost the trace"
                 );
             }
-            assert!(
-                actual.as_ref().is_none_or(|row| row.next.is_none()),
-                "the successor kept a request"
+            assert_eq!(
+                actual
+                    .as_ref()
+                    .and_then(|row| row.next.as_ref())
+                    .map(|next| next.tag),
+                installed.then_some(self.tag),
+                "the transfer lost a distinct delivery or created a duplicate"
             );
             assert_eq!(
                 actual.map(|row| (row.trigger.time, row.trigger.tag, row.retry_count)),

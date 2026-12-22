@@ -1,7 +1,7 @@
 //! Read the selected delivery once per attempt. An uncertain write or a
 //! change of owner discards the proof that the selected row is still live.
 
-use super::row::{Bound, expiry, successor_ttl};
+use super::row::{Bound, successor_ttl};
 use super::{CachedTimerEntry, CassandraTimerDeferStore, Row, revision};
 use crate::Key;
 use crate::cassandra::bind_ttl;
@@ -16,11 +16,10 @@ use scylla::value::MaybeUnset;
 use std::time::Instant;
 use uuid::Uuid;
 
-/// Appends can replace a single delivery. Explicit commits only change
-/// the request. A completion replaces the original delivery.
+/// Only a completion can replace a live delivery.
 enum Write {
-    Append(Insert, bool),
-    Explicit,
+    Append(Insert),
+    Successor,
     Complete { clear: bool, stage: Option<Stamp> },
 }
 
@@ -127,20 +126,17 @@ impl<'a> Queue<'a> {
         trigger: &Trigger,
         insert: Insert,
     ) -> Result<(), CassandraDeferStoreError> {
-        let replaces = match self.row(trigger.time).await? {
-            Some(row) if insert.preserves(row.next.as_ref()) => return Ok(()),
-            previous => previous.is_some(),
-        };
+        if let Some(mut row) = self.row(trigger.time).await? {
+            if !insert.transfer(row.tag, &mut row.next, trigger) {
+                return Ok(());
+            }
+            row.legacy = false;
+            let ttl = row.ttl()?;
+            return self.put(row, ttl, Write::Successor).await;
+        }
         let ttl = self.store.store.calculate_ttl(trigger.time);
-        let row = Row {
-            time: trigger.time,
-            tag: trigger.tag,
-            context: trigger.context(),
-            next: None,
-            expiry: expiry(Instant::now(), Some(ttl)),
-            legacy: false,
-        };
-        self.put(row, ttl, Write::Append(insert, replaces)).await
+        let row = Row::new(trigger.time, trigger.tag, trigger.context(), ttl);
+        self.put(row, ttl, Write::Append(insert)).await
     }
 
     pub(super) async fn change(
@@ -155,7 +151,7 @@ impl<'a> Queue<'a> {
         }
         row.next = next.cloned();
         let ttl = row.ttl()?;
-        self.put(row, ttl, Write::Explicit).await
+        self.put(row, ttl, Write::Successor).await
     }
 
     /// An applied stage precedes the time lookup. The time and tag may
@@ -248,14 +244,7 @@ impl<'a> Queue<'a> {
         }
         if let Some(next) = change.next {
             let ttl = successor_ttl(self.store, change.time, wakeup)?;
-            let row = Row {
-                time: change.time,
-                tag: next.tag,
-                context: next.context,
-                next: None,
-                expiry: expiry(Instant::now(), Some(ttl)),
-                legacy: false,
-            };
+            let row = Row::new(change.time, next.tag, next.context, ttl);
             return self
                 .put(
                     row,
@@ -278,22 +267,21 @@ impl<'a> Queue<'a> {
         let encoded = row.encode(store);
         let prior = self.entry();
         let (retry, clear, stage) = match write {
-            Write::Append(insert, _) => (insert.retry(), false, None),
-            Write::Explicit => (Retry::Keep, true, None),
+            Write::Append(insert) => (insert.retry(), false, None),
+            Write::Successor => (Retry::Keep, true, None),
             Write::Complete { clear, stage } => (Retry::Reset, clear, stage),
         };
         let retry = if prior.is_none() { Retry::Reset } else { retry };
-        let retry_count = if retry == Retry::Keep {
-            prior.map_or(0, |entry| entry.retry_count)
-        } else {
-            0
+        let retry_count = match retry {
+            Retry::Keep => prior.map_or(0, |entry| entry.retry_count),
+            Retry::Reset => 0,
         };
         let bound = prior.map_or(Bound::OnlyHead, |entry| {
             entry.bound.append(entry.head.time, row.time)
         });
         let revision = match write {
-            Write::Append(_, true) | Write::Complete { .. } => revision(),
-            Write::Explicit | Write::Append(_, false) => {
+            Write::Complete { .. } => revision(),
+            Write::Successor | Write::Append(_) => {
                 prior.map_or_else(revision, |entry| entry.revision)
             }
         };

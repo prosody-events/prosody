@@ -13,7 +13,7 @@ pub(crate) struct StoredSuccessor {
     pub(crate) span: HashMap<String, String>,
 }
 
-/// The minimum hint mirrors the whole delivery, including its explicit request.
+/// The minimum hint mirrors the whole delivery, including its successor.
 #[derive(Clone, Debug, PartialEq, Eq, DeserializeValue, SerializeValue)]
 pub(super) struct DeferredNextTimer {
     pub time: CompactDateTime,

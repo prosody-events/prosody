@@ -1,4 +1,4 @@
-//! A retry can overtake the manager copy of a timer after a crash.
+//! The manager or the queue can hold the successor at the time of transfer.
 
 use super::super::super::registry;
 use super::super::terminal;
@@ -7,15 +7,24 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::consumer::middleware::{FallibleHandler, LeafHandler};
 use crate::consumer::{DemandType, EventContext};
+use crate::error::ErrorCategory;
 use crate::state::manager::test_manager;
 use crate::state::session::MarkerAccessExt;
 use parking_lot::Mutex;
 use std::future::ready;
 
+#[derive(Clone, Copy)]
+enum Scenario {
+    Queue,
+    Manager,
+    Cancel,
+}
+
 /// Schedule the successor only on the first call for the original tag.
 #[derive(Clone)]
 struct RescheduleOnce {
     original: TimerEventRef,
+    scenario: Scenario,
     segment: Uuid,
     calls: Arc<Mutex<Vec<TimerEventRef>>>,
 }
@@ -49,6 +58,24 @@ impl FallibleHandler for RescheduleOnce {
                 .await
                 .map_err(terminal)?;
             context.commit().await.map_err(terminal)?;
+            if !matches!(self.scenario, Scenario::Queue) {
+                return Err(TestError(ErrorCategory::Transient));
+            }
+        } else if event == self.original && !matches!(self.scenario, Scenario::Queue) {
+            assert_eq!(
+                context
+                    .scheduled(TimerType::Application)
+                    .await
+                    .map_err(terminal)?,
+                [trigger.time],
+                "the retry lost the committed schedule"
+            );
+            if matches!(self.scenario, Scenario::Cancel) {
+                context
+                    .unschedule(trigger.time, TimerType::Application)
+                    .await
+                    .map_err(terminal)?;
+            }
         }
         Ok(())
     }
@@ -76,8 +103,16 @@ impl FallibleHandler for RescheduleOnce {
 
 #[test]
 fn a_stale_manager_copy_cannot_erase_a_committed_successor() -> Result<()> {
-    // The first owner queued the delivery and armed the retry. It stopped
-    // before settlement removed the application timer from the manager.
+    transfer(Scenario::Queue)
+}
+
+#[test]
+fn a_manager_successor_survives_deferral_unless_the_retry_cancels_it() -> Result<()> {
+    transfer(Scenario::Manager)?;
+    transfer(Scenario::Cancel)
+}
+
+fn seed(order: Scenario) -> Result<Fixture> {
     let mut fixture = paused(Fixture::new(TimerType::DeferredTimer))?;
     fixture.wakeup.time = fixture
         .original
@@ -89,35 +124,26 @@ fn a_stale_manager_copy_cannot_erase_a_committed_successor() -> Result<()> {
             .timers
             .schedule_trigger(fixture.original.clone())
             .await?;
-        shared
-            .timers
-            .schedule_trigger(fixture.wakeup.clone())
-            .await?;
+        if matches!(order, Scenario::Queue) {
+            // The owner stopped before it retired the manager copy.
+            shared
+                .timers
+                .schedule_trigger(fixture.wakeup.clone())
+                .await?;
+        } else {
+            fixture.queue.delete_key(&fixture.original.key).await?;
+        }
         Ok(())
     })?;
+    Ok(fixture)
+}
 
+fn transfer(order: Scenario) -> Result<()> {
+    let fixture = seed(order)?;
     paused(async {
         let (stream, shared, _shutdown) = fixture.start().await?;
         let mut stream = pin!(stream);
-        let mut pending = [
-            timeout(GUARD, stream.next())
-                .await?
-                .ok_or_eyre("missing first timer")?,
-            timeout(GUARD, stream.next())
-                .await?
-                .ok_or_eyre("missing second timer")?,
-        ];
-        if pending[0].timer_type() == TimerType::Application {
-            pending.swap(0, 1);
-        }
-        let [reload, stale] = pending;
         let original = identity(&fixture.original);
-        ensure!(
-            identity(reload.trigger()) == identity(&fixture.wakeup)
-                && identity(stale.trigger()) == original,
-            "the new owner did not recover both triggers"
-        );
-
         let segment = fixture.store.segment_id();
         let owner = test_manager(
             fixture.raw.clone(),
@@ -130,6 +156,7 @@ fn a_stale_manager_copy_cannot_erase_a_committed_successor() -> Result<()> {
         let calls = Arc::new(Mutex::new(Vec::with_capacity(3)));
         let leaf = RescheduleOnce {
             original,
+            scenario: order,
             segment,
             calls: Arc::clone(&calls),
         };
@@ -149,28 +176,52 @@ fn a_stale_manager_copy_cannot_erase_a_committed_successor() -> Result<()> {
             );
             Ok(())
         };
-        run(reload).await?;
         let key = &fixture.original.key;
-        let row = fixture
-            .queue
-            .get_next_deferred_timer(key)
-            .await?
-            .ok_or_eyre("missing committed successor")?;
-        let successor = identity(&row.trigger);
+        if !matches!(order, Scenario::Queue) {
+            // The application schedules at its own time, commits and fails.
+            let first = timeout(GUARD, stream.next())
+                .await?
+                .ok_or_eyre("missing original")?;
+            ensure!(identity(first.trigger()) == original, "wrong original");
+            run(first).await?;
+        }
+
+        let [reload, application] = pair(stream.as_mut()).await?;
+        let managed = identity(application.trigger());
+        let successor = match order {
+            Scenario::Queue => {
+                ensure!(
+                    identity(reload.trigger()) == identity(&fixture.wakeup) && managed == original,
+                    "wrong stale timer"
+                );
+                run(reload).await?;
+                let next = queued(&fixture).await?;
+                run(application).await?;
+                next
+            }
+            Scenario::Manager | Scenario::Cancel => {
+                ensure!(
+                    queued(&fixture).await? == original,
+                    "the queue lost the original"
+                );
+                run(application).await?;
+                run(reload).await?;
+                managed
+            }
+        };
         ensure!(
             successor.time == original.time && successor.tag != original.tag,
-            "the retry did not install a distinct successor"
+            "the two owners did not hold distinct deliveries"
         );
-        run(stale).await?;
-        run(fixture.fired(stream.as_mut()).await?).await?;
-
-        {
-            let delivered = calls.lock();
-            ensure!(
-                delivered.contains(&original) && delivered.contains(&successor),
-                "the handler received {delivered:?} and needed {successor:?}"
-            );
+        if !matches!(order, Scenario::Cancel) {
+            run(fixture.fired(stream.as_mut()).await?).await?;
         }
+        if matches!(order, Scenario::Queue) && fixture.store.retry_slot(key).await?.is_some() {
+            // A stale manager copy can repeat after the successor.
+            run(fixture.fired(stream.as_mut()).await?).await?;
+        }
+
+        check_calls(order, &calls.lock(), original, successor)?;
         ensure!(
             fixture.queue.deferred_times(key).await?.is_empty()
                 && fixture.store.retry_slot(key).await?.is_none(),
@@ -178,4 +229,61 @@ fn a_stale_manager_copy_cannot_erase_a_committed_successor() -> Result<()> {
         );
         Ok(())
     })
+}
+
+async fn queued(fixture: &Fixture) -> Result<TimerEventRef> {
+    let row = fixture
+        .queue
+        .get_next_deferred_timer(&fixture.original.key)
+        .await?
+        .ok_or_eyre("missing queued delivery")?;
+    ensure!(row.next.is_none(), "the queue already held both deliveries");
+    Ok(identity(&row.trigger))
+}
+
+/// Return the retry first regardless of the order in the scheduler.
+async fn pair<S: Stream<Item = PendingTimer<Adapter>> + Unpin>(
+    mut stream: S,
+) -> Result<[PendingTimer<Adapter>; 2]> {
+    let mut pending = [
+        timeout(GUARD, stream.next())
+            .await?
+            .ok_or_eyre("missing first timer")?,
+        timeout(GUARD, stream.next())
+            .await?
+            .ok_or_eyre("missing second timer")?,
+    ];
+    if pending[0].timer_type() == TimerType::Application {
+        pending.swap(0, 1);
+    }
+    ensure!(
+        pending[0].timer_type() == TimerType::DeferredTimer
+            && pending[1].timer_type() == TimerType::Application,
+        "expected a retry and an application timer"
+    );
+    Ok(pending)
+}
+
+fn check_calls(
+    order: Scenario,
+    calls: &[TimerEventRef],
+    original: TimerEventRef,
+    successor: TimerEventRef,
+) -> Result<()> {
+    match order {
+        Scenario::Queue => ensure!(
+            calls == [original, successor] || calls == [original, successor, original],
+            "unexpected deliveries {calls:?}"
+        ),
+        Scenario::Manager => ensure!(
+            calls == [original, original, successor],
+            "the retry lost the successor {calls:?}"
+        ),
+        Scenario::Cancel => ensure!(
+            calls == [original, original],
+            "the retry did not cancel the successor {calls:?}"
+        ),
+    }
+
+    Ok(())
 }

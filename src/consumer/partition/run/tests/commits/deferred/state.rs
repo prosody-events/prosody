@@ -309,6 +309,10 @@ async fn reuse(fixture: &Fixture, retry: TimerEventRef) -> Result<()> {
     let key = &fixture.original.key;
     fixture
         .queue
+        .remove_deferred_timer(key, fixture.original.time)
+        .await?;
+    fixture
+        .queue
         .append_deferred_timer(&fixture.original)
         .await?;
     let slot = fixture

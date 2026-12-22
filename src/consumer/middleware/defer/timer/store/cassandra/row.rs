@@ -39,6 +39,17 @@ pub(super) struct Row {
 }
 
 impl Row {
+    pub(super) fn new(time: CompactDateTime, tag: i32, context: Context, ttl: i32) -> Self {
+        Self {
+            time,
+            tag,
+            context,
+            next: None,
+            expiry: expiry(Instant::now(), Some(ttl)),
+            legacy: false,
+        }
+    }
+
     pub(super) fn selected(selected: &Selected) -> Self {
         Self {
             time: selected.trigger.time,
@@ -102,7 +113,7 @@ impl DeferredNextTimer {
     }
 }
 
-pub(super) fn expiry(start: Instant, ttl: Option<i32>) -> Option<Instant> {
+fn expiry(start: Instant, ttl: Option<i32>) -> Option<Instant> {
     ttl.filter(|&seconds| seconds > 0_i32)
         .map(|seconds| start + Duration::from_secs(u64::from(seconds.cast_unsigned())))
 }
