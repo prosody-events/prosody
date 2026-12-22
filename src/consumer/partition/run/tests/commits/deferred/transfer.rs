@@ -10,7 +10,7 @@ use crate::consumer::{DemandType, EventContext, Uncommitted};
 use crate::error::ErrorCategory;
 use crate::state::manager::test_manager;
 use crate::state::session::MarkerAccessExt;
-use crate::timers::slab::Slab;
+use crate::timers::store::Slab;
 use crate::timers::store::operations::TriggerOperations;
 use parking_lot::Mutex;
 use std::future::ready;

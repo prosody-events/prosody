@@ -163,23 +163,7 @@ impl Trace {
                     );
                 }
             }
-            Op::Unschedule(at @ At(time, ty), outcome, during) => {
-                let before = self.waiting(at);
-                if let Some(change) = self.timers.start_unschedule(key, time_of(time), TYPES[ty]) {
-                    self.during(during);
-                    if let Some(original) = change.original() {
-                        ensure!(
-                            Some(original.tag) == self.delivering[time][ty],
-                            "wrong original"
-                        );
-                        write(&mut self.rows[time][ty], original.tag, outcome);
-                    } else {
-                        delete(&mut self.rows[time][ty], outcome);
-                    }
-                    self.end(change, outcome);
-                    self.kept_attempt(at, before, outcome)?;
-                }
-            }
+            Op::Unschedule(at, outcome, during) => self.unschedule(at, outcome, during)?,
             Op::UnscheduleAll(ty, kept, outcome, during) => {
                 self.unschedule_all(ty, kept, outcome, during)?;
             }
@@ -292,6 +276,33 @@ impl Trace {
             queued == self.timers.queue.len(),
             "the queue and the entries disagree"
         );
+        Ok(())
+    }
+
+    fn unschedule(
+        &mut self,
+        at @ At(time, ty): At,
+        outcome: Outcome,
+        during: During,
+    ) -> Result<()> {
+        let before = self.waiting(at);
+        if let Some(change) = self
+            .timers
+            .start_unschedule(key(), time_of(time), TYPES[ty])
+        {
+            self.during(during);
+            if let Some(original) = change.original() {
+                ensure!(
+                    Some(original.tag) == self.delivering[time][ty],
+                    "wrong original"
+                );
+                write(&mut self.rows[time][ty], original.tag, outcome);
+            } else {
+                delete(&mut self.rows[time][ty], outcome);
+            }
+            self.end(change, outcome);
+            self.kept_attempt(at, before, outcome)?;
+        }
         Ok(())
     }
 
