@@ -427,6 +427,10 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
     // ===================================================================
 
     /// The expiry of a new retry at this fire time.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if the deadline exceeds the retention limit.
     fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error>;
 
     /// Read the current retry, even when a stale wakeup has a different time.

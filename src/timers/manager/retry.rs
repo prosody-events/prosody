@@ -97,7 +97,10 @@ impl<T: TriggerStore> TimerManager<T> {
         slot: &RetrySlot,
         write: RetryWrite,
     ) -> Result<(), TimerManagerError<T::Error>> {
-        let insert = self.0.scheduler.insert(slot.trigger.clone(), Insert::Replace).await?;
+        let action = write.previous()
+            .filter(|&time| time != slot.trigger.time)
+            .map_or(Insert::Repair, Insert::Replace);
+        let insert = self.0.scheduler.insert(slot.trigger.clone(), action).await?;
         insert.ticket.run(self.store().write_retry(slot, write)).await.map_err(TimerManagerError::Store)
     }
 

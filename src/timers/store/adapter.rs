@@ -71,11 +71,10 @@ impl<T: TriggerOperations> TriggerStore for TableAdapter<T> {
 
     async fn write_retry(&self, slot: &RetrySlot, write: RetryWrite) -> Result<(), Self::Error> {
         let ops = self.operations();
-        let old = match write {
-            RetryWrite::Keep => return ops.write_retry_slot(slot).await,
-            RetryWrite::Repair(stale) => Some(stale),
-            RetryWrite::Replace(old) => old,
-        };
+        if matches!(write, RetryWrite::Keep) {
+            return ops.write_retry_slot(slot).await;
+        }
+        let old = write.previous();
         let time = slot.trigger.time;
         let slab = Slab::from_time(self.slab_size(), time);
         let across = old.filter(|&at| Slab::from_time(self.slab_size(), at) != slab);

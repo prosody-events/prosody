@@ -41,6 +41,16 @@ pub enum RetryWrite {
     Repair(CompactDateTime),
 }
 
+impl RetryWrite {
+    pub(super) fn previous(self) -> Option<CompactDateTime> {
+        match self {
+            Self::Replace(old) => old,
+            Self::Repair(stale) => Some(stale),
+            Self::Keep => None,
+        }
+    }
+}
+
 impl RetrySlot {
     pub(crate) fn matches(&self, retry: TimerEventRef) -> bool {
         self.trigger.timer_type == retry.timer_type

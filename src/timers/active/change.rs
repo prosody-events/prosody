@@ -15,8 +15,8 @@ pub(crate) enum Insert {
     Clear,
     /// Queues the attempt of the key row with the tag of that row.
     Repair,
-    /// Install the exact retry from the slot and remove every other wakeup.
-    Replace,
+    /// Move a retry from this time. Other stale wakeups still own their rows.
+    Replace(CompactDateTime),
 }
 
 /// How the row change of an operation ended.

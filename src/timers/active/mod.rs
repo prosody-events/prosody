@@ -78,9 +78,10 @@ impl Timers {
         insert: Insert,
     ) -> (Trigger, Change, bool) {
         let restore = match insert {
-            Insert::Clear | Insert::Replace => self.take_all(&trigger.key, trigger.timer_type, |time| {
+            Insert::Clear => self.take_all(&trigger.key, trigger.timer_type, |time| {
                 time != trigger.time
             }),
+            Insert::Replace(old) => self.take_all(&trigger.key, trigger.timer_type, |time| time == old),
             Insert::Schedule | Insert::Repair => SmallVec::new(),
         };
         let (created, entry) = get_or_insert(
@@ -217,9 +218,13 @@ impl Timers {
             match &rows {
                 Rows::Write {
                     trigger,
-                    insert: Insert::Clear | Insert::Replace,
+                    insert: Insert::Clear,
                     ..
                 } => self.drop_rows(&key, timer_type, |time, _| time != trigger.time),
+                Rows::Write {
+                    insert: Insert::Replace(old),
+                    ..
+                } => self.drop_rows(&key, timer_type, |time, _| time == *old),
                 Rows::Write { .. } => {}
                 Rows::Remove(at) => {
                     if let Some(entry) = get_mut(&mut self.entries, &key, *at, timer_type) {

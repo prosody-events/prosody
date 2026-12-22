@@ -147,7 +147,12 @@ pub(super) async fn move_slab(
     let id = slab.id().cast_signed();
     let time = trigger.time;
     let tag = trigger.tag;
-    let ttl = remaining(slot.expires)?;
+    // Some legacy slots have no TTL. Preserve that deadline on repair.
+    let ttl = if slot.expires == CompactDateTime::MAX && slot.completion.is_none() {
+        0
+    } else {
+        remaining(slot.expires)?
+    };
 
     if let Some(old) = old {
         store.execute_unpaged_discard(
