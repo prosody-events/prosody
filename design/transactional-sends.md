@@ -649,9 +649,19 @@ Never lower the required count to pass verification.
 
 ## Rollout and rollback
 
-Deploy committed readers first. Apply the schema migration and drain
-incompatible owners before any owner can write V6. Verify retention and
-key order before enabling transactional sends.
+Deploy committed readers first. Apply the [pending sends migration](../src/cassandra/migrations/20261220_create_pending_sends.cql).
+Drain incompatible owners before any owner can write V6.
+Verify retention and key order before enabling transactional sends.
+
+The upgrade preserves the existing application timers and their indexes.
+It requires no timer conversion. V6 certifies only the decision row.
+An incompatible timer layout needs a separate migration and a way to
+exclude readers that cannot interpret that layout.
+
+**Activation limit.** Keep transactional sends off inputs that can reload
+deferred application timers. A retry can remove the last queued timer
+before the owner records a decision. This includes existing queues and
+calls that schedule no replacement. See [the verification issue][verification].
 
 **Rollback boundary.** A binary that cannot read V6 cannot acquire a V6
 segment, even if the application never selects an input. The last safe
