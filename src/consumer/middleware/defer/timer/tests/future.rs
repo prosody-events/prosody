@@ -18,7 +18,7 @@ use crate::otel::SpanRelation;
 use crate::state::manager::EventStateScope;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::tests::support::UnavailableState;
+use crate::state::tests::support::{Hold, UnavailableState};
 use crate::state::{EventRef, StateKey, TimerEventRef};
 use crate::telemetry::Telemetry;
 use crate::test_util::{init_global_test_tracing, sampled_remote_context};
@@ -29,11 +29,12 @@ use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{SegmentVersion, Slab, TriggerStore};
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerChange, TimerType, Trigger};
-use color_eyre::eyre::{OptionExt, Result};
+use color_eyre::eyre::{OptionExt, Result, bail};
 use futures::{StreamExt, TryStreamExt, pin_mut};
 use opentelemetry::Context;
 use opentelemetry::trace::TraceContextExt;
 use serde_json::Value;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -237,10 +238,12 @@ async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
             .await?;
         let store = memory_store(segment.clone()).with_queue(queue.clone());
         store.insert_segment().await?;
-        store.insert_slab(slab.clone()).await?;
+        if !matches!(index, Index::Both) {
+            store.insert_slab(slab.clone()).await?;
+        }
         let original = Trigger::for_testing(key.clone(), time, APPLICATION);
         match index {
-            Index::Both => {}
+            Index::Both => store.set_slab_watermark(Some(slab.id())).await?,
             Index::Key => store.operations().upsert_key_trigger(original).await?,
             Index::Slab => {
                 store
@@ -262,11 +265,32 @@ async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
             manager.clone(),
             UnavailableState::<Value>::new(),
         );
-        let wrapped = TimerDeferContext::new(context, queue.clone(), key.clone());
+        let probe = Arc::new(Hold::default());
+        let mut delayed = FailableTimerStore::new(queue.clone(), TimerCapture::default());
+        delayed.probe = Some(probe.clone());
+        let wrapped = TimerDeferContext::new(context, delayed, key.clone());
         if matches!(index, Index::Both) {
-            SCHEDULE_TIME
-                .scope(first, wrapped.schedule(time, APPLICATION))
-                .await?;
+            // Delay the negative queue reply across the due time. A clone
+            // of the same hook context then tries to schedule the same time.
+            probe.arm(1);
+            let early = SCHEDULE_TIME.scope(first, wrapped.schedule(time, APPLICATION));
+            pin_mut!(early);
+            tokio::select! {
+                entered = timeout(Duration::from_secs(10), probe.entered()) => entered?,
+                _ = &mut early => bail!("the schedule skipped the probe"),
+            }
+
+            let clone = wrapped.clone();
+            let due = SCHEDULE_TIME.scope(time, clone.schedule(time, APPLICATION));
+            pin_mut!(due);
+            assert!(
+                futures::poll!(due.as_mut()).is_pending(),
+                "the repeat ran early"
+            );
+            // The actor answers any earlier ownership check before this list.
+            assert_eq!(manager.scheduled_times(&key, APPLICATION).await?, []);
+            probe.release();
+            tokio::try_join!(biased; due, early)?;
             assert_eq!(manager.scheduled_times(&key, APPLICATION).await?, [time]);
         }
         if held {
@@ -298,7 +322,7 @@ async fn repeat_after_due(held: bool, order: [TimerType; 2]) -> Result<()> {
         );
         assert!(rows.is_empty(), "the queue copied a managed timer");
         let [entry] = entries.as_slice() else {
-            return Err(color_eyre::eyre::eyre!("the repeat lost the slab entry"));
+            bail!("expected one slab entry, got {}", entries.len());
         };
         assert_eq!((entry.time, entry.timer_type), (time, APPLICATION));
         assert_eq!(

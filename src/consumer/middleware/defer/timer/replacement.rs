@@ -1,12 +1,13 @@
 //! The next delivery at the original time of a deferred timer.
 
+use super::super::error::TimerDeferContextError;
 use super::store::{Next, Selected, TimerDeferStore};
-use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::recovery_owns;
+use crate::consumer::event_context::{EventContext, StateAccessError};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
+use crate::timers::TimerType;
 use crate::timers::change::Flush;
 use crate::timers::datetime::CompactDateTime;
 use opentelemetry::Context;
@@ -14,6 +15,7 @@ use parking_lot::Mutex;
 use std::mem;
 use std::sync::atomic::AtomicBool;
 use thiserror::Error;
+use tokio::sync::MutexGuard;
 
 /// Settlement uses the selected row even if another timer now comes first.
 /// Only an explicit commit changes the successor on that row.
@@ -134,12 +136,24 @@ impl Replacement {
     }
 }
 
-/// A hook must leave the queue untouched while recovery owns the event.
-pub(super) fn check_access<E>(context: &impl EventContext) -> Result<(), ReplacementError<E>> {
-    if recovery_owns(context) {
-        return Err(ReplacementError::Uncertain);
+/// Check recovery ownership after any earlier call on the same event.
+pub(super) async fn timer_access<S: StateLifecycle, CE, SE>(
+    session: &Result<S, StateAccessError>,
+    timer_type: TimerType,
+) -> Result<Option<MutexGuard<'_, ()>>, TimerDeferContextError<CE, SE>> {
+    let Ok(session) = session else {
+        return Ok(None);
+    };
+    let guard = match timer_type {
+        TimerType::Application => Some(session.attempt_view().lock_timers().await),
+        _ => None,
+    };
+    if session.recovery_owns() {
+        return Err(TimerDeferContextError::Replacement(
+            ReplacementError::Uncertain,
+        ));
     }
-    Ok(())
+    Ok(guard)
 }
 
 /// An uncertain queue write requires fresh admission before the next event.

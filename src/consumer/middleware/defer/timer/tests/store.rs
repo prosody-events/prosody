@@ -3,8 +3,10 @@
 use super::super::store::{Next, Prepared, Selected, Stamp, TimerDeferStore};
 use super::capture::TimerCapture;
 use crate::Key;
+use crate::state::tests::support::Hold;
 use crate::timers::{Trigger, datetime::CompactDateTime};
 use std::future::Future;
+use std::sync::Arc;
 
 use crate::consumer::middleware::tests::test_support::faults::{
     FailableStoreError, FaultKind, FaultSlot,
@@ -67,6 +69,7 @@ pub struct FailableTimerStore<S> {
     inner: S,
     capture: TimerCapture,
     pub(super) next_fault: FaultSlot<StoreOp>,
+    pub(super) probe: Option<Arc<Hold>>,
 }
 
 impl<S> FailableTimerStore<S> {
@@ -75,6 +78,7 @@ impl<S> FailableTimerStore<S> {
     pub fn new(inner: S, capture: TimerCapture) -> Self {
         Self {
             next_fault: FaultSlot::sharing(capture.phase()),
+            probe: None,
             inner,
             capture,
         }
@@ -261,10 +265,15 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
 
     async fn has_time(&self, key: &Key, time: CompactDateTime) -> Result<bool, Self::Error> {
         self.check(StoreOp::HasTime)?;
-        self.inner
+        let found = self
+            .inner
             .has_time(key, time)
             .await
-            .map_err(FailableStoreError::Inner)
+            .map_err(FailableStoreError::Inner)?;
+        if !found && let Some(probe) = &self.probe {
+            probe.park().await;
+        }
+        Ok(found)
     }
 
     fn deferred_times(

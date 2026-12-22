@@ -16,7 +16,7 @@ use run::RunState;
 use scope::{Epoch, Lifecycle, MiddlewareScope, Tickets};
 use std::mem::take;
 use std::pin::pin;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -51,6 +51,9 @@ use uuid::Uuid;
 #[derive(Default)]
 pub struct AttemptGate {
     state: Mutex<State>,
+    /// A commit holds the session gate while it flushes application timers.
+    /// Timer calls need a separate lock so the flush can also take it.
+    timers: AsyncMutex<()>,
     asked: Notify,
     /// Wakes the waiters of a serve and of a lifecycle change.
     changed: Notify,

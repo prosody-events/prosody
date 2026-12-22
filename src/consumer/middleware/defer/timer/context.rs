@@ -1,7 +1,7 @@
 //! Application timer operations across the timer manager and the defer queue.
 
 pub use super::super::error::TimerDeferContextError;
-use super::replacement::{Replacement, ReplacementError, check_access};
+use super::replacement::{Replacement, ReplacementError, timer_access};
 use super::store::TimerDeferStore;
 use crate::Key;
 use crate::batch::BatchAccessError;
@@ -10,6 +10,7 @@ use crate::consumer::event_context::{EventContext, StateAccessError, Termination
 use crate::consumer::middleware::DispatchProof;
 use crate::otel::{context_with_parent, mark_failed};
 use crate::state::descriptor::{Registered, StateDescriptor};
+use crate::state::session::LifecycleAccess;
 use crate::timers::change::{Entry, Flush};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType, Trigger};
@@ -99,12 +100,8 @@ where
         Ok(())
     }
 
-    fn pass_through(
-        &self,
-        timer_type: TimerType,
-    ) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
-        check_access(&self.inner).map_err(TimerDeferContextError::Replacement)?;
-        Ok(timer_type != TimerType::Application || self.inner.should_cancel())
+    fn pass_through(&self, timer_type: TimerType) -> bool {
+        !timer_type.is_application() || self.inner.should_cancel()
     }
 
     async fn head(
@@ -289,7 +286,9 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        if !self.pass_through(timer_type)?
+        let session = self.inner.state(Registered::new(LifecycleAccess));
+        let _guard = timer_access(&session, timer_type).await?;
+        if !self.pass_through(timer_type)
             && let Some(head) = self.head().await?
         {
             match self.route(head, time).await? {
@@ -313,7 +312,9 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        let deferred = if self.pass_through(timer_type)? {
+        let session = self.inner.state(Registered::new(LifecycleAccess));
+        let _guard = timer_access(&session, timer_type).await?;
+        let deferred = if self.pass_through(timer_type) {
             false
         } else if let Some(replacement) = &self.replacement {
             let mut change = TimerChange::default();
@@ -346,7 +347,9 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        if !self.pass_through(timer_type)? && self.head().await?.is_some() {
+        let session = self.inner.state(Registered::new(LifecycleAccess));
+        let _guard = timer_access(&session, timer_type).await?;
+        if !self.pass_through(timer_type) && self.head().await?.is_some() {
             if self.replacement_at(time).is_some() {
                 return self.remove(time, Flush::Commit).await;
             }
@@ -366,20 +369,15 @@ where
     }
 
     async fn clear_scheduled(&self, timer_type: TimerType) -> Result<(), Self::Error> {
-        if self.pass_through(timer_type)? {
-            return self
-                .inner
-                .clear_scheduled(timer_type)
-                .await
-                .map_err(TimerDeferContextError::Context);
-        }
-
-        if let Some(replacement) = &self.replacement {
+        let session = self.inner.state(Registered::new(LifecycleAccess));
+        let _guard = timer_access(&session, timer_type).await?;
+        let deferred = !self.pass_through(timer_type);
+        if deferred && let Some(replacement) = &self.replacement {
             let mut change = TimerChange::default();
             change.clear();
             return self.clear_reload(&change, replacement).await;
         }
-        if self.head().await?.is_some() {
+        if deferred && self.head().await?.is_some() {
             tokio::try_join!(
                 self.store
                     .delete_key(&self.key)
@@ -403,7 +401,8 @@ where
     /// Apply held calls after the message cancel. A clear outside a reload
     /// leaves the retry timer to consume itself if the queue stays empty.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
-        check_access(&self.inner).map_err(TimerDeferContextError::Replacement)?;
+        let session = self.inner.state(Registered::new(LifecycleAccess));
+        let _guard = timer_access(&session, TimerType::Application).await?;
         if let Some(replacement) = &self.replacement
             && (change.entries().is_none() || replacement.cleared.load(Ordering::Acquire))
         {
@@ -465,7 +464,8 @@ where
         let replacement = self.replacement.clone();
 
         async move {
-            check_access(&inner).map_err(TimerDeferContextError::Replacement)?;
+            let session = inner.state(Registered::new(LifecycleAccess));
+            let _guard = timer_access(&session, timer_type).await?;
             if timer_type != TimerType::Application {
                 return inner
                     .scheduled(timer_type)

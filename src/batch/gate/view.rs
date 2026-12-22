@@ -15,6 +15,7 @@ use std::marker::PhantomData;
 use std::mem::replace;
 use std::pin::pin;
 use std::sync::Arc;
+use tokio::sync::MutexGuard;
 
 /// The view of a session's attempt gate from one context clone: the gate and
 /// the scope of the clone.
@@ -24,6 +25,11 @@ pub struct AttemptView<'a> {
 }
 
 impl<'a> AttemptView<'a> {
+    /// Context clones must choose a timer owner and write to it under one lock.
+    pub(crate) async fn lock_timers(&self) -> MutexGuard<'a, ()> {
+        self.gate.timers.lock().await
+    }
+
     /// The run view of the gate.
     pub(crate) fn run_view(&self) -> RunView<'a> {
         self.gate.run_view()
