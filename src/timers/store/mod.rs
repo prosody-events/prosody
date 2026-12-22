@@ -57,17 +57,11 @@ pub mod adapter;
 /// Comprehensive test suite for [`TriggerStore`] implementations.
 pub mod tests;
 
-/// Durable layout of the partition stores: timers and keyed-state markers.
+/// The durable layout of the partition stores.
 ///
-/// Unknown versions prevent acquisition. Acquisition migrates every older
-/// version to V5, and new segments start at V5, so a partition holds one
-/// layout and one commit rule. Each assignment then raises its segment to V6
-/// after the `pending_sends` row exists, and nothing lowers a version.
-/// - V1: Legacy schema without `timer_type` field
-/// - V2: Schema with `timer_type` field; `state` MAP may be absent for
-///   pre-migration keys (ambiguous: 0 timers or clustering-only data)
-/// - V3: Post-migration schema; `state` MAP is always populated, so NULL
-///   unambiguously means 0 timers
+/// Acquisition rejects unknown versions. It starts new segments at V5
+/// and upgrades older segments to V5. Recovery raises every segment to
+/// V7 after it confirms the `pending_sends` row. Neither step lowers a version.
 #[repr(i8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SegmentVersion {
@@ -86,6 +80,9 @@ pub enum SegmentVersion {
     /// The segment has a `pending_sends` row. A release that does not know
     /// V6 refuses the partition, because it would ignore a decided batch.
     V6 = 6,
+    /// A deferred timer can have a successor. Its retry slot can hold
+    /// a completion. An older writer could erase it.
+    V7 = 7,
 }
 
 impl From<SegmentVersion> for i8 {
@@ -105,6 +102,7 @@ impl TryFrom<i8> for SegmentVersion {
             4 => Ok(Self::V4),
             5 => Ok(Self::V5),
             6 => Ok(Self::V6),
+            7 => Ok(Self::V7),
             _ => Err(InvalidSegmentVersionError(value)),
         }
     }
@@ -120,7 +118,7 @@ impl fmt::Display for InvalidSegmentVersionError {
         write!(
             f,
             "the partition has timer segment version {}, and this release knows versions 1 to \
-             6. A newer release of Prosody wrote it, or the row is corrupt. Upgrade this \
+             7. A newer release of Prosody wrote it, or the row is corrupt. Upgrade this \
              consumer to the release that the other consumers of its group run",
             self.0
         )
@@ -131,7 +129,7 @@ impl Error for InvalidSegmentVersionError {}
 
 impl ClassifyError for InvalidSegmentVersionError {
     fn classify_error(&self) -> ErrorCategory {
-        // A value outside 1 to 6 comes from corrupt data or from a newer
+        // A value outside 1 to 7 comes from corrupt data or from a newer
         // release. A retry cannot fix it.
         ErrorCategory::Terminal
     }

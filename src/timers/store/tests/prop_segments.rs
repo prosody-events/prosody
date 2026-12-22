@@ -16,8 +16,7 @@ use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
-use quickcheck::{Arbitrary, Gen, TestResult};
-use quickcheck_macros::quickcheck;
+use quickcheck::{Arbitrary, Gen};
 use std::error::Error;
 use std::fmt::Debug;
 
@@ -75,8 +74,11 @@ impl Arbitrary for SegmentTestInput {
                 // No segment to hold a watermark or a version: emit a Get
                 // instead.
                 _ if !inserted => SegmentOperation::Get,
-                3 if bool::arbitrary(g) => SegmentOperation::SetVersion(SegmentVersion::V6),
-                3 => SegmentOperation::SetVersion(SegmentVersion::V5),
+                3 => SegmentOperation::SetVersion(match u8::arbitrary(g) % 3 {
+                    0 => SegmentVersion::V5,
+                    1 => SegmentVersion::V6,
+                    _ => SegmentVersion::V7,
+                }),
                 _ => SegmentOperation::SetWatermark(
                     Slab::from_time(slab_size, CompactDateTime::arbitrary(g)).id(),
                 ),
@@ -300,36 +302,21 @@ where
     Ok(())
 }
 
-/// A segment version reads back as the discriminant it writes, and this
-/// release refuses every value outside 1 to 6 as `Terminal`. A release that
-/// knows only 1 to 5 refuses 6 the same way, so an old owner never acquires a
-/// V6 segment.
-///
-/// Falsify: accept 7, or read 6 as V5.
-#[quickcheck]
-fn prop_segment_versions_round_trip(value: i8) -> TestResult {
-    let known = (1..=6).contains(&value);
-    match SegmentVersion::try_from(value) {
-        Ok(version) if known && i8::from(version) == value => TestResult::passed(),
-        Ok(version) => TestResult::error(format!(
-            "{value} decoded as {version:?}, expected {}",
-            if known {
-                "the same version"
-            } else {
-                "a refusal"
+/// Each known version keeps its wire value. Every other byte stops
+/// acquisition with a terminal error.
+#[test]
+fn prop_segment_versions_round_trip() {
+    for value in i8::MIN..=i8::MAX {
+        let known = (1..=7).contains(&value);
+        match SegmentVersion::try_from(value) {
+            Ok(version) => {
+                assert!(known, "accepted unknown version {value}");
+                assert_eq!(i8::from(version), value, "version {value} changed");
             }
-        )),
-        Err(error) if !known && error.classify_error() == ErrorCategory::Terminal => {
-            TestResult::passed()
+            Err(error) => {
+                assert!(!known, "refused known version {value}");
+                assert_eq!(error.classify_error(), ErrorCategory::Terminal, "{error}");
+            }
         }
-        Err(error) => TestResult::error(format!(
-            "{value} was refused as {:?}, expected {}",
-            error.classify_error(),
-            if known {
-                "its version"
-            } else {
-                "a Terminal refusal"
-            }
-        )),
     }
 }
