@@ -1,8 +1,10 @@
 //! Interrupt each side of a retry move. Compare the slot and every wakeup
 //! after two cold starts against the same history in both stores.
 
+use super::setup_test_store_with_version;
 use crate::Key;
 use crate::consumer::middleware::defer::timer::store::Next;
+use crate::consumer::middleware::defer::timer::store::cassandra::StoredSuccessor;
 use crate::state::TimerEventRef;
 use crate::state::marker::StageId;
 use crate::test_util::{
@@ -12,10 +14,11 @@ use crate::test_util::{
 use crate::timers::retry::{Authority, Completion, RetrySlot, RetryWrite};
 use crate::timers::slab::Slab;
 use crate::timers::store::adapter::TableAdapter;
-use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
+use crate::timers::store::cassandra::state::{RawTimerState, StoredCompletion};
+use crate::timers::store::cassandra::{CassandraTriggerStoreError, CassandraTriggerStoreProvider};
 use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use crate::timers::store::operations::TriggerOperations;
-use crate::timers::store::{Segment, TriggerStore, TriggerStoreProvider};
+use crate::timers::store::{Segment, SegmentVersion, TriggerStore, TriggerStoreProvider};
 use crate::timers::test_support::test_segment;
 use crate::timers::{CompactDateTime, TimerType, Trigger};
 use color_eyre::Report;
@@ -23,7 +26,9 @@ use color_eyre::eyre::{OptionExt, Result};
 use futures::TryStreamExt;
 use opentelemetry::trace::{SpanId, TraceContextExt, TraceId};
 use quickcheck::QuickCheck;
+use std::collections::HashMap;
 use tokio::sync::OnceCell;
+use uuid::Uuid;
 
 const RETRY: TimerType = TimerType::DeferredTimer;
 static CASSANDRA: OnceCell<CassandraTriggerStoreProvider> = OnceCell::const_new();
@@ -33,6 +38,52 @@ struct Snapshot {
     wakeups: Vec<(CompactDateTime, i32)>,
     completion: Option<(TimerEventRef, TimerEventRef, Authority)>,
     successor: Option<(i32, TraceId, SpanId)>,
+}
+
+/// Seed raw rows so that no writer or cache can validate the instruction
+/// before the first read.
+#[tokio::test]
+async fn retry_slot_rejects_corrupt_completion() -> Result<()> {
+    let (store, segment) =
+        setup_test_store_with_version("corrupt-retry", SegmentVersion::V7).await?;
+    let time = CompactDateTime::from(120_u32);
+    let stage = Some(Uuid::new_v4());
+    for (key, tag, stage_id, next) in [
+        ("retained-kafka", 0_i32, None, None),
+        ("retained-successor", 0, stage, Some(0_i32)),
+        ("reused-tag", 1, stage, Some(-1)),
+    ] {
+        let raw = RawTimerState {
+            inline: Some(true),
+            time: Some(time),
+            tag: Some(tag),
+            span: Some(HashMap::new()),
+            completion: Some(StoredCompletion {
+                retry_time: time,
+                retry_tag: 0,
+                original_time: time,
+                original_tag: -1,
+                stage_id,
+                successor: next.map(|tag| StoredSuccessor {
+                    tag,
+                    span: HashMap::new(),
+                }),
+            }),
+        };
+        store
+            .execute_unpaged_discard(
+                &store.queries().set_state_inline,
+                (120_i32, RETRY, &raw, segment, key),
+            )
+            .await?;
+        let result = store.retry_slot(&Key::from(key)).await;
+        assert!(
+            matches!(result, Err(CassandraTriggerStoreError::InvalidRetry)),
+            "expected an invalid retry for {key}, got {result:?}"
+        );
+    }
+    store.delete_segment().await?;
+    Ok(())
 }
 
 #[test]

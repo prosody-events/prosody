@@ -5,13 +5,11 @@ use super::extract_span_map;
 use crate::Key;
 use crate::cassandra::bind_ttl;
 use crate::cassandra::errors::CassandraStoreError;
-use crate::consumer::middleware::defer::timer::store::Next;
 use crate::consumer::middleware::defer::timer::store::cassandra::StoredSuccessor;
 use crate::consumer::startup::CLOCK_MARGIN;
 use crate::state::TimerEventRef;
-use crate::state::marker::StageId;
 use crate::timers::duration::CompactDuration;
-use crate::timers::retry::{Authority, Completion, RetrySlot};
+use crate::timers::retry::{Completion, RetrySlot};
 use crate::timers::slab::Slab;
 use crate::timers::store::cassandra::state::{
     InlineTimer, RawTimerState, RetryMetadata, StoredCompletion, TimerState,
@@ -131,11 +129,7 @@ fn snapshot(
         .as_ref()
         .map(|work| decode(store, work))
         .transpose()?;
-    Ok(RetrySlot {
-        trigger,
-        completion,
-        expires: retry.expires,
-    })
+    RetrySlot::restored(trigger, retry.expires, completion).map_err(|_| Error::InvalidRetry)
 }
 
 pub(super) async fn write(store: &CassandraTriggerStore, slot: &RetrySlot) -> Result<(), Error> {
@@ -232,48 +226,35 @@ pub(super) async fn move_slab(
 }
 
 fn encode(store: &CassandraTriggerStore, work: &Completion) -> StoredCompletion {
-    let successor = work.successor.as_ref().map(|next| {
+    let successor = work.successor().map(|(tag, context)| {
         let mut span = HashMap::with_capacity(2);
-        store.propagator().inject_context(&next.context, &mut span);
-        StoredSuccessor {
-            tag: next.tag,
-            span,
-        }
+        store.propagator().inject_context(context, &mut span);
+        StoredSuccessor { tag, span }
     });
     StoredCompletion {
         retry_time: work.retry.time,
         retry_tag: work.retry.tag,
         original_time: work.original.time,
         original_tag: work.original.tag,
-        stage_id: match work.authority {
-            Authority::State(stage) => Some(stage.as_uuid()),
-            Authority::Kafka => None,
-        },
+        stage_id: work.stage_id(),
         successor,
     }
 }
 
 fn decode(store: &CassandraTriggerStore, work: &StoredCompletion) -> Result<Completion, Error> {
-    if work
+    let successor = work
         .successor
         .as_ref()
-        .is_some_and(|next| next.tag == work.original_tag)
-    {
-        return Err(Error::InvalidRetry);
-    }
-    Ok(Completion {
-        retry: TimerEventRef::new(RETRY, work.retry_time, work.retry_tag),
-        original: TimerEventRef::new(
+        .map(|saved| (saved.tag, store.propagator().extract(&saved.span)));
+    Completion::restored(
+        TimerEventRef::new(RETRY, work.retry_time, work.retry_tag),
+        TimerEventRef::new(
             TimerType::Application,
             work.original_time,
             work.original_tag,
         ),
-        authority: work.stage_id.map_or(Authority::Kafka, |stage| {
-            Authority::State(StageId::from_uuid(stage))
-        }),
-        successor: work.successor.as_ref().map(|saved| Next {
-            tag: saved.tag,
-            context: store.propagator().extract(&saved.span),
-        }),
-    })
+        work.stage_id,
+        successor,
+    )
+    .map_err(|_| Error::InvalidRetry)
 }
