@@ -27,7 +27,7 @@ pub(crate) struct Output {
     admin: &'static ProsodyAdminClient,
     reader: StreamConsumer,
     /// The data records that the reader returned.
-    read: i64,
+    pub(super) read: i64,
 }
 
 impl Output {

@@ -71,6 +71,10 @@ where
         self.operations.segment().clone()
     }
 
+    async fn confirm_sends(&self) -> Result<(), Self::Error> {
+        self.operations.confirm_sends().await
+    }
+
     fn segment_id(&self) -> SegmentId {
         self.operations.segment().id
     }

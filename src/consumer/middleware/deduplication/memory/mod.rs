@@ -45,15 +45,10 @@ impl DeduplicationStore for MemoryDeduplicationStore {
 
     async fn pending(&self, id: Uuid, data: Option<&[u8]>) -> Result<Option<Vec<u8>>, Self::Error> {
         if let Some(bytes) = data {
-            if bytes.is_empty() {
-                self.pending.remove_async(&id).await;
-            } else {
-                self.pending.upsert_async(id, bytes.to_vec()).await;
-            }
+            self.pending.upsert_async(id, bytes.to_vec()).await;
             return Ok(Some(Vec::new()));
         }
-        let saved = self.pending.read_async(&id, |_, v| v.clone()).await;
-        Ok(Some(saved.unwrap_or_default()))
+        Ok(self.pending.read_async(&id, |_, v| v.clone()).await)
     }
 
     async fn exists(&self, id: Uuid) -> Result<bool, Self::Error> {

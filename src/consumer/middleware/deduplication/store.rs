@@ -23,7 +23,8 @@ pub trait DeduplicationStore: Clone + Send + Sync + 'static {
     /// [`TriggerStore::Error`]: crate::timers::store::TriggerStore::Error
     type Error: ClassifyError + Error + Send + Sync + 'static;
 
-    /// Read or replace the segment decision. Stores without transactions return `None`.
+    /// Read or replace the segment decision. Empty bytes mean idle.
+    /// Return `None` for an absent row or an unsupported write.
     fn pending(
         &self,
         _segment: Uuid,

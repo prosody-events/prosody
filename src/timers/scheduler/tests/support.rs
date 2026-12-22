@@ -68,7 +68,7 @@ impl Actor {
             telemetry: telemetry.partition_sender(Topic::from("actor"), 0),
             source: Arc::from("actor"),
         };
-        TimerManager::assemble(config, self.scheduler())
+        TimerManager::assemble(config, self.scheduler(), store.segment().version)
     }
 
     /// Serves commands until `call` ends, and then the commands that remain.

@@ -36,7 +36,7 @@ impl DeduplicationStore for CassandraDeduplicationStore {
         }
         let result = db.execute_unpaged(&q.pending, (id,)).await?;
         let row = result.into_rows_result()?.maybe_first_row::<(Vec<u8>,)>()?;
-        Ok(Some(row.unwrap_or_default().0))
+        Ok(row.map(|(bytes,)| bytes))
     }
 
     async fn exists(&self, id: Uuid) -> Result<bool, Self::Error> {

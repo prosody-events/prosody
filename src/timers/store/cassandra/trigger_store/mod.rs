@@ -43,7 +43,7 @@ use crate::timers::store::cassandra::CassandraTriggerStore;
 use crate::timers::store::cassandra::error::CassandraTriggerStoreError;
 use crate::timers::store::cassandra::migration;
 use crate::timers::store::operations::TriggerOperations;
-use crate::timers::store::{Segment, StoredSegment};
+use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
 use crate::timers::{TimerType, Trigger};
 use async_stream::try_stream;
 use futures::{Stream, TryStreamExt, pin_mut};
@@ -61,6 +61,10 @@ mod write;
 
 impl TriggerOperations for CassandraTriggerStore {
     type Error = CassandraTriggerStoreError;
+
+    async fn confirm_sends(&self) -> Result<(), Self::Error> {
+        self.update_segment_version(SegmentVersion::V6).await
+    }
 
     fn segment(&self) -> &Segment {
         &self.segment

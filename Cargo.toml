@@ -96,7 +96,7 @@ tracing-subscriber = { version = "0.3", features = [
     "env-filter",
     "parking_lot",
 ] }
-uuid = { version = "1.29", features = ["v4", "v5", "v7", "v8", "serde"] }
+uuid = { version = "1.29", features = ["serde", "v4", "v5", "v7", "v8"] }
 validator = { version = "0.21", features = ["derive"] }
 whoami = "2.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

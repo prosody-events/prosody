@@ -16,6 +16,18 @@ where
     T: ClientHandler,
     T::Payload: EventIdentity + Clone,
 {
+    pipeline_with_transactions::<T>(sources, &[]).await
+}
+
+/// Select the input topics that require transactional context sends.
+pub(crate) async fn pipeline_with_transactions<T>(
+    sources: &[Topic],
+    selected: &[Topic],
+) -> Result<CassandraHighLevelClient<T>>
+where
+    T: ClientHandler,
+    T::Payload: EventIdentity + Clone,
+{
     let mut producer = ProducerConfiguration::builder();
     producer
         .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
@@ -25,6 +37,7 @@ where
         .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
         .group_id(Uuid::new_v4().to_string())
         .probe_port(None)
+        .transactional_sends_from_topics(selected.iter().map(Topic::to_string).collect())
         .subscribed_topics(sources.iter().map(Topic::to_string).collect::<Vec<_>>());
     let consumers = ConsumerBuilders {
         consumer,

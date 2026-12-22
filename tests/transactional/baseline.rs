@@ -1,15 +1,17 @@
-//! The cost baseline of sends: a pipeline client under three workloads with
+//! The cost baseline of sends: a pipeline client under five workloads with
 //! the same state change per message.
 //!
 //! - `Ordinary`: the handler sends one record directly and waits for it.
 //! - `Empty`: the handler sends nothing, so its flush has no held send.
 //! - `Held`: the handler holds one send, which the end of the attempt flushes.
+//! - `Transactional`: the handler holds one send for a selected input topic.
+//! - `Commit`: a context commit publishes the held send before the handler
+//!   returns.
 //!
-//! Each run counts the Kafka transaction markers on the output partition. None
-//! may exist for these workloads. A control run first commits one transaction
-//! with a raw producer, which proves that the count sees a marker. Each run
-//! also measures throughput and the p99 visibility of the output to a
-//! `read_committed` reader.
+//! Only selected inputs must produce Kafka transaction markers. A control
+//! run first commits one transaction with a raw producer, which proves that the
+//! count sees a marker. Each run also measures throughput and the p99
+//! visibility of the output to a `read_committed` reader.
 //!
 //! The timed window starts at the first settle, so topic creation and the
 //! consumer group join stay outside it. A discarded warm-up run first opens
@@ -19,7 +21,7 @@
 //! on the machine, so that other tests do not change its times. Set
 //! `PROSODY_LOG=transactional=info` to see the numbers.
 
-use crate::common::client::pipeline_client;
+use crate::common::client::pipeline_with_transactions;
 use crate::common::kafka::{BOOTSTRAP, create_topic_with_partitions};
 use crate::common::receive::expect_event;
 use crate::common::{TEST_RUNTIME, integration_test_count_or};
@@ -27,6 +29,7 @@ use crate::output::{GUARD, Output};
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::try_join;
 use futures::{StreamExt, TryStreamExt, stream};
+use prosody::batch::FlushError;
 use prosody::codec::{JsonCodecError, UnitCodec};
 use prosody::consumer::event_context::{EventContext, StateAccessError};
 use prosody::consumer::message::ConsumerMessage;
@@ -35,6 +38,7 @@ use prosody::consumer::{DemandType, Keyed};
 use prosody::error::{ClassifyError, ErrorCategory};
 use prosody::high_level::{CassandraHighLevelClient, ClientHandler, Codecs};
 use prosody::producer::{ProducerConfiguration, ProducerError, ProsodyProducer};
+use prosody::state::StoreOutcome;
 use prosody::state::descriptor::{CellStateError, Registered, ValueDescriptor, value_state};
 use prosody::telemetry::Telemetry;
 use prosody::timers::Trigger;
@@ -45,6 +49,7 @@ use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::future::{Future, ready};
+use std::slice::from_ref;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -67,6 +72,8 @@ enum Workload {
     Ordinary,
     Empty,
     Held,
+    Transactional,
+    Commit,
 }
 
 /// The handler of the baseline: one ledger write and the send of its
@@ -132,9 +139,20 @@ impl FallibleHandler for Writer {
         match self.workload {
             Workload::Empty => {}
             Workload::Ordinary => self.direct.send([], self.output, key, payload).await?,
-            Workload::Held => context
+            Workload::Held | Workload::Transactional | Workload::Commit => context
                 .send(self.output, key, payload)
                 .map_err(|error| WriterError::Held(error.classify_error()))?,
+        }
+        if self.workload == Workload::Commit {
+            let ledger = context.state(self.ledger)?;
+            assert!(matches!(
+                ledger.commit().await,
+                Err(CellStateError::Access(StateAccessError::Flush(
+                    FlushError::HeldSends
+                )))
+            ));
+            context.commit().await?;
+            assert_eq!(ledger.commit().await?, StoreOutcome::NoOp);
         }
         Ok(())
     }
@@ -226,6 +244,23 @@ fn baseline_adds_no_transactions() -> Result<()> {
     })
 }
 
+/// Each selected message has exactly one output. Kafka commits at least one
+/// transaction.
+#[test]
+fn prop_transaction_pipeline_covers_each_source() -> Result<()> {
+    init_test_logging();
+    let records = integration_test_count_or(RECORDS);
+    for workload in [Workload::Transactional, Workload::Commit] {
+        let measured = TEST_RUNTIME.block_on(Box::pin(measure(workload, records)))?;
+        ensure!(
+            (1..=i64::try_from(records)?).contains(&measured.markers),
+            "{measured:?}"
+        );
+        info!(?workload, ?measured, "transactional sends");
+    }
+    Ok(())
+}
+
 /// Commits one record in one transaction with a raw producer, and counts the
 /// markers on its partition.
 async fn control_markers() -> Result<i64> {
@@ -286,15 +321,24 @@ async fn run(
     source: Topic,
     output: &mut Output,
 ) -> Result<Measurement> {
-    let client = pipeline_client::<Writer>(&[source]).await?;
+    let selected = if matches!(workload, Workload::Transactional | Workload::Commit) {
+        from_ref(&source)
+    } else {
+        &[]
+    };
+    let client = pipeline_with_transactions::<Writer>(&[source], selected).await?;
     let timed = Box::pin(timed(&client, workload, records, source, output)).await;
     let stopped = client.shutdown().await;
     let (throughput, visibility_p99) = timed?;
     stopped?;
+    let markers = output.markers().await?;
+    if matches!(workload, Workload::Transactional | Workload::Commit) {
+        ensure!(output.read == i64::try_from(records)? + 1);
+    }
     Ok(Measurement {
         throughput,
         visibility_p99,
-        markers: output.markers().await?,
+        markers,
     })
 }
 
@@ -337,7 +381,9 @@ async fn timed(
     let visibility = async {
         match workload {
             Workload::Empty => Ok(None),
-            Workload::Ordinary | Workload::Held => Ok(Some(visibility_p99(output, records).await?)),
+            Workload::Ordinary | Workload::Held | Workload::Transactional | Workload::Commit => {
+                Ok(Some(visibility_p99(output, records).await?))
+            }
         }
     };
     try_join(throughput(&mut settles, records), visibility).await
@@ -378,6 +424,7 @@ async fn visibility_p99(output: &mut Output, records: u64) -> Result<Duration> {
         "the reader saw {} distinct records of {records}",
         seqs.len()
     );
+    ensure!(seqs.into_iter().eq((0..records).map(Some)));
     latencies.sort_unstable();
     let rank = latencies
         .len()

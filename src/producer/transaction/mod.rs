@@ -311,3 +311,6 @@ fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Vec<Outpu
     }
     Ok(records.into_iter().flatten().collect())
 }
+
+#[cfg(test)]
+mod tests;

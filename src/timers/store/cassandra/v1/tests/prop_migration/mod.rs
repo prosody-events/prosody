@@ -184,7 +184,8 @@ impl MigrationModel {
                 SegmentVersion::V2
                 | SegmentVersion::V3
                 | SegmentVersion::V4
-                | SegmentVersion::V5 => trigger_data.timer_type,
+                | SegmentVersion::V5
+                | SegmentVersion::V6 => trigger_data.timer_type,
             };
 
             triggers.insert((trigger_data.key.clone(), trigger_data.time, timer_type));
@@ -401,7 +402,10 @@ pub async fn prop_migration_invariants(
                     .await?;
             setup_v2_state(&cassandra_store, &input).await?;
         }
-        version @ (SegmentVersion::V3 | SegmentVersion::V4 | SegmentVersion::V5) => {
+        version @ (SegmentVersion::V3
+        | SegmentVersion::V4
+        | SegmentVersion::V5
+        | SegmentVersion::V6) => {
             // V3 and later share one timer layout: triggers go through the
             // full state-aware path.
             let config = test_cassandra_config(TEST_KEYSPACE);

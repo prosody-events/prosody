@@ -84,9 +84,8 @@ trigger_store_tests!(
     integration_test_count(25)
 );
 
-/// Acquisition raises a V3, V4, or V5 segment to V5 durably, and a repeat
-/// acquisition keeps V5. Acquisition rejects an unknown later version, as a
-/// release that does not know V5 rejects V5.
+/// Acquisition upgrades old segments to V5. It preserves V6 and rejects future
+/// versions.
 #[test]
 fn prop_segment_layout_fence() {
     async fn run(slab_size: u16, start: u8) -> Result<bool> {
@@ -113,9 +112,15 @@ fn prop_segment_layout_fence() {
                 .ok_or_else(|| color_eyre::eyre::eyre!("segment missing"))?;
             assert_eq!(durable.into_parts().0.version, SegmentVersion::V5);
         }
+        store.confirm_sends().await?;
+        let acquired = store
+            .get_segment()
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("missing segment"))?;
+        assert_eq!(acquired.into_parts().0.version, SegmentVersion::V6);
         store
             .session()
-            .execute_unpaged(&store.queries().update_segment_version, (6_i8, id))
+            .execute_unpaged(&store.queries().update_segment_version, (7_i8, id))
             .await?;
         let error = store
             .get_segment()

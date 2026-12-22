@@ -58,9 +58,9 @@ pub mod tests;
 
 /// Durable layout of the partition stores: timers and keyed-state markers.
 ///
-/// Unknown versions prevent acquisition. Acquisition migrates every older
-/// version to V5, and new segments start at V5, so a partition holds one
-/// layout and one commit rule.
+/// New segments start at V5. Acquisition upgrades earlier versions to V5.
+/// The first assignment with transactional sends upgrades the segment to V6.
+/// Older releases reject unknown versions.
 /// - V1: Legacy schema without `timer_type` field
 /// - V2: Schema with `timer_type` field; `state` MAP may be absent for
 ///   pre-migration keys (ambiguous: 0 timers or clustering-only data)
@@ -81,6 +81,8 @@ pub enum SegmentVersion {
     /// run. A release that does not know V5 refuses the partition, because
     /// it would see only the first message of a run as saved.
     V5 = 5,
+    /// Every owner must check the pending sends row before dispatch.
+    V6 = 6,
 }
 
 impl From<SegmentVersion> for i8 {
@@ -99,6 +101,7 @@ impl TryFrom<i8> for SegmentVersion {
             3 => Ok(Self::V3),
             4 => Ok(Self::V4),
             5 => Ok(Self::V5),
+            6 => Ok(Self::V6),
             _ => Err(InvalidSegmentVersionError(value)),
         }
     }
@@ -113,9 +116,9 @@ impl fmt::Display for InvalidSegmentVersionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the partition has timer segment version {}, and this release knows versions 1 to \
-             5. A newer release of Prosody wrote it, or the row is corrupt. Upgrade this \
-             consumer to the release that the other consumers of its group run",
+            "the partition has timer segment version {}, and this release knows versions 1 to 6. \
+             A newer release of Prosody wrote it, or the row is corrupt. Upgrade this consumer to \
+             the release that the other consumers of its group run",
             self.0
         )
     }
@@ -125,7 +128,7 @@ impl Error for InvalidSegmentVersionError {}
 
 impl ClassifyError for InvalidSegmentVersionError {
     fn classify_error(&self) -> ErrorCategory {
-        // A value outside 1 to 5 comes from corrupt data or from a newer
+        // A value outside 1 to 6 comes from corrupt data or from a newer
         // release. A retry cannot fix it.
         ErrorCategory::Terminal
     }
@@ -176,7 +179,7 @@ pub type SegmentId = Uuid;
 /// - `id`: its unique [`Uuid`]
 /// - `name`: a human-readable identifier
 /// - `slab_size`: the duration of each time-based partition (slab)
-/// - `version`: schema version (V1 or V2)
+/// - `version`: durable layout of the partition stores
 #[derive(Clone, Debug)]
 pub struct Segment {
     /// Unique segment identifier.
@@ -227,7 +230,7 @@ impl Segment {
 /// the new slab that holds that time.
 #[derive(Clone, Debug)]
 pub struct StoredSegment {
-    segment: Segment,
+    pub(super) segment: Segment,
     slab_watermark: Option<SlabId>,
 }
 
@@ -323,6 +326,9 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
 
     /// Returns the segment this store is scoped to.
     fn segment(&self) -> Segment;
+
+    /// Record V6 after the store confirms the recovery row.
+    fn confirm_sends(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Returns the segment ID this store is scoped to.
     fn segment_id(&self) -> SegmentId;

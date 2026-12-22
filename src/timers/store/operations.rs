@@ -45,6 +45,9 @@ pub trait TriggerOperations: Clone + Send + Sync + 'static {
     /// Returns the segment this store is scoped to.
     fn segment(&self) -> &Segment;
 
+    /// Record V6 after the store confirms the recovery row.
+    fn confirm_sends(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
     // =========================================================================
     // Segment Operations
     // =========================================================================

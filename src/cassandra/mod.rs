@@ -98,6 +98,9 @@ pub const TABLE_PEER_DIRECTORY: &str = "peer_directory";
 /// Table holding cached Kafka records for the message loader.
 pub const TABLE_MESSAGE_CACHE: &str = "message_cache";
 
+/// One decision per source partition and group.
+pub(crate) const TABLE_PENDING_SENDS: &str = "pending_sends";
+
 /// Unified Cassandra store providing session and infrastructure for all
 /// components.
 ///

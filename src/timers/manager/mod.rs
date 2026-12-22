@@ -27,7 +27,7 @@ use crate::{Key, Partition, Topic};
 pub use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::{
     DELETE_CONCURRENCY, PendingTimer, TimerRequest, TimerSemaphores, TimerType, Trigger, TriggerId,
 };
@@ -73,9 +73,8 @@ pub struct TimerManager<T: TriggerStore>(#[educe(Debug(ignore))] Arc<TimerManage
 /// The bound `T: TriggerStore` is required because `scheduler` is typed on
 /// the store's error variant.
 pub struct TimerManagerInner<T: TriggerStore> {
-    /// Persistent trigger store. The manager writes trigger rows, and the
-    /// scheduler actor writes slab metadata with its own clone.
     store: T,
+    version: SegmentVersion,
     /// In-memory scheduler actor handle. Owns slab metadata writes, slab
     /// loading, slab cleanup, and the trigger queue.
     scheduler: TriggerScheduler<T::Error>,
@@ -112,14 +111,11 @@ where
         semaphores: Arc<TimerSemaphores>,
     ) -> Result<(impl Stream<Item = PendingTimer<T>> + use<T>, Self), TimerManagerError<T::Error>>
     {
-        // Ensure the segment exists in persistent storage.
         let segment = get_or_create_segment(&config.store).await?;
-
-        // The scheduler actor owns timer memory and slab metadata. The manager
-        // keeps its own `store` clone for row writes.
+        let version = segment.segment.version;
         let (trigger_rx, scheduler) =
             TriggerScheduler::new(config.store.clone(), segment, &heartbeats, shutdown_rx);
-        let manager = Self::assemble(config, scheduler);
+        let manager = Self::assemble(config, scheduler, version);
         let cloned_manager = manager.clone();
 
         // Wrap the scheduler receiver into a PendingTimer stream, acquiring a
@@ -140,12 +136,18 @@ where
         Ok((timer_stream, manager))
     }
 
+    pub(crate) fn acquired_segment(&self) -> (SegmentVersion, &T) {
+        (self.0.version, &self.0.store)
+    }
+
     /// Builds a manager over a scheduler handle.
     pub(in crate::timers) fn assemble(
         config: TimerManagerConfig<T>,
         scheduler: TriggerScheduler<T::Error>,
+        version: SegmentVersion,
     ) -> Self {
         Self(Arc::new(TimerManagerInner {
+            version,
             store: config.store,
             scheduler,
             telemetry: config.telemetry,

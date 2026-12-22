@@ -19,7 +19,7 @@ mod tests;
 
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::ClassifyError;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::producer::transaction::{Decision, Pool, Publisher, failed};
 use crate::state::StateAccessError;
 use crate::state::backend::AdmissionChecks;
@@ -39,7 +39,7 @@ use crate::state::{
 };
 use crate::timers::TimerManager;
 use crate::timers::duration::CompactDuration;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::{Key, Partition, SegmentId, Topic};
 use futures::FutureExt;
 use std::error::Error;
@@ -324,11 +324,29 @@ where
         let inner = &self.inner;
         let segment = inner.segment_id;
         let db = &inner.dedup;
-        let saved = db.pending(segment, None).await.map_err(failed)?;
-        if inner.selected && saved.is_none() {
-            return Err(StateAccessError::Unavailable);
+        let (version, store) = timers.acquired_segment();
+        if version != SegmentVersion::V6 && !inner.selected {
+            return Ok(());
         }
-        let bytes = saved.unwrap_or_default();
+        let saved = db.pending(segment, None).await.map_err(failed)?;
+        let bytes = if version == SegmentVersion::V6 {
+            saved.ok_or_else(|| StateAccessError::Store {
+                message: format!("Missing pending sends row for segment {segment}"),
+                category: ErrorCategory::Transient,
+            })?
+        } else {
+            // A retry can find a row from an interrupted upgrade.
+            let bytes = match saved {
+                Some(bytes) => bytes,
+                None => db
+                    .pending(segment, Some(&[]))
+                    .await
+                    .map_err(failed)?
+                    .ok_or(StateAccessError::Unavailable)?,
+            };
+            store.confirm_sends().await.map_err(failed)?;
+            bytes
+        };
         if !bytes.is_empty() {
             let decision: Decision = rmp_serde::from_slice(&bytes).map_err(failed)?;
             let mut scope = AdmissionScope::new(shutdown);

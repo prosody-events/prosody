@@ -1,0 +1,249 @@
+//! Check the decision against the records that a real Kafka reader can see.
+
+use super::*;
+use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
+use crate::test_util::kafka::{BOOTSTRAP, with_topic};
+use crate::test_util::{TEST_RUNTIME, integration_test_count};
+use color_eyre::eyre::{Result, ensure, eyre};
+use quickcheck::{Arbitrary, Gen};
+use rdkafka::admin::{AdminClient, AdminOptions};
+use rdkafka::client::DefaultClientContext;
+use rdkafka::message::{Header, Headers};
+use tokio::task::block_in_place;
+use tokio::time::timeout;
+
+fn pool() -> Arc<Pool> {
+    let mut config = ClientConfig::new();
+    config.set("bootstrap.servers", BOOTSTRAP);
+    Pool::new(config, 1)
+}
+
+fn output(topic: Topic, partition: i32, slot: u8, value: Option<Vec<u8>>) -> Output {
+    let header = Header {
+        key: "slot",
+        value: Some(&[slot][..]),
+    };
+    Output {
+        topic,
+        partition: Some(partition),
+        key: Key::from(format!("key-{}", slot % 3)),
+        headers: Some(OwnedHeaders::new().insert(header)),
+        value: value.map(Vec::into_boxed_slice),
+    }
+}
+
+fn reader(pool: &Pool) -> Result<BaseConsumer> {
+    Ok(pool
+        .config
+        .clone()
+        .set("group.id", Uuid::new_v4().to_string())
+        .set("isolation.level", "read_committed")
+        .set("enable.auto.commit", "false")
+        .set("enable.partition.eof", "true")
+        .create()?)
+}
+
+/// Read through the stable end. Extra records and omitted tombstones both fail.
+fn verify(pool: &Pool, topic: Topic, start: i64, expected: &[Output]) -> Result<()> {
+    let reader = reader(pool)?;
+    let mut list = TopicPartitionList::new();
+    list.add_partition_offset(&topic, 1, Offset::Offset(start))?;
+    reader.assign(&list)?;
+    let mut remaining = expected.iter();
+    loop {
+        match reader
+            .poll(WAIT)
+            .ok_or_else(|| eyre!("Kafka read timed out"))?
+        {
+            Err(KafkaError::PartitionEOF(_)) => break,
+            Err(e) => return Err(e.into()),
+            Ok(m) => {
+                let row = remaining
+                    .next()
+                    .ok_or_else(|| eyre!("duplicate at {}", m.offset()))?;
+                ensure!(m.key() == Some(row.key.as_bytes()));
+                ensure!(m.payload() == row.value.as_deref());
+                let actual = m.headers().and_then(|h| h.try_get(0));
+                let saved = row.headers.as_ref().and_then(|h| h.try_get(0));
+                ensure!(actual == saved && saved.is_some());
+            }
+        }
+    }
+    ensure!(remaining.len() == 0, "{} records missing", remaining.len());
+    Ok(())
+}
+
+async fn saved(db: &MemoryDeduplicationStore, id: Uuid) -> Result<Decision> {
+    let bytes = db
+        .pending(id, None)
+        .await?
+        .ok_or_else(|| eyre!("no decision store"))?;
+    Ok(rmp_serde::from_slice(&bytes)?)
+}
+
+/// Force an abort through a second handle to the producer that the pool lends
+/// out.
+async fn controlled(pool: &Pool) -> Result<Sender> {
+    let config = pool.config.clone();
+    let sender = spawn_blocking(move || {
+        let sender: Sender = config
+            .clone()
+            .set("transactional.id", Uuid::new_v4().to_string())
+            .create_with_context(LogContext)?;
+        sender.init_transactions(WAIT)?;
+        Ok::<_, KafkaError>(sender)
+    })
+    .await??;
+    pool.idle.lock().clear();
+    pool.idle.lock().push(sender.clone());
+    Ok(sender)
+}
+
+#[test]
+fn prop_transaction_waits_for_every_key() -> Result<()> {
+    TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
+        let topic = Topic::from(name);
+        let pool = pool();
+        let db = MemoryDeduplicationStore::new();
+        let mut rng = Gen::new(16);
+        for _ in 0..integration_test_count(3) {
+            let count = 2 + u8::arbitrary(&mut rng) % 7;
+            let last = usize::from(u8::arbitrary(&mut rng) % count);
+            for abort in [false, true] {
+                let id = Uuid::new_v4();
+                let producer = controlled(&pool).await?;
+                let (queue, rx) = mpsc::channel(64);
+                let mut waits = Vec::new();
+                let mut expected = Vec::new();
+                let mut origins = Vec::new();
+                for slot in 0..count {
+                    let key = Key::from(format!("source-{slot}"));
+                    let origin = (
+                        key,
+                        Some(StageId::new()),
+                        vec![EventRef::Message {
+                            dedup_id: Uuid::new_v4(),
+                        }],
+                    );
+                    let value = Option::<Vec<u8>>::arbitrary(&mut rng);
+                    let (reply, wait) = oneshot::channel();
+                    origins.push(origin.clone());
+                    let record = output(topic, 1, slot, value.clone());
+                    queue
+                        .try_send((origin, vec![record], reply))
+                        .map_err(|_| eyre!("queue full"))?;
+                    expected.push(output(topic, 1, slot, value));
+                    waits.push(wait);
+                }
+                drop(queue);
+                let worker = pool.run(db.clone(), id, rx);
+                let caller = async {
+                    let mut receipts = try_join_all(waits).await?;
+                    let (members, offsets) = saved(&db, id).await?;
+                    ensure!(members == origins && offsets.len() == expected.len());
+                    let first = offsets[0].2;
+                    let held = receipts.swap_remove(last);
+                    let mut acks = Vec::new();
+                    for receipt in receipts {
+                        let (ack, wait) = oneshot::channel();
+                        receipt
+                            .send(ack)
+                            .map_err(|_| eyre!("worker exited early"))?;
+                        acks.push(wait);
+                    }
+                    let (_, stable) = block_in_place(|| {
+                        reader(&pool)?
+                            .fetch_watermarks(name, 1, WAIT)
+                            .map_err(color_eyre::Report::from)
+                    })?;
+                    ensure!(
+                        stable <= first,
+                        "output visible before the last key promoted"
+                    );
+                    if abort {
+                        block_in_place(|| producer.abort_transaction(WAIT))?;
+                    }
+                    let (ack, wait) = oneshot::channel();
+                    held.send(ack)
+                        .map_err(|_| eyre!("worker lost the last key"))?;
+                    acks.push(wait);
+                    try_join_all(acks).await?;
+                    ensure!(db.pending(id, None).await? == Some(Vec::new()));
+                    block_in_place(|| verify(&pool, topic, first, &expected))
+                };
+                let ((), checked) = timeout(WAIT, async { tokio::join!(worker, caller) }).await?;
+                checked?;
+                ensure!(pool.permits.available_permits() == 1 && pool.idle.lock().len() == 1);
+            }
+        }
+        Ok(())
+    }))
+}
+
+/// Drop one partition from an aborted transaction. Stop twice more, once
+/// after replacement and once after commit, before the decision clears.
+#[test]
+fn prop_transaction_restart_keeps_only_survivors() -> Result<()> {
+    TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
+        let topic = Topic::from(name);
+        let pool = pool();
+        let db = MemoryDeduplicationStore::new();
+        let admin: AdminClient<DefaultClientContext> = pool.config.create()?;
+        let mut rng = Gen::new(12);
+        for _ in 0..integration_test_count(3) {
+            let id = Uuid::new_v4();
+            let mut records = Vec::new();
+            for slot in 0..(4 + u8::arbitrary(&mut rng) % 12) {
+                let p = if slot < 2 {
+                    i32::from(slot)
+                } else {
+                    i32::from(bool::arbitrary(&mut rng))
+                };
+                records.push(output(
+                    topic,
+                    p,
+                    slot,
+                    Option::<Vec<u8>>::arbitrary(&mut rng),
+                ));
+            }
+            let origins = vec![(
+                Key::from("input"),
+                None,
+                vec![EventRef::Message {
+                    dedup_id: Uuid::new_v4(),
+                }],
+            )];
+            let producer = controlled(&pool).await?;
+            let publish = pool.prepare(&db, id, &origins, &records).await?;
+            let (_, original) = saved(&db, id).await?;
+            let start = original[1].2;
+            block_in_place(|| producer.abort_transaction(WAIT))?;
+            drop(publish);
+            let mut truncate = TopicPartitionList::new();
+            truncate.add_partition_offset(name, 0, Offset::End)?;
+            let result = admin
+                .delete_records(&truncate, &AdminOptions::new())
+                .await?;
+            for partition in result.elements() {
+                partition.error()?;
+            }
+            records.retain(|m| m.partition == Some(1_i32));
+            let config = pool.config.clone();
+            let survivors = spawn_blocking(move || recover(config, &original)).await??;
+            ensure!(survivors.len() == records.len());
+            let second = controlled(&pool).await?;
+            let replacement = pool.prepare(&db, id, &origins, &survivors).await?;
+            block_in_place(|| second.abort_transaction(WAIT))?;
+            drop(replacement);
+            let (members, updated) = saved(&db, id).await?;
+            ensure!(members == origins && updated.len() == records.len());
+            ensure!(updated.iter().all(|(_, p, o)| *p == 1_i32 && *o > start));
+            pool.resume(&db, id, None).await?;
+            let committed = saved(&db, id).await?;
+            pool.resume(&db, id, None).await?;
+            ensure!(saved(&db, id).await? == committed);
+            block_in_place(|| verify(&pool, topic, start, &records))?;
+        }
+        Ok(())
+    }))
+}

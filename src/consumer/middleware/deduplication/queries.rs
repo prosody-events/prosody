@@ -1,6 +1,6 @@
 //! Prepared CQL statements for the deduplication table.
 
-use crate::cassandra::TABLE_DEDUPLICATION;
+use crate::cassandra::{TABLE_DEDUPLICATION, TABLE_PENDING_SENDS};
 use crate::cassandra_queries;
 
 cassandra_queries! {
@@ -11,8 +11,8 @@ cassandra_queries! {
     /// `insert` returns Ok the framework commits the Kafka offset, so the
     /// write must be observable by any subsequent reader in the local DC.
     pub struct DeduplicationQueries {
-        save: ("INSERT INTO $keyspace.{} (segment_id, recovery_data) VALUES (?, ?)", "pending_sends"),
-        pending: ("SELECT recovery_data FROM $keyspace.{} WHERE segment_id = ?", "pending_sends"),
+        save: ("INSERT INTO $keyspace.{} (segment_id, recovery_data) VALUES (?, ?)", TABLE_PENDING_SENDS),
+        pending: ("SELECT recovery_data FROM $keyspace.{} WHERE segment_id = ?", TABLE_PENDING_SENDS),
         /// Check if a deduplication ID exists.
         check_exists: (
             "SELECT id FROM $keyspace.{} WHERE id = ?",
