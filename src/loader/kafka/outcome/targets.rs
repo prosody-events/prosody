@@ -1,7 +1,7 @@
 //! The saved outputs of a decision, grouped by destination partition.
 
 use super::{At, OutcomeError, Reason};
-use crate::decision::{BatchId, Decision, Output, RecordFingerprint, SegmentKey};
+use crate::decision::{BatchId, Decision, InvalidDecision, Output, RecordFingerprint, SegmentKey};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Partition, Topic};
 
@@ -49,9 +49,9 @@ pub(crate) struct Targets {
 }
 
 impl Targets {
-    /// The outputs of `decision` of the segment `segment`, or `None` when it
-    /// has no output. A batch without outputs has no Kafka transaction.
-    pub(crate) fn new(segment: SegmentKey, decision: &Decision) -> Option<Self> {
+    /// Each output slot must name a distinct Kafka record. Otherwise
+    /// recovery could resend one aborted record twice.
+    pub(crate) fn new(segment: SegmentKey, decision: &Decision) -> Result<Self, InvalidDecision> {
         let mut outputs: Vec<_> = decision
             .runs()
             .iter()
@@ -60,7 +60,7 @@ impl Targets {
             .collect();
         let slots = outputs.len();
 
-        let first = outputs.first().map(|&(_, output)| at(output))?;
+        let first = at(outputs.first().ok_or(InvalidDecision::Outputs)?.1);
 
         outputs.sort_by(|(_, a), (_, b)| {
             (a.destination.name.as_ref(), a.partition, a.offset).cmp(&(
@@ -69,6 +69,12 @@ impl Targets {
                 b.offset,
             ))
         });
+        if outputs
+            .windows(2)
+            .any(|pair| at(pair[0].1) == at(pair[1].1))
+        {
+            return Err(InvalidDecision::RepeatedOffset);
+        }
         let partitions: Vec<_> = outputs
             .chunk_by(|(_, a), (_, b)| {
                 a.destination.name == b.destination.name && a.partition == b.partition
@@ -93,7 +99,7 @@ impl Targets {
             })
             .collect();
 
-        Some(Self {
+        Ok(Self {
             segment,
             batch: decision.batch(),
             deadline: decision.deadline(),

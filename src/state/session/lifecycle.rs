@@ -142,12 +142,12 @@ where
                         .collect()
                 }))
             }
-            (Completes::Attempt, EventRef::Message { .. }) => Source::Messages(
+            (Completes::Attempt(_), EventRef::Message { .. }) => Source::Messages(
                 once(self.message_marker()?)
                     .chain(later.ids().map(MessageMarker::new))
                     .collect(),
             ),
-            (Completes::Attempt, EventRef::Timer(fired)) => Source::Timer {
+            (Completes::Attempt(_), EventRef::Timer(fired)) => Source::Timer {
                 fired,
                 reload: *self.inner.reload.lock(),
             },

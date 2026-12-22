@@ -133,7 +133,13 @@ impl TimerPlan {
                 .map(|retry| retry.expires)
         };
         match result {
-            Ok(deadline) => Some(change.covered_by(deadline)),
+            Ok(deadline) => {
+                let mut change = change.covered_by(deadline);
+                if matches!(authority, Some(Authority::Kafka)) {
+                    change.rejoin_until = Some(selected.rejoin_until(deadline, window)?);
+                }
+                Some(change)
+            }
             Err(error) => {
                 error!(%error, "Cannot confirm the deferred retry");
                 None

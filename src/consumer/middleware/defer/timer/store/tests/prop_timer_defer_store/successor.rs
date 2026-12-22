@@ -89,6 +89,17 @@ impl Case {
             .await?;
         store.set_retry_count(key, self.retry).await?;
         let mut selected = head(store, key).await?;
+
+        // A short retry limits even a row that has no expiry.
+        let window = CompactDuration::new(360 + self.time % 86_400);
+        let latest = CompactDateTime::now()?.add_duration(self.retry.into())?;
+        let retry = latest.add_duration(window)?;
+        assert_eq!(
+            selected.rejoin_until(retry, window),
+            Some(latest),
+            "the new Kafka window would outlive its retry"
+        );
+
         let invalid = Next {
             tag: self.tag,
             context: next.context.clone(),

@@ -38,6 +38,7 @@ use crate::error::ClassifyError;
 use crate::state::fanout::CollectionBudget;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
+use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use std::convert::Infallible;
 use std::error::Error;
@@ -69,8 +70,8 @@ pub enum Undecided {
 #[derive(Clone, Copy)]
 pub enum Completes<'a> {
     /// The end of an attempt completes its event and the later messages of
-    /// its run.
-    Attempt,
+    /// its run. A deferred timer sets the latest time when it can rejoin.
+    Attempt(Option<CompactDateTime>),
     /// A context commit completes only the earlier calls of a run, never the
     /// current event. `None` when no earlier call completed.
     Commit(Option<&'a EarlierCalls>),

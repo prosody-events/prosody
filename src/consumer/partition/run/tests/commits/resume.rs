@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use color_eyre::eyre::{Result, ensure};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use serde_json::Value;
 use tokio::task::yield_now;
 use tokio::time::timeout;
@@ -13,7 +14,7 @@ use uuid::Uuid;
 use super::super::leaf::{Script, Step};
 use super::super::{Adapter, drain, events, tracker};
 use super::selected::{self, Decisions};
-use super::{Commit, GUARD, Plan, Publisher, Tally, filter};
+use super::{Commit, GUARD, Plan, Publisher, Shared, Tally, filter};
 use crate::consumer::EventHandler;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::run::RunHandler;
@@ -30,6 +31,19 @@ use crate::timers::test_support::setup_timer_manager;
 /// The messages of the key in the stop test.
 const LENGTH: usize = 3;
 
+/// Where Kafka fails the first message of the key.
+enum Failure {
+    Delivery,
+    Commit,
+}
+
+/// A fatal delivery leaves no decision. The next owner must run message 0
+/// again before either later message can run.
+#[test]
+fn a_fatal_delivery_stops_the_partition_until_the_next_owner() -> Result<()> {
+    paused(stopped(Failure::Delivery))
+}
+
 /// A Kafka commit that fails after the decision stops the partition for the
 /// rest of the assignment. The messages of one key dispatch alone, and each
 /// call sends one record. Message 0 loses the writer, so messages 1 and 2 do
@@ -38,10 +52,10 @@ const LENGTH: usize = 3;
 /// owner publishes the batch, then runs messages 1 and 2 in offset order.
 #[test]
 fn a_lost_writer_stops_the_partition_until_the_next_owner() -> Result<()> {
-    paused(lost_writer())
+    paused(stopped(Failure::Commit))
 }
 
-async fn lost_writer() -> Result<()> {
+async fn stopped(failure: Failure) -> Result<()> {
     let cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?;
     let dedup = MemoryDeduplicationStore::new();
     let segment = Uuid::new_v4();
@@ -70,9 +84,18 @@ async fn lost_writer() -> Result<()> {
     let handler = retry(filter(publisher, dedup.clone()))?;
     let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown_rx = shutdown.subscribe();
+    let shared = Shared {
+        timers,
+        shutdown_rx: shutdown.subscribe(),
+        stop: Stop::new("test-topic".into(), 0),
+    };
 
-    tally.broker.fail_commits(true);
+    match failure {
+        Failure::Delivery => tally
+            .broker
+            .fail_next_delivery(KafkaError::MessageProduction(RDKafkaErrorCode::Fatal)),
+        Failure::Commit => tally.broker.fail_commits(true),
+    }
     let manager = selected::owner(
         &cells,
         dedup.clone(),
@@ -80,46 +103,55 @@ async fn lost_writer() -> Result<()> {
         &tally.broker,
         decisions.clone(),
     )?;
-    let stop = Stop::new("test-topic".into(), 0);
-    let services = Services {
-        shutdown_rx: &shutdown_rx,
-        timer_manager: &timers,
-        state_manager: &manager,
-        stop: &stop,
-    };
-    timeout(GUARD, drain(queue, None, &handler, services)).await?;
+    let process = drain(queue, None, &handler, shared.services(&manager));
+    timeout(GUARD, process).await?;
     let called = tally.calls.lock().clone();
     ensure!(
         called == [0],
         "the first owner made the calls {called:?}, so a later message ran before the abandoned \
          one"
     );
-    ensure!(stop.is_set(), "the lost writer did not stop the partition");
+    ensure!(shared.stop.is_set(), "the partition did not stop");
     ensure!(
         first.watermark().is_none(),
         "the stopped partition committed an offset"
     );
     timeout(GUARD, first.wait_for_stall_state(true)).await??;
-    ensure!(
-        decisions.saved().await?.is_some(),
-        "the segment row lost the decision"
-    );
 
-    tally.broker.fail_commits(false);
+    let expected: &[usize] = match failure {
+        Failure::Delivery => {
+            assert_eq!(tally.broker.aborts(), 1, "Kafka must abort once");
+            ensure!(
+                tally.decisions.lock().is_empty(),
+                "the failed send had a decision"
+            );
+            ensure!(!dedup.exists(ids[0]).await?, "message 0 had a dedup record");
+            &[0, 0, 1, 2]
+        }
+        Failure::Commit => {
+            ensure!(
+                decisions.saved().await?.is_some(),
+                "the segment row lost the decision"
+            );
+            tally.broker.fail_commits(false);
+            &[0, 1, 2]
+        }
+    };
     let broker = tally.broker.restarted();
     broker.expire();
-    let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
-    let stop = Stop::new("test-topic".into(), 0);
-    let services = Services {
-        shutdown_rx: &shutdown_rx,
-        timer_manager: &timers,
-        state_manager: &next,
-        stop: &stop,
+    let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions)?;
+    let shared = Shared {
+        stop: Stop::new("test-topic".into(), 0),
+        ..shared
     };
-    resume(&script, &ids, &dedup, &handler, services).await?;
+    resume(&script, &ids, &dedup, &handler, shared.services(&next)).await?;
     let called = tally.calls.lock().clone();
-    ensure!(called == [0, 1, 2], "the handler calls are {called:?}");
-    tally.check(LENGTH, |_| (1, 1), |index| ids[index])?;
+    ensure!(called == expected, "the handler calls are {called:?}");
+    tally.check(
+        LENGTH,
+        |index| (expected.iter().filter(|&&call| call == index).count(), 1),
+        |index| ids[index],
+    )?;
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(())
 }

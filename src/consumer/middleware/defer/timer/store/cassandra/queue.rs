@@ -197,6 +197,7 @@ impl<'a> Queue<'a> {
             None
         };
         Ok(Prepared {
+            rejoin_until: None,
             key: self.key.clone(),
             drains: advance && later.is_none(),
             change: Some(Change {

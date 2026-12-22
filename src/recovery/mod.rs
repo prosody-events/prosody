@@ -217,9 +217,7 @@ where
         let transactions = self.transactions.ok_or(RecoveryError::NoProducer)?;
 
         loop {
-            // A valid decision has an output, so absent targets are corrupt
-            // data. Recovery never infers an abort from them.
-            let targets = Targets::new(segment, &decision).ok_or(InvalidDecision::Outputs)?;
+            let targets = Targets::new(segment, &decision)?;
             let replay = match self
                 .prove(segment, &Arc::new(targets), &decision, &alert)
                 .await?

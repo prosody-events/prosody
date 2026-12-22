@@ -5,11 +5,13 @@
 //! Each test parks member A in its retirement after its Kafka commit.
 
 use super::broker::Broker;
-use super::dispatch::{Dispatch, EVENT, KEY, Setup};
-use super::fixture::{GUARD, INDEX};
+use super::dispatch::{Dispatch, EVENT, KEY, Setup, WINDOW};
+use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::Op;
 use crate::decision::store::Pending;
 use crate::test_util::TEST_RUNTIME;
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::duration::CompactDuration;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use serde_json::json;
@@ -81,6 +83,54 @@ fn a_stop_during_retirement_keeps_the_decision() -> Result<()> {
             keys == [KEY],
             "the stop of member A cleared its decision: the row holds the runs of {keys:?}"
         );
+        Ok(())
+    })
+}
+
+/// B reaches its recovery deadline while A holds the writer. The partition
+/// must stop before B aborts. Only A can publish and commit its source.
+#[test]
+fn a_batch_that_expires_while_it_waits_for_the_writer_aborts() -> Result<()> {
+    init_test_logging();
+    TEST_RUNTIME.block_on(async {
+        let broker = Broker::default();
+        let mut dispatch = retiring(Setup::new("tx_retire_expired", broker.clone())).await?;
+        let coordinator = dispatch.coordinator.inner();
+        let start = CompactDateTime::from(1_800_000_000_u32);
+        coordinator.set_time(start);
+        let key = "test-key-1";
+        let (mut later, calls) = dispatch.other(key, EVENT + 1, None).await?;
+        ensure!(
+            timeout(GUARD, coordinator.ready(2)).await?,
+            "B never requested the writer"
+        );
+        ensure!(dispatch.fixture.provisional(key, LEDGER).await? > 0);
+
+        let held = broker.hold_aborts().await;
+        let aborting = broker.aborting();
+        coordinator.set_time(start.add_duration(CompactDuration::new(WINDOW))?);
+        dispatch.seen.retiring().release();
+        select! {
+            started = timeout(GUARD, aborting) => started?,
+            ended = &mut later => bail!("B finished without an abort: {ended:?}"),
+        }
+        ensure!(coordinator.stopped(), "B started its abort before the stop");
+        ensure!(dispatch.decisions.writes() == 2, "B wrote a decision");
+        let clearing = dispatch.decisions.clearing();
+        clearing.arm(1);
+        drop(held);
+
+        timeout(GUARD, clearing.entered()).await?;
+        clearing.release();
+        timeout(GUARD, later).await??;
+        dispatch.finished().await?;
+        ensure!(broker.aborts() == 1 && broker.commits() == 1);
+        ensure!(*calls.borrow() == 1, "B ran its handler again");
+        ensure!(!dispatch.fixture.recorded(EVENT + 1).await?);
+        for name in [LEDGER, INDEX] {
+            ensure!(dispatch.fixture.provisional(key, name).await? == 0);
+        }
+        ensure!(dispatch.source().await == Some(0));
         Ok(())
     })
 }
