@@ -392,6 +392,10 @@ where
     where
         T: TriggerStore,
     {
+        // An interrupted worker leaves the decision for the next owner.
+        if self.inner.publisher.get().is_some_and(Publisher::stopped) {
+            return Admission::Abandoned;
+        }
         let scope = AdmissionScope::new(shutdown);
         match admission_step(&scope, &key, "read the admission check", None, || {
             self.inner.checks.contains(&key)

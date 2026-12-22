@@ -48,8 +48,13 @@ async fn transaction_upgrade_survives_deselection() -> Result<()> {
         .await?
         .ok_or_else(|| eyre!("no worker"))?;
     ensure!(db.pending(segment, None).await? == Some(Vec::new()));
+    let key = Key::from("active");
+    let owner = shutdown.subscribe();
+    ensure!(selected.admit(key.clone(), &timers, &owner).await == Admission::Fresh);
+    worker.abort();
+    ensure!(worker.await.is_err_and(|error| error.is_cancelled()));
+    ensure!(selected.admit(key, &timers, &owner).await == Admission::Abandoned);
     shutdown.send_replace(ShutdownPhase::Cancelling);
-    worker.await?;
 
     let (_next, timers, shutdown) =
         setup_timer_manager_with_store(triggers, ShutdownPhase::default(), &telemetry).await?;

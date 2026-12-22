@@ -237,6 +237,10 @@ where
     // Hold the session-gate permit after the close until the sources commit,
     // so a queued read sees the settled state.
     let permit = lifecycle.close_state().await;
+    if lifecycle.attempt_view().blocked() {
+        abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
+        return Settled::Abandoned;
+    }
     let alert = RetryAlert::default();
     let shutdown = || context.is_shutdown();
     let stage = lifecycle.take_stage(&permit);

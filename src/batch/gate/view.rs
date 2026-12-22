@@ -206,6 +206,9 @@ impl<'a> AttemptView<'a> {
         request: Request,
     ) -> Result<Emptied<'p>, StateAccessError> {
         let gate = self.gate;
+        if gate.publisher.get().is_some() && self.blocked() {
+            return Err(StateAccessError::Terminated);
+        }
         let mut ticket = None;
         let mut access = Some(access);
         loop {

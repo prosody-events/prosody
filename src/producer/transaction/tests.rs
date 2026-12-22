@@ -8,7 +8,9 @@ use color_eyre::eyre::{Result, ensure, eyre};
 use quickcheck::{Arbitrary, Gen};
 use rdkafka::admin::{AdminClient, AdminOptions};
 use rdkafka::client::DefaultClientContext;
+use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::{Header, Headers};
+use rdkafka::{Message, Offset, TopicPartitionList};
 use tokio::task::block_in_place;
 use tokio::time::timeout;
 
@@ -366,4 +368,34 @@ fn long_source_key_survives_offset_growth() -> Result<()> {
         ensure!(after.1.1.len() == records.len() && after.1.1[0].2 > before.1.1[127].2);
         block_in_place(|| verify(&pool, topic, 0, &records))
     }))
+}
+
+/// A revoked partition must release its worker even if all producers are busy.
+#[tokio::test]
+async fn transaction_cancels_checkout_on_revoke() -> Result<()> {
+    let pool = pool();
+    let _busy = pool.permits.acquire().await?;
+    let (stop, mut shutdown) = watch::channel(ShutdownPhase::Running);
+    let (queue, rx) = mpsc::channel(1);
+    let (reply, wait) = oneshot::channel();
+    let id = Uuid::new_v4();
+    let db = MemoryDeduplicationStore::new();
+    queue
+        .try_send((
+            (Key::from("key"), None, vec![]),
+            vec![output(Topic::from("test"), 1, 0, None)],
+            reply,
+        ))
+        .map_err(|_| eyre!("empty queue refused send"))?;
+    let mut worker = std::pin::pin!(pool.run(db.clone(), id, rx, &mut shutdown));
+    ensure!(futures::poll!(&mut worker).is_pending());
+    ensure!(queue.capacity() == 1);
+    stop.send_replace(ShutdownPhase::Cancelling);
+    ensure!(
+        futures::poll!(&mut worker).is_ready(),
+        "worker still waits for a producer"
+    );
+    ensure!(wait.await.is_err());
+    ensure!(db.pending(id, None).await?.is_none());
+    Ok(())
 }

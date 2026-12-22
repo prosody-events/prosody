@@ -8,21 +8,21 @@ use crate::state::{EventRef, StateAccessError, StateName, StateType, marker::Sta
 use crate::{Key, SegmentId, Topic};
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::ClientConfig;
 use rdkafka::error::{KafkaError, KafkaResult};
-use rdkafka::message::{BorrowedHeaders, Headers, OwnedHeaders};
+use rdkafka::message::{Headers, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
-use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
+use recovery::recover;
 use smallvec::{SmallVec, smallvec};
-use std::collections::BTreeMap;
 use std::error::Error;
-use std::str::from_utf8;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::sleep;
 use uuid::Uuid;
+
+mod recovery;
 
 pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(60);
@@ -42,6 +42,10 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
+    pub(crate) fn stopped(&self) -> bool {
+        self.queue.is_closed()
+    }
+
     pub(crate) async fn decide(
         &self,
         origin: Origin,
@@ -173,8 +177,20 @@ impl Pool {
                 {
                     return;
                 }
-                match self.prepare(&db, segment, &origins, &records).await {
-                    Ok(publish) => break publish,
+                let delivery = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    result = self.deliver(&origins, &records) => result,
+                };
+                match delivery {
+                    Ok((bytes, publish)) => {
+                        if replies.iter().any(|(reply, _)| reply.is_closed())
+                            || !save(&db, segment, &bytes, shutdown).await
+                        {
+                            return;
+                        }
+                        break publish;
+                    }
                     Err(e) if e.classify_error() == ErrorCategory::Permanent => {
                         tracing::error!(%e, "Kafka rejected a batch before the decision.");
                         if origins.len() > 1 {
@@ -217,8 +233,12 @@ impl Pool {
                 _ = &mut cancelled => return,
                 result = try_join_all(retired) => if result.is_err() {return;},
             }
-            if separate.is_empty() && next.is_none() && queue.is_empty() {
-                save(&db, segment, &[]).await;
+            if separate.is_empty()
+                && next.is_none()
+                && queue.is_empty()
+                && !save(&db, segment, &[], shutdown).await
+            {
+                return;
             }
         }
     }
@@ -269,6 +289,19 @@ impl Pool {
         origins: &[Origin],
         records: &[Output],
     ) -> Result<impl Future<Output = KafkaResult<()>> + use<D>, StateAccessError> {
+        let (bytes, publish) = self.deliver(origins, records).await?;
+        db.pending(segment, Some(&bytes))
+            .await
+            .map_err(failed)?
+            .ok_or(StateAccessError::Unavailable)?;
+        Ok(publish)
+    }
+
+    async fn deliver(
+        self: &Arc<Self>,
+        origins: &[Origin],
+        records: &[Output],
+    ) -> Result<(Vec<u8>, impl Future<Output = KafkaResult<()>> + use<>), StateAccessError> {
         let mut topics = SmallVec::<[&str; 2]>::new();
         let mut offsets = Vec::with_capacity(records.len());
         for m in records {
@@ -331,10 +364,9 @@ impl Pool {
                 return Err(error);
             }
         };
-        save(db, segment, &bytes).await;
         let pool = self.clone();
         // Only a confirmed commit returns a producer to the pool.
-        Ok(async move {
+        Ok((bytes, async move {
             spawn_blocking(move || {
                 let _permit = permit;
                 loop {
@@ -348,7 +380,7 @@ impl Pool {
             })
             .await
             .map_err(|_| KafkaError::Canceled)?
-        })
+        }))
     }
 
     async fn begin(&self) -> KafkaResult<Sender> {
@@ -406,93 +438,22 @@ async fn backoff(e: impl Error) {
     sleep(Duration::from_secs(1)).await;
 }
 
-async fn save<D: DeduplicationStore>(db: &D, segment: SegmentId, bytes: &[u8]) {
-    while let Err(e) = db.pending(segment, Some(bytes)).await {
-        backoff(e).await;
-    }
-}
-
-/// A single visible record proves that Kafka committed the whole transaction.
-/// Wait until the last stable offset passes each surviving record.
-fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Option<Vec<Output>>> {
-    let (topics, outputs) = outputs;
-    let mut groups: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
-    for (i, (topic, p, o)) in outputs.iter().enumerate() {
-        let name = topics
-            .get(usize::from(*topic))
-            .ok_or(KafkaError::Canceled)?;
-        let partition = (name.as_str(), *p);
-        if *p < 0_i32 || *o < 0 || groups.entry(partition).or_default().insert(*o, i).is_some() {
-            return Err(KafkaError::Canceled);
+/// Finish each issued write before handoff. Never start a retry after
+/// revocation.
+async fn save<D: DeduplicationStore>(
+    db: &D,
+    segment: SegmentId,
+    bytes: &[u8],
+    shutdown: &watch::Receiver<ShutdownPhase>,
+) -> bool {
+    while *shutdown.borrow() < ShutdownPhase::Cancelling && shutdown.has_changed().is_ok() {
+        match db.pending(segment, Some(bytes)).await {
+            Ok(Some(_)) => return true,
+            Ok(None) => return false,
+            Err(e) => backoff(e).await,
         }
     }
-    let mut records: Vec<_> = (0..outputs.len()).map(|_| None).collect();
-    config
-        .set("group.id", "prosody-recovery")
-        .set("enable.auto.commit", "false")
-        .set("enable.partition.eof", "true")
-        .set("auto.offset.reset", "error");
-    for mode in ["read_uncommitted", "read_committed"] {
-        if mode == "read_committed" {
-            for (at, record) in outputs.iter().zip(&records) {
-                if record.is_none() {
-                    tracing::error!(?at, "Prosody skips a missing Kafka record.");
-                }
-            }
-        }
-        let reader: BaseConsumer<LogContext> = config
-            .set("isolation.level", mode)
-            .create_with_context(LogContext)?;
-        for (&(topic, p), slots) in &groups {
-            let (low, high) = reader.fetch_watermarks(topic, p, WAIT)?;
-            let committed = mode == "read_committed";
-            if committed && slots.range(high..).any(|(_, &i)| records[i].is_some()) {
-                return Err(KafkaError::NoMessageReceived);
-            }
-            let mut offsets = slots.range(low..high);
-            let Some((&first, _)) = offsets.next() else {
-                continue;
-            };
-            let last = offsets.next_back().map_or(first, |(&n, _)| n);
-            let mut start = TopicPartitionList::new();
-            start.add_partition_offset(topic, p, Offset::Offset(first))?;
-            reader.assign(&start)?;
-            loop {
-                match reader.poll(WAIT).ok_or(KafkaError::NoMessageReceived)? {
-                    Ok(m) => {
-                        if let Some(&slot) = slots.get(&m.offset()) {
-                            if committed {
-                                return Ok(None);
-                            }
-                            records[slot] = Some(Output {
-                                topic: Topic::from(topic),
-                                key: Key::from(
-                                    from_utf8(m.key().unwrap_or_default())
-                                        .map_err(|_| KafkaError::Canceled)?,
-                                ),
-                                value: m.payload().map(Into::into),
-                                headers: m.headers().map(BorrowedHeaders::detach),
-                                partition: Some(p),
-                            });
-                        }
-                        if m.offset() >= last {
-                            break;
-                        }
-                    }
-                    Err(KafkaError::PartitionEOF(_)) => {
-                        let position = reader.position()?;
-                        if !matches!(position.find_partition(topic,p).map(|entry|entry.offset()), Some(Offset::Offset(n)) if n > last)
-                        {
-                            return Err(KafkaError::NoMessageReceived);
-                        }
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-    }
-    Ok(Some(records.into_iter().flatten().collect()))
+    false
 }
 
 #[cfg(test)]
