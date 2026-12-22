@@ -3,8 +3,9 @@
 //! Provides functionality to execute migrations and track their application
 //! in the database.
 
+use super::layout::{Layout, MIGRATION};
 use super::loader::{Migration, parse_cql_statements};
-use crate::cassandra::TABLE_SCHEMA_MIGRATIONS;
+use crate::cassandra::{CassandraStoreError, TABLE_SCHEMA_MIGRATIONS};
 use humantime::format_duration;
 use scylla::client::session::Session;
 use std::time::Instant;
@@ -30,10 +31,14 @@ impl<'a> MigrationExecutor<'a> {
         &self,
         migration: &Migration,
         keyspace: &str,
-    ) -> Result<(), super::MigrationError> {
+    ) -> Result<(), CassandraStoreError> {
         let start_time = Instant::now();
 
         debug!("Starting execution of migration: {}", migration.filename);
+
+        if migration.filename == MIGRATION {
+            Layout::Upgrade.verify(self.session, keyspace).await?;
+        }
 
         // Parse and execute CQL statements
         let statements = parse_cql_statements(&migration.content);
@@ -51,6 +56,10 @@ impl<'a> MigrationExecutor<'a> {
                         error: Box::new(error),
                     })?;
             }
+        }
+
+        if migration.filename == MIGRATION {
+            Layout::Ready.verify(self.session, keyspace).await?;
         }
 
         let execution_duration = start_time.elapsed();

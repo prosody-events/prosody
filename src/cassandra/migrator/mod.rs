@@ -1,53 +1,12 @@
-//! Embedded database schema migration system for Cassandra.
+//! Embedded Cassandra migrations.
 //!
-//! Provides the [`CassandraMigrator`] which handles automatic schema migration
-//! for all Cassandra-based storage in Prosody. Migrations are embedded as
-//! `.cql` files at compile time and applied automatically during store
-//! initialization.
+//! The migrator checks the applied checksums on each startup. Only an
+//! owner of the migration lock can apply pending files. After a wait, it
+//! checks again because another process can finish the upgrade.
 //!
-//! ## Features
-//!
-//! - **Distributed Locking**: Uses Cassandra lightweight transactions (LWT) to
-//!   ensure only one process applies migrations at a time across a distributed
-//!   system
-//! - **Retry Logic**: Implements exponential backoff with full jitter for
-//!   transient failures, following the same pattern as other retry mechanisms
-//!   in the codebase
-//! - **Concurrent Safety**: Multiple application instances can start
-//!   simultaneously without migration conflicts or race conditions
-//! - **Integrity Validation**: Tracks applied migrations with checksums to
-//!   detect modifications and prevent inconsistent schema states
-//! - **Automatic Recovery**: Handles network partitions and process crashes
-//!   gracefully through lock TTL and retry mechanisms
-//!
-//! ## Migration Process
-//!
-//! 1. Creates keyspaces if they don't exist
-//! 2. Ensures migration tables (`schema_migrations`, `locks`) exist
-//! 3. Performs lightweight check for pending migrations
-//! 4. Acquires distributed lock only when migrations are needed
-//! 5. Re-checks for pending migrations while holding lock (another process may
-//!    have completed them)
-//! 6. Applies pending migrations in timestamp order
-//! 7. Records successful migrations with execution metadata
-//! 8. Releases the migration lock
-//!
-//! ## Lock Acquisition Strategy
-//!
-//! The migrator uses exponential backoff with full jitter to handle lock
-//! contention:
-//! - Base delay: 1 second
-//! - Maximum delay: 30 seconds
-//! - Maximum retries: 10 attempts
-//! - Jitter: Random delay between 0 and calculated backoff (prevents thundering
-//!   herd)
-//!
-//! ## Migration Files
-//!
-//! Migration files are CQL scripts stored in
-//! `src/timers/store/cassandra/migrations/` with timestamp-based naming
-//! (`YYYYMMDD_description.cql`). They support template substitution for table
-//! names and keyspace references.
+//! Store migration files in `src/cassandra/migrations/`. Use the name
+//! `YYYYMMDD_description.cql`. The loader substitutes the keyspace and
+//! table names before it computes the checksum.
 
 #![allow(
     clippy::same_name_method,
@@ -55,6 +14,7 @@
 )]
 
 mod executor;
+mod layout;
 mod loader;
 mod lock;
 mod utils;
@@ -68,6 +28,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use executor::MigrationExecutor;
 use futures::{TryStreamExt, pin_mut};
 use humantime::format_duration;
+use layout::Layout;
 use loader::{Migration, load_embedded_migrations};
 use lock::LockManager;
 use scylla::client::session::Session;
@@ -160,61 +121,30 @@ impl<'a> CassandraMigrator<'a> {
         Err(MigrationError::LockPreparationFailed(MAX_TABLE_PREPARATION_RETRIES).into())
     }
 
-    /// Executes the complete migration process with distributed locking and
-    /// retry logic.
-    ///
-    /// This method implements an intelligent retry loop that:
-    /// 1. Checks for pending migrations (lightweight operation)
-    /// 2. If migrations are needed, attempts to acquire the distributed lock
-    /// 3. If lock acquisition fails, sleeps with backoff and returns to step 1
-    /// 4. If lock is acquired, re-checks for pending migrations and applies
-    ///    them
-    /// 5. Releases the lock and returns
-    ///
-    /// The key insight is that if lock acquisition fails, another process may
-    /// complete the migrations while we're waiting, so we go back to check if
-    /// there's still work to do rather than spinning on lock acquisition.
-    ///
-    /// ## Retry Strategy
-    ///
-    /// Uses exponential backoff with full jitter for the entire migration
-    /// cycle:
-    /// - **Base delay**: 1 second
-    /// - **Maximum delay**: 30 seconds
-    /// - **Maximum retries**: 10 attempts
-    /// - **Jitter**: Full jitter (random delay between 0 and calculated
-    ///   backoff)
-    ///
-    /// This approach ensures:
-    /// - No unnecessary lock contention when migrations are already complete
-    /// - Fair access under high concurrency (prevents thundering herd)
-    /// - Efficient early termination when another process completes migrations
+    /// Apply pending migrations and verify the deferred timer schema.
+    /// A process that finds no work must also refresh its driver metadata.
     ///
     /// # Errors
     ///
-    /// Returns [`CassandraStoreError`] if:
-    /// - Migration checking fails repeatedly
-    /// - Lock acquisition fails after all retries
-    /// - Migration validation detects corrupted files
-    /// - Any migration statement execution fails
+    /// Returns [`CassandraStoreError`] for an incompatible schema or
+    /// checksum, or when a migration or the lock acquisition fails.
     pub async fn migrate(&self) -> Result<(), CassandraStoreError> {
         let mut attempt = 0;
 
-        // Keep trying until success or max retries
         loop {
             attempt += 1;
 
-            // Check if migrations are needed (lightweight operation)
-            if !self.has_pending_migrations().await? {
+            if self.pending().await?.is_empty() {
                 return Ok(());
             }
 
             match self.apply_migrations_with_lock().await {
                 Ok(()) => return Ok(()),
+                Err(e) if e.classify_error() == ErrorCategory::Terminal => return Err(e),
                 Err(e) => {
                     if attempt >= MAX_MIGRATION_RETRIES {
                         // Final attempt failed - do one last check before giving up
-                        if !self.has_pending_migrations().await? {
+                        if self.pending().await?.is_empty() {
                             return Ok(());
                         }
 
@@ -238,13 +168,14 @@ impl<'a> CassandraMigrator<'a> {
         }
     }
 
-    /// Checks if there are pending migrations without acquiring a lock.
-    async fn has_pending_migrations(&self) -> Result<bool, CassandraStoreError> {
+    /// The process that applies the timer migration verifies it before
+    /// it records the checksum. All other processes verify it here.
+    async fn pending(&self) -> Result<Vec<Migration>, CassandraStoreError> {
         let pending = self.get_pending_migrations(self.keyspace).await?;
-        if !pending.is_empty() {
-            info!("Found {} pending migration(s) to apply", pending.len());
+        if !pending.iter().any(|migration| migration.filename == layout::MIGRATION) {
+            Layout::Ready.verify(self.session, self.keyspace).await?;
         }
-        Ok(!pending.is_empty())
+        Ok(pending)
     }
 
     /// Acquires the migration lock and applies pending migrations.
@@ -267,7 +198,7 @@ impl<'a> CassandraMigrator<'a> {
     async fn apply_pending_migrations(&self) -> Result<(), CassandraStoreError> {
         // Re-check for pending migrations (another process might have completed them)
         debug!("Re-checking for pending migrations while holding lock");
-        let pending_migrations = self.get_pending_migrations(self.keyspace).await?;
+        let pending_migrations = self.pending().await?;
 
         if pending_migrations.is_empty() {
             info!("All migrations already completed by another process");
@@ -409,6 +340,10 @@ pub enum MigrationError {
         error: Box<ExecutionError>,
     },
 
+    /// The deferred timer schema cannot represent the required data.
+    #[error("Incompatible timer schema at {0}. Check the type and column declarations before retry.")]
+    TimerLayout(String),
+
     /// Migration checksum mismatch - file has been modified after being
     /// applied.
     #[error(
@@ -510,6 +445,7 @@ impl ClassifyError for MigrationError {
             | Self::InvalidUtf8 { .. }
             | Self::InvalidFilenameFormat(_)
             | Self::InvalidTimestamp(_)
+            | Self::TimerLayout(_)
             | Self::ChecksumMismatch { .. }
             | Self::LockPreparationFailed(_)
             | Self::LockStatementPreparationFailed(_)

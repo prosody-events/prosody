@@ -1,9 +1,6 @@
-//! Tests for concurrent migration safety and lock behavior.
-//!
-//! These tests verify that the migration system handles concurrent access
-//! correctly when multiple application instances start simultaneously.
-//! The distributed locking mechanism should ensure that migrations are
-//! applied exactly once without conflicts.
+//! Checks for the migration lock and schema upgrades.
+
+mod upgrade;
 
 use super::CassandraMigrator;
 use crate::cassandra::{CassandraStoreError, TABLE_LOCKS};
