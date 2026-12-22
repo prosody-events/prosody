@@ -24,7 +24,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::retry::{RetrySlot, RetryWrite};
-use crate::timers::slab::{Slab, SlabId};
+pub use crate::timers::slab::{Slab, SlabId};
 use crate::timers::{TimerType, Trigger};
 use crate::{Key, Partition, Topic};
 use educe::Educe;

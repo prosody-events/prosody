@@ -58,6 +58,36 @@ struct Snapshot {
 }
 
 impl Selected {
+    /// Select an application timer for this assignment. Volatile stores can
+    /// omit the expiry. Durable stores must supply the row's deadline.
+    ///
+    /// # Errors
+    ///
+    /// Reject a retry timer or a successor with the current tag.
+    pub fn new(
+        assignment: Uuid,
+        trigger: Trigger,
+        retry_count: u32,
+        next: Option<Next>,
+        expiry: Option<Instant>,
+    ) -> Result<Self, TimerConflict> {
+        if !trigger.timer_type.is_application() {
+            return Err(TimerConflict::Invalid);
+        }
+        validate(trigger.tag, next.as_ref())?;
+        Ok(Self {
+            context: trigger.context(),
+            trigger,
+            retry_count,
+            next,
+            assignment,
+            snapshot: expiry.map(|end| Snapshot {
+                revision: 0,
+                expiry: Some(end),
+            }),
+        })
+    }
+
     /// Remaining retention of the selected row. Volatile stores need no proof.
     #[must_use]
     pub fn remaining(&self) -> CompactDuration {
@@ -81,7 +111,12 @@ impl Selected {
             })
     }
 
-    fn check(&self, assignment: Uuid) -> Result<(), TimerConflict> {
+    /// Check ownership before a write.
+    ///
+    /// # Errors
+    ///
+    /// Reject an expired row or a different assignment.
+    pub fn check(&self, assignment: Uuid) -> Result<(), TimerConflict> {
         if self.assignment != assignment || !self.covers(CompactDuration::MIN) {
             return Err(TimerConflict::Stale);
         }
@@ -101,23 +136,94 @@ pub struct Prepared {
     change: Option<Change>,
 }
 
+/// A queue mutation for the assignment that prepared it.
 #[derive(Debug)]
-struct Change {
+pub struct Change {
     assignment: Uuid,
-    time: CompactDateTime,
-    tag: i32,
-    next: Option<Next>,
-    stage: Option<Stamp>,
-    wakeup: Option<CompactDateTime>,
+    /// Original time of the selected delivery.
+    pub time: CompactDateTime,
+    /// Only a row with this tag can change.
+    pub tag: i32,
+    /// Install this successor or remove the row.
+    pub next: Option<Next>,
+    /// Store this stage with the mutation for idempotent replay.
+    pub stage: Option<Stamp>,
+    /// The successor must expire before this retry.
+    pub wakeup: Option<CompactDateTime>,
     read: Option<cassandra::Read>,
 }
 
 impl Prepared {
+    /// The row no longer matches or the store already applied the stage.
+    #[must_use]
+    pub fn unchanged(key: Key, empty: bool) -> Self {
+        Self {
+            key,
+            drains: empty,
+            change: None,
+        }
+    }
+
+    /// Prepare the matching row for settlement under the key lock.
+    ///
+    /// # Errors
+    ///
+    /// A successor must have a distinct tag and keep the queue open.
+    pub fn for_delivery(
+        key: Key,
+        assignment: Uuid,
+        time: CompactDateTime,
+        tag: i32,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+        drains: bool,
+    ) -> Result<Self, TimerConflict> {
+        validate(tag, next.as_ref())?;
+        if drains && next.is_some() {
+            return Err(TimerConflict::Invalid);
+        }
+        Ok(Self {
+            key,
+            drains,
+            change: Some(Change {
+                assignment,
+                time,
+                tag,
+                next,
+                stage,
+                wakeup: None,
+                read: None,
+            }),
+        })
+    }
+
+    /// Take the mutation once. An unchanged queue needs no write.
+    ///
+    /// # Errors
+    ///
+    /// Reject a mutation from a different assignment.
+    pub fn into_change(self, assignment: Uuid) -> Result<Option<Change>, TimerConflict> {
+        if self
+            .change
+            .as_ref()
+            .is_some_and(|change| change.assignment != assignment)
+        {
+            return Err(TimerConflict::Stale);
+        }
+        Ok(self.change)
+    }
+
     /// A delayed publication cannot give the new delivery more time than its
     /// wakeup.
     pub(crate) fn covered_by(mut self, expires: CompactDateTime) -> Self {
         if let Some(change) = &mut self.change {
             change.wakeup = Some(expires);
+            // The store sets the final deadline after queue preparation.
+            if let Some((_, ttl)) = &mut change.stage
+                && let Ok(remaining) = expires.compact_duration_from_now()
+            {
+                *ttl = (*ttl).max(remaining);
+            }
         }
         self
     }

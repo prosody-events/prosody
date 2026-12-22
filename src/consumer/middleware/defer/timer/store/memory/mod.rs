@@ -3,9 +3,7 @@
 //! Uses [`scc::HashMap`] for lock-free concurrent access. All data is volatile.
 
 use super::provider::TimerDeferStoreProvider;
-use super::{
-    Change, Next, Prepared, Retry, Selected, Stamp, TimerConflict, TimerDeferStore, validate,
-};
+use super::{Next, Prepared, Retry, Selected, Stamp, TimerConflict, TimerDeferStore, validate};
 use crate::otel::SpanRelation;
 use crate::related_span;
 use crate::segment::partition_segment_id;
@@ -217,30 +215,19 @@ impl TimerDeferStore for MemoryTimerDeferStore {
                 && queue.timers.get(&time).is_some_and(|row| row.tag == tag)
         });
         let drains = queue.is_none_or(|queue| matches && next.is_none() && queue.timers.len() == 1);
-        Ok(Prepared {
-            key: key.clone(),
-            drains,
-            change: matches.then_some(Change {
-                assignment: self.assignment,
-                time,
-                tag,
-                next,
-                stage,
-                wakeup: None,
-                read: None,
-            }),
-        })
+        if !matches {
+            return Ok(Prepared::unchanged(key.clone(), drains));
+        }
+        Prepared::for_delivery(key.clone(), self.assignment, time, tag, next, stage, drains)
     }
 
     async fn finish(&self, prepared: Prepared) -> Result<(), Self::Error> {
-        let Some(change) = prepared.change else {
+        let address = self.address(prepared.key());
+        let Some(change) = prepared.into_change(self.assignment)? else {
             return Ok(());
         };
-        if change.assignment != self.assignment {
-            return Err(TimerConflict::Stale);
-        }
         {
-            let Some(mut entry) = self.queues.get_async(&self.address(&prepared.key)).await else {
+            let Some(mut entry) = self.queues.get_async(&address).await else {
                 return Ok(());
             };
             let queue = entry.get_mut();
