@@ -11,11 +11,8 @@ use std::future::ready;
 /// segments. A consumer takes its decision store only from its trigger store
 /// provider.
 ///
-/// **Invariant:** the segment version and the segment row live in one store,
-/// with one lifetime. Recovery raises a segment to V6 only after its row
-/// exists, so V6 states that the row exists. A row in another store breaks
-/// that statement, and the next owner of the partition stops on a missing
-/// row.
+/// The segment version and the decision row share a store and a lifetime.
+/// From V6 on, a missing row stops recovery.
 pub(crate) trait SegmentRows: TriggerStoreProvider {
     /// The store of the decision rows.
     type Rows: DecisionStore + Clone;

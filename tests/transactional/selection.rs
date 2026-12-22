@@ -25,7 +25,7 @@ enum Selection {
 
 /// Only orders add a marker when the client selects orders.
 /// With the default selection, neither input adds a marker.
-/// Each client acquires a new segment and upgrades an older one to V6.
+/// Each client acquires a new segment and upgrades an older one to V7.
 #[test]
 fn only_selected_inputs_send_in_transactions() -> Result<()> {
     init_test_logging();
@@ -82,6 +82,24 @@ async fn check(
     let group = Uuid::new_v4().to_string();
     let timer = |topic| TimerSegment::for_partition(&group, topic, 0, CompactDuration::new(3_600));
     let old = timer(returns);
+    let version = match selection {
+        Selection::Default => SegmentVersion::V4,
+        Selection::Orders => {
+            // The unselected input already has an idle V6 decision row.
+            let segment = Segment::new(returns, 0, group.as_str().into());
+            store
+                .session()
+                .query_unpaged(
+                    format!(
+                        "INSERT INTO {TEST_KEYSPACE}.{TABLE_PENDING_SENDS} \
+                         (segment_id, recovery_data) VALUES (?, 0x)"
+                    ),
+                    (segment.id(),),
+                )
+                .await?;
+            SegmentVersion::V6
+        }
+    };
     store
         .session()
         .query_unpaged(
@@ -89,7 +107,7 @@ async fn check(
                 "INSERT INTO {TEST_KEYSPACE}.{TABLE_SEGMENTS} (id, name, slab_size, version) \
                  VALUES (?, ?, ?, ?)"
             ),
-            (old.id, old.name, old.slab_size, SegmentVersion::V4),
+            (old.id, old.name, old.slab_size, version),
         )
         .await?;
 
@@ -113,7 +131,7 @@ async fn check(
             .into_rows_result()?
             .single_row::<(SegmentVersion,)>()?;
         ensure!(
-            version == SegmentVersion::V6,
+            version == SegmentVersion::V7,
             "{selection:?} left {topic} at {version:?}"
         );
         let segment = Segment::new(topic, 0, group.as_str().into());
