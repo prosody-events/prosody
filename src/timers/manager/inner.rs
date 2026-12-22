@@ -33,8 +33,8 @@ pub struct TimerManagerInner<T: TriggerStore> {
 }
 
 impl<T: TriggerStore> TimerManagerInner<T> {
-    /// Deletes the row of a timer and removes it from memory. Returns whether
-    /// it deleted the row: a delivery in progress keeps its row.
+    /// Cancel a waiting attempt. Return true only if the operation deleted the
+    /// row. A delivery in progress keeps its original row.
     pub(super) async fn remove(
         &self,
         key: &Key,
@@ -45,6 +45,13 @@ impl<T: TriggerStore> TimerManagerInner<T> {
         let Some(ticket) = self.scheduler.unschedule(id).await? else {
             return Ok(false);
         };
+        if let Some(original) = ticket.original() {
+            ticket
+                .run(self.store.add_trigger(original))
+                .await
+                .map_err(TimerManagerError::Store)?;
+            return Ok(false);
+        }
         ticket
             .run(self.store.remove_trigger(key, time, timer_type))
             .await

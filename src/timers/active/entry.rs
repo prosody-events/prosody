@@ -3,9 +3,11 @@
 
 use crate::Key;
 use crate::timers::datetime::CompactDateTime;
-use crate::timers::{TimerType, Trigger};
+use crate::timers::{TimerType, Trigger, TriggerTrace};
 use ahash::HashMap;
+use arc_swap::ArcSwap;
 use smallvec::SmallVec;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::time::{DelayQueue, delay_queue};
 
@@ -26,12 +28,14 @@ pub(super) struct Entry {
 }
 
 /// A delivery that a handler runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct Delivery {
     /// The tag of the attempt that the delivery runs. Only an abort with this
     /// tag ends it.
     pub(super) tag: i32,
     pub(super) row: Row,
+    /// Save the schedule before dispatch replaces its trace.
+    pub(super) trace: Arc<TriggerTrace>,
 }
 
 /// The row of a coordinate while its delivery runs.
@@ -53,6 +57,20 @@ pub(super) struct Next {
     /// key is always in the queue, because only [`Timers`](super::Timers)
     /// removes items.
     pub(super) queued: Option<delay_queue::Key>,
+}
+
+impl Delivery {
+    /// A cancelled successor must leave the original tag in both indexes.
+    /// Otherwise a restart can transfer the cancelled tag to the defer queue.
+    pub(super) fn original(&self, successor: &Trigger) -> Option<Trigger> {
+        successor.timer_type.is_application().then(|| Trigger {
+            tag: self.tag,
+            trace: Arc::new(ArcSwap::new(self.trace.clone())),
+            key: successor.key.clone(),
+            time: successor.time,
+            timer_type: successor.timer_type,
+        })
+    }
 }
 
 impl Entry {

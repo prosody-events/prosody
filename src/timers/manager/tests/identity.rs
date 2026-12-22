@@ -98,7 +98,12 @@ where
                 self.manager
                     .unschedule(&self.key, self.times[index], TimerType::Application)
                     .await?;
-                self.models[index].unschedule();
+                let model = &mut self.models[index];
+                if model.memory == Some(Firing { again: true }) {
+                    let (_, running) = self.delivered.as_ref().ok_or_eyre("missing delivery")?;
+                    model.row = Some(running.trigger().tag);
+                }
+                model.unschedule();
             }
             Fire(_) => {}
         }

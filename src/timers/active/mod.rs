@@ -35,7 +35,7 @@ mod change;
 mod entry;
 
 use change::Rows;
-pub(crate) use change::{Change, Insert, Outcome};
+pub(crate) use change::{Change, Insert, Outcome, Spared};
 use entry::{Coordinates, Delivery, Entry, Next, Row, get_mut, get_or_insert, retain};
 
 /// The scheduler can account for a timer even after it leaves the delay queue.
@@ -104,7 +104,11 @@ impl Timers {
         if matches!(insert, Insert::Schedule | Insert::Clear) {
             if let Some(next) = &entry.next {
                 trigger.tag = next.trigger.tag;
-            } else if entry.firing.is_some_and(|active| active.tag == trigger.tag) {
+            } else if entry
+                .firing
+                .as_ref()
+                .is_some_and(|active| active.tag == trigger.tag)
+            {
                 // A transfer uses the tag to distinguish a repeat from a
                 // successor.
                 trigger.tag ^= 1;
@@ -123,9 +127,7 @@ impl Timers {
         (trigger, change, idle)
     }
 
-    /// Starts the removal of the timer at `time`, and returns the change that
-    /// deletes its row. A delivery that runs keeps its row: only its waiting
-    /// attempt goes, and no change returns.
+    /// Cancel a waiting attempt. Keep a running delivery until settlement.
     pub(crate) fn start_unschedule(
         &mut self,
         key: Key,
@@ -136,31 +138,41 @@ impl Timers {
         if let Some(entry) = get_mut(entries, &key, time, timer_type)
             && entry.firing.is_some()
         {
-            entry.take_next(queue);
-            return None;
+            let next = entry.take_next(queue)?;
+            let original = entry.firing.as_ref()?.original(&next)?;
+            return Some(Change {
+                key,
+                timer_type,
+                rows: Rows::Reinstate(original),
+                restore: SmallVec::from_buf([next]),
+            });
         }
         Some(self.removal(key, time, timer_type))
     }
 
-    /// Starts the removal of every timer of a key and type, except the
-    /// timers at `kept`. Returns the change that deletes their rows, and the
-    /// times that keep their rows: `kept` and each time whose delivery runs.
-    /// A running delivery outside `kept` loses only its waiting attempt.
+    /// Clear all other times. Keep each running delivery outside `kept`
+    /// and cancel its waiting attempt.
     pub(crate) fn start_unschedule_all(
         &mut self,
         key: Key,
         timer_type: TimerType,
         kept: SmallVec<[CompactDateTime; 1]>,
-    ) -> (Change, SmallVec<[CompactDateTime; 1]>) {
-        let mut spared = kept.clone();
-        spared.extend(
-            self.entries
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .filter(|&&(_, ty, ref entry)| ty == timer_type && entry.firing.is_some())
-                .map(|&(time, ..)| time),
-        );
+    ) -> (Change, Spared) {
+        let mut spared = Spared {
+            times: kept.clone(),
+            originals: SmallVec::new(),
+        };
+        for &(time, ty, ref entry) in self.entries.get(&key).into_iter().flatten() {
+            if ty == timer_type
+                && let Some(delivery) = &entry.firing
+                && !kept.contains(&time)
+            {
+                spared.times.push(time);
+                if let Some(next) = &entry.next {
+                    spared.originals.extend(delivery.original(&next.trigger));
+                }
+            }
+        }
         let change = Change {
             restore: self.take_all(&key, timer_type, |time| !kept.contains(&time)),
             key,
@@ -170,16 +182,14 @@ impl Timers {
         (change, spared)
     }
 
-    /// Starts the commit of the delivery of the attempt with `tag`. Returns
-    /// the change that deletes its row, whose done end also ends the
-    /// delivery. Returns `None` and ends the delivery at once when no row
-    /// needs a delete: the timer was scheduled again during the delivery, or a
-    /// clear deleted the row. A commit of an attempt whose delivery does not
-    /// run changes nothing, so it never deletes a timer that it did not
-    /// deliver.
+    /// Commit only the delivery with this tag. A replacement keeps its row.
+    /// If a clear deleted the row, the delivery can end without a write.
     pub(crate) fn start_complete(&mut self, id: TriggerId, tag: i32) -> Option<Change> {
         let entry = get_mut(&mut self.entries, &id.key, id.time, id.timer_type)?;
-        let delivery = entry.firing.filter(|delivery| delivery.tag == tag)?;
+        let delivery = entry
+            .firing
+            .as_ref()
+            .filter(|delivery| delivery.tag == tag)?;
         if entry.next.is_none() && delivery.row == Row::Stored {
             return Some(self.removal(id.key, id.time, id.timer_type));
         }
@@ -198,10 +208,11 @@ impl Timers {
         let Some(entry) = get_mut(entries, &id.key, id.time, id.timer_type) else {
             return;
         };
-        match entry.firing {
+        match &entry.firing {
             Some(delivery) if delivery.tag == tag => {
+                let row = delivery.row;
                 entry.firing = None;
-                if delivery.row == Row::Deleted {
+                if row == Row::Deleted {
                     self.forget(&id.key, id.time, id.timer_type);
                 }
             }
@@ -239,7 +250,7 @@ impl Timers {
                     insert: Insert::Replace(old),
                     ..
                 } => self.drop_rows(&key, timer_type, |time, _| time == *old),
-                Rows::Write { .. } => {}
+                Rows::Write { .. } | Rows::Reinstate(_) => {}
                 Rows::Remove(at) => {
                     if let Some(entry) = get_mut(&mut self.entries, &key, *at, timer_type) {
                         entry.firing = None;
@@ -276,16 +287,17 @@ impl Timers {
         let Some(entry) = get_mut(&mut self.entries, &id.key, id.time, id.timer_type) else {
             return false;
         };
-        let due =
-            entry.firing.is_none() && entry.next.as_ref().is_some_and(|next| next.delivered(tag));
-        if due {
-            entry.next = None;
+        if entry.firing.is_none()
+            && let Some(next) = entry.next.take_if(|next| next.delivered(tag))
+        {
             entry.firing = Some(Delivery {
                 tag,
                 row: Row::Stored,
+                trace: next.trigger.trace.load_full(),
             });
+            return true;
         }
-        due
+        false
     }
 
     /// Adds a trigger that a slab load read. An entry with an attempt or a

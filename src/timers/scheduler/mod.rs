@@ -24,7 +24,7 @@ use crate::Key;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::heartbeat::HeartbeatRegistry;
-use crate::timers::active::{Change, Insert, Listed, Outcome, SlabRow, TimerSnapshot};
+use crate::timers::active::{Change, Insert, Listed, Outcome, SlabRow, Spared, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::{StoredSegment, TriggerStore};
 use crate::timers::{TimerType, Trigger, TriggerId};
@@ -97,7 +97,7 @@ pub(super) enum Start<E> {
         key: Key,
         timer_type: TimerType,
         kept: SmallVec<[CompactDateTime; 1]>,
-        reply: oneshot::Sender<(Ticket<E>, SmallVec<[CompactDateTime; 1]>)>,
+        reply: oneshot::Sender<(Ticket<E>, Spared)>,
     },
     /// Starts the commit of the delivery of the attempt with `tag`.
     Complete {
@@ -203,8 +203,7 @@ where
         .map_err(TimerSchedulerError::Store)
     }
 
-    /// Starts the removal of one timer. Returns `None` when a delivery of the
-    /// timer runs: it keeps its row, and only its waiting attempt goes.
+    /// Cancel one attempt. Return `None` when the row needs no change.
     pub(crate) async fn unschedule(
         &self,
         id: TriggerId,
@@ -213,15 +212,13 @@ where
             .await
     }
 
-    /// Starts the removal of every timer of a key and type, except the timers
-    /// at `kept`. Also returns the times that keep their rows: `kept` and each
-    /// time whose delivery runs.
+    /// Cancel all attempts except those at `kept`. Preserve running deliveries.
     pub(crate) async fn unschedule_all(
         &self,
         key: Key,
         timer_type: TimerType,
         kept: SmallVec<[CompactDateTime; 1]>,
-    ) -> Result<(Ticket<E>, SmallVec<[CompactDateTime; 1]>), TimerSchedulerError<E>> {
+    ) -> Result<(Ticket<E>, Spared), TimerSchedulerError<E>> {
         self.request(|reply| {
             Command::Start(Start::UnscheduleAll {
                 key,
@@ -330,6 +327,11 @@ impl<E> Ticket<E> {
             outcome: Outcome::Unchanged,
             commands,
         }
+    }
+
+    /// A cancellation can restore a running application timer.
+    pub(crate) fn original(&self) -> Option<Trigger> {
+        self.change.as_ref()?.original()
     }
 
     /// Runs `change`, the row change of the operation, and then ends the

@@ -43,6 +43,13 @@ pub(crate) struct Change {
     pub(super) restore: SmallVec<[Trigger; 1]>,
 }
 
+/// The times that a clear keeps and the deliveries whose successors it cancels.
+#[derive(Debug)]
+pub(crate) struct Spared {
+    pub(crate) times: SmallVec<[CompactDateTime; 1]>,
+    pub(crate) originals: SmallVec<[Trigger; 1]>,
+}
+
 /// The rows of the key and type that an operation changes.
 #[derive(Debug)]
 pub(super) enum Rows {
@@ -56,6 +63,8 @@ pub(super) enum Rows {
     /// Deletes the row at this time. Only a commit deletes the row of a
     /// delivery that runs, so a done delete also ends that delivery.
     Remove(CompactDateTime),
+    /// Restore the delivery that the cancelled successor replaced.
+    Reinstate(Trigger),
     /// Deletes every row whose delivery does not run, except the rows at
     /// these times. A slab load during the change can add entries for the
     /// deleted rows, so the end of a done change drops each of them.
@@ -63,6 +72,13 @@ pub(super) enum Rows {
 }
 
 impl Change {
+    pub(crate) fn original(&self) -> Option<Trigger> {
+        match &self.rows {
+            Rows::Reinstate(trigger) => Some(trigger.clone()),
+            _ => None,
+        }
+    }
+
     /// The key and timer type of the operation. The actor runs one operation
     /// at a time on them.
     pub(crate) fn lane(&self) -> (Key, TimerType) {

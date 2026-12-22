@@ -6,7 +6,7 @@ use super::*;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::consumer::middleware::{FallibleHandler, LeafHandler};
-use crate::consumer::{DemandType, EventContext};
+use crate::consumer::{DemandType, EventContext, Uncommitted};
 use crate::error::ErrorCategory;
 use crate::state::manager::test_manager;
 use crate::state::session::MarkerAccessExt;
@@ -17,6 +17,7 @@ use std::future::ready;
 enum Scenario {
     Queue,
     Manager { first: First, cancel: bool },
+    Cancelled { first: First, clear: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +58,14 @@ impl FallibleHandler for RescheduleOnce {
             calls.push(event);
             first
         };
+        if matches!(self.scenario, Scenario::Cancelled { .. }) {
+            let times = context
+                .scheduled(TimerType::Application)
+                .await
+                .map_err(terminal)?;
+            assert!(times.is_empty(), "the retry restored a cancelled successor");
+            return Ok(());
+        }
         if first && event == self.original {
             context
                 .schedule(trigger.time, TimerType::Application)
@@ -144,6 +153,16 @@ fn a_retry_can_cancel_a_pending_manager_successor() -> Result<()> {
     })
 }
 
+#[test]
+fn a_transfer_cannot_restore_a_cancelled_manager_successor() -> Result<()> {
+    for clear in [false, true] {
+        for first in [First::Application, First::Retry] {
+            transfer(Scenario::Cancelled { first, clear })?;
+        }
+    }
+    Ok(())
+}
+
 fn seed(order: Scenario) -> Result<Fixture> {
     let mut fixture = paused(Fixture::new(TimerType::DeferredTimer))?;
     fixture.wakeup.time = fixture
@@ -151,19 +170,49 @@ fn seed(order: Scenario) -> Result<Fixture> {
         .time
         .add_duration(fixture.store.slab_size())?;
     paused(async {
-        let (_stream, shared, _shutdown) = fixture.start().await?;
-        shared
-            .timers
-            .schedule_trigger(fixture.original.clone())
-            .await?;
-        if matches!(order, Scenario::Queue) {
-            // The owner stopped before it retired the manager copy.
-            shared
-                .timers
-                .schedule_trigger(fixture.wakeup.clone())
+        let (stream, shared, _shutdown) = fixture.start().await?;
+        let timers = &shared.timers;
+        let timer = &fixture.original;
+        timers.schedule_trigger(timer.clone()).await?;
+        if !matches!(order, Scenario::Queue) {
+            fixture.queue.delete_key(&timer.key).await?;
+        }
+        if let Scenario::Cancelled { clear, .. } = order {
+            let original = timeout(GUARD, pin!(stream).next())
+                .await?
+                .ok_or_eyre("missing original")?
+                .fire()
+                .await
+                .ok_or_eyre("original did not fire")?;
+            // Apply the two manager writes of separate commits.
+            timers
+                .schedule_trigger(Trigger::for_testing(
+                    timer.key.clone(),
+                    timer.time,
+                    timer.timer_type,
+                ))
                 .await?;
-        } else {
-            fixture.queue.delete_key(&fixture.original.key).await?;
+            let next = timers
+                .current_timer_tag(&timer.key, timer.time, timer.timer_type)
+                .await?;
+            ensure!(
+                next.is_some_and(|tag| tag != timer.tag),
+                "missing successor"
+            );
+            if clear {
+                timers.unschedule_all(&timer.key, timer.timer_type).await?;
+            } else {
+                timers
+                    .unschedule(&timer.key, timer.time, timer.timer_type)
+                    .await?;
+            }
+
+            // Stop after deferral and before the source commits.
+            timers.schedule_trigger(fixture.wakeup.clone()).await?;
+            fixture.queue.defer_first_timer(original.trigger()).await?;
+            original.abort().await;
+        } else if matches!(order, Scenario::Queue) {
+            timers.schedule_trigger(fixture.wakeup.clone()).await?;
         }
         Ok(())
     })?;
@@ -209,7 +258,7 @@ fn transfer(order: Scenario) -> Result<()> {
             Ok(())
         };
         let key = &fixture.original.key;
-        if !matches!(order, Scenario::Queue) {
+        if matches!(order, Scenario::Manager { .. }) {
             // The application schedules at its own time, commits and fails.
             let first = timeout(GUARD, stream.next())
                 .await?
@@ -230,7 +279,7 @@ fn transfer(order: Scenario) -> Result<()> {
                 check_retired(application, &shared).await?;
                 queued(&fixture).await?
             }
-            Scenario::Manager { first, .. } => {
+            Scenario::Manager { first, .. } | Scenario::Cancelled { first, .. } => {
                 ensure!(
                     queued(&fixture).await? == original,
                     "the queue lost the original"
@@ -248,11 +297,16 @@ fn transfer(order: Scenario) -> Result<()> {
                 managed
             }
         };
-        ensure!(
-            successor.time == original.time && successor.tag != original.tag,
-            "the two owners did not hold distinct deliveries"
-        );
-        if !matches!(order, Scenario::Manager { cancel: true, .. }) {
+        if !matches!(order, Scenario::Cancelled { .. }) {
+            ensure!(
+                successor.time == original.time && successor.tag != original.tag,
+                "the two owners did not hold distinct deliveries"
+            );
+        }
+        if matches!(
+            order,
+            Scenario::Queue | Scenario::Manager { cancel: false, .. }
+        ) {
             run(fixture.fired(stream.as_mut()).await?).await?;
         }
 
@@ -323,6 +377,10 @@ fn check_calls(
     successor: TimerEventRef,
 ) -> Result<()> {
     match order {
+        Scenario::Cancelled { .. } => ensure!(
+            calls == [original] && successor == original,
+            "the transfer restored a cancelled successor {calls:?}"
+        ),
         Scenario::Queue => ensure!(
             calls == [original, successor],
             "unexpected deliveries {calls:?}"

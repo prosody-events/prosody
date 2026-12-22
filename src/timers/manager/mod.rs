@@ -212,7 +212,10 @@ impl<T: TriggerStore> TimerManager<T> {
                 .get_key_times(timer_type, key)
                 .try_collect()
                 .await?;
-            times.retain(|time| !spared.contains(time));
+            times.retain(|time| !spared.times.contains(time));
+            for original in spared.originals {
+                inner.store.add_trigger(original).await?;
+            }
             stream::iter(times.iter().copied())
                 .map(|time| cooperative(inner.store.remove_trigger(key, time, timer_type)))
                 .buffer_unordered(DELETE_CONCURRENCY)

@@ -167,7 +167,15 @@ impl Trace {
                 let before = self.waiting(at);
                 if let Some(change) = self.timers.start_unschedule(key, time_of(time), TYPES[ty]) {
                     self.during(during);
-                    delete(&mut self.rows[time][ty], outcome);
+                    if let Some(original) = change.original() {
+                        ensure!(
+                            Some(original.tag) == self.delivering[time][ty],
+                            "wrong original"
+                        );
+                        write(&mut self.rows[time][ty], original.tag, outcome);
+                    } else {
+                        delete(&mut self.rows[time][ty], outcome);
+                    }
                     self.end(change, outcome);
                     self.kept_attempt(at, before, outcome)?;
                 }
@@ -240,7 +248,7 @@ impl Trace {
             ensure!(covered, "an owned row that may exist has no entry");
             ensure!(
                 entry
-                    .and_then(|entry| entry.firing)
+                    .and_then(|entry| entry.firing.as_ref())
                     .map(|delivery| delivery.tag)
                     == self.delivering[time][ty],
                 "memory runs another delivery than the model"
@@ -256,6 +264,7 @@ impl Trace {
                 row == Stored::Absent
                     || entry
                         .firing
+                        .as_ref()
                         .is_none_or(|delivery| delivery.row != Row::Deleted),
                 "a delivery marks its row deleted, but the row may exist"
             );
@@ -301,7 +310,13 @@ impl Trace {
         let (change, spared) = self.timers.start_unschedule_all(key(), TYPES[ty], kept);
         self.during(during);
         for (time, row) in self.rows.iter_mut().enumerate() {
-            if !spared.contains(&time_of(time)) {
+            if let Some(original) = spared.originals.iter().find(|t| t.time == time_of(time)) {
+                ensure!(
+                    Some(original.tag) == self.delivering[time][ty],
+                    "wrong original"
+                );
+                write(&mut row[ty], original.tag, outcome);
+            } else if !spared.times.contains(&time_of(time)) {
                 delete(&mut row[ty], outcome);
             }
         }

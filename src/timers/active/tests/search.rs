@@ -206,6 +206,7 @@ fn state(trace: &Trace) -> State {
             let next = entry.next.as_ref();
             let firing = entry
                 .firing
+                .as_ref()
                 .map(|delivery| (delivery.tag, delivery.row == Row::Deleted));
             (
                 next.map(|next| (next.trigger.tag, next.queued.is_some())),
@@ -242,6 +243,7 @@ fn rebuild(trace: &mut Trace, (loaded, held): &State) {
         trace.delivering[time][ty] = firing.map(|(tag, _)| tag);
         slot.firing = firing.map(|(tag, deleted)| Delivery {
             tag,
+            trace: trigger(At(time, ty), tag).trace.load_full(),
             row: if deleted { Row::Deleted } else { Row::Stored },
         });
     }

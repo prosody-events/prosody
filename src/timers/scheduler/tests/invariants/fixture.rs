@@ -128,11 +128,16 @@ impl Fixture {
             .await
             .wrap_err("unschedule")?;
         if let Some(ticket) = started {
-            ticket
-                .run(self.store.remove_trigger(&key, time, ty))
-                .await
-                .wrap_err("remove_trigger")?;
-            model.in_store = false;
+            if let Some(original) = ticket.original() {
+                ensure!(Some(original.tag) == model.delivery, "wrong original");
+                ticket.run(self.store.add_trigger(original)).await?;
+                model.in_store = true;
+            } else {
+                ticket
+                    .run(self.store.remove_trigger(&key, time, ty))
+                    .await?;
+                model.in_store = false;
+            }
         }
         model.memory = after(model.memory, Step::Unschedule);
         self.actor.drain().await;
