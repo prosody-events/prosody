@@ -5,12 +5,13 @@ use super::*;
 use crate::Offset;
 use crate::decision::limits::Limits;
 use crate::decision::{
-    BatchId, Decision, Destination, Output, RecordFingerprint, Run, SegmentKey, Source, Stage,
+    BatchId, Decision, Destination, InvalidDecision, Output, RecordFingerprint, Run, SegmentKey,
+    Source, Stage,
 };
 use crate::record::RecordId;
 use crate::state::session::sealed::MessageMarker;
 use crate::timers::datetime::CompactDateTime;
-use color_eyre::eyre::{OptionExt, Result};
+use color_eyre::Result;
 use smallvec::smallvec;
 use uuid::Uuid;
 
@@ -49,9 +50,25 @@ fn targets(outputs: Vec<Output>, deadline: CompactDateTime) -> Result<Arc<Target
         Limits::DEFAULT,
     )?;
     let segment = SegmentKey::new(Topic::from("source"), 0, "group");
-    Targets::new(segment, &decision)
-        .map(Arc::new)
-        .ok_or_eyre("a batch has no output")
+    Ok(Arc::new(Targets::new(segment, &decision)?))
+}
+
+#[test]
+fn a_kafka_record_cannot_fill_two_replay_slots() -> Result<()> {
+    let id = RecordId::from("record");
+    let first = output("a".into(), 0, 8, &id);
+    let other = output("b".into(), 0, 8, &id);
+    let partition = output("a".into(), 1, 8, &id);
+    let deadline = CompactDateTime::from(1000_u32);
+    let distinct = targets(vec![first, other, partition], deadline)?;
+    assert_eq!(distinct.slots(), 3);
+
+    let repeated = targets(vec![first, other, partition, first], deadline);
+    assert!(
+        matches!(repeated, Err(error) if error.downcast_ref::<InvalidDecision>() == Some(&InvalidDecision::RepeatedOffset)),
+        "recovery accepted a repeated offset"
+    );
+    Ok(())
 }
 
 /// The reason of a stopped proof, or `None` for any other result.

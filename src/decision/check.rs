@@ -113,6 +113,9 @@ pub(crate) enum InvalidDecision {
     /// transaction.
     #[error("a run of a batch decision has no outputs")]
     Outputs,
+    /// Two output slots name the same record in a Kafka partition.
+    #[error("a batch decision repeats an output offset in one partition")]
+    RepeatedOffset,
     /// An output has a negative partition or offset.
     #[error(
         "a batch decision output has partition {partition} and offset {offset}, but neither can \
