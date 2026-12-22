@@ -127,10 +127,7 @@ impl Fixture {
         let process = dispatch(event, &handler, &timers, &owner, &rx, tally);
         match stop {
             Stop::Cleared => {
-                ensure!(
-                    process.await == Some(true),
-                    "the first owner missed the clear"
-                );
+                ensure!(process.await?, "the first owner missed the clear");
                 ensure!(
                     decisions.saved().await?.is_none(),
                     "the decision survived the clear"
@@ -149,10 +146,7 @@ impl Fixture {
                     "another timer fired"
                 );
                 drop(reply);
-                ensure!(
-                    process.await == Some(false),
-                    "shutdown stalled the dispatch"
-                );
+                ensure!(!process.await?, "shutdown stalled the dispatch");
                 ensure!(
                     decisions.saved().await?.is_some(),
                     "shutdown lost the timer decision"
@@ -213,8 +207,8 @@ impl Fixture {
             );
             let event = UncommittedEvent::Timer(pending);
             let rx = shutdown.subscribe();
-            let ended = dispatch(event, &handler, &timers, &owner, &rx, tally).await;
-            ensure!(ended == Some(false), "the second delivery did not finish");
+            let ended = dispatch(event, &handler, &timers, &owner, &rx, tally).await?;
+            ensure!(!ended, "the second delivery did not finish");
         }
         shutdown.send_replace(ShutdownPhase::Cancelling);
         tally.check(1, |_| (1, 1), |_| timer_source(segment, &key, original))?;
