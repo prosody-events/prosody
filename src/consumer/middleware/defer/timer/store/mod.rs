@@ -108,10 +108,19 @@ struct Change {
     tag: i32,
     next: Option<Next>,
     stage: Option<Stamp>,
+    wakeup: Option<CompactDateTime>,
     read: Option<cassandra::Read>,
 }
 
 impl Prepared {
+    /// A delayed publication cannot give the new delivery more time than its wakeup.
+    pub(crate) fn covered_by(mut self, expires: CompactDateTime) -> Self {
+        if let Some(change) = &mut self.change {
+            change.wakeup = Some(expires);
+        }
+        self
+    }
+
     /// Key of the selected delivery.
     #[must_use]
     pub fn key(&self) -> &Key {

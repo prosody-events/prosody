@@ -7,6 +7,7 @@ use crate::cassandra::bind_ttl;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::timer::store::Next;
 use crate::consumer::middleware::defer::timer::store::cassandra::StoredSuccessor;
+use crate::consumer::startup::CLOCK_MARGIN;
 use crate::state::TimerEventRef;
 use crate::state::marker::StageId;
 use crate::timers::duration::CompactDuration;
@@ -32,8 +33,16 @@ pub(super) fn expiry(
     if ttl <= 0_i32 {
         return Err(Error::InvalidRetry);
     }
+    // A first deferral writes the retry before its queue row.
+    let margin = CompactDuration::try_from(CLOCK_MARGIN).map_err(|_| Error::InvalidRetry)?;
+    let retention = CompactDuration::new(ttl.cast_unsigned())
+        .checked_add(margin)
+        .map_err(|_| Error::InvalidRetry)?;
+    if bind_ttl(Some(retention)) == 0_i32 {
+        return Err(Error::InvalidRetry);
+    }
     now()?
-        .add_duration(CompactDuration::new(ttl.cast_unsigned()))
+        .add_duration(retention)
         .map_err(|_| Error::InvalidRetry)
 }
 

@@ -121,7 +121,7 @@ impl TimerPlan {
             error!(%error, "Cannot confirm the deferred retry");
             return None;
         }
-        Some(change)
+        Some(change.covered_by(coverage))
     }
 }
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::cassandra::TABLE_DEFERRED_TIMERS;
+use crate::consumer::middleware::defer::timer::store::Next;
 use crate::timers::duration::CompactDuration;
 use color_eyre::eyre::eyre;
 
@@ -213,5 +214,58 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_waiting_row() -> color_eyre::Res
     let plan = store.recover(&key, time, 31, None, None).await?;
     store.finish(plan).await?;
     store.delete_key(&key).await?;
+    Ok(())
+}
+
+/// A delayed commit can leave only a fraction of the original retry lifetime.
+#[tokio::test]
+async fn a_delayed_successor_expires_before_its_wakeup() -> color_eyre::Result<()> {
+    let store = build_test_store().await?;
+    let key = key("delayed-successor");
+    let first = trigger(&key, 10_u32.into());
+    store.defer_first_timer(&first).await?;
+    let selected = store
+        .get_next_deferred_timer(&key)
+        .await?
+        .ok_or_else(|| eyre!("missing first delivery"))?;
+    let next = Next {
+        tag: first.tag.wrapping_add(1),
+        context: first.context(),
+    };
+    let change = store.prepare(&selected, Some(next), None).await?;
+    let deadline = CompactDateTime::now()?.add_duration(CompactDuration::new(180))?;
+    store.finish(change.covered_by(deadline)).await?;
+
+    let segment = store.segment_id().await?;
+    let (ttl, hint) = store
+        .session()
+        .query_unpaged(
+            format!(
+                "SELECT TTL(tag), TTL(next_timer) FROM {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} \
+                 WHERE segment_id = ? AND key = ? AND original_time = ?"
+            ),
+            (segment, key.as_ref(), first.time),
+        )
+        .await?
+        .into_rows_result()?
+        .single_row::<(Option<i32>, Option<i32>)>()?;
+    assert_eq!(ttl, hint, "the row and its hint have different lifetimes");
+    assert!(
+        ttl.is_some_and(|seconds| (1_i32..=180).contains(&seconds)),
+        "the successor outlived its retry"
+    );
+
+    store.evict(&key);
+    let selected = store
+        .get_next_deferred_timer(&key)
+        .await?
+        .ok_or_else(|| eyre!("missing successor after reassignment"))?;
+    assert_eq!(selected.trigger.tag, first.tag.wrapping_add(1));
+    assert!(selected.remaining() <= deadline.compact_duration_from_now()?);
+    let stage = (Uuid::new_v4(), CompactDuration::new(180));
+    let drain = store.prepare(&selected, None, Some(stage)).await?;
+    assert!(drain.drains());
+    store.finish(drain).await?;
+    assert!(store.get_next_deferred_timer(&key).await?.is_none());
     Ok(())
 }

@@ -106,3 +106,25 @@ pub(super) fn expiry(start: Instant, ttl: Option<i32>) -> Option<Instant> {
     ttl.filter(|&seconds| seconds > 0_i32)
         .map(|seconds| start + Duration::from_secs(u64::from(seconds.cast_unsigned())))
 }
+
+/// The next delivery starts its lifetime when the retry moves.
+/// Leave one second for the two Cassandra writes to round their TTLs.
+pub(super) fn successor_ttl(
+    store: &CassandraTimerDeferStore,
+    time: CompactDateTime,
+    wakeup: Option<CompactDateTime>,
+) -> Result<i32, TimerConflict> {
+    let ttl = store.store.calculate_ttl(time);
+    let Some(deadline) = wakeup else {
+        return Ok(ttl);
+    };
+    let remaining = deadline
+        .compact_duration_from_now()
+        .map_err(|_| TimerConflict::Stale)?
+        .seconds();
+    if remaining <= 1 {
+        return Err(TimerConflict::Stale);
+    }
+    let covered = i32::try_from(remaining - 1).unwrap_or(i32::MAX);
+    Ok(if ttl > 0_i32 { ttl.min(covered) } else { covered })
+}

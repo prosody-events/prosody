@@ -159,7 +159,7 @@ async fn finish<T: TriggerStore>(
         error!("The original retry still owns a queue that cannot drain");
         return false;
     }
-    if let Err(error) = queue.finish(change).await {
+    if let Err(error) = queue.finish(change.covered_by(slot.expires)).await {
         error!(%error, "Cannot finish the deferred timer");
         return false;
     }

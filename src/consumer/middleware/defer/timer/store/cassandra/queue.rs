@@ -1,7 +1,7 @@
 //! Read the selected delivery once per attempt. An uncertain write or a
 //! change of owner discards the proof that the selected row is still live.
 
-use super::row::{Bound, expiry};
+use super::row::{Bound, expiry, successor_ttl};
 use super::{CachedTimerEntry, CassandraTimerDeferStore, Row, revision};
 use crate::Key;
 use crate::cassandra::bind_ttl;
@@ -88,11 +88,8 @@ impl<'a> Queue<'a> {
             .transpose()?)
     }
 
-    async fn later(
-        &self,
-        time: CompactDateTime,
-        bound: Bound,
-    ) -> Result<Option<Row>, CassandraDeferStoreError> {
+    async fn later(&self, time: CompactDateTime) -> Result<Option<Row>, CassandraDeferStoreError> {
+        let bound = self.entry().ok_or(TimerConflict::Stale)?.bound;
         let start = Instant::now();
         Ok(self
             .store
@@ -198,7 +195,7 @@ impl<'a> Queue<'a> {
         row.ttl()?;
         let advance = next.is_none() && row.time == entry.head.time;
         let later = if advance {
-            self.later(row.time, entry.bound).await?
+            self.later(row.time).await?
         } else {
             None
         };
@@ -211,6 +208,7 @@ impl<'a> Queue<'a> {
                 tag: row.tag,
                 next,
                 stage,
+                wakeup: None,
                 read: Some(Read {
                     snapshot: Snapshot {
                         revision: entry.revision,
@@ -227,6 +225,7 @@ impl<'a> Queue<'a> {
         if change.assignment != self.store.assignment {
             return Err(TimerConflict::Stale.into());
         }
+        let wakeup = change.wakeup;
         let mut read = change.read.take().ok_or(TimerConflict::Invalid)?;
         if self
             .entry()
@@ -247,7 +246,7 @@ impl<'a> Queue<'a> {
             read = change.read.take().ok_or(TimerConflict::Invalid)?;
         }
         if let Some(next) = change.next {
-            let ttl = self.store.store.calculate_ttl(change.time);
+            let ttl = successor_ttl(self.store, change.time, wakeup)?;
             let row = Row {
                 time: change.time,
                 tag: next.tag,
@@ -380,7 +379,7 @@ impl<'a> Queue<'a> {
             return Ok(());
         };
         let later = if time == entry.head.time {
-            self.later(time, entry.bound).await?
+            self.later(time).await?
         } else {
             None
         };
