@@ -148,13 +148,10 @@ pub(super) async fn execute_faulted(
         let covered_at_settle = harness.store.is_deferred(context.key()).await?.is_none()
             || !context.active_deferred_timers().is_empty();
         let committed = committed.load(Ordering::SeqCst) != 0;
-        // A permanent queue read error stops the owner before it can settle a
-        // reload.
-        let consumed = if kind == TimerType::DeferredTimer
-            && matches!(fault, Some(Fault::Store(StoreOp::GetNext, _)))
-            && consumed == Some(FaultKind::Permanent)
-        {
-            ensure!(!committed, "a failed queue read committed the reload");
+        // The shared oracle checks the effect on the source. A permanent
+        // storage failure must have the same effect as a terminal error.
+        let consumed = if consumed == Some(FaultKind::Permanent) {
+            ensure!(!committed, "a storage failure retired the timer");
             Some(FaultKind::Terminal)
         } else {
             consumed
@@ -190,13 +187,8 @@ pub(super) async fn execute_faulted(
     Ok(passes)
 }
 
-/// Every settlement preserves coverage. A committed source leaves the key's
-/// queue empty or its timer live, unless the consumed fault was permanent.
-/// Every queue write leaves a retry timer that fires again. A consumed
-/// permanent fault commits unless the reload cannot read the queue.
-/// The trace uses the real retry handler and the real
-/// settle boundary, under store faults, timer faults, lost timers, and
-/// revocation after the n-th call.
+/// Each nonempty queue keeps a retry after settlement. A storage
+/// failure cannot reject a delivery on behalf of its handler.
 #[quickcheck]
 fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
     let mut skipped = 0;
@@ -204,37 +196,21 @@ fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
     let event_count = trace.trace.events.len();
     let result = paused(async {
         let harness = TestHarness::for_keys(trace.trace.key_count)?;
-        let mut stranded = vec![false; trace.trace.key_count];
         for (event, fault) in trace.trace.events.iter().zip(trace.faults) {
             let passes = harness.execute_faulted(event, fault).await?;
             verify_passes(&passes)
                 .wrap_err_with(|| format!("Event: {event:?}; fault: {fault:?}"))?;
             if passes.is_empty() {
-                // A skipped event leaves the flag unchanged, because nothing
-                // ran on the key.
                 skipped += 1;
-            } else {
-                let index = match event {
-                    TimerTraceEvent::ApplicationTimer(e) => e.key_idx,
-                    TimerTraceEvent::DeferredTimer(e) => e.key_idx,
-                };
-                // A permanent timer error exempts the key: the settle boundary
-                // commits the rejection, so the queue keeps its head with no
-                // timer.
-                stranded[index] = passes
-                    .iter()
-                    .any(|pass| pass.consumed == Some(FaultKind::Permanent));
             }
-            for (index, stranded) in stranded.iter().enumerate() {
+            for index in 0..trace.trace.key_count {
                 let deferred = harness
                     .store
                     .is_deferred(harness.contexts[index].key())
                     .await?
                     .is_some();
                 ensure!(
-                    *stranded
-                        || !deferred
-                        || !harness.contexts[index].active_deferred_timers().is_empty(),
+                    !deferred || !harness.contexts[index].active_deferred_timers().is_empty(),
                     "Key {index} has a queue without a timer; event: {event:?}; fault: {fault:?}; \
                      passes: {passes:?}; skipped: {skipped}"
                 );

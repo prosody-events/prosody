@@ -3,6 +3,7 @@
 //! A transient error leaves it eligible for the next retry.
 
 use super::context::TimerDeferContext;
+use super::replacement::ReplacementError;
 use super::store::TimerDeferStore;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
@@ -12,7 +13,7 @@ use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
-use crate::error::RetryAlert;
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::session::MarkerAccessExt;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::{TimerType, Trigger};
@@ -142,6 +143,17 @@ where
                     .map_err(DeferError::Handler)
             }
         }
+        // Only a handler can reject a delivery. A permanent storage
+        // failure must leave the source available to the next owner.
+        .map_err(|error| match error {
+            DeferError::Store(cause) if cause.classify_error() == ErrorCategory::Permanent => {
+                DeferError::Timer(Box::new(ReplacementError::Store(cause)))
+            }
+            DeferError::Timer(cause) if cause.classify_error() == ErrorCategory::Permanent => {
+                DeferError::Timer(Box::new(ReplacementError::Store(cause)))
+            }
+            other => other,
+        })
     }
 
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)

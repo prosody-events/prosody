@@ -3,7 +3,7 @@
 use super::super::replacement::stop;
 use super::super::store::{Next, Selected};
 use super::{DeferError, EventContext, TimerDeferStore, TimerType};
-use crate::error::ClassifyError;
+use crate::error::{ClassifyError, ErrorCategory};
 use std::error::Error;
 
 /// Give the queue sole ownership before the handler can change the timer.
@@ -21,7 +21,12 @@ where
     let Some(pending) = context
         .pending_application_timer(time)
         .await
-        .map_err(|error| DeferError::Timer(Box::new(error)))?
+        .map_err(|error| {
+            if error.classify_error() != ErrorCategory::Transient {
+                stop(context);
+            }
+            DeferError::Timer(Box::new(error))
+        })?
     else {
         return Ok(row);
     };

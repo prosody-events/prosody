@@ -224,6 +224,16 @@ impl EventContext for KeyedMockContext {
         record_operation(self, TimerOperation::ClearScheduled(timer_type))
     }
 
+    fn pending_application_timer(
+        &self,
+        _time: CompactDateTime,
+    ) -> impl Future<Output = Result<Option<Trigger>, Self::Error>> + Send {
+        ready(match self.next_fault.check_timer(TimerOp::Scheduled) {
+            Some(error) => Err(TimerError(error)),
+            None => Ok(None),
+        })
+    }
+
     fn scheduled(
         &self,
         timer_type: TimerType,

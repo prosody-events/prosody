@@ -1,5 +1,4 @@
-//! Replays the production failure: the retry timer write fails after the
-//! handler succeeds.
+//! A timer lookup or write fails during a retry.
 
 use super::faults::Fault;
 use super::types::{
@@ -13,7 +12,7 @@ use crate::consumer::middleware::tests::test_support::faults::{FaultKind, TimerO
 use crate::timers::datetime::CompactDateTime;
 
 /// A key holds two queued timers. The retry timer fires, the handler
-/// succeeds, and the timer write for the next entry fails.
+/// needs a timer lookup and a write for the next entry.
 ///
 /// A terminal error aborts the first pass, which leaves the head in place,
 /// and the redelivery commits. A transient error reaches another attempt
@@ -21,7 +20,11 @@ use crate::timers::datetime::CompactDateTime;
 #[test]
 fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
     TEST_RUNTIME.block_on(async {
-        for (kind, expected_passes) in [(FaultKind::Terminal, 2), (FaultKind::Transient, 1)] {
+        for (operation, kind, expected_passes) in [
+            (TimerOp::ClearAndSchedule, FaultKind::Terminal, 2),
+            (TimerOp::ClearAndSchedule, FaultKind::Transient, 1),
+            (TimerOp::Scheduled, FaultKind::Permanent, 2),
+        ] {
             let harness = TestHarness::for_keys(1)?;
             let first = CompactDateTime::from(1000_u32);
             let second = CompactDateTime::from(2000_u32);
@@ -53,14 +56,19 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                         expected_time: first,
                         outcome: DeferredTimerOutcome::Success,
                     }),
-                    Some(Fault::Timer(TimerOp::ClearAndSchedule, kind)),
+                    Some(Fault::Timer(operation, kind)),
                 )
                 .await?;
 
             assert_eq!(passes.len(), expected_passes, "{passes:?}");
-            assert_eq!(passes[0].consumed, Some(kind), "{passes:?}");
+            let expected = if expected_passes == 2 {
+                FaultKind::Terminal
+            } else {
+                kind
+            };
+            assert_eq!(passes[0].consumed, Some(expected), "{passes:?}");
             assert!(passes[expected_passes - 1].committed, "{passes:?}");
-            if kind == FaultKind::Terminal {
+            if expected_passes == 2 {
                 assert_eq!(
                     passes[0].head,
                     Some(i64::from(i32::from(first))),

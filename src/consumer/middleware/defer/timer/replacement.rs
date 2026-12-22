@@ -143,8 +143,8 @@ pub(super) fn stop(context: &impl EventContext) {
 /// A deferred delivery that needs recovery.
 #[derive(Debug, Error)]
 pub enum ReplacementError<E> {
-    /// The queue write has no confirmed outcome.
-    #[error("the deferred timer write failed: {0}")]
+    /// The store could not confirm the delivery or its replacement.
+    #[error("the deferred timer operation failed: {0}")]
     Store(#[source] E),
     /// The previous delivery has no reliable outcome.
     #[error("Prosody cannot verify the outcome of a deferred timer")]
