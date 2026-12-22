@@ -3,7 +3,9 @@
 //! Uses [`scc::HashMap`] for lock-free concurrent access. All data is volatile.
 
 use super::provider::TimerDeferStoreProvider;
-use super::{Next, Prepared, Retry, Selected, Stamp, TimerConflict, TimerDeferStore, validate};
+use super::{
+    Insert, Next, Prepared, Retry, Selected, Stamp, TimerConflict, TimerDeferStore, validate,
+};
 use crate::otel::SpanRelation;
 use crate::related_span;
 use crate::segment::partition_segment_id;
@@ -87,7 +89,7 @@ impl MemoryTimerDeferStore {
         (self.segment, key.clone())
     }
 
-    async fn insert(&self, trigger: &Trigger, retry: Retry) -> Result<(), TimerConflict> {
+    async fn insert(&self, trigger: &Trigger, insert: Insert) -> Result<(), TimerConflict> {
         let mut entry = self
             .queues
             .entry_async(self.address(&trigger.key))
@@ -97,14 +99,14 @@ impl MemoryTimerDeferStore {
         if queue
             .timers
             .get(&trigger.time)
-            .is_some_and(|row| row.successor.is_some())
+            .is_some_and(|row| insert.preserves(row.successor.as_ref()))
         {
             return Ok(());
         }
         queue
             .timers
             .insert(trigger.time, StoredTimer::from_trigger(trigger));
-        if retry == Retry::Reset {
+        if insert.retry() == Retry::Reset {
             queue.retry_count = 0;
         }
         Ok(())
@@ -135,7 +137,11 @@ impl TimerDeferStore for MemoryTimerDeferStore {
     type Error = TimerConflict;
 
     async fn defer_first_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
-        self.insert(trigger, Retry::Reset).await
+        self.insert(trigger, Insert::First).await
+    }
+
+    async fn defer_additional_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
+        self.insert(trigger, Insert::Transfer).await
     }
 
     async fn set_successor(
@@ -305,7 +311,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
     }
 
     async fn append_deferred_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
-        self.insert(trigger, Retry::Keep).await
+        self.insert(trigger, Insert::Schedule).await
     }
 
     async fn remove_deferred_timer(

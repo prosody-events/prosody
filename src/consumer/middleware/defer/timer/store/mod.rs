@@ -254,6 +254,28 @@ fn validate(tag: i32, next: Option<&Next>) -> Result<(), TimerConflict> {
     Ok(())
 }
 
+/// A manager transfer may repeat after a crash. The queue can already
+/// hold a committed successor at the same time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Insert {
+    First,
+    Transfer,
+    Schedule,
+}
+
+impl Insert {
+    fn preserves(self, successor: Option<&Next>) -> bool {
+        self == Self::Transfer || successor.is_some()
+    }
+
+    fn retry(self) -> Retry {
+        match self {
+            Self::First => Retry::Reset,
+            Self::Transfer | Self::Schedule => Retry::Keep,
+        }
+    }
+}
+
 /// How the mutation affects the shared retry count.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retry {
@@ -290,16 +312,18 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         trigger: &Trigger,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Appends timer to an existing deferred key (preserves retry count).
-    ///
-    /// # Precondition
-    ///
-    /// Key must already have deferred timers.
+    /// Transfer a fired timer from the manager to a deferred key.
+    /// Keep any queued delivery at that time and the retry count.
     fn defer_additional_timer(
         &self,
         trigger: &Trigger,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move { self.append_deferred_timer(trigger).await }
+        async move {
+            if self.has_time(&trigger.key, trigger.time).await? {
+                return Ok(());
+            }
+            self.append_deferred_timer(trigger).await
+        }
     }
 
     /// Persist an explicit request. Keep the selected row eligible.

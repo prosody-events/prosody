@@ -3,6 +3,7 @@
 
 mod recovery;
 mod state;
+mod transfer;
 
 use std::convert::Infallible;
 use std::pin::pin;

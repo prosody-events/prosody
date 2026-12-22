@@ -8,7 +8,7 @@ use crate::Key;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::timer::store::{
-    Next, Prepared, Retry, Selected, Snapshot, Stamp, TimerDeferStore,
+    Insert, Next, Prepared, Selected, Snapshot, Stamp, TimerDeferStore,
 };
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
@@ -24,7 +24,15 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     async fn defer_first_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
         Queue::new(self, &trigger.key)
             .await?
-            .insert(trigger, Retry::Reset)
+            .insert(trigger, Insert::First)
+            .await
+    }
+
+    #[instrument(level = "debug", skip(self), err(level = "warn"))]
+    async fn defer_additional_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
+        Queue::new(self, &trigger.key)
+            .await?
+            .insert(trigger, Insert::Transfer)
             .await
     }
 
@@ -161,7 +169,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     async fn append_deferred_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
         Queue::new(self, &trigger.key)
             .await?
-            .insert(trigger, Retry::Keep)
+            .insert(trigger, Insert::Schedule)
             .await
     }
 

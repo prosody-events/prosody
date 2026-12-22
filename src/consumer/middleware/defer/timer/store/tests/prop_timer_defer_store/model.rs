@@ -17,8 +17,11 @@ impl TimerDeferModel {
         let key = &keys[op.key_index()].key;
         match op {
             TimerDeferOperation::GetNext(_) | TimerDeferOperation::IsDeferred(_) => {}
+            TimerDeferOperation::DeferAdditional { time, tag, .. } => {
+                let (rows, _) = self.keys.entry(key.clone()).or_default();
+                rows.entry(*time).or_insert(*tag);
+            }
             TimerDeferOperation::DeferFirst { time, tag, .. }
-            | TimerDeferOperation::DeferAdditional { time, tag, .. }
             | TimerDeferOperation::Append { time, tag, .. } => {
                 let (rows, count) = self.keys.entry(key.clone()).or_default();
                 rows.insert(*time, *tag);

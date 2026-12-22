@@ -218,6 +218,11 @@ impl Case {
             }
         };
         store.finish(plan).await?;
+        if installed {
+            // A manager copy can arrive after the retry installed the
+            // successor.
+            store.defer_additional_timer(&selected.trigger).await?;
+        }
         store.evict(key);
         if self.earlier && !matches!(self.outcome, Outcome::Abort) {
             let earlier = head(store, key).await?;

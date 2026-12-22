@@ -8,7 +8,7 @@ use crate::cassandra::bind_ttl;
 use crate::consumer::middleware::defer::cache::Cached;
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::timer::store::{
-    Change, Next, Prepared, Retry, Selected, Snapshot, Stamp, TimerConflict, validate,
+    Change, Insert, Next, Prepared, Retry, Selected, Snapshot, Stamp, TimerConflict, validate,
 };
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
@@ -19,7 +19,7 @@ use uuid::Uuid;
 /// Appends can replace a single delivery. Explicit commits only change
 /// the request. A completion replaces the original delivery.
 enum Write {
-    Append(Retry, bool),
+    Append(Insert, bool),
     Explicit,
     Complete { clear: bool, stage: Option<Stamp> },
 }
@@ -125,12 +125,12 @@ impl<'a> Queue<'a> {
     pub(super) async fn insert(
         &self,
         trigger: &Trigger,
-        retry: Retry,
+        insert: Insert,
     ) -> Result<(), CassandraDeferStoreError> {
-        let previous = self.row(trigger.time).await?;
-        if previous.as_ref().is_some_and(|row| row.next.is_some()) {
-            return Ok(());
-        }
+        let replaces = match self.row(trigger.time).await? {
+            Some(row) if insert.preserves(row.next.as_ref()) => return Ok(()),
+            previous => previous.is_some(),
+        };
         let ttl = self.store.store.calculate_ttl(trigger.time);
         let row = Row {
             time: trigger.time,
@@ -140,8 +140,7 @@ impl<'a> Queue<'a> {
             expiry: expiry(Instant::now(), Some(ttl)),
             legacy: false,
         };
-        self.put(row, ttl, Write::Append(retry, previous.is_some()))
-            .await
+        self.put(row, ttl, Write::Append(insert, replaces)).await
     }
 
     pub(super) async fn change(
@@ -279,7 +278,7 @@ impl<'a> Queue<'a> {
         let encoded = row.encode(store);
         let prior = self.entry();
         let (retry, clear, stage) = match write {
-            Write::Append(retry, _) => (retry, false, None),
+            Write::Append(insert, _) => (insert.retry(), false, None),
             Write::Explicit => (Retry::Keep, true, None),
             Write::Complete { clear, stage } => (Retry::Reset, clear, stage),
         };
