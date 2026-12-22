@@ -8,11 +8,15 @@ use tokio::sync::TryAcquireError;
 use crate::cassandra::TtlError;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::{Offset, Partition, Topic};
+use crate::{KafkaClusterError, Offset, Partition, Topic};
 
 /// Errors that can occur during Kafka message loading.
 #[derive(Clone, Debug, Error)]
 pub enum KafkaLoaderError {
+    /// The Kafka cluster conflicts with the storage backend.
+    #[error(transparent)]
+    KafkaCluster(#[from] KafkaClusterError),
+
     /// Failed to decode the message payload.
     #[error("Failed to decode message {0}/{1}:{2}")]
     DecodeError(Topic, Partition, Offset),
@@ -103,7 +107,7 @@ impl ClassifyError for KafkaLoaderError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             // Terminal errors - system cannot operate
-            Self::Hostname(_) | Self::Ttl(_) => ErrorCategory::Terminal,
+            Self::KafkaCluster(_) | Self::Hostname(_) | Self::Ttl(_) => ErrorCategory::Terminal,
 
             // The next load starts a new poll thread.
             Self::ConsumerCreation(_)

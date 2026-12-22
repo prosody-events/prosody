@@ -74,6 +74,14 @@ impl KafkaCluster {
         matches!(self.0, Cluster::Mock)
     }
 
+    /// Check the storage choice before the first Cassandra operation.
+    pub(crate) fn require_live(&self) -> Result<(), KafkaClusterError> {
+        match self.0 {
+            Cluster::Brokers(_) => Ok(()),
+            Cluster::Mock => Err(KafkaClusterError::MockWithCassandra),
+        }
+    }
+
     /// The servers that every Kafka component of this client uses.
     #[must_use]
     pub fn bootstrap_servers(&self) -> &[String] {
@@ -85,7 +93,7 @@ impl KafkaCluster {
 }
 
 /// The client cannot select one Kafka cluster.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum KafkaClusterError {
     /// A live cluster requires at least one server.
     #[error("specify at least one Kafka bootstrap server and omit empty entries")]

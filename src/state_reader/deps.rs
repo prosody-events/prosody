@@ -162,6 +162,7 @@ where
         budget: NonZeroU64,
         stall_threshold: Duration,
     ) -> Result<Self, StateReaderError> {
+        loader.kafka.require_live()?;
         let store = CassandraStore::new(cassandra)
             .await
             .map_err(|error| StateReaderError::store(&error))?;
