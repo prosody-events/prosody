@@ -11,13 +11,13 @@ pub(crate) use answer::{Unsent, hold_answer};
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
-use super::error::PhaseFailure;
+use super::error::{Cause, PhaseFailure};
 use super::method::flush_held;
 use super::{BatchAccessError, CancelSignal};
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::producer::transaction::{MAX_BYTES, Output, Transaction};
+use crate::producer::transaction::{MAX_BYTES, Output, Transaction, too_large, weight};
 use crate::record::Sender;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -174,7 +174,9 @@ impl HeldWork {
 
     pub(super) fn at_send_limit(&self) -> bool {
         self.limit.is_some()
-            && (self.unflushed.sends.len() >= 1024 || self.unflushed.bytes >= MAX_BYTES)
+            && (self.unflushed.exceeded
+                || self.unflushed.sends.len() >= 1024
+                || self.unflushed.bytes >= MAX_BYTES)
     }
 
     pub(super) fn has_sends(&self) -> bool {
@@ -302,14 +304,17 @@ impl Unflushed {
             flush_held("prosody::send", cancel, async {
                 let session = context
                     .state(Registered::new(LifecycleAccess))
-                    .map_err(|_| outbox.stopped())?;
+                    .map_err(|_| Cause::Head(outbox.stopped()))?;
                 let gate = session.attempt_view().gate();
                 if gate.publisher.get().is_none() {
-                    return sends.flush(outbox, cancel).await;
+                    return sends.flush(outbox, cancel).await.map_err(Cause::Head);
                 }
                 let mut batch = Vec::with_capacity(sends.len());
                 for record in sends.0 {
-                    let headers = outbox.prepare(&record, &record.span())?.headers;
+                    let headers = outbox
+                        .prepare(&record, &record.span())
+                        .map_err(Cause::Head)?
+                        .headers;
                     batch.push(Output {
                         topic: record.topic,
                         key: record.key,
@@ -318,9 +323,12 @@ impl Unflushed {
                         partition: None,
                     });
                 }
+                if weight(&batch) > MAX_BYTES {
+                    return Err(Cause::Tail(too_large()));
+                }
                 let mut pending = gate.transaction.lock();
                 if pending.is_some() {
-                    return Err(outbox.stopped());
+                    return Err(Cause::Head(outbox.stopped()));
                 }
                 *pending = Some(Transaction::Held(batch));
                 Ok(())

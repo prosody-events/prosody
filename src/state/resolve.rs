@@ -131,6 +131,7 @@ pub(crate) async fn finish_stage<S: CellStore>(
     store: &S,
     state: StateKey,
     (id, names): &(StageId, Arc<[(StateType, StateName)]>),
+    all_missing: bool,
 ) -> Result<(), StateAccessError> {
     let incomplete = || StateAccessError::Store {
         message: format!("Incomplete state for send stage {id:?}"),
@@ -148,6 +149,14 @@ pub(crate) async fn finish_stage<S: CellStore>(
                     .marker_state(collection.id())
                     .await
                     .map_err(|e| StateAccessError::store(&e))?;
+                // The decision follows staging. Only promotion can remove that
+                // stage before a later commit replaces its marker.
+                if all_missing
+                    && markers.committed.as_ref().is_some_and(|c| c.stage != *id)
+                    && markers.staged.as_ref().is_none_or(|m| m.stage() != *id)
+                {
+                    return Ok(());
+                }
                 let committed = markers
                     .committed
                     .is_some_and(|c| c.stage == *id && c.touched == *names);

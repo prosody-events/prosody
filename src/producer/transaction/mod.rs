@@ -13,6 +13,7 @@ use rdkafka::error::{KafkaError, KafkaResult};
 use rdkafka::message::{Headers, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use recovery::recover;
+use rmp_serde::encode;
 use smallvec::{SmallVec, smallvec};
 use std::error::Error;
 use std::sync::Arc;
@@ -172,11 +173,6 @@ impl Pool {
                 records.extend(more);
             }
             let publish = loop {
-                if *shutdown.borrow() >= ShutdownPhase::Cancelling
-                    || replies.iter().any(|(reply, _)| reply.is_closed())
-                {
-                    return;
-                }
                 let delivery = tokio::select! {
                     biased;
                     _ = &mut cancelled => return,
@@ -197,6 +193,10 @@ impl Pool {
                             for (origin, (reply, start)) in origins.into_iter().zip(replies).rev() {
                                 separate.push((origin, records.split_off(start), reply));
                             }
+                        } else {
+                            // A rejected source cannot release later work on
+                            // its key.
+                            queue.close();
                         }
                         continue 'work;
                     }
@@ -219,7 +219,7 @@ impl Pool {
             };
             if let Err(e) = publish.await {
                 tracing::warn!(%e, "Prosody checks the unconfirmed transaction.");
-                while let Err(e) = self.resume(&db, segment).await {
+                while let Err(e) = self.resume(&db, segment, shutdown).await {
                     tokio::select! { _ = &mut cancelled => return, () = backoff(e) => {} }
                 }
             }
@@ -233,11 +233,8 @@ impl Pool {
                 _ = &mut cancelled => return,
                 result = try_join_all(retired) => if result.is_err() {return;},
             }
-            if separate.is_empty()
-                && next.is_none()
-                && queue.is_empty()
-                && !save(&db, segment, &[], shutdown).await
-            {
+            let idle = separate.is_empty() && next.is_none() && queue.is_empty();
+            if idle && !save(&db, segment, &[], shutdown).await {
                 return;
             }
         }
@@ -247,12 +244,14 @@ impl Pool {
         self: &Arc<Self>,
         db: &D,
         segment: SegmentId,
+        shutdown: &watch::Receiver<ShutdownPhase>,
     ) -> Result<(), StateAccessError> {
         let bytes = db.pending(segment, None).await.map_err(failed)?;
         let (origins, outputs): Decision =
             rmp_serde::from_slice(&bytes.unwrap_or_default()).map_err(failed)?;
         if let Some(records) = self.inspect(outputs).await? {
-            self.resend(db, segment, &origins, &records).await?;
+            self.resend(db, segment, &origins, &records, shutdown)
+                .await?;
         }
         Ok(())
     }
@@ -274,9 +273,12 @@ impl Pool {
         segment: SegmentId,
         origins: &[Origin],
         records: &[Output],
+        shutdown: &watch::Receiver<ShutdownPhase>,
     ) -> Result<(), StateAccessError> {
         if !records.is_empty() {
-            let publish = self.prepare(db, segment, origins, records).await?;
+            let publish = self
+                .prepare(db, segment, origins, records, shutdown)
+                .await?;
             publish.await.map_err(failed)?;
         }
         Ok(())
@@ -288,8 +290,14 @@ impl Pool {
         segment: SegmentId,
         origins: &[Origin],
         records: &[Output],
+        shutdown: &watch::Receiver<ShutdownPhase>,
     ) -> Result<impl Future<Output = KafkaResult<()>> + use<D>, StateAccessError> {
-        let (bytes, publish) = self.deliver(origins, records).await?;
+        let mut phase = shutdown.clone();
+        let (bytes, publish) = tokio::select! {
+            biased;
+            _ = phase.wait_for(|p| *p >= ShutdownPhase::Cancelling) => return Err(StateAccessError::Terminated),
+            result = self.deliver(origins,records) => result?,
+        };
         db.pending(segment, Some(&bytes))
             .await
             .map_err(failed)?
@@ -350,7 +358,7 @@ impl Pool {
                 }
                 (*partition, *offset) = (sent.partition, sent.offset);
             }
-            rmp_serde::encode::write(&mut bytes, &offsets).map_err(failed)?;
+            encode::write(&mut bytes, &offsets).map_err(failed)?;
             Ok(bytes)
         }
         .await;
@@ -407,14 +415,14 @@ impl Pool {
     }
 }
 
-fn too_large() -> StateAccessError {
+pub(crate) fn too_large() -> StateAccessError {
     StateAccessError::Store {
         message: "Send decision exceeds capacity".into(),
         category: ErrorCategory::Permanent,
     }
 }
 
-fn weight(records: &[Output]) -> usize {
+pub(crate) fn weight(records: &[Output]) -> usize {
     records
         .iter()
         .map(|r| {

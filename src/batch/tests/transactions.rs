@@ -152,3 +152,22 @@ async fn collection_commit_refuses_a_send_that_races_the_ticket() -> Result<()> 
     worker.await?;
     Ok(())
 }
+
+#[test]
+fn ignored_send_limit_ends_the_run() -> Result<()> {
+    use crate::batch::held::HeldWork;
+    const LIMIT: usize = 1024;
+    let mut work = HeldWork::default();
+    work.limit = Some(LIMIT);
+    let topic = Topic::from("out");
+    let id = Uuid::new_v4();
+    work.start_call(id);
+    for _ in 0..LIMIT {
+        work.push(Record::new(topic, "k", None, id.into()))?;
+    }
+    let refused = work.push(Record::new(topic, "k", None, id.into()));
+    ensure!(refused.is_err());
+    ensure!(!work.has_sends());
+    ensure!(work.at_send_limit(), "a later call can erase this failure");
+    Ok(())
+}

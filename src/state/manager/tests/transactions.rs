@@ -174,20 +174,17 @@ async fn restart(items: Vec<(u8, u8)>) -> Result<bool> {
     let bytes = rmp_serde::to_vec(&decision)?;
     // A second owner can see the same decision if the first clear did not reach
     // the store.
-    for _ in [false, true] {
+    for superseded in [false, true] {
+        if superseded {
+            supersede(&store, &mut expected[0], shutdown.subscribe()).await?;
+        }
         db.pending(segment, Some(&bytes)).await?;
         manager.recover(&timers, &shutdown.subscribe()).await?;
         ensure!(db.pending(segment, None).await? == Some(Vec::new()));
         for id in &retired {
             ensure!(db.exists(*id).await?);
         }
-        for (id, value) in &expected {
-            ensure!(store.marker_state(id).await?.staged.is_none());
-            let actual = CellRead::<Values>::read(&store, id, value_cell().as_ref())
-                .await?
-                .0;
-            ensure!(actual.get().map(AsRef::as_ref) == Some(&[*value][..]));
-        }
+        check_cells(&store, &expected).await?;
     }
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(true)
@@ -273,5 +270,71 @@ async fn transaction_keeps_incomplete_decision() -> Result<()> {
         ensure!(db.pending(segment, None).await? == Some(bytes));
         shutdown.send_replace(ShutdownPhase::Cancelling);
     }
+    Ok(())
+}
+
+async fn check_cells(store: &MemoryCellStore, expected: &[(CollectionId, u8)]) -> Result<()> {
+    for (id, value) in expected {
+        ensure!(store.marker_state(id).await?.staged.is_none());
+        let actual = CellRead::<Values>::read(store, id, value_cell().as_ref())
+            .await?
+            .0;
+        ensure!(actual.get().map(AsRef::as_ref) == Some(&[*value][..]));
+    }
+    Ok(())
+}
+
+async fn supersede(
+    store: &MemoryCellStore,
+    entry: &mut (CollectionId, u8),
+    shutdown: watch::Receiver<ShutdownPhase>,
+) -> Result<()> {
+    let mut registry = CollectionDefRegistry::default();
+    registry.register(
+        &value_state::<JsonCodec>(entry.0.name().as_str()),
+        CollectionDef::new(None),
+    )?;
+    let manager = test_manager(
+        store.clone(),
+        MemoryDeduplicationStore::new(),
+        Arc::new(registry),
+        entry.0.state_key().segment_id,
+        (),
+        (),
+    );
+    // Another event commits on one key before the owner clears the
+    // decision.
+    let (id, value) = entry;
+    *value = value.wrapping_add(1);
+    let (_keep, cancel) = watch::channel(false);
+    let scope = manager.session(
+        id.state_key().key.clone(),
+        EventRef::Message {
+            dedup_id: Uuid::new_v4(),
+        },
+        TerminationWatch::new(shutdown, cancel),
+    );
+    let session = scope.handle();
+    session
+        .seed(
+            StateType::Application,
+            id.name(),
+            &value_cell(),
+            Some(&[*value]),
+        )
+        .await;
+    drop(stage_one_attempt(&session).await?);
+    let marker = store
+        .marker_state(id)
+        .await?
+        .staged
+        .ok_or_else(|| eyre!("missing replacement stage"))?;
+    resolve_event_marker(
+        store,
+        &CollectionRef::new(id.clone(), None),
+        &marker,
+        CommitDecision::Committed,
+    )
+    .await?;
     Ok(())
 }

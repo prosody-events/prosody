@@ -2,7 +2,7 @@
 //! state providers built from them.
 
 use crate::cassandra::Ttl;
-use crate::consumer::config::ConsumerConfiguration;
+use crate::consumer::config::{ConsumerConfiguration, validate_selection};
 use crate::consumer::error::{ConsumerError, KeyedStateInitError, RoutingError};
 use crate::consumer::middleware::deduplication::{
     CassandraDeduplicationStoreProvider, DeduplicationStoreProvider,
@@ -75,8 +75,7 @@ impl KeyedStateInputs {
         let registry = Arc::new(config.build_registry().map_err(KeyedStateInitError::from)?);
         let selected = &consumer_config.transactional_sends_from_topics;
         let subscribed = &consumer_config.subscribed_topics;
-        crate::consumer::config::validate_selection(consumer_config)
-            .map_err(|_| ConsumerError::TransactionalSends)?;
+        validate_selection(consumer_config).map_err(|_| ConsumerError::TransactionalSends)?;
         if !selected.is_empty()
             && registry.collections().any(|(kind, name)| {
                 let def = registry.def_for(kind, name);

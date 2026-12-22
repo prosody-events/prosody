@@ -1,14 +1,14 @@
 //! What high-level clients read from a consumer builder before they build it.
 
 use super::{ConsumerConfiguration, ConsumerConfigurationBuilder, PROSODY_GROUP_ID};
-use crate::util::from_env_with_fallback;
+use crate::util::{from_env_with_fallback, from_option_env};
 use std::env::var;
 use std::num::NonZeroU16;
 use thiserror::Error;
 use validator::ValidationError;
 
 pub(super) fn concurrency() -> Result<usize, String> {
-    let limit = crate::util::from_option_env::<NonZeroU16>("PROSODY_MAX_CONCURRENT_TRANSACTIONS")?;
+    let limit = from_option_env::<NonZeroU16>("PROSODY_MAX_CONCURRENT_TRANSACTIONS")?;
     Ok(limit.map_or(2, |value| usize::from(value.get())))
 }
 

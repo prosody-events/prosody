@@ -11,6 +11,7 @@ use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::{Header, Headers};
 use rdkafka::{Message, Offset, TopicPartitionList};
+use std::slice::from_ref;
 use tokio::task::block_in_place;
 use tokio::time::timeout;
 
@@ -192,6 +193,7 @@ fn prop_transaction_restart_keeps_only_survivors() -> Result<()> {
     TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
         let topic = Topic::from(name);
         let pool = pool();
+        let (_owner, shutdown) = watch::channel(ShutdownPhase::Running);
         let db = MemoryDeduplicationStore::new();
         let admin: AdminClient<DefaultClientContext> = pool.config.create()?;
         let mut rng = Gen::new(12);
@@ -219,7 +221,7 @@ fn prop_transaction_restart_keeps_only_survivors() -> Result<()> {
                 }],
             )];
             let producer = controlled(&pool).await?;
-            let publish = pool.prepare(&db, id, &origins, &records).await?;
+            let publish = pool.prepare(&db, id, &origins, &records, &shutdown).await?;
             let (_, original) = saved(&db, id).await?;
             let start = original.1[1].2;
             block_in_place(|| producer.abort_transaction(WAIT))?;
@@ -239,15 +241,17 @@ fn prop_transaction_restart_keeps_only_survivors() -> Result<()> {
                 .ok_or_else(|| eyre!("aborted batch marked committed"))?;
             ensure!(survivors.len() == records.len());
             let second = controlled(&pool).await?;
-            let replacement = pool.prepare(&db, id, &origins, &survivors).await?;
+            let replacement = pool
+                .prepare(&db, id, &origins, &survivors, &shutdown)
+                .await?;
             block_in_place(|| second.abort_transaction(WAIT))?;
             drop(replacement);
             let (members, updated) = saved(&db, id).await?;
             ensure!(members == origins && updated.1.len() == records.len());
             ensure!(updated.1.iter().all(|(_, p, o)| *p == 1_i32 && *o > start));
-            pool.resume(&db, id).await?;
+            pool.resume(&db, id, &shutdown).await?;
             let committed = saved(&db, id).await?;
-            pool.resume(&db, id).await?;
+            pool.resume(&db, id, &shutdown).await?;
             ensure!(saved(&db, id).await? == committed);
             block_in_place(|| verify(&pool, topic, start, &records))?;
         }
@@ -298,6 +302,7 @@ fn transaction_fits_ten_thousand_offsets() -> Result<()> {
     TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
         let topic = Topic::from(name);
         let pool = Pool::new(pool().config.clone(), 1, 10_000);
+        let (_owner, shutdown) = watch::channel(ShutdownPhase::Running);
         let db = MemoryDeduplicationStore::new();
         let id = Uuid::new_v4();
         let records: Vec<_> = (0_u16..10_000)
@@ -305,10 +310,10 @@ fn transaction_fits_ten_thousand_offsets() -> Result<()> {
             .collect();
         let members = vec![(Key::from("large"), None, vec![])];
         let producer = controlled(&pool).await?;
-        let publish = pool.prepare(&db, id, &members, &records).await?;
+        let publish = pool.prepare(&db, id, &members, &records, &shutdown).await?;
         block_in_place(|| producer.abort_transaction(WAIT))?;
         drop(publish);
-        pool.resume(&db, id).await?;
+        pool.resume(&db, id, &shutdown).await?;
         block_in_place(|| verify(&pool, topic, 0, &records))
     }))
 }
@@ -343,6 +348,7 @@ fn clean_timer_keeps_decision_until_retirement() -> Result<()> {
 #[test]
 fn long_source_key_survives_offset_growth() -> Result<()> {
     TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
+        let (_owner, shutdown) = watch::channel(ShutdownPhase::Running);
         let db = MemoryDeduplicationStore::new();
         let pool = pool();
         let id = Uuid::new_v4();
@@ -357,12 +363,12 @@ fn long_source_key_survives_offset_growth() -> Result<()> {
         let records: Vec<_> = (0..128).map(|i| output(topic, 1, i, None)).collect();
         let producer = controlled(&pool).await?;
         let publish = pool
-            .prepare(&db, id, std::slice::from_ref(&source), &records)
+            .prepare(&db, id, from_ref(&source), &records, &shutdown)
             .await?;
         let before = saved(&db, id).await?;
         block_in_place(|| producer.abort_transaction(WAIT))?;
         drop(publish);
-        pool.resume(&db, id).await?;
+        pool.resume(&db, id, &shutdown).await?;
         let after = saved(&db, id).await?;
         ensure!(after.0 == vec![source]);
         ensure!(after.1.1.len() == records.len() && after.1.1[0].2 > before.1.1[127].2);

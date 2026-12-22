@@ -353,12 +353,12 @@ where
                 for (key, stage, _) in &decision.0 {
                     if let Some(stage) = stage {
                         let state = StateKey::new(segment, key.clone());
-                        finish_stage(&inner.cell, state, stage).await?;
+                        finish_stage(&inner.cell, state, stage, records.is_empty()).await?;
                     }
                 }
                 inner
                     .pool
-                    .resend(db, segment, &decision.0, &records)
+                    .resend(db, segment, &decision.0, &records, shutdown)
                     .await?;
             }
             let mut scope = AdmissionScope::new(shutdown);
