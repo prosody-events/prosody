@@ -1,14 +1,13 @@
 //! Each segment has a timer manager. Its scheduler preloads slabs and
 //! delivers pending timers. Each timer type has its own permit limit.
 
-mod application;
 mod inner;
 
 use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
-use crate::timers::active::{Insert, Listed, TimerSnapshot};
+use crate::timers::active::{Insert, Listed, SlabRow, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Partition, Topic};
 
@@ -427,6 +426,57 @@ impl<T: TriggerStore> TimerManager<T> {
         self.0.scheduler.abort(id, tag);
     }
 
+    /// Only an unloaded slab or an interrupted change needs a store lookup.
+    pub(crate) async fn pending_application_timer(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+    ) -> Result<Option<Trigger>, TimerManagerError<T::Error>> {
+        let id = TriggerId::new(key, time, TimerType::Application);
+        match self.0.scheduler.slab_row(id).await? {
+            SlabRow::Absent => Ok(None),
+            SlabRow::Waiting(trigger) => Ok(Some(trigger)),
+            SlabRow::Unknown => self
+                .0
+                .store
+                .current_trigger(key, time, TimerType::Application)
+                .await
+                .map_err(TimerManagerError::Store),
+        }
+    }
+
+    /// A partial write can leave a due timer in only one index.
+    /// On `true`, schedule it through the manager to repair both indexes.
+    pub(crate) async fn may_have_application_timer(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+    ) -> Result<bool, TimerManagerError<T::Error>> {
+        let id = TriggerId::new(key, time, TimerType::Application);
+        if !matches!(self.0.scheduler.slab_row(id).await?, SlabRow::Absent) {
+            return Ok(true);
+        }
+        Ok(self
+            .current_timer_tag(key, time, TimerType::Application)
+            .await?
+            .is_some())
+    }
+
+    /// Reads the durable tag for legacy residue and source retirement.
+    pub(crate) async fn current_timer_tag(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+        timer_type: TimerType,
+    ) -> Result<Option<i32>, TimerManagerError<T::Error>> {
+        self.0
+            .store
+            .current_trigger(key, time, timer_type)
+            .await
+            .map(|trigger| trigger.map(|trigger| trigger.tag))
+            .map_err(TimerManagerError::Store)
+    }
+
     /// Retires a committed attempt and keeps the key row's replacement.
     ///
     /// A replacement in the key row gets its slab row back and waits to fire.
@@ -436,26 +486,7 @@ impl<T: TriggerStore> TimerManager<T> {
         key: &Key,
         timer: TimerEventRef,
     ) -> Result<(), TimerManagerError<T::Error>> {
-        let inner = &self.0;
-        let current = inner
-            .store
-            .current_trigger(key, timer.time, timer.timer_type)
-            .await
-            .map_err(TimerManagerError::Store)?;
-        if let Some(replacement) = current.filter(|trigger| trigger.tag != timer.tag) {
-            let Inserted {
-                trigger, ticket, ..
-            } = inner.scheduler.insert(replacement, Insert::Repair).await?;
-            ticket
-                .run(inner.store.insert_slab_trigger(trigger))
-                .await
-                .map_err(TimerManagerError::Store)?;
-            return Ok(());
-        }
-        inner
-            .remove(key, timer.time, timer.timer_type)
-            .await
-            .map(drop)
+        self.0.retire_committed(key, timer).await
     }
 }
 

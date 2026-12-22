@@ -229,13 +229,19 @@ impl<T: TriggerOperations> TriggerStore for TableAdapter<T> {
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
         let slab = Slab::from_time(self.slab_size(), time);
-        // Coordinate: delete from both tables
-        try_join!(
-            self.operations()
-                .delete_slab_trigger(&slab, timer_type, key, time),
-            self.operations().delete_key_trigger(timer_type, key, time),
-        )?;
-        Ok(())
+        // A retry finds an interrupted transfer through the slab. Delete the
+        // key first so a restart cannot list a timer with no wakeup.
+        let key_row = self.operations().delete_key_trigger(timer_type, key, time);
+        let wakeup = self
+            .operations()
+            .delete_slab_trigger(&slab, timer_type, key, time);
+        if timer_type.is_application() {
+            key_row.await?;
+            wakeup.await
+        } else {
+            try_join!(key_row, wakeup)?;
+            Ok(())
+        }
     }
 
     async fn current_trigger(

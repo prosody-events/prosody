@@ -26,6 +26,7 @@ use futures::future::join;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::iter::once;
 use std::mem::take;
 use tokio::sync::watch;
 use tokio::task::yield_now;
@@ -135,7 +136,7 @@ async fn run(attempts: Attempts) -> Result<()> {
         steps: Vec::new(),
         fails: false,
     };
-    for Attempt { steps, fails } in std::iter::once(empty).chain(attempts.0) {
+    for Attempt { steps, fails } in once(empty).chain(attempts.0) {
         let context = PartitionEventContext::new(
             key.clone(),
             shutdown.subscribe(),
