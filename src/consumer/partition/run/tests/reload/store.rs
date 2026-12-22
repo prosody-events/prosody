@@ -41,6 +41,16 @@ pub(super) struct Gate {
     injected: Crash,
     passed: [AtomicUsize; Point::COUNT],
     stopped: AtomicBool,
+    /// The offsets that the slice reads returned.
+    rows: AtomicUsize,
+    /// The dedup reads.
+    exists: AtomicUsize,
+}
+
+/// Counts the offsets that a slice read adds to `into`.
+struct Rows<'a, T> {
+    into: &'a mut T,
+    rows: &'a AtomicUsize,
 }
 
 /// A defer store whose steps pass a [`Gate`].
@@ -64,12 +74,24 @@ impl Gate {
             injected,
             passed: Default::default(),
             stopped: AtomicBool::new(false),
+            rows: AtomicUsize::new(0),
+            exists: AtomicUsize::new(0),
         })
     }
 
     /// How many times an owner reached `point`.
     pub(super) fn passed(&self, point: Point) -> usize {
         self.passed[point as usize].load(Ordering::SeqCst)
+    }
+
+    /// The offsets that the slice reads returned.
+    pub(super) fn rows(&self) -> usize {
+        self.rows.load(Ordering::SeqCst)
+    }
+
+    /// The dedup reads.
+    pub(super) fn exists(&self) -> usize {
+        self.exists.load(Ordering::SeqCst)
     }
 
     /// The injected crash, once an owner stalled at it.
@@ -126,7 +148,9 @@ impl MessageDeferStore for Crashing {
         into: &mut (impl Extend<Offset> + Send),
     ) -> Result<(), Self::Error> {
         self.gate.pass(Point::Slice).await;
-        self.inner.offsets_after(key, after, limit, into).await
+        let rows = &self.gate.rows;
+        let mut into = Rows { into, rows };
+        self.inner.offsets_after(key, after, limit, &mut into).await
     }
 
     async fn set_retry_count(&self, key: &Key, retry_count: u32) -> Result<(), Self::Error> {
@@ -138,10 +162,21 @@ impl MessageDeferStore for Crashing {
     }
 }
 
+impl<T: Extend<Offset>> Extend<Offset> for Rows<'_, T> {
+    fn extend<I: IntoIterator<Item = Offset>>(&mut self, offsets: I) {
+        let rows = self.rows;
+        let counted = offsets.into_iter().inspect(|_| {
+            rows.fetch_add(1, Ordering::SeqCst);
+        });
+        self.into.extend(counted);
+    }
+}
+
 impl DeduplicationStore for CrashingDedup {
     type Error = <MemoryDeduplicationStore as DeduplicationStore>::Error;
 
     async fn exists(&self, id: Uuid) -> Result<bool, Self::Error> {
+        self.gate.exists.fetch_add(1, Ordering::SeqCst);
         self.inner.exists(id).await
     }
 

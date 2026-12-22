@@ -142,15 +142,15 @@ impl Watch<'_> {
 /// Fires the retry timers of the key through the strategy of the partition
 /// until none remains or the partition shuts down, and returns the count of
 /// fires. A `limit` of 1 dispatches each fire as a single reload, and a larger
-/// one as reload runs. Checks each fire with `watch`. Fails after `bound`
-/// fires.
+/// one as reload runs. Checks each fire when a watch is present. Fails after
+/// `bound` fires.
 pub(super) async fn serve<T, M>(
     stream: impl Stream<Item = PendingTimer<Adapter>>,
     handler: &T,
     services: Services<'_, Adapter, M>,
     timers: &TimerManager<Adapter>,
     (bound, limit): (usize, usize),
-    mut watch: Watch<'_>,
+    mut watch: Option<Watch<'_>>,
 ) -> Result<usize>
 where
     T: RunHandler + FireHandler + EventHandler<Payload = <T as FallibleHandler>::Payload> + Sync,
@@ -171,14 +171,22 @@ where
             return Ok(fire);
         }
         let timer = stream.next().await.ok_or_eyre("the timer stream ended")?;
-        let before = watch.before().await?;
+        let before = match &mut watch {
+            Some(watch) => {
+                let before = watch.before().await?;
+                Some((watch, before))
+            }
+            None => None,
+        };
 
         let events = stream::iter([UncommittedEvent::Timer(timer)]);
         let heartbeat = Heartbeat::new("reload", Duration::from_hours(1));
         let spans = SpanRelation::default();
         Box::pin(strategy.process(handler, services, IDENTITY, spans, events, heartbeat)).await;
 
-        watch.check(fire, before).await?;
+        if let Some((watch, before)) = before {
+            watch.check(fire, before).await?;
+        }
     }
     bail!("the retry timers fired {bound} times and did not stop")
 }

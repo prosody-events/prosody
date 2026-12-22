@@ -29,7 +29,7 @@ use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::run::tests::{
     Adapted, Adapter, COUNT, IDENTITY, Leaf, adapt, registry,
 };
-use crate::loader::MemoryLoader;
+use crate::loader::{MemoryLoader, MessageLoader};
 use crate::state::StateKey;
 use crate::state::manager::test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
@@ -43,13 +43,8 @@ use crate::{Key, Offset, Topic};
 
 /// The reload stack: retry, then the message defer layer over the dedup
 /// filter and the leaf handler.
-type ReloadStack = RetryHandler<
-    MessageDeferHandler<
-        DeduplicationHandler<Adapted, CrashingDedup>,
-        Crashing,
-        MemoryLoader<Value>,
-        AlwaysDefer,
-    >,
+type ReloadStack<L> = RetryHandler<
+    MessageDeferHandler<DeduplicationHandler<Adapted, CrashingDedup>, Crashing, L, AlwaysDefer>,
 >;
 
 /// The longest time that one owner runs. Only a crash reaches it.
@@ -327,7 +322,7 @@ async fn owner(trace: &ReloadTrace, stores: &Stores, fault: Option<Fault>) -> Re
         state_manager: &manager,
     };
     let limits = (trace.bound(), trace.limit);
-    let served = serve(stream, &handler, services, &timers, limits, watch);
+    let served = serve(stream, &handler, services, &timers, limits, Some(watch));
     let fires = match Box::pin(timeout(CRASH, served)).await {
         Ok(fires) => Some(fires?),
         Err(_) => None,
@@ -347,13 +342,13 @@ async fn owner(trace: &ReloadTrace, stores: &Stores, fault: Option<Fault>) -> Re
 
 /// The reload stack over `leaf`, the dedup `store`, the defer `queue`, and
 /// the `loader` of the deferred messages. It emits to `telemetry`.
-fn reload(
+pub(super) fn reload<L: MessageLoader<Payload = Value> + 'static>(
     leaf: Leaf,
     store: CrashingDedup,
     queue: Crashing,
-    loader: MemoryLoader<Value>,
+    loader: L,
     telemetry: &Telemetry,
-) -> Result<ReloadStack> {
+) -> Result<ReloadStack<L>> {
     let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
     retry(MessageDeferHandler {
         handler: DeduplicationHandler {
