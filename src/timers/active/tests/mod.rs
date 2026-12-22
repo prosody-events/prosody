@@ -87,11 +87,12 @@ struct Trace {
 }
 
 #[test]
-fn prop_timers_cover_every_row() {
-    fn property(ops: Vec<Op>) -> Result<()> {
-        replay(ops)
-    }
-    QuickCheck::new().quickcheck(property as fn(Vec<Op>) -> Result<()>);
+fn prop_timers_cover_every_row() -> Result<()> {
+    let at = At(0, 0);
+    let schedule = Op::Insert(at, Insert::Schedule, 1, Outcome::Done, During::Nothing);
+    replay([schedule, Op::Pop(at), Op::Fire(at, 1), schedule])?;
+    QuickCheck::new().quickcheck(replay as fn(Vec<Op>) -> Result<()>);
+    Ok(())
 }
 
 /// Applies `ops` to empty memory, and checks after each one.

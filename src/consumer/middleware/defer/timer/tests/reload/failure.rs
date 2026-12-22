@@ -4,8 +4,8 @@ use super::*;
 
 /// The second commit repeats the schedule. The failed call cannot cancel it.
 #[derive(Clone)]
-struct Reject {
-    store: MemoryTimerDeferStore,
+pub(super) struct Reject {
+    pub(super) store: MemoryTimerDeferStore,
 }
 
 impl FallibleHandler for Reject {

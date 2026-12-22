@@ -3,6 +3,7 @@
 use super::super::{
     FailableTimerStore, HandlerOutcome, OutcomeHandler, TimerCapture, store::StoreOp,
 };
+use super::failure::Reject;
 use super::*;
 use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
 use crate::consumer::middleware::tests::test_support::faults::FaultKind;

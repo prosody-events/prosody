@@ -130,7 +130,12 @@ async fn run(attempts: Attempts) -> Result<()> {
     let mut leaked = None;
     let mut session = UnavailableState::<Value>::new();
 
-    for Attempt { steps, fails } in attempts.0 {
+    // Even an empty handler must close its context when it returns.
+    let empty = Attempt {
+        steps: Vec::new(),
+        fails: false,
+    };
+    for Attempt { steps, fails } in std::iter::once(empty).chain(attempts.0) {
         let context = PartitionEventContext::new(
             key.clone(),
             shutdown.subscribe(),
