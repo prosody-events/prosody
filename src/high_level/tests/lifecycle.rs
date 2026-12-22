@@ -5,6 +5,7 @@ use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
 use crate::high_level::config::TriggerStoreConfiguration;
 use crate::high_level::erased::ErasedClientBuildError;
+use crate::state_reader::{CassandraReaderBackend, StateReaderDependencies, StateReaderError};
 
 /// Reject a mock cluster before the first Cassandra connection.
 #[test]
@@ -27,6 +28,22 @@ fn cassandra_rejects_mock_kafka() -> Result<()> {
             HighLevelClientError::KafkaCluster(KafkaClusterError::MockWithCassandra)
         ))
     ));
+    let consumer = ConsumerConfiguration::builder()
+        .group_id("reader")
+        .build(&kafka)?;
+    let reader = TEST_RUNTIME.block_on(StateReaderDependencies::<
+        JsonCodec,
+        CassandraReaderBackend<JsonCodec>,
+    >::cassandra_with_loader(
+        &consumer, &builder.build()?, &consumers.keyed_state
+    ));
+    assert!(matches!(
+        reader,
+        Err(StateReaderError::KafkaCluster(
+            KafkaClusterError::MockWithCassandra
+        ))
+    ));
+
     let store = TriggerStoreConfiguration::Cassandra(builder.build()?);
     assert!(matches!(
         store.cassandra(&kafka),

@@ -131,8 +131,10 @@ impl TriggerStoreConfiguration {
     ) -> Result<Option<&CassandraConfiguration>, KafkaClusterError> {
         match self {
             Self::InMemory => Ok(None),
-            Self::Cassandra(_) if kafka.is_mock() => Err(KafkaClusterError::MockWithCassandra),
-            Self::Cassandra(config) => Ok(Some(config)),
+            Self::Cassandra(config) => {
+                kafka.require_live()?;
+                Ok(Some(config))
+            }
         }
     }
 }

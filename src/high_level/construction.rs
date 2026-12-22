@@ -5,6 +5,7 @@ use super::{
     HighLevelClient, HighLevelClientError, MemoryClientBackend, MemoryHighLevelClient,
     MessageCodec, MessageCodecError, Mode,
 };
+use crate::KafkaCluster;
 use crate::cassandra::CassandraStore;
 use crate::cassandra::config::CassandraConfiguration;
 use crate::high_level::config::ModeConfigurationBuildParams;
@@ -15,7 +16,6 @@ use crate::producer::{ProducerConfigurationBuilder, ProsodyProducer};
 use crate::propagator::new_propagator;
 use crate::state_reader::StateReaderError;
 use crate::telemetry::{Telemetry, spawn_telemetry_emitter};
-use crate::{KafkaCluster, KafkaClusterError};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
@@ -149,9 +149,7 @@ where
         producer: &mut ProducerConfigurationBuilder,
         consumers: &ConsumerBuilders,
     ) -> Result<Self, HighLevelClientError<MessageCodecError<T>>> {
-        if kafka.is_mock() {
-            return Err(KafkaClusterError::MockWithCassandra.into());
-        }
+        kafka.require_live()?;
         let store = CassandraStore::new(&cassandra)
             .await
             .map_err(|error| StateReaderError::store(&error))?;

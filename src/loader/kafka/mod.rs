@@ -177,11 +177,13 @@ impl<C: Codec> KafkaLoader<C> {
     /// - librdkafka rejects the consumer configuration
     /// - The Cassandra TTL is outside the range that [`Ttl`] accepts
     /// - The Cassandra tier does not prepare its statements
+    /// - The loader uses mock Kafka with Cassandra
     pub async fn new(
         config: LoaderConfiguration,
         store: CassandraStore,
         heartbeats: &HeartbeatRegistry,
     ) -> Result<Self, KafkaLoaderError> {
+        config.kafka.require_live()?;
         let tier = CassandraTier::new(store, Ttl::try_from(config.cassandra_ttl)?).await?;
         Self::with_tier(config, tier, heartbeats)
     }
