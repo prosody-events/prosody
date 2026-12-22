@@ -110,8 +110,9 @@ builders.consumer
     .max_transactional_sends_per_call(10_000);
 ```
 
-The default byte limit stays at 8 MiB. Set `max_transactional_bytes_per_call`
-only if the records need more space. Use the existing `ByteSize` type.
+Set `max_transactional_sends_per_call` to a value from 1,024 to 10,000.
+The default is 1,024. The only supported value for
+`max_transactional_bytes_per_call` is the default of 8 MiB (`ByteSize`).
 Neither setting selects inputs or changes the targets for small calls.
 For one transaction, hold all sends until settlement. An explicit
 [context commit](#context-commits) publishes its own flush.
@@ -149,8 +150,8 @@ Keep the existing source offset commits separate from output transactions.
 ## Create transactional producers on demand
 
 Share one [Deadpool][pool] pool per client for new transactional sends
-and recovery resends. With an empty selection, only a recovery resend
-can require a pool.
+and recovery resends. Keep a producer configured for each pending decision.
+With an empty selection, only a recovery resend checks out a producer.
 Use `max_concurrent_transactions` as `PoolBuilder::max_size`.
 Reuse the [client's producer configuration](../src/high_level/construction.rs)
 for its members. Ordinary sends always use the existing producer.
@@ -242,9 +243,9 @@ unsupported settings before activation. Never round a request down.
 | Distinct destination topics per transaction | 32 |
 | One decision | 64 KiB plus 32 bytes per record allowed above 1,024 |
 
-Use the defaults as the minimum settings. Test a candidate maximum of
-16,384 records and 16 MiB together. Set the supported maximum from
-[integrated measurements](#verify-large-calls).
+Keep the 16,384-record and 16 MiB case in the
+[integrated measurements](#verify-large-calls) only.
+Reject it in the consumer configuration.
 
 Count the key, nullable value and all header names and values before
 compression. Include tombstones and framework headers. Measure each
@@ -268,7 +269,7 @@ A context commit can have no completed message IDs.
 
 | Result | Action before the first send |
 | --- | --- |
-| The call cannot fit alone | Reject it. Do not retry the same size. |
+| The call cannot fit alone | Reject the attempt before the decision. Retry the whole call with backoff. |
 | The call fits alone but exceeds a target | Finish the earlier prefix first. Run this call alone. Close the batch to further joins. |
 | Only the combination exceeds a target | Finish the current batch. Leave the next run queued. |
 | The combination fits | Add the complete run. |
@@ -369,7 +370,9 @@ After the decision, never return a failure to handler retry.
 
 Bound each blocking call and keep it off Tokio workers. A caller timeout
 cannot release a lease while a blocking call still uses the producer.
-If a promotion fails after the decision, recover before new dispatch.
+If a step fails after the decision, stop the partition. The next owner
+recovers before its first dispatch. A member that gives up before the
+decision stops the partition too, so its key keeps offset order.
 
 ### Context commits
 
@@ -646,9 +649,19 @@ Never lower the required count to pass verification.
 
 ## Rollout and rollback
 
-Deploy committed readers first. Apply the schema migration and drain
-incompatible owners before any owner can write V6. Verify retention and
-key order before enabling transactional sends.
+Deploy committed readers first. Apply the [pending sends migration](../src/cassandra/migrations/20261220_create_pending_sends.cql).
+Drain incompatible owners before any owner can write V6.
+Verify retention and key order before enabling transactional sends.
+
+The upgrade preserves the existing application timers and their indexes.
+It requires no timer conversion. V6 certifies only the decision row.
+An incompatible timer layout needs a separate migration and a way to
+exclude readers that cannot interpret that layout.
+
+**Activation limit.** Keep transactional sends off inputs that can reload
+deferred application timers. A retry can remove the last queued timer
+before the owner records a decision. This includes existing queues and
+calls that schedule no replacement. See [the verification issue][verification].
 
 **Rollback boundary.** A binary that cannot read V6 cannot acquire a V6
 segment, even if the application never selects an input. The last safe
