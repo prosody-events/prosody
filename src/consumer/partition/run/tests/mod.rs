@@ -424,6 +424,7 @@ impl Codec for IndexCodec {
 mod crash;
 mod failure;
 mod gates;
+mod generate;
 mod leaf;
 mod model;
 mod queue;

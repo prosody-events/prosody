@@ -1,4 +1,4 @@
-//! The fires of one owner, and the checks of the new owner after each fire.
+//! The fires of one owner, and the checks of that owner after each fire.
 
 use std::sync::atomic::Ordering;
 
@@ -8,7 +8,8 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::broadcast::Receiver;
 
-use super::{Adapter, Entry, IDENTITY, KEY, Leaf};
+use super::owner::Stop;
+use super::{Entry, KEY};
 use crate::consumer::EventHandler;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::FallibleHandler;
@@ -16,6 +17,7 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
 use crate::consumer::middleware::run::{FireHandler, RunHandler};
 use crate::consumer::partition::dispatch::Services;
+use crate::consumer::partition::run::tests::{Adapter, IDENTITY, Leaf};
 use crate::consumer::partition::{Reloads, Runs, ShutdownPhase, Strategy};
 use crate::heartbeat::Heartbeat;
 use crate::loader::MessageLoader;
@@ -26,13 +28,16 @@ use crate::telemetry::event::{Data, TelemetryEvent, TimerEventType};
 use crate::timers::{PendingTimer, TimerManager, TimerType};
 use crate::{Key, Offset};
 
-/// What the new owner checks after each fire: its defer queue, its timer
-/// events, its leaf, and the deferred messages of the trace.
+/// What an owner checks after each fire: its defer queue, its timer events,
+/// its leaf, and the deferred messages of the trace. The checks stop once the
+/// owner reaches its requested fault. A stalled fire never completes, and a
+/// shutdown leaves the work of its fire unfinished.
 pub(super) struct Watch<'a> {
     pub(super) queue: &'a MemoryMessageDeferStore,
     pub(super) events: Receiver<TelemetryEvent>,
     pub(super) leaf: &'a Leaf,
     pub(super) entries: &'a [Entry],
+    pub(super) stop: &'a Stop<'a>,
 }
 
 /// The queue head of the key before a fire, and what the leaf did before it.
@@ -61,10 +66,13 @@ impl Watch<'_> {
     /// failure of the head's message adds 1, and a new head has the count of
     /// the transient failures of its message in this fire. Each fire after
     /// the first completes the head or raises its retry count. The first fire
-    /// is exempt, because the first admission of a new owner can retire its
+    /// is exempt, because the first admission of an owner can retire its
     /// trigger. A fire emits at most one timer dispatch event and one result
     /// event, and a fire that called the handler emits both.
     async fn check(&mut self, fire: usize, before: Before) -> Result<()> {
+        if self.stop.reached() {
+            return Ok(());
+        }
         let after = self
             .queue
             .get_next_deferred_message(&Key::from(KEY))
@@ -134,7 +142,7 @@ impl Watch<'_> {
 /// Fires the retry timers of the key through the strategy of the partition
 /// until none remains or the partition shuts down, and returns the count of
 /// fires. A `limit` of 1 dispatches each fire as a single reload, and a larger
-/// one as reload runs. With `watch`, checks each fire. Fails after `bound`
+/// one as reload runs. Checks each fire with `watch`. Fails after `bound`
 /// fires.
 pub(super) async fn serve<T, M>(
     stream: impl Stream<Item = PendingTimer<Adapter>>,
@@ -142,7 +150,7 @@ pub(super) async fn serve<T, M>(
     services: Services<'_, Adapter, M>,
     timers: &TimerManager<Adapter>,
     (bound, limit): (usize, usize),
-    mut watch: Option<Watch<'_>>,
+    mut watch: Watch<'_>,
 ) -> Result<usize>
 where
     T: RunHandler + FireHandler + EventHandler<Payload = <T as FallibleHandler>::Payload> + Sync,
@@ -163,19 +171,14 @@ where
             return Ok(fire);
         }
         let timer = stream.next().await.ok_or_eyre("the timer stream ended")?;
-        let before = match &watch {
-            Some(watch) => Some(watch.before().await?),
-            None => None,
-        };
+        let before = watch.before().await?;
 
         let events = stream::iter([UncommittedEvent::Timer(timer)]);
         let heartbeat = Heartbeat::new("reload", Duration::from_hours(1));
         let spans = SpanRelation::default();
         Box::pin(strategy.process(handler, services, IDENTITY, spans, events, heartbeat)).await;
 
-        if let (Some(watch), Some(before)) = (&mut watch, before) {
-            watch.check(fire, before).await?;
-        }
+        watch.check(fire, before).await?;
     }
     bail!("the retry timers fired {bound} times and did not stop")
 }
