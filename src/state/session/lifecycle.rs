@@ -204,7 +204,8 @@ where
             return store(self, StageResult::Clean(Clean(run)));
         }
         let mut evidence = new_evidence(inner, &names, self.message_marker(), run);
-        // Sends can still change. Protect the state-only outcome before staging.
+        // Sends can still change. Protect the state-only outcome before
+        // staging.
         if matches!(inner.event, EventRef::Timer(_)) {
             let remaining = *inner.remaining.lock();
             if !remaining.is_zero() {
@@ -356,18 +357,22 @@ where
     fn timer_key(&self) -> Option<Key> {
         Some(self.inner.state_key.key.clone())
     }
+
     fn reload_time(&self) -> Option<CompactDateTime> {
         match *self.inner.reload.lock() {
             Some(Reload::Timer(timer)) => Some(timer.time),
             _ => None,
         }
     }
+
     fn set_remaining(&self, remaining: CompactDuration) {
         *self.inner.remaining.lock() = remaining;
     }
+
     fn set_completion(&self, completion: FinalTimer) {
         *self.inner.completion.lock() = Some(completion);
     }
+
     fn take_completion(&self) -> Option<FinalTimer> {
         if matches!(self.inner.event, EventRef::Timer(_)) {
             self.inner.completion.lock().take()
@@ -375,6 +380,7 @@ where
             None
         }
     }
+
     fn rejected(&self) -> bool {
         matches!(*self.inner.stage.lock(), Some(StageResult::Rejected(_)))
     }

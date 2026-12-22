@@ -161,7 +161,16 @@ async fn test_legacy_orphan_retry_count_only() -> color_eyre::Result<()> {
     store.seed_legacy_for_test(&k, &[], Some(4)).await?;
 
     let segment = store.segment_id().await?;
-    store.session().query_unpaged(format!("UPDATE {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} USING TTL 600 SET applied_stage_id = ? WHERE segment_id = ? AND key = ?"), (Uuid::new_v4(), segment, k.as_ref())).await?;
+    store
+        .session()
+        .query_unpaged(
+            format!(
+                "UPDATE {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} USING TTL 600 SET \
+                 applied_stage_id = ? WHERE segment_id = ? AND key = ?"
+            ),
+            (Uuid::new_v4(), segment, k.as_ref()),
+        )
+        .await?;
     let got = store.get_next_deferred_timer(&k).await?;
     assert!(got.is_none(), "a static stamp created a timer");
     assert!(

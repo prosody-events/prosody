@@ -242,7 +242,8 @@ impl CassandraTimerDeferStore {
         ttl: i32,
     ) -> Result<(), CassandraDeferStoreError> {
         let tag = MaybeUnset::from_option(hint.tag.is_none().then_some(0_i32));
-        // Copy the original trace fields. Propagation can add an empty tracestate.
+        // Copy the original trace fields. Propagation can add an empty
+        // tracestate.
         hint.tag.get_or_insert_default();
         let time = hint.time;
         self.store

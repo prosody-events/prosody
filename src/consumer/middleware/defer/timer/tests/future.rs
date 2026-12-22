@@ -47,7 +47,8 @@ async fn a_future_queue_head_moves_only_the_retry() -> Result<()> {
         let store = memory_store(segment).with_queue(queue.clone());
         let past = own_past_slabs(&store).await?;
         let (stream, manager, shutdown) =
-            setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new()).await?;
+            setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new())
+                .await?;
         pin_mut!(stream);
         let slot = manager.replace_retry(&key, None, past, None).await?;
         let pending = timeout(Duration::from_secs(10), stream.next())
@@ -85,11 +86,16 @@ async fn a_future_queue_head_moves_only_the_retry() -> Result<()> {
 
         let current = manager.retry_slot(&key).await?.ok_or_eyre("lost retry")?;
         if cancel {
-            assert_eq!((current.trigger.time, current.trigger.tag), (past, event.tag));
+            assert_eq!(
+                (current.trigger.time, current.trigger.tag),
+                (past, event.tag)
+            );
         } else {
             assert_eq!(current.trigger.time, due);
             assert_eq!(
-                manager.scheduled_times(&key, TimerType::DeferredTimer).await?,
+                manager
+                    .scheduled_times(&key, TimerType::DeferredTimer)
+                    .await?,
                 [due]
             );
         }

@@ -1,5 +1,6 @@
 //! Resolve the previous delivery before the key can dispatch again.
-//! A retry slot describes the work. Only a decision or a committed stage proves it.
+//! A retry slot describes the work. Only a decision or a committed stage proves
+//! it.
 
 use crate::Key;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
@@ -11,7 +12,8 @@ use crate::timers::{TimerManager, TimerType};
 use smallvec::SmallVec;
 use tracing::error;
 
-/// A stage can occur in several collections. It must name the same retry in each.
+/// A stage can occur in several collections. It must name the same retry in
+/// each.
 pub(crate) struct Committed(SmallVec<[(StageId, TimerEventRef); 8]>);
 
 impl Committed {
@@ -39,7 +41,8 @@ impl Committed {
         Some(Self(retries))
     }
 
-    /// A message can arrive before the next retry. Resolve the instruction even then.
+    /// A message can arrive before the next retry. Resolve the instruction even
+    /// then.
     pub(crate) async fn resolve<T: TriggerStore>(
         self,
         timers: &TimerManager<T>,
@@ -69,7 +72,8 @@ impl Committed {
     }
 }
 
-/// A decision names both timers. A drain keeps the original slot and needs no instruction.
+/// A decision names both timers. A drain keeps the original slot and needs no
+/// instruction.
 pub(super) async fn kafka<T: TriggerStore>(
     timers: &TimerManager<T>,
     key: &Key,

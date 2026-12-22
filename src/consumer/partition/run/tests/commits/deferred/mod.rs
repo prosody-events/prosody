@@ -79,7 +79,8 @@ struct Fixture {
     tally: Tally,
 }
 
-/// Count each read and write through the message filter, settlement and recovery.
+/// Count each read and write through the message filter, settlement and
+/// recovery.
 #[derive(Clone, Default)]
 struct Counted {
     messages: MemoryDeduplicationStore,
@@ -237,7 +238,8 @@ impl Fixture {
             Some(stall) => self.decisions.stalling(stall, tally.crashed.clone()),
             None => self.decisions.clone(),
         };
-        // End the runtime at each crash. No task from that owner can finish a write.
+        // End the runtime at each crash. No task from that owner can finish a
+        // write.
         paused(async {
             let owner = selected::partition(
                 &self.cells,

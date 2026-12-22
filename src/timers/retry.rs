@@ -171,7 +171,9 @@ impl Completion {
     /// The new tag and trace context at the original time, if requested.
     #[must_use]
     pub fn successor(&self) -> Option<(i32, &Context)> {
-        self.successor.as_ref().map(|next| (next.tag, &next.context))
+        self.successor
+            .as_ref()
+            .map(|next| (next.tag, &next.context))
     }
 }
 

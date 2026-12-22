@@ -97,7 +97,8 @@ pub(crate) enum Settled {
 /// [`LeafHandler`](super::providers::LeafHandler) returns `Final` without a
 /// check. Each framework wrapper has one explicit impl.
 pub(crate) trait SettlementHandler: FallibleHandler {
-    /// Classifies the final result of the stack, `Ok` and `Err`, for [`settle`].
+    /// Classifies the final result of the stack, `Ok` and `Err`, for
+    /// [`settle`].
     fn settlement(result: Result<&Self::Output, &Self::Error>) -> Settlement;
 }
 
@@ -116,7 +117,8 @@ pub struct MarkerWrite(());
 pub struct DispatchProof(());
 
 impl DispatchProof {
-    /// Makes a proof for tests that call `reset`, `in_middleware`, or `redispatch`.
+    /// Makes a proof for tests that call `reset`, `in_middleware`, or
+    /// `redispatch`.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(())
@@ -150,8 +152,8 @@ pub(crate) async fn next_call<C: EventContext>(context: &C) {
 
 /// Checkpoints the whole attempt of `context`. Then records the dedup ids of
 /// the earlier messages that the checkpoint completed. The records follow the
-/// order of the [`Persisted`] proof. It skips the ids that an earlier checkpoint of
-/// the run recorded.
+/// order of the [`Persisted`] proof. It skips the ids that an earlier
+/// checkpoint of the run recorded.
 ///
 /// # Errors
 ///
@@ -398,8 +400,8 @@ where
 /// Abandons the sources under the session-gate permit of the close. Leaves
 /// the attempt's stage result to admission, awaits `aborted`, and discards
 /// the dirty overlay. Then it releases the permit and calls `after_abort` for
-/// each result. The permit proves that the caller holds a session gate, which is
-/// not reentrant.
+/// each result. The permit proves that the caller holds a session gate, which
+/// is not reentrant.
 async fn abandon_closed<'a, T, C, R>(
     handler: &T,
     context: C,
@@ -448,8 +450,8 @@ fn record_required<L: StateLifecycle>(
 /// fires an apply hook.
 ///
 /// Each hook gets the context with the middleware scope of the current
-/// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts, so
-/// the final context can have an old scope, and each hook read would fail
+/// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts,
+/// so the final context can have an old scope, and each hook read would fail
 /// `Terminated`. A leaked clone keeps its old scope.
 async fn fire_apply_hooks<T, C>(
     handler: &T,

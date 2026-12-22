@@ -113,7 +113,8 @@ struct Change {
 }
 
 impl Prepared {
-    /// A delayed publication cannot give the new delivery more time than its wakeup.
+    /// A delayed publication cannot give the new delivery more time than its
+    /// wakeup.
     pub(crate) fn covered_by(mut self, expires: CompactDateTime) -> Self {
         if let Some(change) = &mut self.change {
             change.wakeup = Some(expires);

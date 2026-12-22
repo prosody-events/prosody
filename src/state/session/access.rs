@@ -75,27 +75,32 @@ impl StateDescriptor for LifecycleAccess {
 
 /// The marker-identity handle of the defer reload, the dedup filter, and the
 /// failure topic. It wraps a session clone but exposes only the
-/// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot call the
-/// settlement methods.
+/// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot
+/// call the settlement methods.
 pub(crate) struct MarkerHandle<S>(S);
 
 impl<S: MarkerIdentity> MarkerHandle<S> {
     pub(crate) fn timer_key(&self) -> Option<Key> {
         self.0.timer_key()
     }
+
     pub(crate) fn reload_time(&self) -> Option<CompactDateTime> {
         self.0.reload_time()
     }
+
     pub(crate) fn set_remaining(&self, remaining: CompactDuration) {
         self.0.set_remaining(remaining);
     }
+
     pub(crate) fn set_completion(&self, completion: FinalTimer) {
         self.0.set_completion(completion);
     }
+
     #[cfg(test)]
     pub(crate) fn take_completion(&self) -> Option<FinalTimer> {
         self.0.take_completion()
     }
+
     pub(crate) fn rejected(&self) -> bool {
         self.0.rejected()
     }

@@ -24,7 +24,8 @@ use color_eyre::eyre::bail;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 
-/// Simulate a remaining queue lifetime longer than the test manager's dedup TTL.
+/// Simulate a remaining queue lifetime longer than the test manager's dedup
+/// TTL.
 const REMAINING: CompactDuration = CompactDuration::new(3600);
 
 #[derive(Clone)]
@@ -35,9 +36,9 @@ struct Earlier {
 }
 
 impl FallibleHandler for Earlier {
-    type Payload = Value;
-    type Output = ();
     type Error = TestError;
+    type Output = ();
+    type Payload = Value;
 
     async fn on_timer<C>(
         &self,

@@ -91,8 +91,8 @@ async fn check(
                 .session()
                 .query_unpaged(
                     format!(
-                        "INSERT INTO {TEST_KEYSPACE}.{TABLE_PENDING_SENDS} \
-                         (segment_id, recovery_data) VALUES (?, 0x)"
+                        "INSERT INTO {TEST_KEYSPACE}.{TABLE_PENDING_SENDS} (segment_id, \
+                         recovery_data) VALUES (?, 0x)"
                     ),
                     (segment.id(),),
                 )

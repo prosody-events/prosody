@@ -126,5 +126,9 @@ pub(super) fn successor_ttl(
         return Err(TimerConflict::Stale);
     }
     let covered = i32::try_from(remaining - 1).unwrap_or(i32::MAX);
-    Ok(if ttl > 0_i32 { ttl.min(covered) } else { covered })
+    Ok(if ttl > 0_i32 {
+        ttl.min(covered)
+    } else {
+        covered
+    })
 }

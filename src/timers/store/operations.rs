@@ -66,7 +66,8 @@ pub trait TriggerOperations: Clone + Send + Sync + 'static {
         slot: &RetrySlot,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Restore the wakeup and delete an old coordinate in the same slab atomically.
+    /// Restore the wakeup and delete an old coordinate in the same slab
+    /// atomically.
     fn move_retry_slab(
         &self,
         slot: &RetrySlot,

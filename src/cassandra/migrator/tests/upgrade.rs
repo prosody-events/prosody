@@ -54,8 +54,8 @@ async fn an_interrupted_upgrade_keeps_v6_timers() -> Result<()> {
             .query_unpaged(
                 format!(
                     "INSERT INTO {timers} (segment_id, key, original_time, span, tag, next_timer) \
-                 VALUES (?, 'a', 200, {{'id':'A'}}, -2, {{time:200, span:{{'id':'A'}}, tag:-2}}) \
-                 USING TTL 1800"
+                     VALUES (?, 'a', 200, {{'id':'A'}}, -2, {{time:200, span:{{'id':'A'}}, \
+                     tag:-2}}) USING TTL 1800"
                 ),
                 (segment.id,),
             )
@@ -63,9 +63,9 @@ async fn an_interrupted_upgrade_keeps_v6_timers() -> Result<()> {
         session
             .query_unpaged(
                 format!(
-                    "UPDATE {keyspace}.{TABLE_TYPED_KEYS} USING TTL 1800 \
-                 SET state[?] = {{inline:true, time:300, span:{{}}, tag:0}} \
-                 WHERE segment_id = ? AND key = 'a'"
+                    "UPDATE {keyspace}.{TABLE_TYPED_KEYS} USING TTL 1800 SET state[?] = \
+                     {{inline:true, time:300, span:{{}}, tag:0}} WHERE segment_id = ? AND key = \
+                     'a'"
                 ),
                 (TimerType::DeferredTimer, segment.id),
             )
@@ -91,7 +91,7 @@ async fn an_interrupted_upgrade_keeps_v6_timers() -> Result<()> {
             .query_unpaged(
                 format!(
                     "SELECT original_time, tag, next_timer.tag, successor, next_timer.successor, \
-                 applied_stage_id FROM {timers} WHERE segment_id = ? AND key = 'a'"
+                     applied_stage_id FROM {timers} WHERE segment_id = ? AND key = 'a'"
                 ),
                 (segment.id,),
             )
@@ -144,38 +144,58 @@ async fn an_incompatible_successor_stops_the_upgrade() -> Result<()> {
     with_v6(async |migrator, _| {
         let session = migrator.session;
         let keyspace = migrator.keyspace;
-        session.query_unpaged(
-            format!(
-                "CREATE TYPE {keyspace}.deferred_timer_successor \
-                 (span frozen<map<text, text>>, tag int)"
-            ),
-            &[],
-        ).await?;
+        session
+            .query_unpaged(
+                format!(
+                    "CREATE TYPE {keyspace}.deferred_timer_successor (span frozen<map<text, \
+                     text>>, tag int)"
+                ),
+                &[],
+            )
+            .await?;
         rejects(migrator, "deferred_timer_successor").await?;
-        session.query_unpaged(format!("DROP TYPE {keyspace}.deferred_timer_successor"), &[]).await?;
+        session
+            .query_unpaged(
+                format!("DROP TYPE {keyspace}.deferred_timer_successor"),
+                &[],
+            )
+            .await?;
 
-        session.query_unpaged(
-            format!(
-                "CREATE TYPE {keyspace}.deferred_successor \
-                 (delivery frozen<tuple<int, map<text, text>, int, int>>, cancelling boolean, assignment uuid)"
-            ),
-            &[],
-        ).await?;
-        session.query_unpaged(
-            format!(
-                "ALTER TABLE {keyspace}.{TABLE_DEFERRED_TIMERS} ADD successor frozen<deferred_successor>"
-            ),
-            &[],
-        ).await?;
+        session
+            .query_unpaged(
+                format!(
+                    "CREATE TYPE {keyspace}.deferred_successor (delivery frozen<tuple<int, \
+                     map<text, text>, int, int>>, cancelling boolean, assignment uuid)"
+                ),
+                &[],
+            )
+            .await?;
+        session
+            .query_unpaged(
+                format!(
+                    "ALTER TABLE {keyspace}.{TABLE_DEFERRED_TIMERS} ADD successor \
+                     frozen<deferred_successor>"
+                ),
+                &[],
+            )
+            .await?;
         rejects(migrator, "deferred_timers.successor").await?;
-        let row = session.query_unpaged(
-            "SELECT type_name FROM system_schema.types WHERE keyspace_name = ? \
-             AND type_name = 'deferred_timer_successor'",
-            (keyspace,),
-        ).await?.into_rows_result()?.maybe_first_row::<(String,)>()?;
-        ensure!(row.is_none(), "the upgrade wrote a type before it rejected the column");
+        let row = session
+            .query_unpaged(
+                "SELECT type_name FROM system_schema.types WHERE keyspace_name = ? AND type_name \
+                 = 'deferred_timer_successor'",
+                (keyspace,),
+            )
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<(String,)>()?;
+        ensure!(
+            row.is_none(),
+            "the upgrade wrote a type before it rejected the column"
+        );
         Ok(())
-    }).await
+    })
+    .await
 }
 
 async fn rejects(migrator: &CassandraMigrator<'_>, name: &str) -> Result<()> {

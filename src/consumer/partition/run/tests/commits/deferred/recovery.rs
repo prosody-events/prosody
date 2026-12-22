@@ -208,7 +208,8 @@ async fn conflicts(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
-/// Stop after the recovery owner clears the decision but before it sees the reply.
+/// Stop after the recovery owner clears the decision but before it sees the
+/// reply.
 pub(super) async fn interrupt(fixture: &Fixture) -> Result<()> {
     if fixture.wakeup.timer_type == TimerType::DeferredTimer {
         conflicts(fixture).await?;

@@ -1,5 +1,6 @@
-//! A final timer request can commit with a decision, a stage or its queue write.
-//! The retry slot carries the instruction. It cannot authorize completion.
+//! A final timer request can commit with a decision, a stage or its queue
+//! write. The retry slot carries the instruction. It cannot authorize
+//! completion.
 
 use super::publish::{Prepared as Transaction, publish};
 use super::{Recorded, Settlement, Sources, resolve, restore};

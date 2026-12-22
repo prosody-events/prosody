@@ -186,9 +186,10 @@ pub(crate) use settle::{
     Many, MarkerWrite, One, Recorded, RecordedAll, Settled, Settlement, SettlementHandler, abandon,
     abort, checkpoint, end_attempt, next_attempt, next_call, recovery_owns, settle, split,
 };
-// `DispatchProof` is named by the public `EventContext::redispatch` signature, so
-// it must be publicly reachable — its constructor stays module-private, so the
-// re-export exposes only an unconstructable token (the `MarkerWrite` idiom).
+// `DispatchProof` is named by the public `EventContext::redispatch` signature,
+// so it must be publicly reachable — its constructor stays module-private, so
+// the re-export exposes only an unconstructable token (the `MarkerWrite`
+// idiom).
 pub use settle::DispatchProof;
 
 #[cfg(test)]

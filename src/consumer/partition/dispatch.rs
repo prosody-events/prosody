@@ -242,7 +242,8 @@ enum Retry {
     Release,
 }
 
-/// A stale slab row can repair the wakeup. Only the slot can authorize dispatch.
+/// A stale slab row can repair the wakeup. Only the slot can authorize
+/// dispatch.
 async fn current_retry<T: TriggerStore>(
     firing: &mut FiringTimer<T>,
     fired: TimerEventRef,

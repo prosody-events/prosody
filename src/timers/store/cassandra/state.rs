@@ -121,7 +121,8 @@ pub(super) struct RawTimerState {
     pub(super) completion: Option<StoredCompletion>,
 }
 
-/// Only the stage and successor can be absent. Zero and negative tags are valid.
+/// Only the stage and successor can be absent. Zero and negative tags are
+/// valid.
 #[derive(Clone, Debug, PartialEq, Eq, scylla::DeserializeValue, scylla::SerializeValue)]
 pub(super) struct StoredCompletion {
     pub(super) retry_time: CompactDateTime,

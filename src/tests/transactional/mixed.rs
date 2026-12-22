@@ -189,7 +189,8 @@ async fn retained(abort: bool) -> Result<()> {
     let batches = if abort { 1_usize } else { 2 };
     ensure!(broker.commits() == batches && broker.aborts() == usize::from(abort));
     ensure!(dispatch.pending().await? == Pending::Idle);
-    // Exclude the setup write. Each batch decides once, and the last clears once.
+    // Exclude the setup write. Each batch decides once, and the last clears
+    // once.
     ensure!(
         dispatch.decisions.writes() == 1 + batches + 1,
         "the coordinator did not write one decision per batch and one final clear"

@@ -83,8 +83,8 @@ async fn a_tagged_hint_cannot_revive_an_expired_row() -> color_eyre::Result<()> 
     assert_eq!(selected.retry_count, 2_u32);
 
     let read = format!(
-        "SELECT next_timer, TTL(next_timer) FROM {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} \
-         WHERE segment_id = ? AND key = ?"
+        "SELECT next_timer, TTL(next_timer) FROM {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} WHERE \
+         segment_id = ? AND key = ?"
     );
     let (repaired, seconds) = store
         .session()

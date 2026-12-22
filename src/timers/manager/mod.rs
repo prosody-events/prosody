@@ -264,7 +264,8 @@ impl<T: TriggerStore> TimerManager<T> {
         Ok(())
     }
 
-    /// Inspect the whole slot. A partial move can change the time as well as the tag.
+    /// Inspect the whole slot. A partial move can change the time as well as
+    /// the tag.
     pub(crate) async fn retry_slot(
         &self,
         key: &Key,

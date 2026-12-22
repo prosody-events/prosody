@@ -88,7 +88,8 @@ impl<T: TriggerStore> TimerManagerInner<T> {
         Ok(slot)
     }
 
-    /// A successful move retires the old row. Its commit only releases the delivery.
+    /// A successful move retires the old row. Its commit only releases the
+    /// delivery.
     pub(super) async fn move_retry(
         &self,
         slot: &RetrySlot,

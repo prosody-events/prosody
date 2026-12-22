@@ -99,14 +99,14 @@ impl Layout {
             .map_err(ExecutionError::from)?;
         let (types, columns) = try_join!(
             session.query_unpaged(
-                "SELECT type_name, field_names, field_types FROM system_schema.types \
-                 WHERE keyspace_name = ? AND type_name IN ('deferred_timer_successor', \
+                "SELECT type_name, field_names, field_types FROM system_schema.types WHERE \
+                 keyspace_name = ? AND type_name IN ('deferred_timer_successor', \
                  'deferred_timer_completion', 'deferred_next_timer', 'key_timer_state')",
                 (keyspace,),
             ),
             session.query_unpaged(
-                "SELECT table_name, column_name, kind, type FROM system_schema.columns \
-                 WHERE keyspace_name = ? AND table_name IN (?, ?)",
+                "SELECT table_name, column_name, kind, type FROM system_schema.columns WHERE \
+                 keyspace_name = ? AND table_name IN (?, ?)",
                 (keyspace, TABLE_DEFERRED_TIMERS, TABLE_TYPED_KEYS),
             )
         )?;
@@ -124,7 +124,7 @@ impl Layout {
                 name,
                 "deferred_timer_successor" | "deferred_timer_completion"
             );
-            let Some((_, names, kinds)) = types.iter().find(|(ty, _, _)| ty == name) else {
+            let Some((_, names, kinds)) = types.iter().find(|(ty, ..)| ty == name) else {
                 if self == Self::Upgrade && new {
                     continue;
                 }
@@ -146,9 +146,7 @@ impl Layout {
             }
         }
         for &(table, column, kind, ty) in COLUMNS {
-            let actual = columns
-                .iter()
-                .find(|(t, c, _, _)| t == table && c == column);
+            let actual = columns.iter().find(|(t, c, ..)| t == table && c == column);
             match actual {
                 Some((_, _, k, t)) if k == kind && t == ty => {}
                 None if self == Self::Upgrade
@@ -162,11 +160,8 @@ impl Layout {
             }
         }
 
-        for (table, column, _, _) in columns {
-            if !COLUMNS
-                .iter()
-                .any(|&(t, c, _, _)| t == table && c == column)
-            {
+        for (table, column, ..) in columns {
+            if !COLUMNS.iter().any(|&(t, c, ..)| t == table && c == column) {
                 return Err(
                     MigrationError::TimerLayout(format!("{keyspace}.{table}.{column}")).into(),
                 );

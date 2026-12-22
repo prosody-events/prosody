@@ -118,9 +118,9 @@ impl fmt::Display for InvalidSegmentVersionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the partition has timer segment version {}, and this release knows versions 1 to \
-             7. A newer release of Prosody wrote it, or the row is corrupt. Upgrade this \
-             consumer to the release that the other consumers of its group run",
+            "the partition has timer segment version {}, and this release knows versions 1 to 7. \
+             A newer release of Prosody wrote it, or the row is corrupt. Upgrade this consumer to \
+             the release that the other consumers of its group run",
             self.0
         )
     }
@@ -312,7 +312,8 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
     /// The deferred timer queue for this backend.
     type Queue: TimerDeferStore;
 
-    /// Share the handler's queue with recovery and admission for one assignment.
+    /// Share the handler's queue with recovery and admission for one
+    /// assignment.
     #[must_use]
     fn with_queue(self, queue: Self::Queue) -> Self;
 
