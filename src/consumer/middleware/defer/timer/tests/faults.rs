@@ -26,6 +26,7 @@ use color_eyre::eyre::{bail, ensure};
 use quickcheck::{Arbitrary, Gen, TestResult};
 use quickcheck_macros::quickcheck;
 use std::future::{Ready, ready};
+use std::slice;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
@@ -321,7 +322,7 @@ async fn a_failed_retry_move_stops_dispatch() -> color_eyre::Result<()> {
         EventHandler::on_timer(&handler, context.clone(), timer, DemandType::Normal).await;
         assert_eq!(
             harness.inner_handler.timer_calls(),
-            std::slice::from_ref(key),
+            slice::from_ref(key),
             "the stale retry ran the handler again"
         );
         assert!(

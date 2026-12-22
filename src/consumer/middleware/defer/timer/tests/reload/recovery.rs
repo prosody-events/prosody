@@ -8,6 +8,7 @@ use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
 use crate::consumer::middleware::tests::test_support::faults::FaultKind;
 use crate::state::session::sealed::StateLifecycle;
 
+const ORIGINAL_TAG: i32 = 1;
 const NEXT_TAG: i32 = 2;
 
 async fn seed_request(
@@ -16,7 +17,7 @@ async fn seed_request(
     waiting: bool,
 ) -> Result<MemoryTimerDeferStore> {
     let store = MemoryTimerDeferStore::default();
-    let active = Trigger::with_tag(key.clone(), time, APPLICATION, 1, Span::none());
+    let active = Trigger::with_tag(key.clone(), time, APPLICATION, ORIGINAL_TAG, Span::none());
     store.defer_first_timer(&active).await?;
     if waiting {
         let next = Next {
@@ -55,7 +56,7 @@ async fn a_retry_without_timer_calls_uses_only_the_last_commit() -> Result<()> {
         context.apply_timers(&change).await?;
         let selected = row(&store, &key).await?;
         ensure!(
-            selected.trigger.tag == 1,
+            selected.trigger.tag == ORIGINAL_TAG,
             "the final flush replaced the original delivery"
         );
         ensure!(
@@ -68,7 +69,7 @@ async fn a_retry_without_timer_calls_uses_only_the_last_commit() -> Result<()> {
             "rejection kept the final request"
         );
 
-        deliver(&store, &key, time, 1).await?;
+        deliver(&store, &key, time, ORIGINAL_TAG).await?;
         let eligible = store
             .get_next_deferred_timer(&key)
             .await?
@@ -100,7 +101,7 @@ async fn a_lost_completion_reply_preserves_one_successor() -> Result<()> {
         "the store returned a reply"
     );
     assert_eq!(fault.phase().take_consumed(), Some(FaultKind::Transient));
-    for _ in 0..2 {
+    for _ in 0_u8..2 {
         let replay = store
             .recover(
                 &key,
@@ -158,7 +159,7 @@ async fn a_stale_assignment_cannot_complete_a_reused_tag() -> Result<()> {
     );
     let current_row = row(&current, &key).await?;
     ensure!(
-        current_row.trigger.tag == 1 && current_row.next.is_some(),
+        current_row.trigger.tag == ORIGINAL_TAG && current_row.next.is_some(),
         "a new owner lost the delivery"
     );
     Ok(())
@@ -188,7 +189,7 @@ async fn a_transient_rejection_keeps_the_waiting_delivery() -> Result<()> {
     );
     let selected = row(&store, &key).await?;
     ensure!(
-        selected.trigger.tag == 1
+        selected.trigger.tag == ORIGINAL_TAG
             && selected.retry_count == 1
             && selected.next.is_some_and(|next| next.tag == NEXT_TAG),
         "an early rejection changed the waiting delivery"
@@ -216,7 +217,7 @@ async fn the_abort_hook_leaves_timer_changes_to_recovery() -> Result<()> {
             .await;
         let selected = row(&store, &key).await?;
         ensure!(
-            selected.trigger.tag == 1 && selected.next.is_some() == waiting,
+            selected.trigger.tag == ORIGINAL_TAG && selected.next.is_some() == waiting,
             "the hook changed the queue before recovery"
         );
         scope.end().await;
@@ -254,7 +255,7 @@ async fn an_uncertain_commit_requires_a_new_selection() -> Result<()> {
             selected.next.is_some() != waiting,
             "a lost reply undid the explicit write"
         );
-        deliver(&store, &key, time, 1).await?;
+        deliver(&store, &key, time, ORIGINAL_TAG).await?;
         let next = store
             .get_next_deferred_timer(&key)
             .await?
