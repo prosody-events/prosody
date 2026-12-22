@@ -1,12 +1,6 @@
-//! Trace + model checks for [`Timers`].
-//!
-//! The model is the set of stored rows that operations leave: absent, present
-//! with a tag, or unknown after a row change with an unknown result. After
-//! every operation, memory must cover each row that may exist in an owned slab,
-//! hold nothing for a row that cannot exist, and keep the delay queue and the
-//! entries in step. A stored row must also wait, run, or stay after a delivery
-//! that ended without deleting it. A random property checks long traces, and
-//! a search checks every state that a small universe can reach.
+//! Memory must cover each possible row in an owned slab. It must exclude
+//! absent rows and keep the delay queue consistent with its entries.
+//! Random traces and an exhaustive search check both rules.
 
 use super::entry::Entry;
 use super::*;
@@ -123,10 +117,7 @@ impl Trace {
         self.check()
     }
 
-    /// Applies `op`, and checks the rules of the operation itself: a removal
-    /// that is not done keeps the waiting attempt, an abort keeps every
-    /// attempt that it did not deliver, and a schedule of the waiting attempt
-    /// moves it onto the newest trace.
+    /// Check the tag and trace of each attempt that survives this operation.
     fn apply(&mut self, op: Op) -> Result<()> {
         let key = key();
         let mut ended = None;
