@@ -218,10 +218,10 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
             .map_err(FailableStoreError::Inner)
     }
 
-    async fn is_deferred(&self, key: &Key) -> Result<Option<u32>, Self::Error> {
+    async fn head(&self, key: &Key) -> Result<Option<(CompactDateTime, u32)>, Self::Error> {
         self.check(StoreOp::IsDeferred)?;
         self.inner
-            .is_deferred(key)
+            .head(key)
             .await
             .map_err(FailableStoreError::Inner)
     }

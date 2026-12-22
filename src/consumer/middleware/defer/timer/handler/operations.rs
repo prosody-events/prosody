@@ -49,14 +49,14 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        if let Some(retry_count) = self
+        if let Some((head, retry_count)) = self
             .store
-            .is_deferred(&trigger.key)
+            .head(&trigger.key)
             .await
             .map_err(DeferError::Store)?
         {
             return self
-                .append_to_deferred_queue(&context, &trigger, retry_count)
+                .append_to_deferred_queue(&context, &trigger, head, retry_count)
                 .await;
         }
 
@@ -118,12 +118,9 @@ where
             return Ok(Some(selected));
         }
 
-        let mut pending = RetryMove(Some(context));
-        context
-            .clear_and_schedule(selected.trigger.time, TimerType::DeferredTimer)
+        move_retry(context, selected.trigger.time)
             .await
             .map_err(|error| DeferError::Timer(Box::new(error)))?;
-        pending.0 = None;
         Ok(None)
     }
 
@@ -295,16 +292,13 @@ where
         Ok(TimerDeferOutput::Deferred(inner_err))
     }
 
-    /// Appends to an already-deferred key's queue. A key without a retry
-    /// timer receives one before the append. A key that receives no traffic
-    /// keeps its queue until the rows expire. The scheduled read is one cached
-    /// lookup beside the durable append; the short `Vec` it returns is the
-    /// cost of the heal. The inner handler does not run and
-    /// [`TimerDeferOutput::NoInner`] suppresses both apply hooks.
-    pub(super) async fn append_to_deferred_queue<C>(
+    /// Arm the retry before the append. A timer that arrives before a
+    /// future head could expire before the old retry fires.
+    async fn append_to_deferred_queue<C>(
         &self,
         context: &C,
         trigger: &Trigger,
+        head: CompactDateTime,
         retry_count: u32,
     ) -> Result<TimerDeferOutput<T::Output, T::Error>, DeferError<S::Error, T::Error>>
     where
@@ -315,7 +309,12 @@ where
             .await
             .map_err(|e| DeferError::Timer(Box::new(e)))?;
 
-        if scheduled.is_empty() {
+        let now = CompactDateTime::now()?;
+        if head > now && scheduled.iter().all(|time| *time > now) {
+            move_retry(context, now)
+                .await
+                .map_err(|error| DeferError::Timer(Box::new(error)))?;
+        } else if scheduled.is_empty() {
             self.schedule_retry_timer(context, retry_count).await?;
             info!(
                 key = %trigger.key,
@@ -481,4 +480,13 @@ where
         let now = CompactDateTime::now()?;
         now.add_duration(delay)
     }
+}
+
+async fn move_retry<C: EventContext>(context: &C, time: CompactDateTime) -> Result<(), C::Error> {
+    let mut pending = RetryMove(Some(context));
+    context
+        .clear_and_schedule(time, TimerType::DeferredTimer)
+        .await?;
+    pending.0 = None;
+    Ok(())
 }

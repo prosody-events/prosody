@@ -63,9 +63,9 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         }))
     }
 
-    async fn is_deferred(&self, key: &Key) -> Result<Option<u32>, Self::Error> {
+    async fn head(&self, key: &Key) -> Result<Option<(CompactDateTime, u32)>, Self::Error> {
         let (_, cached) = self.resolve_cache_or_read(key).await?;
-        Ok(cached.value.map(|entry| entry.retry_count))
+        Ok(cached.value.map(|entry| (entry.head.time, entry.retry_count)))
     }
 
     fn deferred_times(

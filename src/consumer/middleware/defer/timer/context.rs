@@ -98,21 +98,24 @@ where
         Ok(timer_type != TimerType::Application || self.inner.should_cancel())
     }
 
-    async fn deferred(&self) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
-        if self.replacement.is_some() {
-            return Ok(true);
+    async fn head(
+        &self,
+    ) -> Result<Option<CompactDateTime>, TimerDeferContextError<C::Error, S::Error>> {
+        if let Some(row) = &self.replacement {
+            return Ok(Some(row.time));
         }
         self.store
-            .is_deferred(&self.key)
+            .head(&self.key)
             .await
-            .map(|count| count.is_some())
+            .map(|head| head.map(|(time, _)| time))
             .map_err(TimerDeferContextError::Store)
     }
 
-    /// The queue can retry immediately. Only the manager waits for a future
-    /// time.
+    /// A future head can have a retry weeks away. Route new timers through
+    /// the manager so their delivery can advance that retry before the append.
     fn queue_at(
         &self,
+        head: CompactDateTime,
         time: CompactDateTime,
     ) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
         if let Some(row) = &self.replacement {
@@ -123,7 +126,7 @@ where
                 return Ok(false);
             }
         }
-        Ok(time
+        Ok(time.max(head)
             <= CompactDateTime::now()
                 .map_err(|_| TimerDeferContextError::Replacement(ReplacementError::Uncertain))?)
     }
@@ -254,7 +257,10 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        if !self.pass_through(timer_type)? && self.deferred().await? && self.queue_at(time)? {
+        if !self.pass_through(timer_type)?
+            && let Some(head) = self.head().await?
+            && self.queue_at(head, time)?
+        {
             self.append(time, Span::current().context(), Flush::Commit)
                 .await
         } else {
@@ -283,7 +289,7 @@ where
             change.clear_and_schedule(time, Span::current().context());
             return self.clear_reload(&change, replacement).await;
         }
-        let deferred = self.deferred().await?;
+        let deferred = self.head().await?.is_some();
         // Write the new timer first, so a crash never loses it.
         self.inner
             .clear_and_schedule(time, TimerType::Application)
@@ -315,7 +321,7 @@ where
                 .map_err(TimerDeferContextError::Context);
         }
 
-        if self.deferred().await? {
+        if self.head().await?.is_some() {
             if self.replacement_at(time).is_some() {
                 return self.remove(time, Flush::Commit).await;
             }
@@ -348,7 +354,7 @@ where
             change.clear();
             return self.clear_reload(&change, replacement).await;
         }
-        if self.deferred().await? {
+        if self.head().await?.is_some() {
             tokio::try_join!(
                 self.store
                     .delete_key(&self.key)
@@ -378,13 +384,13 @@ where
         {
             return self.clear_reload(change, replacement).await;
         }
-        let deferred = self.deferred().await?;
-        let Some(entries) = change.entries().filter(|_| deferred) else {
+        let head = self.head().await?;
+        let (Some(entries), Some(head)) = (change.entries(), head) else {
             self.inner
                 .apply_timers(change)
                 .await
                 .map_err(TimerDeferContextError::Context)?;
-            if deferred {
+            if head.is_some() {
                 self.store
                     .delete_key(&self.key)
                     .await
@@ -396,7 +402,7 @@ where
         let mut managed = TimerChange::default();
         for (time, entry) in entries {
             if let Entry::Schedule(context) = entry {
-                if self.queue_at(*time)? {
+                if self.queue_at(head, *time)? {
                     self.append(*time, context.clone(), change.1).await?;
                 } else {
                     managed.schedule(*time, context.clone());

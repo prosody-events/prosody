@@ -356,17 +356,25 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         key: &Key,
     ) -> impl Future<Output = Result<Option<Selected>, Self::Error>> + Send;
 
+    /// Read the earliest time and retry count together.
+    fn head(
+        &self,
+        key: &Key,
+    ) -> impl Future<Output = Result<Option<(CompactDateTime, u32)>, Self::Error>> + Send {
+        async move {
+            Ok(self
+                .get_next_deferred_timer(key)
+                .await?
+                .map(|row| (row.trigger.time, row.retry_count)))
+        }
+    }
+
     /// Read the retry count of a live queue.
     fn is_deferred(
         &self,
         key: &Key,
     ) -> impl Future<Output = Result<Option<u32>, Self::Error>> + Send {
-        async move {
-            Ok(self
-                .get_next_deferred_timer(key)
-                .await?
-                .map(|head| head.retry_count))
-        }
+        async move { Ok(self.head(key).await?.map(|(_, count)| count)) }
     }
 
     /// Read all original times in application order.
