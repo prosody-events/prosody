@@ -461,9 +461,8 @@ fn confirm(aborted: Result<(), TransactionError>) {
     if let Err(error) = aborted {
         warn!(
             %error,
-            "Kafka did not confirm the abort of a transaction. Prosody discards the producer, and \
-             the next transaction of its transactional ID fences the open one. No record of the \
-             transaction becomes visible."
+            "Kafka did not confirm the abort of a transaction. Prosody discards the producer. \
+             The transaction can stay open until the Kafka transaction timeout."
         );
     }
 }
