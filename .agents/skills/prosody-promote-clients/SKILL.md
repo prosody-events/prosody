@@ -9,6 +9,8 @@ Give users of each requested client the same capabilities as core.
 Default to all four clients in `prosody-events`. Track the work in the
 release milestone with **Scope** set to **Release**. Record the **Core version**.
 Never approve, merge, enable auto-merge or publish packages.
+Follow [Decisions and blockers](../../../DELIVERY.md#decisions-and-blockers)
+for each client. Continue other upgrades while one client needs a decision.
 
 ## Choose one target for the run
 
@@ -121,7 +123,9 @@ while CI runs. Verify required checks on the exact head. Diagnose failures.
 After four unsuccessful repair cycles per client, report the blocker.
 Keep validation PRs in draft even after successful checks.
 
-Send only verified release PRs to [Human review](../../../DELIVERY.md#human-review).
+[Verify acceptance](../../../DELIVERY.md#verify-acceptance) for each client.
+Confirm the saved checklist before [Human review](../../../DELIVERY.md#human-review).
+Send only verified release PRs for review.
 Respond to feedback there. Report each client's previous and resolved core
 versions, source or SHA, PR link, checks, gaps and status. The maintainer
 owns approval and merge.

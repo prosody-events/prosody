@@ -1,7 +1,8 @@
 //! Trace + model-oracle property suites for Map, Set, and Deque collections.
 //!
 //! Each runner drives a generated multi-event trace through the **real**
-//! [`KeyedStateSession`] lifecycle. Handler ops buffer into the dirty store.
+//! [`KeyedStateSession`](crate::state::session::KeyedStateSession)
+//! lifecycle. Handler ops buffer into the dirty store.
 //! The attempt stage stages them in one batch with one timestamp. Then the
 //! event commits, aborts, or crashes.
 //!
@@ -39,11 +40,10 @@
 //! entirely in the descriptor layer above it.
 
 use super::cell_suite::{MAX_TRACE_OPS, MemoryDeduplicationStore, capped_vec};
-use super::support::CountingCellStore;
 use super::support::assert_no_settlement_residue;
+use super::support::{CountingCellStore, SessionOver, session_over};
 use crate::codec::{Codec, JsonCodec};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::partition::ShutdownPhase;
 use crate::loader::MemoryLoader;
 use crate::state::KeyQuery;
 use crate::state::cell::Values;
@@ -56,16 +56,14 @@ use crate::state::descriptor::{
 use crate::state::dirty::{DirtyStore, DirtyVal};
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::order_codec::{I64KeyCodec, OrderedKeyCodec};
-use crate::state::publisher::TopicRoutes;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
+use crate::state::session::StageResult;
 use crate::state::session::sealed::StateLifecycle;
-use crate::state::session::{KeyedStateSession, SessionParts, StageResult, TerminationWatch};
 use crate::state::store::{CELL_BATCH, CellRead, CellStore};
 use crate::state::tests::support::seed_commit_evidence;
 use crate::state::tests::support::{admit_collection, promote_fully, stage_one_attempt};
 use crate::state::{
-    CollectionId, CollectionRef, CommitMode, Direction, EventRef, MemoryBackend, StateKey,
-    StateName, StateType,
+    CollectionId, CollectionRef, CommitMode, Direction, EventRef, StateKey, StateName, StateType,
 };
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
@@ -82,7 +80,6 @@ use std::iter::once;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -102,12 +99,8 @@ const INTERLEAVE_HANG_GUARD: Duration = Duration::from_secs(30);
 /// collections take the chunked point-get arm.
 const INTERLEAVE_SEED: usize = 20;
 
-/// The per-partition backend for the suites: a memory cell store and dedup
-/// store, behind the standard [`PartitionBackend`] bundle.
-type SuiteBackend = MemoryBackend<MemoryDeduplicationStore, MemoryCellStore>;
-
 /// The real per-event session the handles bind over.
-type SuiteSession = KeyedStateSession<SuiteBackend, MemoryLoader<Value>>;
+type SuiteSession = SessionOver<MemoryCellStore>;
 
 /// The bounded key space the Map trace ranges over — small and spanning the
 /// sign boundary so re-inserts, removes, and ordered scans across negative and
@@ -133,9 +126,7 @@ const CAP_POOL: [usize; 4] = [1, 2, 3, 4];
 /// The bounded key-window width the map key-scan holes property ranges over.
 const MAX_MAP_KEY_WINDOW: usize = 8;
 
-/// Builds a fresh session for one event over the shared warm backing. Dropped
-/// senders are fine — `watch::Receiver::borrow` keeps returning the last value,
-/// so the session reads as non-terminated.
+/// Builds a fresh session for one event over the shared warm backing.
 fn make_session(
     cells: &MemoryCells,
     dedup: &MemoryDeduplicationStore,
@@ -157,21 +148,15 @@ fn make_session_with_dirty(
     event: EventRef,
     dirty: Arc<DirtyStore>,
 ) -> SuiteSession {
-    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    KeyedStateSession::new(SessionParts::<SuiteBackend, _> {
-        cell: MemoryCellStore::new(cells.clone()),
-        dirty,
-        dedup: dedup.clone(),
-        loader: MemoryLoader::new(),
-        registry: registry.clone(),
-        state_key: state_key.clone(),
+    session_over(
+        MemoryCellStore::new(cells.clone()),
+        dedup.clone(),
+        MemoryLoader::new(),
+        registry,
+        state_key.clone(),
         event,
-        dedup_ttl: CompactDuration::new(30),
-        checks: (),
-        routes: TopicRoutes::Unpublished,
-        termination: TerminationWatch::new(shutdown_rx, cancel_rx),
-    })
+        dirty,
+    )
 }
 
 /// Registers `name` under `def` and returns the registry and collection
