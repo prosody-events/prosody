@@ -149,7 +149,6 @@ where
             owner: parts.owner.clone(),
             prover: &parts.prover,
             settings: &parts.settings,
-            version: timers.version(),
             keyed: Keyed {
                 cell,
                 registry: &parts.registry,

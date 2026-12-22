@@ -1,22 +1,7 @@
-//! Timer management and coordination for scheduled events.
-//!
-//! The [`TimerManager`] serves as the primary interface for scheduling,
-//! querying, and canceling timers within a specific segment. It coordinates
-//! between:
-//! - **Persistent Storage**: Durable [`TriggerStore`] for timer metadata.
-//! - **Scheduler actor**: Owns timer memory, preloads upcoming timer slabs, and
-//!   dispatches each timer from a delay queue.
-//! - **Application**: Delivers timers as an async stream of [`PendingTimer`].
-//! - **Per-Type Backpressure**: A [`TimerSemaphores`] array provides one
-//!   [`tokio::sync::Semaphore`] per [`TimerType`] variant, bounding in-flight
-//!   timer events independently so retry timers cannot starve application
-//!   timers; the stream blocks when all permits for a type are held and
-//!   terminates if the semaphore is closed.
-//!
-//! The manager ensures timers survive restarts, supports distributed ownership,
-//! and provides at-least-once delivery semantics for timer events.
-
-mod inner;
+//! The [`TimerManager`] stores and schedules timers for one segment.
+//! Its scheduler loads upcoming slabs and delivers [`PendingTimer`] events.
+//! Each [`TimerType`] has its own limit on deliveries in progress.
+//! The stream waits for a permit and ends if the semaphore closes.
 
 use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::HeartbeatRegistry;
@@ -29,15 +14,13 @@ use crate::{Key, Partition, Topic};
 pub use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
-use crate::timers::store::SegmentVersion;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::{
     DELETE_CONCURRENCY, PendingTimer, TimerRequest, TimerSemaphores, TimerType, Trigger, TriggerId,
 };
 use async_stream::stream;
 use educe::Educe;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
-pub use inner::TimerManagerInner;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -58,19 +41,30 @@ pub struct TimerManagerConfig<T> {
     pub source: Arc<str>,
 }
 
-/// Manages timer scheduling, storage, and delivery for a specific segment.
-///
-/// Partitions timers into time-based slabs, persists them in a
-/// [`TriggerStore`], schedules them in memory, and delivers them as an async
-/// stream of [`PendingTimer`]. Supports concurrent operations and
-/// automatically cleans up resources when dropped.
-///
-/// # Type Parameters
-///
-/// * `T`: The [`TriggerStore`] backend for persistent timer data.
+/// Stores timers in a [`TriggerStore`] and delivers them as [`PendingTimer`]
+/// events.
 #[derive(Educe)]
 #[educe(Debug(bound = ""), Clone(bound()))]
 pub struct TimerManager<T: TriggerStore>(#[educe(Debug(ignore))] Arc<TimerManagerInner<T>>);
+
+/// Internal shared state for the [`TimerManager`].
+///
+/// The bound `T: TriggerStore` is required because `scheduler` is typed on
+/// the store's error variant.
+pub struct TimerManagerInner<T: TriggerStore> {
+    /// Persistent trigger store. The manager writes trigger rows, and the
+    /// scheduler actor writes slab metadata with its own clone.
+    store: T,
+    /// In-memory scheduler actor handle. Owns slab metadata writes, slab
+    /// loading, slab cleanup, and the trigger queue.
+    scheduler: TriggerScheduler<T::Error>,
+    /// Partition-scoped telemetry sender for timer lifecycle events.
+    telemetry: TelemetryPartitionSender,
+    /// Consumer group ID used as the `source` field in telemetry events.
+    source: Arc<str>,
+    /// Recovery uses the version from acquisition to avoid another read.
+    acquired_version: SegmentVersion,
+}
 
 impl<T> TimerManager<T>
 where
@@ -139,7 +133,7 @@ where
             scheduler,
             telemetry: config.telemetry,
             source: config.source,
-            version,
+            acquired_version: version,
         }))
     }
 
@@ -387,17 +381,11 @@ where
         self.0.telemetry.source()
     }
 
-    /// The segment version that the acquisition of the partition read.
-    pub(crate) fn version(&self) -> SegmentVersion {
-        self.0.version
+    pub(crate) fn acquired_version(&self) -> SegmentVersion {
+        self.0.acquired_version
     }
 
-    /// Writes `version` as the segment version. The value that
-    /// [`Self::version`] returns stays the same.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TimerManagerError::Store`] when the write fails.
+    /// Write the new version. The version at acquisition stays fixed.
     pub(crate) async fn raise_version(
         &self,
         version: SegmentVersion,
@@ -459,6 +447,43 @@ where
             .remove(key, timer.time, timer.timer_type)
             .await
             .map(drop)
+    }
+}
+
+impl<T: TriggerStore> TimerManagerInner<T> {
+    /// Deletes the row of a timer and removes it from memory. Returns whether
+    /// it deleted the row: a delivery in progress keeps its row.
+    async fn remove(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+        timer_type: TimerType,
+    ) -> Result<bool, TimerManagerError<T::Error>> {
+        let id = TriggerId::new(key, time, timer_type);
+        let Some(ticket) = self.scheduler.unschedule(id).await? else {
+            return Ok(false);
+        };
+        ticket
+            .run(self.store.remove_trigger(key, time, timer_type))
+            .await
+            .map_err(TimerManagerError::Store)?;
+        Ok(true)
+    }
+
+    /// Reports a scheduled timer to telemetry.
+    fn scheduled(&self, trigger: &Trigger) {
+        self.telemetry.timer_scheduled(
+            trigger.key.clone(),
+            trigger.time,
+            trigger.timer_type,
+            self.source.clone(),
+        );
+    }
+
+    /// Reports a cancelled timer to telemetry.
+    fn cancelled(&self, key: &Key, time: CompactDateTime, timer_type: TimerType) {
+        self.telemetry
+            .timer_cancelled(key.clone(), time, timer_type, self.source.clone());
     }
 }
 

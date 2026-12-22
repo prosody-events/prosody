@@ -135,9 +135,6 @@ pub(crate) struct Recovery<'a, F: Factory, O, P, C, D, T: TriggerStore> {
     /// names dedup ids that the consumer does not derive, and a decision over
     /// the limits cannot be read.
     pub(crate) settings: &'a Settings,
-    /// The segment version: the one that the assignment read, or V6 after
-    /// an earlier recovery of the assignment raised it.
-    pub(crate) version: SegmentVersion,
     /// The keyed state of the partition.
     pub(crate) keyed: Keyed<'a, C, D, T>,
 }
@@ -179,7 +176,7 @@ where
         let limits = self.settings.limits;
         // A segment before V6 has never decided a batch. Its missing row is
         // new, so recovery writes it idle. Any row that exists stays.
-        let upgrade = self.version < SegmentVersion::V6;
+        let upgrade = self.keyed.timers.acquired_version() < SegmentVersion::V6;
         // Only a store failure retries. Missing or unreadable evidence stays
         // so on a retry, so it stops recovery at once.
         let open = || async {
