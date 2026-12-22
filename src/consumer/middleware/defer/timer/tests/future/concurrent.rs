@@ -38,7 +38,7 @@ pub(super) async fn overlap<T: TriggerStore>(
         "the repeat ran early"
     );
     // The actor answers any earlier ownership check before this list.
-    assert!(manager.scheduled_times(key, APPLICATION).await?.is_empty());
+    assert_eq!(manager.scheduled_times(key, APPLICATION).await?, []);
     probe.release();
     tokio::try_join!(biased; due, early)?;
     Ok(())
