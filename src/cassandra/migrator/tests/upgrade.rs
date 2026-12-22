@@ -83,8 +83,8 @@ async fn activate(migrator: &CassandraMigrator<'_>, segment: Segment, id: Uuid) 
         .session
         .query_unpaged(
             format!(
-                "INSERT INTO {keyspace}.{TABLE_PENDING_SENDS} (segment_id, recovery_data) \
-                 VALUES (?, ?)"
+                "INSERT INTO {keyspace}.{TABLE_PENDING_SENDS} (segment_id, recovery_data) VALUES \
+                 (?, ?)"
             ),
             (id, Vec::<u8>::new()),
         )
