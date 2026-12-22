@@ -1,16 +1,58 @@
 use super::*;
+use crate::KafkaClusterError;
 use crate::consumer::ConsumerError;
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
+use crate::high_level::config::TriggerStoreConfiguration;
+use crate::high_level::erased::ErasedClientBuildError;
+
+/// Reject a mock cluster before the first Cassandra connection.
+#[test]
+fn cassandra_rejects_mock_kafka() -> Result<()> {
+    let mut builder = CassandraConfigurationBuilder::default();
+    builder.nodes(vec!["unused.invalid".to_owned()]);
+    let kafka = KafkaCluster::mock();
+    let consumers = ConsumerBuilders::new()?;
+    let mut producer = ProducerConfiguration::builder();
+    let erased = TEST_RUNTIME.block_on(new_erased::<NoOpHandler>(
+        &kafka,
+        Mode::Pipeline,
+        &mut producer,
+        &consumers,
+        &builder,
+    ));
+    assert!(matches!(
+        erased,
+        Err(ErasedClientBuildError::Client(
+            HighLevelClientError::KafkaCluster(KafkaClusterError::MockWithCassandra)
+        ))
+    ));
+    let store = TriggerStoreConfiguration::Cassandra(builder.build()?);
+    assert!(matches!(
+        store.cassandra(&kafka),
+        Err(KafkaClusterError::MockWithCassandra)
+    ));
+    let result = TEST_RUNTIME.block_on(CassandraHighLevelClient::<NoOpHandler>::new(
+        builder.build()?,
+        &kafka,
+        Mode::Pipeline,
+        &mut producer,
+        &consumers,
+    ));
+    assert!(matches!(
+        result,
+        Err(HighLevelClientError::KafkaCluster(
+            KafkaClusterError::MockWithCassandra
+        ))
+    ));
+    Ok(())
+}
 
 #[test]
 fn erased_client_retains_consumer_failure_until_subscribe() -> Result<()> {
     let mut producer = ProducerConfiguration::builder();
-    producer
-        .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
-        .source_system("producer-only");
-    let mut consumer = ConsumerConfiguration::builder();
-    consumer.mock(true);
+    producer.source_system("producer-only");
+    let consumer = ConsumerConfiguration::builder();
     let consumers = ConsumerBuilders {
         consumer,
         peer: PeerConfiguration::builder().build()?,
@@ -18,6 +60,7 @@ fn erased_client_retains_consumer_failure_until_subscribe() -> Result<()> {
     };
 
     let client = TEST_RUNTIME.block_on(new_erased::<NoOpHandler>(
+        &KafkaCluster::mock(),
         Mode::Pipeline,
         &mut producer,
         &consumers,
@@ -53,19 +96,17 @@ fn erased_client_retains_consumer_failure_until_subscribe() -> Result<()> {
 #[test]
 fn erased_reader_kinds_share_subsystem_validation() -> Result<()> {
     let mut producer = ProducerConfiguration::builder();
-    producer.bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()]);
     let mut consumer = ConsumerConfiguration::builder();
     consumer
-        .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
         .group_id("erased-readers")
-        .subscribed_topics(&["test-topic".to_owned()])
-        .mock(true);
+        .subscribed_topics(&["test-topic".to_owned()]);
     let consumers = ConsumerBuilders {
         consumer,
         peer: PeerConfiguration::builder().build()?,
         ..ConsumerBuilders::new()?
     };
     let client = TEST_RUNTIME.block_on(new_erased::<NoOpHandler>(
+        &KafkaCluster::mock(),
         Mode::Pipeline,
         &mut producer,
         &consumers,

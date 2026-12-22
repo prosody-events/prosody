@@ -22,8 +22,11 @@ use validator::ValidationError;
 
 use crate::error::log_at;
 
+mod cluster;
 #[cfg(test)]
 mod tests;
+
+pub use cluster::{KafkaCluster, KafkaClusterError};
 
 /// librdkafka's socket timeout. Prosody keeps the 60-second default.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);

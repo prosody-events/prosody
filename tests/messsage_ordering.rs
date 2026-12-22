@@ -15,6 +15,7 @@ use derive_quickcheck_arbitrary::Arbitrary;
 use futures::future::join_all;
 use itertools::Itertools;
 use parking_lot::Mutex;
+use prosody::KafkaCluster;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient};
 use prosody::consumer::middleware::CloneProvider;
 use prosody::consumer::{ConsumerConfiguration, KeyedStateConfiguration, ProsodyConsumer};
@@ -117,9 +118,9 @@ fn receives_all_in_key_order() -> Result<()> {
     // Start tracing for logging and debugging.
     init_test_logging();
 
-    // Use QuickCheck to run property-based tests that validate message ordering.
-    // One iteration costs about 14 seconds of live multi-consumer rebalances.
-    // CI sets INTEGRATION_TESTS to increase the count.
+    // Use QuickCheck to run property-based tests that validate message
+    // ordering. One iteration costs about 14 seconds of live multi-consumer
+    // rebalances. CI sets INTEGRATION_TESTS to increase the count.
     let result = QuickCheck::new()
         .tests(common::integration_test_count_or(1))
         .quicktest(prop as fn(TestInput) -> TestResult);
@@ -220,7 +221,8 @@ async fn own_once(
 /// * `TestResult::error()` with an error message if the test fails.
 /// * `TestResult::discard()` if the input is invalid.
 fn prop(input: TestInput) -> TestResult {
-    // Discard test cases that have invalid configurations, such as empty messages.
+    // Discard test cases that have invalid configurations, such as empty
+    // messages.
     if input.messages.is_empty() || input.messages.values().any(BTreeSet::is_empty) {
         return TestResult::discard();
     }
@@ -307,23 +309,21 @@ fn create_configs(
     topic: &Topic,
     group_id: &str,
 ) -> Result<(ProducerConfiguration, ConsumerConfiguration)> {
-    let bootstrap: Vec<String> = vec!["localhost:9094".to_owned()];
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
 
     // Configure the producer settings
     let producer_config = ProducerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .source_system("test-producer")
-        .build()?;
+        .build(&kafka)?;
 
     // Configure the consumer settings
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(bootstrap)
         .group_id(group_id)
         .subscribed_topics(&[topic.to_string()])
         .commit_interval(StdDuration::from_secs(1))
         .stall_threshold(StdDuration::from_mins(1))
         .probe_port(None)
-        .build()?;
+        .build(&kafka)?;
 
     Ok((producer_config, consumer_config))
 }

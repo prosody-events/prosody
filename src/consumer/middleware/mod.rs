@@ -116,20 +116,21 @@
 //! #     async fn on_timer<C>(&self, _: C, _: Trigger, _: DemandType) -> Result<(), Self::Error> { Ok(()) }
 //! #     async fn shutdown(self) {}
 //! # }
-//! # let config = SchedulerConfigurationBuilder::default().build().unwrap();
-//! # let retry_config = RetryConfiguration::builder().build().unwrap();
-//! # let topic_config = FailureTopicConfiguration::builder().failure_topic("dlq").build().unwrap();
-//! # let producer_config = ProducerConfiguration::builder().bootstrap_servers(vec!["kafka:9092".to_string()]).build().unwrap();
-//! # let producer: ProsodyProducer = ProsodyProducer::new(&producer_config, Telemetry::new().sender()).unwrap();
+//! # let config = SchedulerConfigurationBuilder::default().build()?;
+//! # let retry_config = RetryConfiguration::builder().build()?;
+//! # let topic_config = FailureTopicConfiguration::builder().failure_topic("dlq").build()?;
+//! # let producer_config = ProducerConfiguration::builder().source_system("consumer-group").build(&prosody::KafkaCluster::mock())?;
+//! # let producer: ProsodyProducer = ProsodyProducer::new(&producer_config, Telemetry::new().sender())?;
 //! # let telemetry = Telemetry::default();
 //! # let my_business_handler = MyHandler;
 //!
-//! let provider = SchedulerMiddleware::new(&config, &telemetry).unwrap()
+//! let provider = SchedulerMiddleware::new(&config, &telemetry)?
 //!     .layer(CancellationMiddleware)
-//!     .layer(RetryMiddleware::new(retry_config.clone()).unwrap())
-//!     .layer(FailureTopicMiddleware::new(topic_config, "consumer-group".to_string(), producer).unwrap())
-//!     .layer(RetryMiddleware::new(retry_config).unwrap())
+//!     .layer(RetryMiddleware::new(retry_config.clone())?)
+//!     .layer(FailureTopicMiddleware::new(topic_config, "consumer-group".to_string(), producer)?)
+//!     .layer(RetryMiddleware::new(retry_config)?)
 //!     .into_provider(my_business_handler);
+//! # Ok::<(), color_eyre::Report>(())
 //! ```
 //!
 //! ## Execution Flow

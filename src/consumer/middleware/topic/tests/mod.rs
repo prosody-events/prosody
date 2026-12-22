@@ -1,10 +1,10 @@
 use super::*;
-use crate::JsonCodec;
 use crate::codec::JsonCodecError;
 use crate::consumer::middleware::tests::test_support::{MockEventContext, TestError};
 use crate::error::ErrorCategory;
 use crate::producer::ProducerConfiguration;
 use crate::telemetry::Telemetry;
+use crate::{JsonCodec, KafkaCluster};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use std::future::ready;
@@ -41,10 +41,10 @@ fn handler_error_delegates_classification_terminal() {
 
 #[test]
 fn dlq_send_failed_classifies_by_producer_error() {
-    // Kafka errors with transient error codes should be classified as transient.
-    // `DlqSendFailed` must classify on the producer error, not the inner
-    // handler error, so the outer retry layer reacts to the producer-level
-    // failure.
+    // Kafka errors with transient error codes should be classified as
+    // transient. `DlqSendFailed` must classify on the producer error, not the
+    // inner handler error, so the outer retry layer reacts to the
+    // producer-level failure.
     let kafka_error = KafkaError::MessageProduction(RDKafkaErrorCode::BrokerNotAvailable);
     let error: FailureTopicError<TestError, JsonCodecError> = FailureTopicError::DlqSendFailed {
         // Inner is Permanent, but we expect the classification to follow
@@ -159,14 +159,9 @@ impl FallibleHandler for Probe {
 /// Constructs a `FailureTopicHandler` over an inner handler using a mock
 /// producer (no real Kafka connection required).
 fn make_handler<T>(inner: T) -> color_eyre::Result<FailureTopicHandler<T, JsonCodec>> {
-    // The mock-flag short-circuits the bootstrap-server lookup, but the
-    // builder still validates the field, so we supply a sentinel value
-    // along with a non-empty source system.
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["mock:9092".to_owned()])
         .source_system("test")
-        .mock(true)
-        .build()?;
+        .build(&KafkaCluster::mock())?;
     let telemetry = Telemetry::default();
     let producer = ProsodyProducer::new(&config, telemetry.sender())?;
     Ok(FailureTopicHandler {

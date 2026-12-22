@@ -3,6 +3,7 @@
 //! transactional producer always has a finite expiry.
 
 use super::{ProducerConfiguration, client_config, transactional_config};
+use crate::KafkaCluster;
 use crate::test_util::kafka::extends_base;
 use color_eyre::Result;
 use quickcheck_macros::quickcheck;
@@ -14,11 +15,11 @@ use std::time::Duration;
 /// limit to its `base_config`.
 #[quickcheck]
 fn producer_keeps_the_base(idle: Option<Duration>) -> Result<()> {
+    let kafka = KafkaCluster::new(vec!["kafka:9092".to_owned()])?;
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["kafka:9092".to_owned()])
         .source_system("idle")
         .connections_max_idle(idle)
-        .build()?;
+        .build(&kafka)?;
 
     let client = client_config(&config)?;
     assert!(extends_base(&client, idle));
@@ -32,11 +33,11 @@ fn producer_keeps_the_base(idle: Option<Duration>) -> Result<()> {
 /// set it for every send timeout.
 #[quickcheck]
 fn no_send_timeout_never_expires(send_timeout: Option<Duration>) -> Result<()> {
+    let kafka = KafkaCluster::new(vec!["kafka:9092".to_owned()])?;
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["kafka:9092".to_owned()])
         .source_system("expiry")
         .send_timeout(send_timeout)
-        .build()?;
+        .build(&kafka)?;
 
     let client = client_config(&config)?;
     let expiry = client.get("message.timeout.ms");
@@ -53,12 +54,12 @@ fn no_send_timeout_never_expires(send_timeout: Option<Duration>) -> Result<()> {
 /// `acks` or `transaction.timeout.ms` setting.
 #[quickcheck]
 fn transactions_expire(idle: Option<Duration>, seconds: u16) -> Result<()> {
+    let kafka = KafkaCluster::new(vec!["kafka:9092".to_owned()])?;
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["kafka:9092".to_owned()])
         .source_system("transactions")
         .connections_max_idle(idle)
         .send_timeout(None)
-        .build()?;
+        .build(&kafka)?;
     let timeout = Duration::from_secs(seconds.into());
 
     let client = transactional_config(&config, timeout)?;

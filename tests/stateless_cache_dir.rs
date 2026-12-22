@@ -6,11 +6,11 @@
 //! directory is never created.
 
 use color_eyre::eyre::{Result, ensure};
-use prosody::JsonCodec;
 use prosody::consumer::middleware::CloneProvider;
 use prosody::consumer::{ConsumerConfiguration, KeyedStateConfiguration, ProsodyConsumer};
 use prosody::telemetry::Telemetry;
 use prosody::tracing::init_test_logging;
+use prosody::{JsonCodec, KafkaCluster};
 use tokio::sync::mpsc::channel;
 use uuid::Uuid;
 
@@ -29,12 +29,12 @@ async fn stateless_cassandra_consumer_does_not_create_the_fjall_cache_dir() -> R
     let cache_dir = tmp.path().join("fjall-cache");
     assert!(!cache_dir.exists(), "precondition: cache dir absent");
 
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(vec!["localhost:9094".to_owned()])
         .group_id(format!("stateless-cache-dir-{}", Uuid::new_v4()))
         .probe_port(None)
         .subscribed_topics(&[Uuid::new_v4().to_string()])
-        .build()?;
+        .build(&kafka)?;
 
     let keyed_state = KeyedStateConfiguration::builder()
         .cache_dir(cache_dir.clone())

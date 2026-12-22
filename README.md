@@ -42,7 +42,7 @@ chain. Handler timeouts cancel handlers that exceed their deadline, preventing a
 - **Health Probes**: Built-in `/readyz` and `/livez` HTTP endpoints for Kubernetes liveness and readiness checks.
 - **Distributed Tracing**: OpenTelemetry integration for tracing message flow across services.
 - **Backpressure**: Stops reading a partition when handlers fall behind, and bounds fetched and decoded records.
-- **Mocking**: In-memory Kafka broker for tests (`PROSODY_MOCK=true`).
+- **Mocking**: In-memory Kafka broker for tests.
 - **High-Level Client**: Combines producer and consumer with timer support.
 - **Requests**: Collects one typed response from each requested subsystem.
 - **Failure Handling**: Pipeline (retry forever), Low-Latency (dead letter), Best-Effort (log and skip).
@@ -160,18 +160,15 @@ impl ClientHandler for MyHandler {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bootstrap_servers = vec!["localhost:9094".to_owned()];
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
 
     let mut consumer_config = ConsumerConfiguration::builder();
     consumer_config
-        .bootstrap_servers(bootstrap_servers.clone())
         .group_id("my-group")
         .subscribed_topics(["my-topic".to_owned()]);
 
     let mut producer_config = ProducerConfiguration::builder();
-    producer_config
-        .bootstrap_servers(bootstrap_servers)
-        .source_system("my-source");
+    producer_config.source_system("my-source");
 
     let mut cassandra_config = CassandraConfigurationBuilder::default();
     cassandra_config.nodes(vec!["localhost:9042".to_owned()]);
@@ -183,6 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client: CassandraHighLevelClient<MyHandler> = CassandraHighLevelClient::new(
         cassandra_config.build()?,
+        &kafka,
         Mode::Pipeline,
         &mut producer_config,
         &consumer_builders,
@@ -535,33 +533,17 @@ Logs failures and moves on.
 
 ## Configuration
 
-Configure via environment variables or the builder pattern. Builders fall back to environment variables for unset
-fields, so you can mix both approaches.
+Create one `KafkaCluster` from the addresses of the live brokers, or load it with `KafkaCluster::from_env()`.
+Pass it to the client or use it to build the producer and consumer configurations.
+For other settings, builders read environment variables for fields you leave unset.
 
 For a full reference of all environment variables, see [CONFIGURATION.md](CONFIGURATION.md).
 
-## Mock Mode for Testing
+## Mock Kafka for Testing
 
-Prosody includes a mock mode that allows you to test your application without requiring a real Kafka cluster. This is
-particularly useful for unit tests, integration tests, and local development.
-
-### Enabling Mock Mode
-
-To enable mock mode, set the `PROSODY_MOCK` environment variable to `true` or configure it programmatically. When using
-mock mode, Prosody automatically creates topics in the mock cluster based on the `PROSODY_SUBSCRIBED_TOPICS` environment
-variable. This ensures that consumers can subscribe to any topics they need without encountering "topic does not exist"
-errors.
-
-### Mock Mode Behavior
-
-In mock mode:
-
-- **Kafka Brokers**: Uses an in-memory mock Kafka cluster instead of real brokers
-- **Timer Storage**: Uses in-memory storage instead of Cassandra
-- **Telemetry**: The telemetry emitter is disabled, opening no real broker connection (regardless of `PROSODY_TELEMETRY_ENABLED`)
-- **Topic Creation**: Automatically creates topics listed in `PROSODY_SUBSCRIBED_TOPICS`
-- **Message Processing**: Full message processing pipeline works as in production
-- **Networking**: No external network dependencies required
+Use `MemoryHighLevelClient` to test with mock Kafka and in-memory storage.
+For low-level clients, pass the same `KafkaCluster::mock()` to the producer and consumer configuration builders.
+The mock consumer creates its subscribed topics from the consumer configuration.
 
 ## Event Type Filtering
 
@@ -577,9 +559,10 @@ export PROSODY_ALLOWED_EVENTS=user.,account.
 
 ```rust,no_run
 # use prosody::prelude::*;
+# let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
 let config = ConsumerConfiguration::builder()
     .allowed_events(vec!["user.".to_owned()])
-    .build()?;
+    .build(&kafka)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -698,10 +681,10 @@ supports:
 
 ### Timer Configuration
 
-The timer system is automatically configured based on the consumer configuration:
+The high-level client selects the timer store.
 
-- **Mock Mode**: Uses in-memory storage for testing (`PROSODY_MOCK=true`)
-- **Production Mode**: Uses Cassandra for persistent storage
+- `MemoryHighLevelClient` stores timers in memory.
+- `CassandraHighLevelClient` stores timers in Cassandra.
 - **Slab Size**: Configure time-based partitioning with `PROSODY_SLAB_SIZE` (default: 1 hour)
 - **Retention**: Retention period for timer and failure data via `PROSODY_CASSANDRA_RETENTION` (default: 1 year)
 

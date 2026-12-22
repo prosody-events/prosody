@@ -22,10 +22,9 @@ use crate::consumer::wiring::{
     build_common_middleware, build_typed_state, cassandra_deps, memory_deps,
 };
 use crate::consumer::{Managers, ProsodyConsumer};
-use crate::high_level::config::TriggerStoreConfiguration;
 use crate::high_level::mode::Mode;
 use crate::peer::Router;
-use crate::producer::ProsodyProducer;
+use crate::producer::{ProducerConfigurationBuilder, ProsodyProducer};
 use crate::state_reader::ConsumerReaderBackend;
 use crate::subsystem::SubsystemName;
 use crate::telemetry::Telemetry;
@@ -38,6 +37,7 @@ where
 {
     /// Creates a new `ProsodyConsumer` with a low-latency strategy.
     ///
+    /// The failure topic uses the consumer's cluster and the producer's tuning.
     /// The low-latency strategy prioritizes throughput by quickly moving
     /// problematic messages to a failure topic instead of retrying
     /// indefinitely. This strategy:
@@ -52,7 +52,7 @@ where
     pub async fn low_latency_consumer<T>(
         setup: ConsumerSetup<'_>,
         low_latency_config: LowLatencyMiddlewareConfiguration,
-        producer: ProsodyProducer<C>,
+        producer: &ProducerConfigurationBuilder,
         telemetry: Telemetry,
         handler: T,
     ) -> Result<Self, ConsumerError>
@@ -72,6 +72,7 @@ where
     }
 
     /// Creates a low-latency consumer that answers requests.
+    /// The failure topic uses the consumer's cluster and the producer's tuning.
     ///
     /// # Errors
     ///
@@ -79,7 +80,7 @@ where
     pub async fn low_latency_responding_consumer<T, R, RT: Router>(
         setup: ConsumerSetup<'_>,
         low_latency_config: LowLatencyMiddlewareConfiguration,
-        producer: ProsodyProducer<C>,
+        producer: &ProducerConfigurationBuilder,
         telemetry: Telemetry,
         handler: T,
         router: &RT,
@@ -106,7 +107,7 @@ where
     async fn low_latency_consumer_with_response<T, RP>(
         setup: ConsumerSetup<'_>,
         low_latency_config: LowLatencyMiddlewareConfiguration,
-        producer: ProsodyProducer<C>,
+        producer: &ProducerConfigurationBuilder,
         telemetry: Telemetry,
         handler: T,
         response: RP,
@@ -116,8 +117,16 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
-        match (setup.consumer.mock, setup.trigger_store) {
-            (true, _) | (false, TriggerStoreConfiguration::InMemory) => {
+        let kafka = &setup.consumer.kafka;
+        let cassandra = setup.trigger_store.cassandra(kafka)?;
+        let config = producer
+            .build(kafka)
+            .map_err(|error| ConsumerError::FailureProducer(error.to_string()))?;
+        let producer = ProsodyProducer::low_latency_producer(config, telemetry.sender())
+            .map_err(|error| ConsumerError::FailureProducer(error.to_string()))?;
+
+        match cassandra {
+            None => {
                 let deps = memory_deps(&setup);
                 Self::low_latency_consumer_with_policy(
                     TypedConsumerSetup {
@@ -134,7 +143,7 @@ where
                 )
                 .await
             }
-            (false, TriggerStoreConfiguration::Cassandra(config)) => {
+            Some(config) => {
                 let deps = cassandra_deps(&setup, config, response.request_subsystem()).await?;
                 Self::low_latency_consumer_with_policy(
                     TypedConsumerSetup {

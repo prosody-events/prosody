@@ -15,7 +15,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use prosody::high_level::config::TriggerStoreConfiguration;
 use prosody::tracing::init_test_logging;
 use prosody::{
-    JsonCodec,
+    JsonCodec, KafkaCluster,
     consumer::middleware::CloneProvider,
     consumer::{ConsumerConfiguration, KeyedStateConfiguration, ProsodyConsumer},
     producer::{ProducerConfiguration, ProsodyProducer},
@@ -69,26 +69,24 @@ async fn test_backpressure() -> Result<()> {
 
     // Create a unique four-partition topic for the test
     let (topic, admin_client) = common::kafka::create_topic_with_partitions(4).await?;
-    let bootstrap: Vec<String> = vec![BOOTSTRAP.to_owned()];
+    let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
 
     // Use a channel with a buffer capacity to accommodate slow processing
     let (messages_tx, mut messages_rx) = channel(64);
 
     // Configure the consumer with a slow message handler
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .group_id(Uuid::new_v4().to_string().as_str())
         .probe_port(None)
         .subscribed_topics(&[topic.to_string()])
-        .build()?;
+        .build(&kafka)?;
 
     // Set up the producer configuration. Every fallible step sits before the
     // consumer starts, so nothing between its start and its shutdown can
     // return early and leak the consumer or the topic.
     let producer_config = ProducerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .source_system("test-producer")
-        .build()?;
+        .build(&kafka)?;
 
     let producer = ProsodyProducer::<JsonCodec>::new(&producer_config, Telemetry::new().sender())?;
 
@@ -191,16 +189,16 @@ async fn backlog_before_segment_tail(topic: &str) -> Result<usize> {
     let layout = topic.to_owned();
     spawn_blocking(move || produce_layout(&layout)).await??;
 
+    let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
     let (messages_tx, mut messages_rx) = channel(BACKLOG + 2);
     let consumer: ProsodyConsumer<JsonCodec> = ProsodyConsumer::new(
         &ConsumerConfiguration::builder()
-            .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
             .group_id(Uuid::new_v4().to_string().as_str())
             .probe_port(None)
             .subscribed_topics(&[topic.to_owned()])
             .max_uncommitted(IN_FLIGHT)
             .fetch_wait(FETCH_WAIT)
-            .build()?,
+            .build(&kafka)?,
         &TriggerStoreConfiguration::InMemory,
         KeyedStateConfiguration::builder().build()?,
         CloneProvider::new(ChannelHandler::with_delay(

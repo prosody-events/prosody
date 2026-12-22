@@ -1,5 +1,6 @@
 //! Errors raised while building and running a consumer.
 
+use crate::KafkaClusterError;
 use crate::consumer::config::StartupError;
 use crate::consumer::middleware::defer::DeferInitError;
 use crate::consumer::middleware::monopolization::MonopolizationInitError;
@@ -28,6 +29,10 @@ use validator::ValidationErrors;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConsumerError {
+    /// The selected cluster conflicts with the storage backend.
+    #[error(transparent)]
+    KafkaCluster(#[from] KafkaClusterError),
+
     /// Indicates invalid consumer configuration.
     #[error("invalid consumer configuration: {0:#}")]
     Configuration(#[from] ValidationErrors),
@@ -52,6 +57,10 @@ pub enum ConsumerError {
     /// Indicates a Kafka operation failure.
     #[error("Kafka operation failed: {0:#}")]
     Kafka(#[from] KafkaError),
+
+    /// The producer for the failure topic could not start.
+    #[error("failed to create the producer for the failure topic: {0}")]
+    FailureProducer(String),
 
     /// The mock Kafka cluster could not create a subscribed topic.
     #[error("mock Kafka topic creation failed: {message}")]

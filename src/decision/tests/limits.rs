@@ -3,6 +3,7 @@
 //! under larger call limits.
 
 use super::*;
+use crate::KafkaCluster;
 use crate::consumer::CallLimitError;
 use crate::decision::check::OverLimit;
 use crate::decision::limits::{
@@ -278,7 +279,9 @@ fn destinations_limit() -> Result<()> {
 fn preflight_matches_prepare(mut decision: Decision, large: bool, fewer: u8) -> Result<()> {
     let limit = if large { 10_000_usize } else { 1_024 };
     let records = limit - usize::from(fewer);
-    let config = consumer().max_transactional_sends_per_call(limit).build()?;
+    let config = consumer()
+        .max_transactional_sends_per_call(limit)
+        .build(&KafkaCluster::mock())?;
     let preflight = config.transactional_send_limits()?;
 
     decision.runs.truncate(1);

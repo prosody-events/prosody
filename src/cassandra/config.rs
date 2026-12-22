@@ -99,6 +99,12 @@ pub struct CassandraConfiguration {
     pub retention: Duration,
 }
 
+impl CassandraConfigurationBuilder {
+    pub(crate) fn has_nodes(&self) -> bool {
+        self.nodes.is_some()
+    }
+}
+
 impl CassandraConfiguration {
     /// Creates a new configuration builder.
     #[must_use]

@@ -1,7 +1,6 @@
 //! What can go wrong building or driving a
 //! [`HighLevelClient`](super::HighLevelClient).
 
-use crate::Topic;
 use crate::batch::BatchConfigurationError;
 use crate::consumer::middleware::scheduler::SchedulerInitError;
 use crate::consumer::{ConsumerError, ShutdownError};
@@ -10,11 +9,16 @@ use crate::producer::{ProducerConfigurationBuilderError, ProducerError};
 use crate::state::registry::RegisterStateError;
 use crate::state_reader::StateReaderError;
 use crate::telemetry::EmitterError;
+use crate::{KafkaClusterError, Topic};
 use thiserror::Error;
 
 /// Errors that can occur in the `HighLevelClient` operations.
 #[derive(Debug, Error)]
 pub enum HighLevelClientError<E> {
+    /// The selected Kafka cluster conflicts with the client backend.
+    #[error(transparent)]
+    KafkaCluster(#[from] KafkaClusterError),
+
     /// Error when the producer configuration is invalid.
     #[error("invalid producer configuration: {0:#}")]
     ProducerConfiguration(#[from] ProducerConfigurationBuilderError),

@@ -15,12 +15,13 @@ use crate::producer::{ProducerConfigurationBuilder, ProsodyProducer};
 use crate::propagator::new_propagator;
 use crate::state_reader::StateReaderError;
 use crate::telemetry::{Telemetry, spawn_telemetry_emitter};
+use crate::{KafkaCluster, KafkaClusterError};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
 async fn new_with_backend<T, B>(
     backend: B,
-    mock: bool,
+    kafka: &KafkaCluster,
     mode: Mode,
     producer_builder: &mut ProducerConfigurationBuilder,
     consumer_builders: &ConsumerBuilders,
@@ -31,9 +32,6 @@ where
     B: super::ClientBackend<MessageCodec<T>>,
 {
     log_ignored(mode, consumer_builders, producer_builder);
-    producer_builder.mock(mock);
-    let mut consumer_builders = consumer_builders.clone();
-    consumer_builders.consumer.mock(mock);
 
     if let (None, Some(group_id)) = (
         producer_builder.configured_source_system(),
@@ -42,7 +40,7 @@ where
         producer_builder.source_system(group_id);
     }
 
-    let producer_config = producer_builder.build()?;
+    let producer_config = producer_builder.build(kafka)?;
     let telemetry = Telemetry::new();
     let producer: ProsodyProducer<MessageCodec<T>> = match mode {
         Mode::Pipeline => {
@@ -58,15 +56,15 @@ where
 
     spawn_telemetry_emitter(
         &consumer_builders.emitter,
-        &producer_config.bootstrap_servers,
+        kafka,
         producer_config.connections_max_idle,
         &telemetry,
-        producer_config.mock,
     )?;
 
     let consumer_state = ConsumerState::build(&ModeConfigurationBuildParams {
+        kafka,
         mode,
-        consumer_builders: &consumer_builders,
+        consumer_builders,
     });
     let reader_config = match &consumer_state {
         ConsumerState::Configured { config } => {
@@ -76,7 +74,7 @@ where
         | ConsumerState::ConfigurationFailed(_)
         | ConsumerState::Running { .. } => None,
     };
-    if !producer_config.mock
+    if !kafka.is_mock()
         && let ConsumerState::Configured { config, .. } = &consumer_state
     {
         let missing = missing_topics(&producer, config.configured_topics())?;
@@ -122,7 +120,14 @@ where
         producer: &mut ProducerConfigurationBuilder,
         consumers: &ConsumerBuilders,
     ) -> Result<Self, HighLevelClientError<MessageCodecError<T>>> {
-        new_with_backend(MemoryClientBackend::new(), true, mode, producer, consumers).await
+        new_with_backend(
+            MemoryClientBackend::new(),
+            &KafkaCluster::mock(),
+            mode,
+            producer,
+            consumers,
+        )
+        .await
     }
 }
 
@@ -131,23 +136,28 @@ where
     T: super::ClientHandler,
     T::Payload: crate::EventIdentity + Clone,
 {
-    /// Creates a client backed by Cassandra and Kafka.
+    /// Create a client that shares one Cassandra store and one Kafka cluster.
+    /// Use a live cluster for all producers, readers and consumers.
     ///
     /// # Errors
     ///
     /// Returns an error when configuration or producer initialization fails.
     pub async fn new(
         cassandra: CassandraConfiguration,
+        kafka: &KafkaCluster,
         mode: Mode,
         producer: &mut ProducerConfigurationBuilder,
         consumers: &ConsumerBuilders,
     ) -> Result<Self, HighLevelClientError<MessageCodecError<T>>> {
+        if kafka.is_mock() {
+            return Err(KafkaClusterError::MockWithCassandra.into());
+        }
         let store = CassandraStore::new(&cassandra)
             .await
             .map_err(|error| StateReaderError::store(&error))?;
         new_with_backend(
             CassandraClientBackend::new(store),
-            false,
+            kafka,
             mode,
             producer,
             consumers,

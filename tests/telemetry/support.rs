@@ -1,4 +1,5 @@
 use super::*;
+use prosody::KafkaCluster;
 
 pub(super) fn bootstrap_servers() -> Vec<String> {
     vec![BOOTSTRAP.to_owned()]
@@ -371,14 +372,12 @@ pub(super) async fn build_client_with<T: ClientHandler<Payload = Value>>(
     emitter_enabled: bool,
     defer: DeferConfigurationBuilder,
 ) -> Result<CassandraHighLevelClient<T>> {
+    let kafka = KafkaCluster::new(bootstrap_servers())?;
     let mut producer_builder = ProducerConfigurationBuilder::default();
-    producer_builder
-        .bootstrap_servers(bootstrap_servers())
-        .source_system("test-telemetry");
+    producer_builder.source_system("test-telemetry");
 
     let mut consumer_builder = ConsumerConfigurationBuilder::default();
     consumer_builder
-        .bootstrap_servers(bootstrap_servers())
         .group_id(Uuid::new_v4().to_string())
         .subscribed_topics(vec![source_topic.to_owned()])
         .probe_port(None);
@@ -399,6 +398,7 @@ pub(super) async fn build_client_with<T: ClientHandler<Payload = Value>>(
 
     let client = Box::pin(CassandraHighLevelClient::new(
         cassandra_builder.build()?,
+        &kafka,
         mode,
         &mut producer_builder,
         &consumer_builders,

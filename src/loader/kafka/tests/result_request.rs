@@ -85,7 +85,7 @@ async fn a_reloaded_record_carries_its_result_request() -> color_eyre::Result<()
 
         let config = LoaderConfiguration {
             responder: Some(SubsystemName::try_new(RESPONDER)?),
-            ..loader_config()
+            ..loader_config()?
         };
         let loader = test_loader(config, &HeartbeatRegistry::test())?;
         let topic = Topic::from(topic_name);
@@ -99,8 +99,8 @@ async fn a_reloaded_record_carries_its_result_request() -> color_eyre::Result<()
             )),
             "the reloaded record lost the destination its headers named"
         );
-        // The negative control: without it, a loader that reported the same request
-        // for every record would satisfy the assertion above.
+        // The negative control: without it, a loader that reported the same
+        // request for every record would satisfy the assertion above.
         assert_eq!(
             load(&loader, topic, plain_offset).await?,
             None,

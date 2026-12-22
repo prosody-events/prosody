@@ -12,7 +12,7 @@ async fn test_partition_truncated_mid_flight() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 50)]).await?;
 
-        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config()?, &HeartbeatRegistry::test())?;
 
         // NOW request the deleted offset 40
         let offset_40 = offsets[40];
@@ -53,7 +53,7 @@ async fn test_seek_failure_recovery() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 30)]).await?;
 
-        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config()?, &HeartbeatRegistry::test())?;
 
         // Load valid offset after LSO
         let result = timeout(
@@ -82,7 +82,7 @@ async fn test_discard_threshold_boundary() -> color_eyre::Result<()> {
 
         let config = LoaderConfiguration {
             discard_threshold: 5, // Small threshold for testing
-            ..loader_config()
+            ..loader_config()?
         };
         let loader = test_loader(config, &HeartbeatRegistry::test())?;
 
@@ -94,8 +94,8 @@ async fn test_discard_threshold_boundary() -> color_eyre::Result<()> {
         .await??;
         assert_eq!(msg1.offset(), offsets[50]);
 
-        // Load offset 55 - partition was unassigned after 50, position is Invalid.
-        // We seek to min_offset (55) in this state.
+        // Load offset 55 - partition was unassigned after 50, position is
+        // Invalid. We seek to min_offset (55) in this state.
         let msg2 = timeout(
             Duration::from_mins(1),
             loader.load_message(topic, 0, offsets[55]),
@@ -103,8 +103,8 @@ async fn test_discard_threshold_boundary() -> color_eyre::Result<()> {
         .await??;
         assert_eq!(msg2.offset(), offsets[55]);
 
-        // Load offset 70 - partition was unassigned after 55, position is Invalid.
-        // We seek to min_offset (70) in this state.
+        // Load offset 70 - partition was unassigned after 55, position is
+        // Invalid. We seek to min_offset (70) in this state.
         let msg3 = timeout(
             Duration::from_mins(1),
             loader.load_message(topic, 0, offsets[70]),
@@ -137,7 +137,7 @@ async fn test_multi_partition_recovery() -> color_eyre::Result<()> {
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(0_i32, 50)]).await?;
 
-        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config()?, &HeartbeatRegistry::test())?;
 
         // Try to load deleted offset (should trigger seek failure and recovery)
         let result = timeout(
@@ -193,7 +193,7 @@ async fn test_decode_error() -> color_eyre::Result<()> {
         let bad_offset = delivery.offset;
         let topic = Topic::from(topic_name);
 
-        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader_config()?, &HeartbeatRegistry::test())?;
 
         // Try to load the malformed message
         let result = timeout(
@@ -220,15 +220,15 @@ async fn test_decode_error() -> color_eyre::Result<()> {
 async fn null_payload_loads_as_excise() -> color_eyre::Result<()> {
     with_topic("excise", async |topic_name| {
         let topic = Topic::from(topic_name);
+        let loader = loader_config()?;
         let producer = ProsodyProducer::<JsonCodec>::new(
             &ProducerConfiguration::builder()
-                .bootstrap_servers(loader_config().bootstrap_servers)
                 .source_system("loader-test")
-                .build()?,
+                .build(&loader.kafka)?,
             Telemetry::new().sender(),
         )?;
         producer.excise([], topic, "test-key").await?;
-        let loader = test_loader(loader_config(), &HeartbeatRegistry::test())?;
+        let loader = test_loader(loader, &HeartbeatRegistry::test())?;
 
         let message = timeout(Duration::from_mins(1), loader.load_message(topic, 0, 0)).await??;
 
@@ -268,7 +268,7 @@ async fn test_concurrent_decode_error() -> color_eyre::Result<()> {
         let bad_offset = delivery.offset;
         let topic = Topic::from(topic_name);
 
-        let loader = Arc::new(test_loader(loader_config(), &HeartbeatRegistry::test())?);
+        let loader = Arc::new(test_loader(loader_config()?, &HeartbeatRegistry::test())?);
 
         // Launch 3 concurrent requests for same bad offset
         let mut handles = Vec::new();
@@ -321,7 +321,7 @@ async fn test_cache_permit_exhaustion() -> color_eyre::Result<()> {
         let config = LoaderConfiguration {
             max_permits: 20, // Allow many concurrent loads
             cache_size: 2,   // But only 2 cache permits
-            ..loader_config()
+            ..loader_config()?
         };
         let loader = Arc::new(test_loader(config, &HeartbeatRegistry::test())?);
 
@@ -382,11 +382,12 @@ async fn test_cross_partition_lso_contamination() -> color_eyre::Result<()> {
         let offsets_p0 = produce_messages_to_partition(topic_name, 0, 20).await?;
         let offsets_p1 = produce_messages_to_partition(topic_name, 1, 20).await?;
 
-        // Delete all of partition 1 except the last offset (lso = offsets_p1[19])
+        // Delete all of partition 1 except the last offset (lso =
+        // offsets_p1[19])
         let topic = Topic::from(topic_name);
         delete_records_multi(&topic, &[(1_i32, offsets_p1[19])]).await?;
 
-        let loader = Arc::new(test_loader(loader_config(), &HeartbeatRegistry::test())?);
+        let loader = Arc::new(test_loader(loader_config()?, &HeartbeatRegistry::test())?);
 
         // Fire requests concurrently across both partitions.
         // Partition 1 requests include deleted offsets (indices 0–18) and the

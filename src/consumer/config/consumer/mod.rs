@@ -12,13 +12,14 @@ use super::transactional::{
 };
 use super::{Assignor, PROSODY_GROUP_ID};
 use crate::ByteSize;
+use crate::KafkaCluster;
 use crate::kafka::validate_connections_max_idle;
 use crate::loader::KafkaLoaderConfiguration;
 use crate::otel::SpanRelation;
 use crate::util::{
     from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_duration_env,
     from_option_env, from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env,
-    from_vec_env, validate_non_zero,
+    validate_non_zero,
 };
 use derive_builder::Builder;
 use std::num::NonZeroU16;
@@ -27,22 +28,15 @@ use validator::Validate;
 
 mod builder;
 
-pub use builder::MockConfigurationError;
-
 /// Configuration for the Kafka consumer. The builder reads the environment
 /// variable of each field that the caller does not set.
 #[derive(Builder, Clone, Debug, Validate)]
 #[validate(schema(function = "validate_transactional"))]
+#[builder(build_fn(private, name = "finish"))]
 pub struct ConsumerConfiguration {
-    /// List of Kafka bootstrap servers.
-    ///
-    /// Environment variable: `PROSODY_BOOTSTRAP_SERVERS`
-    /// Default: None (must be specified)
-    ///
-    /// At least one server must be specified.
-    #[builder(default = "from_vec_env(\"PROSODY_BOOTSTRAP_SERVERS\")?", setter(into))]
-    #[validate(length(min = 1_u64))]
-    pub bootstrap_servers: Vec<String>,
+    /// The client supplies the same cluster to every component.
+    #[builder(setter(custom))]
+    pub kafka: KafkaCluster,
 
     /// Consumer group ID.
     ///
@@ -393,18 +387,6 @@ pub struct ConsumerConfiguration {
     )]
     #[validate(custom(function = "validate_interval"))]
     pub statistics_interval: Duration,
-
-    /// Use a mock consumer for testing purposes.
-    ///
-    /// Environment variable: `PROSODY_MOCK`
-    /// Default: false
-    ///
-    /// When true, uses a mock Kafka cluster instead of the bootstrap servers.
-    #[builder(
-        default = "from_env_with_fallback(\"PROSODY_MOCK\", false)?",
-        setter(into)
-    )]
-    pub mock: bool,
 
     /// Port for the probe server.
     ///

@@ -69,6 +69,7 @@ where
         T::Handler: EventHandler<Payload = C::Payload>,
     {
         consumer_config.validate()?;
+        let cassandra = trigger_store_config.cassandra(&consumer_config.kafka)?;
         keyed_state_config.validate()?;
 
         // The `settle` durability boundary never runs on this path, so a
@@ -107,8 +108,8 @@ where
             max_uncommitted: MaxUncommitted::without_scheduler(consumer_config),
         };
 
-        match (consumer_config.mock, trigger_store_config) {
-            (true, _) | (false, TriggerStoreConfiguration::InMemory) => {
+        match cassandra {
+            None => {
                 initialize_direct::<T, _, C>(
                     consumer_config,
                     handler_provider,
@@ -118,7 +119,7 @@ where
                 )
                 .await
             }
-            (false, TriggerStoreConfiguration::Cassandra(config)) => {
+            Some(config) => {
                 let store = CassandraStore::new(config)
                     .await
                     .map_err(StoreCreationError::from)?;

@@ -388,7 +388,7 @@ fn held_reader() -> Result<OutcomeReader> {
 fn reader() -> Result<OutcomeReader> {
     Ok(OutcomeReader::new(
         &LoaderConfiguration {
-            bootstrap_servers: vec![BOOTSTRAP.to_owned()],
+            kafka: crate::KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?,
             group_id: "prosody-test".to_owned(),
             rack: None,
             connections_max_idle: None,

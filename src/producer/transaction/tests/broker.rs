@@ -1,7 +1,6 @@
 //! Transactions against the Kafka broker of `docker-compose.yaml`.
 
 use super::{Owner, record};
-use crate::Topic;
 use crate::batch::Record;
 use crate::codec::JsonCodec;
 use crate::decision::limits::CLIENT;
@@ -12,6 +11,7 @@ use crate::producer::transaction::{
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::telemetry::Telemetry;
 use crate::test_util::kafka::{BOOTSTRAP, with_topic};
+use crate::{KafkaCluster, Topic};
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
 use futures::poll;
@@ -40,10 +40,10 @@ async fn read_committed_sees_only_committed_sends() -> Result<()> {
     let name = format!("transactions-{}", Uuid::new_v4());
     with_topic(&name, PARTITIONS, async |name| {
         let topic = Topic::from(name);
+        let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
         let config = ProducerConfiguration::builder()
-            .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
             .source_system("transaction-tests")
-            .build()?;
+            .build(&kafka)?;
         let transactions = TransactionConfiguration {
             max_concurrent_transactions: NonZeroU16::MIN,
             timeout: Duration::from_secs(30),

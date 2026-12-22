@@ -1,12 +1,16 @@
 use super::{CONNECTION_FAILURE, base_config, error_level, line_level};
 use crate::admin::AdminConfiguration;
 use crate::consumer::ConsumerConfiguration;
+use crate::consumer::startup::MaxUncommitted;
+use crate::loader::LoaderConfiguration;
 use crate::producer::ProducerConfiguration;
 use crate::test_util::kafka::near_bound;
+use crate::{KafkaCluster, KafkaClusterError};
 use color_eyre::Result;
 use quickcheck_macros::quickcheck;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use std::ptr;
 use std::time::Duration;
 use tracing::Level;
 use validator::Validate;
@@ -107,17 +111,16 @@ fn prop_idle_limits_accept_only_what_librdkafka_carries(
     let idle = near_bound(min, max, anchor, below, exponent);
     let servers = vec!["kafka:9092".to_owned()];
     let carried = (min..=max).contains(&idle);
+    let kafka = KafkaCluster::new(servers.clone())?;
 
     let consumer = ConsumerConfiguration::builder()
-        .bootstrap_servers(servers.clone())
         .group_id("idle")
         .connections_max_idle(idle)
-        .build()?;
+        .build(&kafka)?;
     let producer = ProducerConfiguration::builder()
-        .bootstrap_servers(servers.clone())
         .source_system("idle")
         .connections_max_idle(idle)
-        .build()?;
+        .build(&kafka)?;
     let admin = AdminConfiguration::builder()
         .bootstrap_servers(servers)
         .connections_max_idle(idle)
@@ -130,4 +133,59 @@ fn prop_idle_limits_accept_only_what_librdkafka_carries(
     ]
     .iter()
     .all(|&accepted| accepted == carried))
+}
+
+/// A client selects one cluster. Each role keeps its own connection limit.
+#[quickcheck]
+fn prop_roles_share_one_cluster(
+    ports: Vec<u16>,
+    producer_idle: u16,
+    consumer_idle: u16,
+    mock: bool,
+) -> Result<()> {
+    let mut servers = vec!["bootstrap:9092".to_owned()];
+    servers.extend(ports.into_iter().map(|port| format!("broker:{port}")));
+    assert!(matches!(
+        KafkaCluster::resolve(true, Some(servers.clone())),
+        Err(KafkaClusterError::ConflictingServers)
+    ));
+    assert!(matches!(
+        KafkaCluster::resolve(false, None),
+        Err(KafkaClusterError::MissingServer)
+    ));
+    for invalid in [vec![], vec!["broker:9092, ".to_owned()]] {
+        assert!(matches!(
+            KafkaCluster::new(invalid),
+            Err(KafkaClusterError::MissingServer)
+        ));
+    }
+    let kafka = KafkaCluster::resolve(mock, (!mock).then_some(servers.clone()))?;
+    assert_eq!(kafka.is_mock(), mock);
+    if !mock {
+        assert_eq!(kafka.bootstrap_servers(), servers);
+    }
+
+    let producer_idle = Duration::from_secs(62 + u64::from(producer_idle));
+    let consumer_idle = Duration::from_secs(62 + u64::from(consumer_idle));
+    let producer = ProducerConfiguration::builder()
+        .source_system("sender")
+        .connections_max_idle(producer_idle)
+        .build(&kafka)?;
+    let consumer = ConsumerConfiguration::builder()
+        .group_id("reader")
+        .connections_max_idle(consumer_idle)
+        .build(&kafka)?;
+    let loader = LoaderConfiguration::for_consumer(
+        &consumer,
+        MaxUncommitted::without_scheduler(&consumer),
+        None,
+    );
+
+    for role in [&consumer.kafka, &producer.kafka, &loader.kafka] {
+        assert!(ptr::eq(role.bootstrap_servers(), kafka.bootstrap_servers()));
+    }
+    assert_eq!(producer.connections_max_idle, Some(producer_idle));
+    assert_eq!(consumer.connections_max_idle, Some(consumer_idle));
+    assert_eq!(loader.connections_max_idle, Some(consumer_idle));
+    Ok(())
 }

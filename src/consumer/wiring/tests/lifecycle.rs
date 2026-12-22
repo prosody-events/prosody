@@ -4,6 +4,7 @@ use super::{
     Event, EventLog, RecordingBackend, RecordingDirectory, consumer_config, peer_config,
     retain_manager, start,
 };
+use crate::KafkaCluster;
 use crate::consumer::error::{ConsumerError, PeerInitError};
 use crate::consumer::{ConsumerConfiguration, Managers};
 use crate::heartbeat::HeartbeatRegistry;
@@ -183,12 +184,12 @@ async fn failed_startup_releases_the_probe_port() -> Result<()> {
     let port = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?
         .local_addr()?
         .port();
+    let kafka = KafkaCluster::new(vec!["127.0.0.1:1".to_owned()])?;
     let config = ConsumerConfiguration::builder()
-        .bootstrap_servers(vec!["127.0.0.1:1".to_owned()])
         .group_id("failed-startup-probe")
         .subscribed_topics(Vec::<String>::new())
         .probe_port(Some(port))
-        .build()?;
+        .build(&kafka)?;
     let managers: Arc<Managers> = Arc::default();
     let heartbeats = HeartbeatRegistry::new(config.group_id.clone(), config.stall_threshold);
     let log: EventLog = Arc::new(Mutex::new(Vec::new()));

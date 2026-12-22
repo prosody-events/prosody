@@ -439,7 +439,7 @@ fn report(case: Case, resent: &Resent) -> Result<()> {
 /// The outcome reader of a client under `limits` on the local broker.
 pub(super) fn prover(limits: Limits) -> Result<OutcomeReader> {
     let config = LoaderConfiguration {
-        bootstrap_servers: vec![BOOTSTRAP.to_owned()],
+        kafka: crate::KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?,
         group_id: "prosody-test".to_owned(),
         rack: None,
         connections_max_idle: None,

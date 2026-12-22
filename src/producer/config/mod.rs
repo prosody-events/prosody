@@ -1,6 +1,7 @@
 //! The producer configuration and the librdkafka settings derived from it.
 
 use super::header::allowance;
+use crate::KafkaCluster;
 use derive_builder::Builder;
 use rdkafka::ClientConfig;
 use std::env::var;
@@ -9,10 +10,8 @@ use validator::Validate;
 use whoami::hostname;
 
 use crate::kafka::{base_config, validate_connections_max_idle};
-use crate::mock_cluster_bootstrap;
 use crate::util::{
-    from_env, from_env_with_fallback, from_option_duration_env,
-    from_option_duration_env_with_fallback, from_vec_env, validate_non_zero,
+    from_env, from_option_duration_env, from_option_duration_env_with_fallback, validate_non_zero,
 };
 
 #[cfg(test)]
@@ -28,18 +27,11 @@ const PROSODY_SOURCE_SYSTEM: &str = "PROSODY_SOURCE_SYSTEM";
 /// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
 #[builder(field(vis = "pub(crate)"))]
+#[builder(build_fn(private, name = "finish"))]
 pub struct ProducerConfiguration {
-    /// List of Kafka bootstrap servers.
-    ///
-    /// Environment variable: `PROSODY_BOOTSTRAP_SERVERS`
-    /// Default: None (must be specified)
-    ///
-    /// Ordinary sends use these servers. Transactional sends use the bootstrap
-    /// servers of the consumer, so one transaction and its recovery use one
-    /// cluster.
-    #[builder(default = "from_vec_env(\"PROSODY_BOOTSTRAP_SERVERS\")?", setter(into))]
-    #[validate(length(min = 1_u64))]
-    pub bootstrap_servers: Vec<String>,
+    /// The client supplies the same cluster to every component.
+    #[builder(setter(custom))]
+    pub kafka: KafkaCluster,
 
     /// Close a broker connection after this long without traffic.
     ///
@@ -83,21 +75,25 @@ pub struct ProducerConfiguration {
     #[builder(default = "from_env(PROSODY_SOURCE_SYSTEM)?", setter(into))]
     #[validate(length(min = 1_u64))]
     pub source_system: String,
-
-    /// Use a mock producer for testing purposes.
-    ///
-    /// Environment variable: `PROSODY_MOCK`
-    /// Default: false
-    ///
-    /// Transactional sends use the setting of the consumer.
-    #[builder(
-        default = "from_env_with_fallback(\"PROSODY_MOCK\", false)?",
-        setter(into)
-    )]
-    pub mock: bool,
 }
 
 impl ProducerConfigurationBuilder {
+    /// Apply this producer's settings to the client's Kafka cluster.
+    ///
+    /// # Errors
+    ///
+    /// A required setting is missing or an environment value is invalid.
+    pub fn build(
+        &self,
+        kafka: &KafkaCluster,
+    ) -> Result<ProducerConfiguration, ProducerConfigurationBuilderError> {
+        Self {
+            kafka: Some(kafka.clone()),
+            ..self.clone()
+        }
+        .finish()
+    }
+
     /// Currently configured source system, if any.
     #[must_use]
     pub(crate) fn configured_source_system(&self) -> Option<String> {
@@ -175,12 +171,7 @@ pub(super) fn transactional_config(
 /// The settings of every producer: the base settings, the hostname as
 /// `client.id`, LZ4 compression, and idempotent delivery.
 fn common(config: &ProducerConfiguration) -> Result<ClientConfig, whoami::Error> {
-    let bootstrap = if config.mock {
-        mock_cluster_bootstrap()
-    } else {
-        config.bootstrap_servers.join(",")
-    };
-
+    let bootstrap = config.kafka.bootstrap_servers().join(",");
     let mut client_config = base_config(bootstrap, config.connections_max_idle);
     client_config
         .set("client.id", hostname()?)

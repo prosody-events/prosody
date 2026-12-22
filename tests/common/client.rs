@@ -7,7 +7,7 @@ use prosody::consumer::ConsumerConfiguration;
 use prosody::high_level::mode::Mode;
 use prosody::high_level::{CassandraHighLevelClient, ClientHandler, ConsumerBuilders};
 use prosody::producer::ProducerConfiguration;
-use prosody::{EventIdentity, Topic};
+use prosody::{EventIdentity, KafkaCluster, Topic};
 
 /// A pipeline client that subscribes to `sources` in `group`.
 /// Leave the default selection in place unless the test selects an input.
@@ -20,13 +20,11 @@ where
     T: ClientHandler,
     T::Payload: EventIdentity + Clone,
 {
+    let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
     let mut producer = ProducerConfiguration::builder();
-    producer
-        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-        .source_system("pipeline-test");
+    producer.source_system("pipeline-test");
     let mut consumer = ConsumerConfiguration::builder();
     consumer
-        .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
         .group_id(group)
         .probe_port(None)
         .subscribed_topics(sources.iter().map(Topic::to_string).collect::<Vec<_>>());
@@ -40,6 +38,7 @@ where
     };
     Ok(Box::pin(CassandraHighLevelClient::new(
         test_cassandra_config(),
+        &kafka,
         Mode::Pipeline,
         &mut producer,
         &consumers,
