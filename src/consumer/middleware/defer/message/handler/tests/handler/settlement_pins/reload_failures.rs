@@ -4,7 +4,6 @@ use crate::consumer::middleware::deduplication::DeduplicationError;
 use crate::consumer::middleware::defer::message::handler::{Completed, Reload};
 use crate::consumer::middleware::defer::message::store::MessageRetryCompletionResult;
 use crate::consumer::middleware::run::Outputs;
-use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::timers::datetime::CompactDateTimeError;
 use std::convert::Infallible;
 use std::future::ready;
@@ -40,55 +39,6 @@ async fn reload_permanent_failure_records_the_reloaded_id() -> Result<()> {
         fx.defer_store.is_deferred(&Key::from(KEY)).await?,
         None,
         "the commit hook removes the rejected message",
-    );
-    assert_eq!(committed.load(Ordering::SeqCst), 1, "the trigger commits");
-    Ok(())
-}
-
-/// A failed retry timer write leaves the queue head in place. The retry
-/// re-dispatch reloads that head again. The settle boundary records the head
-/// the final attempt loaded.
-#[tokio::test(start_paused = true)]
-async fn retry_redispatch_reloads_the_unchanged_head() -> Result<()> {
-    let fx = Fixture::new()?;
-    let expected = fx.seed_message(0);
-    fx.seed_message(1);
-    fx.defer_store
-        .defer_first_message(&Key::from(KEY), 0)
-        .await?;
-    fx.defer_store
-        .defer_additional_message(&Key::from(KEY), 1)
-        .await?;
-
-    let (session, _cell_store, _dirty, recorded) = fx.session(timer_event())?;
-    let scope = EventStateScope::new(session);
-    // Poison the FIRST timer op: attempt 1 reloads M1 and the leaf
-    // succeeds, then the cover fails Transient. The outer retry
-    // re-dispatches and attempt 2 reloads M1.
-    let context = MockEventContext::new()
-        .with_session(scope.handle())
-        .with_timer_failures(1, ErrorCategory::Transient);
-    let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
-
-    let retry_handler = retry(fx.handler.clone())?;
-    EventHandler::on_timer(&retry_handler, context, timer, DemandType::Normal).await;
-
-    assert_eq!(
-        fx.leaf.processed(),
-        vec![0, 0],
-        "the failed timer write kept the head, so attempt 2 reloaded M1",
-    );
-    assert_eq!(
-        recorded.lock().clone(),
-        vec![expected],
-        "the marker records under the head the final attempt loaded",
-    );
-    assert_eq!(
-        fx.defer_store
-            .get_next_deferred_message(&Key::from(KEY))
-            .await?,
-        Some((1, 0)),
-        "only the commit hook of the final attempt removes M1",
     );
     assert_eq!(committed.load(Ordering::SeqCst), 1, "the trigger commits");
     Ok(())
@@ -292,26 +242,31 @@ fn error_rows() -> Vec<Row> {
             Settlement::Bypassed,
         ),
         (
-            "Store rescue failure is Bypassed",
+            "A failed store step of a live event is Bypassed",
             Err(DeferError::Store(StagingError(ErrorCategory::Transient))),
             Settlement::Bypassed,
         ),
         (
-            "Timer rescue failure is Bypassed",
+            "A failed timer step of a live event is Bypassed",
             Err(DeferError::Timer(Box::new(StagingError(
                 ErrorCategory::Transient,
             )))),
             Settlement::Bypassed,
         ),
         (
-            "Loader rescue failure is Bypassed",
+            "A failed loader step of a live event is Bypassed",
             Err(DeferError::Loader(MemoryLoaderError::Closed)),
             Settlement::Bypassed,
         ),
         (
-            "CompactTime (backoff computation, Permanent) is Bypassed",
+            "A failed backoff computation of a live event is Bypassed",
             Err(DeferError::CompactTime(CompactDateTimeError::OutOfRange)),
             Settlement::Bypassed,
+        ),
+        (
+            "A failed step of a fire of the retry timer is Abandoned",
+            Err(DeferError::Store(StagingError(ErrorCategory::Transient)).in_fire()),
+            Settlement::Abandoned,
         ),
     ]
 }

@@ -506,10 +506,11 @@ through the same `settle`/`abandon`). Whether a dispatch settles the event at
 all is a pure function of the stack's final result: the crate-internal
 `Settlement` classification (`SettlementHandler::settlement`, one explicit
 impl per framework wrapper, the leaf handler minted at `into_provider`
-hardcoding `Final`) decides `Final` vs `Bypassed` before the error category is
-consulted; the message commit marker is read from the session's event identity
-(`message_marker()` — the message `EventRef`'s dedup id, or the
-deferred-reload's last-wins identity override), never deposited by middleware.
+hardcoding `Final`) decides `Final`, `Bypassed`, or `Abandoned` before the
+error category is consulted; the message commit marker is read from the
+session's event identity (`message_marker()` — the message `EventRef`'s dedup
+id, or the deferred-reload's last-wins identity override), never deposited by
+middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.

@@ -40,6 +40,10 @@ pub struct MockEventContext<P = Value, S = UnavailableState<P>> {
     /// The category the leading failures classify as.
     timer_fail_category: ErrorCategory,
 
+    /// Whether a leading failure applies its write before it fails, as a
+    /// write whose acknowledgment is lost does.
+    timer_fail_applies: bool,
+
     /// Keyed-state session descriptor binds route to; defaults to the
     /// [`UnavailableState`] stub.
     session: S,
@@ -76,6 +80,7 @@ where
             durable_timers: Arc::new(Mutex::new(Vec::new())),
             timer_fail_count: Arc::new(AtomicUsize::new(0)),
             timer_fail_category: ErrorCategory::Permanent,
+            timer_fail_applies: false,
             session: UnavailableState::new(),
             _payload: PhantomData,
         }
@@ -106,6 +111,7 @@ impl<P, S> MockEventContext<P, S> {
             durable_timers: self.durable_timers,
             timer_fail_count: self.timer_fail_count,
             timer_fail_category: self.timer_fail_category,
+            timer_fail_applies: self.timer_fail_applies,
             session,
             _payload: PhantomData,
         }
@@ -132,6 +138,16 @@ impl<P, S> MockEventContext<P, S> {
             timer_fail_count: Arc::new(AtomicUsize::new(count)),
             timer_fail_category: category,
             ..self
+        }
+    }
+
+    /// Make the first `count` timer schedules apply and then fail with
+    /// `category`, as a write whose acknowledgment is lost does.
+    #[must_use]
+    pub fn with_lost_timer_acks(self, count: usize, category: ErrorCategory) -> Self {
+        Self {
+            timer_fail_applies: true,
+            ..self.with_timer_failures(count, category)
         }
     }
 
@@ -235,6 +251,7 @@ where
             durable_timers: self.durable_timers.clone(),
             timer_fail_count: self.timer_fail_count.clone(),
             timer_fail_category: self.timer_fail_category,
+            timer_fail_applies: self.timer_fail_applies,
             session: self.session.in_middleware(proof),
             _payload: PhantomData,
         }
@@ -269,7 +286,7 @@ where
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         let result = self.timer_result();
-        if result.is_ok() {
+        if result.is_ok() || self.timer_fail_applies {
             self.durable_timers.lock().push((time, timer_type));
         }
         future::ready(result)
@@ -281,7 +298,7 @@ where
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         let result = self.timer_result();
-        if result.is_ok() {
+        if result.is_ok() || self.timer_fail_applies {
             // Type-scoped singleton overwrite, like the real store.
             let mut timers = self.durable_timers.lock();
             timers.retain(|(_, t)| *t != timer_type);

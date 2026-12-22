@@ -10,7 +10,8 @@
 //! 2. **Coverage**: A key with a non-empty deferred queue has a scheduled retry
 //!    timer. Every queue write follows the timer write that covers it. A failed
 //!    timer write leaves the queue unchanged, and the redelivery repeats the
-//!    step.
+//!    step. A failed step of a fire of the retry timer never commits that
+//!    timer: see [`DeferError::Fire`].
 //!
 //! 3. **Completion**: A queue entry leaves the queue only after settle recorded
 //!    the dedup id of its fire, when it could, and tried the trigger commit. A
@@ -346,12 +347,13 @@ where
             Err(DeferError::Handler(error) | DeferError::Rejected(error, _)) => {
                 T::settlement(Err(error))
             }
-            // `Deferred`/`Skipped`/`NoInner` — parked for retry / handled at
-            // the load layer / queued behind: the outcome lives in the defer
-            // queue, so nothing here may stage or record — the reload must
-            // re-run unfiltered. The error rows are the defer layer's own
-            // rescue failing (store/timer/loader/backoff computation) — a
-            // layer failure, never the event's outcome.
+            // A failed step of a fire of the queue's retry timer: the trigger
+            // must fire again, so settle never commits it.
+            Err(DeferError::Fire(_)) => Settlement::Abandoned,
+            // The defer queue holds the outcome of these rows, so nothing
+            // here may stage or record. The reload must run again unfiltered.
+            // The error rows are a failed step of the defer layer on a live
+            // event, never the outcome of the event.
             Ok(
                 MessageDeferOutput::Deferred(_)
                 | MessageDeferOutput::Skipped(_)
