@@ -33,6 +33,7 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                     &TimerTraceEvent::ApplicationTimer(ApplicationTimerEvent {
                         key_idx: 0,
                         time: first,
+                        tag: 0,
                         outcome: ApplicationTimerOutcome::Transient { defer: true },
                     }),
                     None,
@@ -43,6 +44,7 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                     &TimerTraceEvent::ApplicationTimer(ApplicationTimerEvent {
                         key_idx: 0,
                         time: second,
+                        tag: 1,
                         outcome: ApplicationTimerOutcome::Queued,
                     }),
                     None,
@@ -54,6 +56,7 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
                     &TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
                         key_idx: 0,
                         expected_time: first,
+                        tag: 0,
                         outcome: DeferredTimerOutcome::Success,
                     }),
                     Some(Fault::Timer(operation, kind)),

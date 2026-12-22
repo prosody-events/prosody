@@ -13,14 +13,15 @@ use super::types::{
 use super::{HandlerOutcome, TEST_RUNTIME, TestHarness};
 use crate::Key;
 use crate::consumer::DemandType;
+use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use crate::tracing::init_test_logging;
 use ahash::HashMap;
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::{WrapErr, eyre};
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tracing::Span;
 
@@ -28,62 +29,52 @@ use tracing::Span;
 // Trace Model (for invariant verification)
 // ============================================================================
 
-/// Simple model tracking deferred state per key.
+/// Each time retains its first delivery and at most one distinct successor.
 #[derive(Debug, Default)]
 struct TraceModel {
-    /// Key -> (sorted times, retry count)
-    deferred: HashMap<Key, (BTreeSet<CompactDateTime>, u32)>,
+    deferred: HashMap<Key, BTreeMap<CompactDateTime, Deliveries>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Deliveries {
+    current: i32,
+    next: Option<i32>,
 }
 
 impl TraceModel {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn is_deferred(&self, key: &Key) -> bool {
-        self.deferred
-            .get(key)
-            .is_some_and(|(times, _)| !times.is_empty())
-    }
-
-    fn defer_first(&mut self, key: Key, time: CompactDateTime) {
-        let entry = self
+    fn defer(&mut self, key: Key, time: CompactDateTime, tag: i32) {
+        let row = self
             .deferred
             .entry(key)
-            .or_insert_with(|| (BTreeSet::new(), 0));
-        entry.0.insert(time);
-        entry.1 = 0;
-    }
-
-    fn queue_behind(&mut self, key: &Key, time: CompactDateTime) {
-        if let Some(entry) = self.deferred.get_mut(key) {
-            entry.0.insert(time);
+            .or_default()
+            .entry(time)
+            .or_insert(Deliveries {
+                current: tag,
+                next: None,
+            });
+        if row.current != tag {
+            row.next.get_or_insert(tag);
         }
     }
 
-    fn complete_head(&mut self, key: &Key) -> Option<CompactDateTime> {
-        let entry = self.deferred.get_mut(key)?;
-        let head = *entry.0.first()?;
-        entry.0.remove(&head);
-        if entry.0.is_empty() {
-            self.deferred.remove(key);
-            None
-        } else {
-            entry.1 = 0;
-            entry.0.first().copied()
+    fn complete_head(&mut self, key: &Key) {
+        if let Some(rows) = self.deferred.get_mut(key)
+            && let Some(mut head) = rows.first_entry()
+        {
+            if let Some(current) = head.get_mut().next.take() {
+                head.get_mut().current = current;
+            } else {
+                head.remove();
+            }
+            if rows.is_empty() {
+                self.deferred.remove(key);
+            }
         }
     }
 
-    fn increment_retry(&mut self, key: &Key) {
-        if let Some(entry) = self.deferred.get_mut(key) {
-            entry.1 = entry.1.saturating_add(1);
-        }
-    }
-
-    fn get_head(&self, key: &Key) -> Option<CompactDateTime> {
-        self.deferred
-            .get(key)
-            .and_then(|(times, _)| times.first().copied())
+    fn get_head(&self, key: &Key) -> Option<(CompactDateTime, &Deliveries)> {
+        let (&time, deliveries) = self.deferred.get(key)?.first_key_value()?;
+        Some((time, deliveries))
     }
 }
 
@@ -94,21 +85,18 @@ impl TraceModel {
 impl Arbitrary for TimerTrace {
     fn arbitrary(g: &mut Gen) -> Self {
         let key_count = (usize::arbitrary(g) % 3) + 2; // 2-4 keys
-        let event_count = (usize::arbitrary(g) % 15) + 5; // 5-19 events
+        let event_count = (u8::arbitrary(g) % 15) + 5; // 5-19 events
 
-        let mut model = TraceModel::new();
-        let mut events = Vec::with_capacity(event_count);
+        let mut model = TraceModel::default();
+        let mut events = Vec::with_capacity(usize::from(event_count));
 
-        for _ in 0..event_count {
+        for tag in 0..event_count {
             let key_idx = usize::arbitrary(g) % key_count;
             let key = test_key(key_idx);
-            let time = CompactDateTime::from(u32::arbitrary(g) % 10000 + 1000);
-
-            if model.is_deferred(&key) {
-                generate_deferred_key_event(g, &mut model, &mut events, key_idx, &key, time);
-            } else {
-                generate_non_deferred_event(g, &mut model, &mut events, key_idx, key, time);
-            }
+            let head = model.get_head(&key).map(|(time, _)| time);
+            let event = generate_event(g, key_idx, i32::from(tag), head);
+            update_model(&mut model, &event);
+            events.push(event);
         }
 
         Self { events, key_count }
@@ -126,79 +114,48 @@ impl Arbitrary for TimerTrace {
     }
 }
 
-/// Generates an event for a key that is already deferred.
-fn generate_deferred_key_event(
+fn generate_event(
     g: &mut Gen,
-    model: &mut TraceModel,
-    events: &mut Vec<TimerTraceEvent>,
     key_idx: usize,
-    key: &Key,
-    time: CompactDateTime,
-) {
-    // Key is deferred - can either queue or fire retry
-    if bool::arbitrary(g) {
-        // Fire retry timer
-        if let Some(expected_time) = model.get_head(key) {
-            let outcome = match u8::arbitrary(g) % 3 {
-                0 => DeferredTimerOutcome::Success,
-                1 => DeferredTimerOutcome::Permanent,
-                _ => DeferredTimerOutcome::Transient,
-            };
-
-            // Update model
-            match outcome {
-                DeferredTimerOutcome::Success | DeferredTimerOutcome::Permanent => {
-                    model.complete_head(key);
-                }
-                DeferredTimerOutcome::Transient => {
-                    model.increment_retry(key);
-                }
-            }
-
-            events.push(TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
-                key_idx,
-                expected_time,
-                outcome,
-            }));
-        }
-    } else {
-        // Queue behind existing
-        model.queue_behind(key, time);
-        events.push(TimerTraceEvent::ApplicationTimer(ApplicationTimerEvent {
+    tag: i32,
+    head: Option<CompactDateTime>,
+) -> TimerTraceEvent {
+    if let Some(expected_time) = head
+        && bool::arbitrary(g)
+    {
+        let outcome = match u8::arbitrary(g) % 3 {
+            0 => DeferredTimerOutcome::Success,
+            1 => DeferredTimerOutcome::Permanent,
+            _ => DeferredTimerOutcome::Transient,
+        };
+        return TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
             key_idx,
-            time,
-            outcome: ApplicationTimerOutcome::Queued,
-        }));
+            expected_time,
+            outcome,
+        });
     }
-}
 
-/// Generates an event for a key that is not yet deferred.
-fn generate_non_deferred_event(
-    g: &mut Gen,
-    model: &mut TraceModel,
-    events: &mut Vec<TimerTraceEvent>,
-    key_idx: usize,
-    key: Key,
-    time: CompactDateTime,
-) {
-    // Key not deferred - application timer fires
-    let outcome = match u8::arbitrary(g) % 4 {
-        0 => ApplicationTimerOutcome::Success,
-        1 => ApplicationTimerOutcome::Permanent,
-        _ => {
-            let defer = bool::arbitrary(g);
-            if defer {
-                model.defer_first(key, time);
-            }
-            ApplicationTimerOutcome::Transient { defer }
+    let time = match head {
+        Some(time) if u8::arbitrary(g) % 4 == 0 => time,
+        _ => CompactDateTime::from(u32::arbitrary(g) % 10000 + 1000),
+    };
+    let outcome = if head.is_some() {
+        ApplicationTimerOutcome::Queued
+    } else {
+        match u8::arbitrary(g) % 4 {
+            0 => ApplicationTimerOutcome::Success,
+            1 => ApplicationTimerOutcome::Permanent,
+            _ => ApplicationTimerOutcome::Transient {
+                defer: bool::arbitrary(g),
+            },
         }
     };
-
-    events.push(TimerTraceEvent::ApplicationTimer(ApplicationTimerEvent {
+    TimerTraceEvent::ApplicationTimer(ApplicationTimerEvent {
         key_idx,
         time,
+        tag,
         outcome,
-    }));
+    })
 }
 
 fn test_key(idx: usize) -> Key {
@@ -220,7 +177,7 @@ fn prop_fifo_order(trace: TimerTrace) -> color_eyre::Result<()> {
 
     TEST_RUNTIME.block_on(async {
         let harness = TestHarness::new()?;
-        let mut model = TraceModel::new();
+        let mut model = TraceModel::default();
 
         for event in &events {
             // For DeferredTimer events, verify FIFO before execution
@@ -228,7 +185,7 @@ fn prop_fifo_order(trace: TimerTrace) -> color_eyre::Result<()> {
                 let key = test_key(deferred_event.key_idx);
                 if model
                     .get_head(&key)
-                    .is_some_and(|expected_time| expected_time != deferred_event.expected_time)
+                    .is_some_and(|(expected_time, _)| expected_time != deferred_event.expected_time)
                 {
                     return Err(color_eyre::eyre::eyre!(
                         "FIFO violation: expected {:?} but trace has {:?}",
@@ -273,8 +230,7 @@ async fn execute_application_timer(
     harness: &TestHarness,
     event: &ApplicationTimerEvent,
 ) -> color_eyre::Result<()> {
-    let key = test_key(event.key_idx);
-    let trigger = Trigger::new(key, event.time, TimerType::Application, Span::current());
+    let trigger = event.trigger(test_key(event.key_idx));
 
     // Configure handler based on expected outcome
     match &event.outcome {
@@ -403,33 +359,59 @@ fn verify_deferred_timer_result(
 fn update_model(model: &mut TraceModel, event: &TimerTraceEvent) {
     match event {
         TimerTraceEvent::ApplicationTimer(app_event) => {
-            let key = test_key(app_event.key_idx);
-            match &app_event.outcome {
-                ApplicationTimerOutcome::Success | ApplicationTimerOutcome::Permanent => {
-                    // No model change
-                }
-                ApplicationTimerOutcome::Transient { defer } => {
-                    if *defer {
-                        model.defer_first(key, app_event.time);
-                    }
-                }
-                ApplicationTimerOutcome::Queued => {
-                    model.queue_behind(&key, app_event.time);
-                }
+            if matches!(
+                app_event.outcome,
+                ApplicationTimerOutcome::Transient { defer: true }
+                    | ApplicationTimerOutcome::Queued
+            ) {
+                model.defer(test_key(app_event.key_idx), app_event.time, app_event.tag);
             }
         }
-        TimerTraceEvent::DeferredTimer(def_event) => {
-            let key = test_key(def_event.key_idx);
-            match &def_event.outcome {
-                DeferredTimerOutcome::Success | DeferredTimerOutcome::Permanent => {
-                    model.complete_head(&key);
-                }
-                DeferredTimerOutcome::Transient => {
-                    model.increment_retry(&key);
-                }
+        TimerTraceEvent::DeferredTimer(event) => {
+            if !matches!(event.outcome, DeferredTimerOutcome::Transient) {
+                model.complete_head(&test_key(event.key_idx));
             }
         }
     }
+}
+
+async fn check_event(
+    harness: &TestHarness,
+    model: &mut TraceModel,
+    event: &TimerTraceEvent,
+) -> color_eyre::Result<()> {
+    let key = match event {
+        TimerTraceEvent::ApplicationTimer(event) => test_key(event.key_idx),
+        TimerTraceEvent::DeferredTimer(event) => {
+            let key = test_key(event.key_idx);
+            assert_eq!(
+                model.get_head(&key).map(|(time, _)| time),
+                Some(event.expected_time),
+                "{event:?} does not select the expected delivery"
+            );
+            key
+        }
+    };
+    execute_event(harness, event)
+        .await
+        .wrap_err_with(|| format!("Timer event: {event:?}"))?;
+    update_model(model, event);
+    let actual = harness
+        .store
+        .get_next_deferred_timer(&key)
+        .await?
+        .map(|row| {
+            (
+                row.trigger.time,
+                row.trigger.tag,
+                row.next.map(|next| next.tag),
+            )
+        });
+    let expected = model
+        .get_head(&key)
+        .map(|(time, row)| (time, row.current, row.next));
+    assert_eq!(actual, expected, "{event:?}");
+    Ok(())
 }
 
 fn is_expected_error(error: &color_eyre::Report) -> bool {
