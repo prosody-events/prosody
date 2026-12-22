@@ -21,7 +21,7 @@
 //!
 //! # Deleted Offset Handling
 //!
-//! Two Kafka mechanisms can make an offset unreadable:
+//! Three Kafka mechanisms can make an offset unreadable:
 //!
 //! - **Truncation** (time-based retention, `delete_records`): a contiguous
 //!   prefix of the partition is removed and the Log Start Offset (LSO)
@@ -29,17 +29,21 @@
 //! - **Compaction**: individual messages are removed by key, leaving holes
 //!   anywhere in the log. The LSO does not move; seeking to a compacted offset
 //!   delivers the next surviving message after the hole.
+//! - **Transaction gap**: the loader reads committed records only, so it never
+//!   delivers an aborted record or a transaction marker. Seeking to one
+//!   delivers the next readable message. A load behind an open transaction
+//!   waits until the transaction ends.
 //!
-//! The loader handles both cases identically:
+//! The loader handles all three cases identically:
 //!
 //! 1. **Assign/seek**: rdkafka automatically positions past the missing offset
-//!    in both cases.
+//!    in each case.
 //! 2. **Lazy validation**: when a message arrives at offset M, any pending
 //!    requests in `[pending_seek, M)` are classified as deleted.
 //! 3. **Explicit errors**: returns [`KafkaLoaderError::OffsetDeleted`] carrying
 //!    `next_offset` — the offset of the first message the broker actually
-//!    delivered. For truncation this equals the LSO; for a compaction hole it
-//!    is the next surviving message after the gap.
+//!    delivered. For truncation this equals the LSO. For a compaction hole or a
+//!    transaction gap, it is the next readable message after the gap.
 //!
 //! This approach avoids upfront offset validation (which requires metadata
 //! queries) and lets rdkafka handle offset recovery automatically.
@@ -136,6 +140,10 @@ impl<P> Waiter<P> {
 
 mod config;
 mod error;
+// Partition recovery will call this module. Until then, only its tests compile
+// it, as with `crate::decision`.
+#[cfg(test)]
+mod outcome;
 mod request;
 mod worker;
 
@@ -218,13 +226,7 @@ where
     /// reaches Kafka. It uses manual partition assignment (`assign()`) and
     /// never commits offsets, so it does not participate in consumer group
     /// coordination.
-    ///
-    /// The consumer is configured with:
-    /// - `client.id`: hostname or UUID (unique per instance)
-    /// - `group.id`: `{config.group_id}.loader`
-    /// - `auto.offset.reset=earliest` for recovery from deleted offsets
-    /// - `enable.auto.commit=false` (manual offset management)
-    /// - `enable.auto.offset.store=false` (manual seek/assign)
+    /// The private `client_config` function gives its settings.
     ///
     /// # Errors
     ///
@@ -314,7 +316,8 @@ fn loader_capacity(max_uncommitted: usize) -> usize {
 
 /// The loader consumer's librdkafka configuration. It joins the group
 /// `{group_id}.loader` but never commits, and it fetches the rack's replica
-/// when [`LoaderConfiguration::rack`] is set.
+/// when [`LoaderConfiguration::rack`] is set. Like the primary consumer, it
+/// reads ordinary records and committed transactional records only.
 ///
 /// Point lookups do not benefit from prefetch, so the queue holds one message.
 /// A full queue postpones the next fetch by `fetch.queue.backoff.ms`, and the
@@ -330,6 +333,7 @@ fn client_config(config: &LoaderConfiguration, client_id: &str) -> ClientConfig 
     client_config
         .set("client.id", client_id)
         .set("group.id", format!("{}.loader", config.group_id))
+        .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "earliest")

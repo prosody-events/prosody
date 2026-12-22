@@ -129,7 +129,7 @@ impl Record {
     /// The span of a send or an excise, as a child of the call's trace
     /// context. It has the fields of the span of `ProsodyProducer::send_owned`.
     /// One span covers the enqueue and the delivery of the record.
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         let span = if let Some(payload) = &self.payload {
             info_span!(
                 "send",
@@ -156,6 +156,20 @@ impl Record {
         };
         context_with_parent(&span, self.context.clone());
         span
+    }
+
+    /// The bytes of the record before compression: its key, its value, and
+    /// the headers that the producer adds for `source_system`, as
+    /// [`header_bytes`](crate::producer::header_bytes) counts them.
+    // The transactional producer measures records with it. Until the consumer
+    // sends transactions, only its tests compile it.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self, source_system: &str) -> usize {
+        use crate::producer::header_bytes;
+
+        self.key.len()
+            + self.payload.as_ref().map_or(0, |payload| payload.len())
+            + header_bytes(source_system, &self.id, &self.context)
     }
 }
 
