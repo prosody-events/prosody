@@ -30,6 +30,7 @@ async fn timer_source_survives_until_the_send_decision() -> Result<()> {
     use futures::{StreamExt, pin_mut};
     use serde_json::{Value, json};
     use std::{sync::Arc, time::Duration};
+    use tokio::time::timeout;
     use tracing::Span;
     let telemetry = Telemetry::new();
     let store = memory_store(test_segment("tx-daily", 300_u32));
@@ -43,7 +44,7 @@ async fn timer_source_survives_until_the_send_decision() -> Result<()> {
     timers
         .schedule(TimerRequest::new(key.clone(), past, kind, Span::none()))
         .await?;
-    let delivery = tokio::time::timeout(Duration::from_secs(10), stream.next())
+    let delivery = timeout(Duration::from_secs(10), stream.next())
         .await?
         .ok_or_eyre("unavailable timer")?
         .fire()
