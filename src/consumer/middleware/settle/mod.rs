@@ -172,8 +172,11 @@ pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), State
         let recorded = recorded.ok_or(StateAccessError::Terminated)?;
         // The decision clears only after the records of the calls that it
         // completes. A stopped record keeps it for recovery.
-        if let Some(batch) = checkpoint.batch.take() {
-            steps.transactional().retire(batch, &recorded).await;
+        if let Some(batch) = checkpoint.batch.take()
+            && !steps.transactional().retire(batch, &recorded).await
+        {
+            steps.give_to_recovery();
+            return Err(StateAccessError::Terminated);
         }
         Ok(())
     })

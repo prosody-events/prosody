@@ -11,6 +11,7 @@ use super::{Completes, Destinations, Plan, Publishable, SessionStage, Transactio
 use crate::Topic;
 use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::consumer::middleware::Recorded;
+use crate::decision::Source;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter};
 use crate::decision::{
@@ -20,16 +21,16 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::producer::transaction::{Factory, Ownership, Requester, TransactionError, Transactions};
 use crate::state::fanout::CollectionBudget;
 use crate::state::retry::DURABILITY_RETRY_DELAY;
-use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::{DecisionRun, MarkerIdentity, Reload, StateLifecycle};
 use crate::timers::duration::CompactDuration;
-use batch::{Link, Outcome};
+use batch::{Link, Outcome, Progress, Release};
 use futures::future::try_join_all;
 use join::{Open, Planned};
 use smallvec::SmallVec;
 use std::future::{Future, pending};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
@@ -111,13 +112,20 @@ struct Idle<S> {
 }
 
 /// What the segment row holds while no batch holds its writer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     /// Empty bytes: no batch needs recovery.
     Clear,
     /// The decision of a batch whose every member retired. The next decision
     /// replaces it, or the last batch task clears it.
-    Retired,
+    Retired(watch::Sender<Progress>),
+}
+
+impl Row {
+    fn replaced(self) {
+        if let Self::Retired(progress) = self {
+            progress.send_replace(Progress::Ended);
+        }
+    }
 }
 
 /// The work of one member whose records arrived in the open transaction of
@@ -135,11 +143,13 @@ pub(crate) struct Prepared {
 /// A member of a batch whose decision is durable.
 pub(crate) struct Decided {
     link: Link,
+    release: Release,
 }
 
 /// A member of a batch whose transaction committed.
 pub(crate) struct Retiring {
     link: Link,
+    release: Release,
 }
 
 /// The slot lock that a batch holds while it takes the writer. Its release
@@ -277,9 +287,16 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
             );
             return Err(Undecided::Aborted);
         }
+        let release = match run.source {
+            Source::Timer {
+                reload: Some(Reload::Timer(_)),
+                ..
+            } => Release::Replaced,
+            _ => Release::Retired,
+        };
         loop {
             match link.decided(run).await {
-                Outcome::Decided => return Ok(Decided { link }),
+                Outcome::Decided => return Ok(Decided { link, release }),
                 Outcome::Undecided(undecided) => return Err(undecided),
                 Outcome::Again(again) => run = again,
             }
@@ -438,12 +455,16 @@ where
     }
 
     async fn commit(&self, publishable: Publishable<Decided>) -> Option<Retiring> {
-        let Decided { link } = publishable.into_decided();
-        link.committed().await.then_some(Retiring { link })
+        let Decided { link, release } = publishable.into_decided();
+        link.committed().await.then_some(Retiring { link, release })
     }
 
-    async fn retire(&self, committed: Retiring, _recorded: &Recorded) {
-        committed.link.retired().await;
+    async fn retire(&self, committed: Retiring, _recorded: &Recorded) -> bool {
+        let released = committed.link.retired(committed.release).await;
+        if !released {
+            self.inner.stopped.store(true, Ordering::Release);
+        }
+        released
     }
 }
 

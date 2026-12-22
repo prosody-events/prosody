@@ -70,6 +70,9 @@ where
     if !sources.retire_timer(&recorded).await {
         return Err(Unpublished::Stopped);
     }
-    transactional.retire(committed, &recorded).await;
-    Ok(recorded)
+    transactional
+        .retire(committed, &recorded)
+        .await
+        .then_some(recorded)
+        .ok_or(Unpublished::Stopped)
 }

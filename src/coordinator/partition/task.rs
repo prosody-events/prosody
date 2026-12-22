@@ -134,7 +134,7 @@ where
                 return batch.release(progress, &members, |_| end.clone());
             }
         };
-        let Some(Idle { writer, .. }) = slot.guard.take() else {
+        let Some(Idle { writer, row }) = slot.guard.take() else {
             confirm(lease.abort().await);
             return batch.release(progress, &members, undecided(Undecided::Aborted));
         };
@@ -151,6 +151,7 @@ where
             drop(slot);
             return batch.release(progress, &members, undecided(Undecided::Lost));
         };
+        row.replaced();
         progress.send_replace(Progress::Decided);
 
         if !self.publish(batch, &members, lease).await {
@@ -161,9 +162,8 @@ where
         }
         progress.send_replace(Progress::Committed);
         if batch.gather(&members, Step::Retired).await {
-            self.hand_back(&mut slot, writer).await;
+            self.hand_back(&mut slot, writer, progress).await;
         }
-        progress.send_replace(Progress::Ended);
     }
 
     /// Cancel checkout when every member left. Hold the admission lock
@@ -320,15 +320,24 @@ where
     /// Puts `writer` back after every member retired. While another batch
     /// task lives, the row keeps the retired decision, and the next decision
     /// replaces it. Otherwise the row clears.
-    async fn hand_back(&self, slot: &mut Slot<S>, writer: DecisionWriter<S>) {
+    async fn hand_back(
+        &self,
+        slot: &mut Slot<S>,
+        writer: DecisionWriter<S>,
+        progress: &watch::Sender<Progress>,
+    ) {
         if self.batches.load(Ordering::Acquire) > 1 {
+            progress.send_replace(Progress::Retained);
             *slot.guard = Some(Idle {
                 writer,
-                row: Row::Retired,
+                row: Row::Retired(progress.clone()),
             });
             return;
         }
         *slot.guard = self.clear(writer).await;
+        if slot.guard.is_some() {
+            progress.send_replace(Progress::Ended);
+        }
     }
 
     /// Ends the task. The last batch task of the partition clears a retired
@@ -347,7 +356,7 @@ where
         let retired = matches!(
             &*slot.guard,
             Some(Idle {
-                row: Row::Retired,
+                row: Row::Retired(_),
                 ..
             })
         );
@@ -356,6 +365,9 @@ where
             && let Some(idle) = slot.guard.take()
         {
             *slot.guard = self.clear(idle.writer).await;
+            if slot.guard.is_some() {
+                idle.row.replaced();
+            }
         }
     }
 

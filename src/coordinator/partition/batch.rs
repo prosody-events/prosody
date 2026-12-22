@@ -27,8 +27,7 @@ pub(super) struct Batch {
     /// Wakes the task after a member reports a step. The task is the only
     /// waiter, so a report before its wait keeps one permit.
     pub(super) changed: Notify,
-    /// The progress of the batch. Only the task sends it, so the channel
-    /// closes when the task ends.
+    /// The writer retains the sender until the next decision or clear.
     progress: watch::Receiver<Progress>,
 }
 
@@ -87,8 +86,17 @@ pub(super) enum Progress {
     /// Kafka did not commit, or a member left after the decision. Recovery
     /// owns the batch.
     Stopped,
-    /// Every member retired or left, and the batch ended.
+    /// The members retired. The decision still occupies the row.
+    Retained,
+    /// The writer confirmed the next decision or clear.
     Ended,
+}
+
+/// A deferred timer must keep its retry proof until the old decision goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Release {
+    Retired,
+    Replaced,
 }
 
 /// The place of one member in its batch. The batch only appends entries,
@@ -265,17 +273,22 @@ impl Link {
         let ended = |progress: Progress| {
             matches!(
                 progress,
-                Progress::Committed | Progress::Stopped | Progress::Ended
+                Progress::Committed | Progress::Stopped | Progress::Retained | Progress::Ended
             )
         };
         self.wait(ended).await == Some(Progress::Committed)
     }
 
     /// Reports that the member recorded its dedup IDs and retired any fired
-    /// timer. Waits for the batch to end.
-    pub(super) async fn retired(&self) {
+    /// timer. Only the member waits. The batch task must return the writer.
+    pub(super) async fn retired(&self, release: Release) -> bool {
         self.report(|entry| entry.step = Step::Retired);
-        self.wait(|progress| progress == Progress::Ended).await;
+        self.wait(|progress| {
+            progress == Progress::Ended
+                || (release == Release::Retired && progress == Progress::Retained)
+        })
+        .await
+        .is_some()
     }
 
     /// Leave under the same lock that freezes the batch. Only a frozen

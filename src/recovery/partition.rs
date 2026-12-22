@@ -253,10 +253,11 @@ where
         self.coordinator()?.commit(publishable).await
     }
 
-    async fn retire<'a>(&'a self, committed: Self::Committed, recorded: &'a Recorded) {
-        if let Some(coordinator) = self.coordinator() {
-            coordinator.retire(committed, recorded).await;
-        }
+    async fn retire<'a>(&'a self, committed: Self::Committed, recorded: &'a Recorded) -> bool {
+        let Some(coordinator) = self.coordinator() else {
+            return false;
+        };
+        coordinator.retire(committed, recorded).await
     }
 }
 

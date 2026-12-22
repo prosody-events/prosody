@@ -207,12 +207,13 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// It waits until every run of the batch retired. The partition
     /// can then decide its next batch, whose decision replaces this one. When
     /// no later batch runs, the decision clears. The write retries until it
-    /// succeeds or the client loses the partition.
+    /// succeeds or the client loses the partition. A deferred timer waits
+    /// for that write. A lost confirmation returns false.
     fn retire<'a>(
         &'a self,
         committed: Self::Committed,
         recorded: &'a Recorded,
-    ) -> impl Future<Output = ()> + Send + 'a;
+    ) -> impl Future<Output = bool> + Send + 'a;
 }
 
 /// A source partition that never sends transactionally. It never prepares, so
@@ -273,7 +274,7 @@ impl Transactional for () {
         &'a self,
         _committed: Infallible,
         _recorded: &'a Recorded,
-    ) -> impl Future<Output = ()> + Send + 'a {
+    ) -> impl Future<Output = bool> + Send + 'a {
         pending()
     }
 }
