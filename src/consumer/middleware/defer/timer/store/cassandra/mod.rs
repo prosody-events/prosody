@@ -184,18 +184,15 @@ impl CassandraTimerDeferStore {
         let (head, ttl) = match hint {
             Some(row) if row.tag.is_some() => (row.decode(self, start, next_ttl)?, next_ttl),
             hint => {
-                let candidate = match hint {
+                let mut candidate = match hint {
                     Some(hint) => self.lookup(*segment_id, key, hint.time).await?,
                     None => None,
                 };
-                let mut row = match candidate {
-                    Some(row) => row,
-                    None => {
-                        let Some(row) = self.first(*segment_id, key, None, bound).await? else {
-                            return Ok(Cached::lasting(None));
-                        };
-                        row
-                    }
+                if candidate.is_none() {
+                    candidate = self.first(*segment_id, key, None, bound).await?;
+                }
+                let Some(mut row) = candidate else {
+                    return Ok(Cached::lasting(None));
                 };
                 let ttl = row.ttl()?;
                 self.repair(*segment_id, key, &mut row, ttl).await?;
@@ -268,7 +265,7 @@ impl CassandraTimerDeferStore {
         let result = match after {
             Some(time) if i32::from(time) == last => None,
             Some(time) => {
-                let query = if i32::from(time) < 0 {
+                let query = if i32::from(time) < 0_i32 {
                     &q.probe_next_negative
                 } else {
                     &q.probe_next
@@ -280,7 +277,7 @@ impl CassandraTimerDeferStore {
                         .map_err(CassandraStoreError::from)?,
                 )?
             }
-            None if last < 0 => None,
+            None if last < 0_i32 => None,
             None => probed(
                 self.session()
                     .execute_unpaged(&q.probe_min, (segment, key))
@@ -288,7 +285,7 @@ impl CassandraTimerDeferStore {
                     .map_err(CassandraStoreError::from)?,
             )?,
         };
-        let row = if result.is_none() && after.is_none_or(|time| i32::from(time) >= 0) {
+        let row = if result.is_none() && after.is_none_or(|time| i32::from(time) >= 0_i32) {
             probed(
                 self.session()
                     .execute_unpaged(&q.probe_negative, (segment, key))

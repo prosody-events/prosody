@@ -93,7 +93,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             {
                 times.extend(time);
             }
-            let split = times.partition_point(|&time| i32::from(time) < 0);
+            let split = times.partition_point(|&time| i32::from(time) < 0_i32);
             times.rotate_left(split);
             Ok(times)
         }

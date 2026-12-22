@@ -120,7 +120,7 @@ cassandra_queries! {
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// List live times for scheduled().
+        /// List live times for `scheduled()`.
         get_deferred_times: (
             "SELECT original_time FROM $keyspace.{} WHERE segment_id = ? AND key = ?",
             TABLE_DEFERRED_TIMERS

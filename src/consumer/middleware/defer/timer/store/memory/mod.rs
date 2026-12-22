@@ -17,6 +17,7 @@ use ahash::RandomState;
 use educe::Educe;
 use opentelemetry::Context;
 use scc::HashMap;
+use scc::hash_map::OccupiedEntry;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -218,7 +219,7 @@ impl TimerDeferStore for MemoryTimerDeferStore {
     ) -> Result<Prepared, Self::Error> {
         validate(tag, next.as_ref())?;
         let entry = self.queues.get_async(key.as_ref()).await;
-        let queue = entry.as_ref().map(|entry| entry.get());
+        let queue = entry.as_ref().map(OccupiedEntry::get);
         let matches = queue.is_some_and(|queue| {
             stage.is_none_or(|(id, _)| Some(id) != queue.applied)
                 && queue.timers.get(&time).is_some_and(|row| row.tag == tag)

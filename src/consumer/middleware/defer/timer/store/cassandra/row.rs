@@ -103,6 +103,6 @@ impl DeferredNextTimer {
 }
 
 pub(super) fn expiry(start: Instant, ttl: Option<i32>) -> Option<Instant> {
-    ttl.filter(|&seconds| seconds > 0)
+    ttl.filter(|&seconds| seconds > 0_i32)
         .map(|seconds| start + Duration::from_secs(u64::from(seconds.cast_unsigned())))
 }

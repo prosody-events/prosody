@@ -170,7 +170,9 @@ impl<'a> Queue<'a> {
     ) -> Result<Prepared, CassandraDeferStoreError> {
         validate(row.tag, next.as_ref())?;
         let entry = self.entry().ok_or(TimerConflict::Stale)?;
-        if stage.is_some_and(|(id, ttl)| Some(id) == entry.applied || bind_ttl(Some(ttl)) == 0) {
+        if let Some((id, ttl)) = stage
+            && (Some(id) == entry.applied || bind_ttl(Some(ttl)) == 0_i32)
+        {
             return Err(TimerConflict::Invalid.into());
         }
         row.ttl()?;
@@ -286,13 +288,13 @@ impl<'a> Queue<'a> {
         };
         let cached = self
             .cached
-            .then((), stage.map_or(0, |(_, retention)| i32::from(retention)))
+            .then((), stage.map_or(0_i32, |(_, retention)| i32::from(retention)))
             .then(
                 Some(CachedTimerEntry {
                     head,
-                    retry_count,
-                    applied,
                     bound,
+                    applied,
+                    retry_count,
                     revision,
                 }),
                 ttl,
