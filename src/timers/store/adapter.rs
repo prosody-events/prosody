@@ -229,15 +229,15 @@ impl<T: TriggerOperations> TriggerStore for TableAdapter<T> {
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
         let slab = Slab::from_time(self.slab_size(), time);
-        // A retry finds an interrupted transfer through the slab. Delete the
-        // key first so a restart cannot list a timer with no wakeup.
+        // A retry or a clear can find a remaining key row. A slab entry
+        // without a key can fire after a successful clear.
         let key_row = self.operations().delete_key_trigger(timer_type, key, time);
         let wakeup = self
             .operations()
             .delete_slab_trigger(&slab, timer_type, key, time);
         if timer_type.is_application() {
-            key_row.await?;
-            wakeup.await
+            wakeup.await?;
+            key_row.await
         } else {
             try_join!(key_row, wakeup)?;
             Ok(())

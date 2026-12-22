@@ -10,6 +10,7 @@ use crate::consumer::{DemandType, EventContext, Uncommitted};
 use crate::error::ErrorCategory;
 use crate::state::manager::test_manager;
 use crate::state::session::MarkerAccessExt;
+use crate::timers::slab::Slab;
 use crate::timers::store::operations::TriggerOperations;
 use parking_lot::Mutex;
 use std::future::ready;
@@ -229,7 +230,7 @@ fn transfer(order: Scenario) -> Result<()> {
 fn a_retry_retires_the_slab_after_an_interrupted_transfer() -> Result<()> {
     let fixture = seed(Scenario::Queue)?;
     let timer = &fixture.original;
-    // Stop after the key delete. Only the slab can reveal this pending copy.
+    // A legacy transfer could leave only the slab entry.
     paused(async {
         fixture
             .store
@@ -239,6 +240,35 @@ fn a_retry_retires_the_slab_after_an_interrupted_transfer() -> Result<()> {
         Ok(())
     })?;
     dispatch_transfer(Scenario::Queue, &fixture)
+}
+
+#[test]
+fn a_retry_retires_the_key_after_an_interrupted_transfer() -> Result<()> {
+    let fixture = paused(Fixture::new(TimerType::DeferredTimer))?;
+    let timer = &fixture.original;
+    paused(async {
+        fixture.store.add_trigger(timer.clone()).await?;
+        let slab = Slab::from_time(fixture.store.slab_size(), timer.time);
+        fixture
+            .store
+            .operations()
+            .delete_slab_trigger(&slab, timer.timer_type, &timer.key, timer.time)
+            .await?;
+        Ok(())
+    })?;
+    fixture.reload(false, Traffic::Empty)?;
+    paused(async {
+        let (_stream, shared, _shutdown) = fixture.start().await?;
+        let listed = shared
+            .timers
+            .scheduled_times(&timer.key, timer.timer_type)
+            .await?;
+        ensure!(
+            listed.is_empty(),
+            "the transfer left a key without a wakeup"
+        );
+        Ok(())
+    })
 }
 
 fn dispatch_transfer(order: Scenario, fixture: &Fixture) -> Result<()> {

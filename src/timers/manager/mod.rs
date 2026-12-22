@@ -429,7 +429,8 @@ impl<T: TriggerStore> TimerManager<T> {
         self.0.scheduler.abort(id, tag);
     }
 
-    /// Only an unloaded slab or an interrupted change needs a store lookup.
+    /// A transfer can stop after the slab delete. In that case the key
+    /// index still identifies the pending delivery.
     pub(crate) async fn pending_application_timer(
         &self,
         key: &Key,
@@ -437,9 +438,8 @@ impl<T: TriggerStore> TimerManager<T> {
     ) -> Result<Option<Trigger>, TimerManagerError<T::Error>> {
         let id = TriggerId::new(key, time, TimerType::Application);
         match self.0.scheduler.slab_row(id).await? {
-            SlabRow::Absent => Ok(None),
             SlabRow::Waiting(trigger) => Ok(Some(trigger)),
-            SlabRow::Unknown => self
+            SlabRow::Absent | SlabRow::Unknown => self
                 .0
                 .store
                 .current_trigger(key, time, TimerType::Application)
