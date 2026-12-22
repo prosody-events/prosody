@@ -1,16 +1,19 @@
-//! Replays the production failure: the retry timer write fails after the
-//! handler succeeds.
+//! Regression tests for the completion of a deferred timer.
 
 use super::faults::Fault;
 use super::types::{
     ApplicationTimerEvent, ApplicationTimerOutcome, DeferredTimerEvent, DeferredTimerOutcome,
     TimerTraceEvent,
 };
-use super::{TEST_RUNTIME, TestHarness};
-use crate::consumer::Keyed;
+use super::{HandlerOutcome, OutcomeError, TEST_RUNTIME, TestHarness};
+use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, TimerOp};
+use crate::consumer::{DemandType, Keyed};
+use crate::timers::TimerChange;
 use crate::timers::datetime::CompactDateTime;
+use quickcheck_macros::quickcheck;
 
 /// A key holds two queued timers. The retry timer fires, the handler
 /// succeeds, and the timer write for the next entry fails.
@@ -80,6 +83,53 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
             );
             assert_eq!(harness.store.is_deferred(context.key()).await?, Some(0));
         }
+        Ok(())
+    })
+}
+
+/// Completion keeps every schedule from the retry, including its own time.
+#[quickcheck]
+fn retry_keeps_its_replacement(
+    count: u32,
+    others: Vec<u32>,
+    permanent: bool,
+) -> color_eyre::Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let mut harness = TestHarness::new()?;
+        let context = &harness.contexts[0];
+        let first = TestHarness::create_trigger(context.key(), 1000);
+        harness.store.defer_first_timer(&first).await?;
+        harness.store.set_retry_count(context.key(), count).await?;
+
+        let mut expected: Vec<_> = others.into_iter().map(CompactDateTime::from).collect();
+        expected.push(first.time);
+        expected.sort_unstable();
+        expected.dedup();
+        let mut change = TimerChange::default();
+        for time in &expected {
+            change.schedule(*time, opentelemetry::Context::new());
+        }
+        harness.handler.handler.change = Some(change.into());
+
+        let retry = TestHarness::create_deferred_timer_trigger(context.key(), 2000);
+        if permanent {
+            harness.inner_handler.set_outcome(HandlerOutcome::Permanent);
+        }
+        let result = harness
+            .handler
+            .on_timer(context.clone(), retry, DemandType::Normal)
+            .await;
+        if permanent {
+            assert!(matches!(
+                result,
+                Err(DeferError::Handler(OutcomeError::Permanent))
+            ));
+        } else {
+            result?;
+        }
+        assert_eq!(harness.store.deferred_times(context.key()).await?, expected);
+        assert_eq!(harness.store.is_deferred(context.key()).await?, Some(0));
+        assert_eq!(context.active_deferred_timers().len(), 1);
         Ok(())
     })
 }

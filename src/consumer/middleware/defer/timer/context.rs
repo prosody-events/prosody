@@ -15,12 +15,12 @@
 //! Non-`Application` timer types (`DeferredMessage`, `DeferredTimer`) pass
 //! through unchanged - these are middleware-internal.
 
+use super::store::{TimerDeferStore, TimerRetryCompletionResult};
 use crate::Key;
 use crate::batch::BatchAccessError;
 use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
-use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::{context_with_parent, mark_failed};
 use crate::state::descriptor::{Registered, StateDescriptor};
@@ -30,6 +30,8 @@ use crate::timers::{TimerChange, TimerType, Trigger};
 use futures::TryFutureExt;
 use opentelemetry::Context;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tracing::{Instrument, Span, info_span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -59,6 +61,8 @@ pub struct TimerDeferContext<C, S> {
     inner: C,
     store: S,
     key: Key,
+    // Only a retry shares a replacement flag across context clones.
+    retry: Option<(CompactDateTime, Arc<AtomicBool>)>,
 }
 
 impl<C, S> TimerDeferContext<C, S>
@@ -69,7 +73,35 @@ where
     /// Creates a new timer defer context wrapping the inner context.
     #[must_use]
     pub fn new(inner: C, store: S, key: Key) -> Self {
-        Self { inner, store, key }
+        Self {
+            inner,
+            store,
+            key,
+            retry: None,
+        }
+    }
+
+    pub(super) fn begin_retry(&mut self, time: CompactDateTime) {
+        self.retry = Some((time, Arc::default()));
+    }
+
+    /// Complete only the row that fired. A replacement can be behind the head.
+    pub(super) async fn complete(
+        &self,
+        time: CompactDateTime,
+    ) -> Result<TimerRetryCompletionResult, S::Error> {
+        if let Some((_, replaced)) = &self.retry
+            && replaced.load(Ordering::Relaxed)
+        {
+            // A later clear or cancellation can empty the queue.
+            match self.store.is_deferred(&self.key).await? {
+                None => return Ok(TimerRetryCompletionResult::Completed),
+                Some(0) => {}
+                Some(_) => self.store.set_retry_count(&self.key, 0).await?,
+            }
+            return Ok(TimerRetryCompletionResult::MoreTimers);
+        }
+        self.store.complete_retry_success(&self.key, time).await
     }
 
     /// Appends an application timer at `time` to the defer queue. Its
@@ -96,7 +128,13 @@ where
             .map_err(|error| {
                 mark_failed(&span, &error);
                 TimerDeferContextError::Store(error)
-            })
+            })?;
+        if let Some((original, replaced)) = &self.retry
+            && time == *original
+        {
+            replaced.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -179,6 +217,7 @@ where
             inner: self.inner.redispatch(proof),
             store: self.store.clone(),
             key: self.key.clone(),
+            retry: self.retry.clone(),
         }
     }
 

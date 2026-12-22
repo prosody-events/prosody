@@ -21,10 +21,9 @@ use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::datetime::CompactDateTime;
-use crate::timers::{TimerType, Trigger};
+use crate::timers::{TimerChange, TimerType, Trigger};
 use crate::{Key, Partition, Topic};
 use color_eyre::eyre::eyre;
-use futures::FutureExt;
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::fmt::{self, Debug};
@@ -210,6 +209,7 @@ type AmbientPair = (Option<Id>, Option<Id>);
 #[derive(Clone)]
 struct OutcomeHandler {
     outcome: OutcomeSlot,
+    change: Option<Arc<TimerChange>>,
     timer_calls: Arc<Mutex<Vec<(Key, DemandType)>>>,
     /// Pairs observed inside each `on_timer` call — pins that dispatch
     /// entered the trigger's span.
@@ -221,6 +221,7 @@ impl OutcomeHandler {
     fn new() -> Self {
         Self {
             outcome: OutcomeSlot::default(),
+            change: None,
             timer_calls: Arc::new(Mutex::new(Vec::new())),
             ambient_pairs: Arc::new(Mutex::new(Vec::new())),
         }
@@ -299,22 +300,26 @@ impl FallibleHandler for OutcomeHandler {
         ready(Ok(()))
     }
 
-    fn on_timer<C>(
+    async fn on_timer<C>(
         &self,
-        _context: C,
+        context: C,
         trigger: Trigger,
         demand: DemandType,
-    ) -> impl Future<Output = Result<Self::Output, Self::Error>>
+    ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(()).map(move |()| {
-            self.timer_calls.lock().push((trigger.key.clone(), demand));
-            self.ambient_pairs
-                .lock()
-                .push((tracing::Span::current().id(), trigger.span().id()));
-            self.take_outcome().into_result()
-        })
+        if let Some(change) = &self.change {
+            context
+                .apply_timers(change)
+                .await
+                .map_err(|_| OutcomeError::Transient)?;
+        }
+        self.timer_calls.lock().push((trigger.key.clone(), demand));
+        self.ambient_pairs
+            .lock()
+            .push((tracing::Span::current().id(), trigger.span().id()));
+        self.take_outcome().into_result()
     }
 
     async fn shutdown(self) {}
