@@ -21,6 +21,7 @@
 
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::retry::{RetrySlot, RetryWrite};
 use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::{TimerType, Trigger};
@@ -305,25 +306,6 @@ pub trait TriggerStoreProvider: Clone + Send + Sync + 'static {
 ///
 /// Provides both primitive read operations and coordinated write operations
 /// for the V2 schema (with `timer_type` field).
-///
-/// # Implementation Guide
-///
-/// Storage backends can implement this trait in two ways:
-///
-/// 1. **Via `TableAdapter`** (recommended for most backends):
-///    - Implement internal `TriggerOperations` trait
-///    - Wrap in `TableAdapter<T>` which implements `TriggerStore`
-///    - Best-effort consistency using parallel execution
-///
-/// 2. **Direct implementation** (for transactional backends):
-///    - Implement `TriggerStore` directly
-///    - Use database transactions for atomic dual-table operations
-///    - Provides ACID guarantees
-///
-/// # Used By
-///
-/// - `TimerManager` (coordinated writes + key queries)
-/// - Slab Loader (segment management + slab queries)
 pub trait TriggerStore: Clone + Send + Sync + 'static {
     /// Error type for storage operations.
     type Error: ClassifyError + Error + Send + Sync + 'static;
@@ -435,6 +417,18 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
     // Coordinated Write Operations - Used by TimerManager
     // ===================================================================
 
+    /// The expiry of a new retry at this fire time.
+    fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error>;
+
+    /// Read the current retry, even when a stale wakeup has a different time.
+    fn retry_slot(&self, key: &Key) -> impl Future<Output = Result<Option<RetrySlot>, Self::Error>> + Send;
+
+    /// Preserve a durable wakeup throughout a move or repair.
+    fn write_retry(&self, slot: &RetrySlot, write: RetryWrite) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Remove both indexes after a confirmed drain.
+    fn remove_retry(&self, key: &Key, time: CompactDateTime) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
     /// Adds a trigger to both slab and key tables.
     ///
     /// Implementations should attempt to keep both tables in sync.
@@ -456,20 +450,8 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Clears existing timers for a key/type and schedules a new one.
-    ///
-    /// This is the core primitive for tombstone-free singleton timer
-    /// overwrites. Reads existing trigger times from the key index, writes
-    /// the new timer to both indexes (new slab + singleton key slot), then
-    /// deletes old slab entries.
-    ///
-    /// # Write Ordering
-    ///
-    /// New timer is written FIRST, then old entries are deleted. This ensures
-    /// at-least-once delivery: if a crash occurs, both timers may exist
-    /// temporarily, but the timer will never be lost.
-    ///
-    /// Returns the times of the deleted timers, without the new time.
+    /// Write a timer before deleting every other wakeup of this key and type.
+    /// Return the old times except the new time.
     fn clear_and_schedule(
         &self,
         trigger: Trigger,

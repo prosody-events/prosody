@@ -37,6 +37,7 @@
 use crate::Key;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::retry::RetrySlot;
 use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::cassandra::CassandraTriggerStore;
@@ -56,11 +57,33 @@ use tokio::task::coop::cooperative;
 use tracing::instrument;
 
 mod read;
+mod retry;
 mod slab;
 mod write;
 
 impl TriggerOperations for CassandraTriggerStore {
     type Error = CassandraTriggerStoreError;
+
+
+    fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error> {
+        retry::expiry(self, time)
+    }
+
+    async fn retry_slot(&self, key: &Key) -> Result<Option<RetrySlot>, Self::Error> {
+        retry::read(self, key).await
+    }
+
+    async fn write_retry_slot(&self, slot: &RetrySlot) -> Result<(), Self::Error> {
+        retry::write(self, slot).await
+    }
+
+    async fn move_retry_slab(&self, slot: &RetrySlot, slab: Slab, old: Option<CompactDateTime>) -> Result<(), Self::Error> {
+        retry::move_slab(self, slot, slab, old).await
+    }
+
+    async fn delete_retry_slot(&self, key: &Key) -> Result<(), Self::Error> {
+        retry::delete(self, key).await
+    }
 
     fn segment(&self) -> &Segment {
         &self.segment

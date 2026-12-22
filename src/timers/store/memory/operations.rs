@@ -1,8 +1,9 @@
 //! The trigger operations of the in-memory store.
 
-use super::InMemoryTriggerStore;
+use super::{InMemoryTriggerStore, retry};
 use crate::Key;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::retry::RetrySlot;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, SegmentVersion, StoredSegment};
@@ -17,6 +18,29 @@ use tokio::join;
 
 impl TriggerOperations for InMemoryTriggerStore {
     type Error = Infallible;
+
+
+    fn retry_expiry(&self, _: CompactDateTime) -> Result<CompactDateTime, Self::Error> {
+        Ok(CompactDateTime::MAX)
+    }
+
+    async fn retry_slot(&self, key: &Key) -> Result<Option<RetrySlot>, Self::Error> {
+        Ok(retry::read(self, key).await)
+    }
+
+    async fn write_retry_slot(&self, slot: &RetrySlot) -> Result<(), Self::Error> {
+        retry::write(self, slot).await;
+        Ok(())
+    }
+
+    async fn move_retry_slab(&self, slot: &RetrySlot, slab: Slab, old: Option<CompactDateTime>) -> Result<(), Self::Error> {
+        retry::move_slab(self, slot, slab, old).await;
+        Ok(())
+    }
+
+    async fn delete_retry_slot(&self, key: &Key) -> Result<(), Self::Error> {
+        self.clear_key_triggers(TimerType::DeferredTimer, key).await
+    }
 
     fn segment(&self) -> &Segment {
         &self.segment
@@ -288,7 +312,7 @@ impl TriggerOperations for InMemoryTriggerStore {
             };
 
             // Filter triggers by timer_type
-            for ((t_type, _time), trigger) in triggers_map.iter() {
+            for ((t_type, _time), (trigger, _)) in triggers_map.iter() {
                 if *t_type == timer_type {
                     yield trigger.clone();
                 }
@@ -309,7 +333,7 @@ impl TriggerOperations for InMemoryTriggerStore {
             };
 
             // Stream all triggers from the partition
-            for trigger in triggers_map.values() {
+            for (trigger, _) in triggers_map.values() {
                 yield trigger.clone();
             }
         }
@@ -330,7 +354,7 @@ impl TriggerOperations for InMemoryTriggerStore {
             .await
             .or_default()
             .get_mut()
-            .insert(clustering_key, trigger);
+            .insert(clustering_key, (trigger, None));
 
         Ok(())
     }
@@ -416,7 +440,7 @@ impl TriggerOperations for InMemoryTriggerStore {
         entry
             .get_mut()
             .retain(|(t_type, _time), _| *t_type != trigger.timer_type);
-        entry.get_mut().insert(clustering_key, trigger);
+        entry.get_mut().insert(clustering_key, (trigger, None));
 
         Ok(old_times)
     }
@@ -441,6 +465,6 @@ impl TriggerOperations for InMemoryTriggerStore {
             return Ok(None);
         };
         // entry.get() returns &BTreeMap<...>; then look up by clustering key.
-        Ok(entry.get().get(&clustering_key).cloned())
+        Ok(entry.get().get(&clustering_key).map(|(trigger, _)| trigger.clone()))
     }
 }

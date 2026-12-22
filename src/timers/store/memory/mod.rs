@@ -22,6 +22,7 @@ use crate::decision::store::MemoryDecisionStore;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
 use crate::timers::slab::SlabId;
+use crate::timers::retry::Completion;
 use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::{Segment, SegmentId, SegmentVersion};
@@ -31,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod operations;
+mod retry;
 
 /// In-memory, concurrent implementation of
 /// [`TriggerStore`](super::TriggerStore) for testing and development.
@@ -77,6 +79,9 @@ type KeyPartitionKey = (SegmentId, Key);
 /// Clustering key for key triggers: (`timer_type`, `time`)
 type KeyClusteringKey = (TimerType, CompactDateTime);
 
+/// The key index owns the instruction until the next retry or drain.
+type KeyRow = (Trigger, Option<Completion>);
+
 /// Internal state for `InMemoryTriggerStore`.
 ///
 /// Maintains concurrent maps to support dual indexing and segment management.
@@ -102,7 +107,7 @@ struct Inner {
     /// organized by (`timer_type`, `time`). Matches v2 `timer_typed_keys`
     /// table structure. This allows efficient queries for all timer types for a
     /// key.
-    key_triggers: HashMap<KeyPartitionKey, BTreeMap<KeyClusteringKey, Trigger>>,
+    key_triggers: HashMap<KeyPartitionKey, BTreeMap<KeyClusteringKey, KeyRow>>,
 }
 
 impl InMemoryTriggerStore {

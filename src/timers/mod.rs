@@ -84,6 +84,7 @@ pub mod datetime;
 pub mod duration;
 pub mod error;
 mod manager;
+pub mod retry;
 mod scheduler;
 mod segment;
 mod slab;

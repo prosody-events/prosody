@@ -9,6 +9,7 @@ use crate::timers::DELETE_CONCURRENCY;
 use crate::timers::TimerType;
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::retry::{RetrySlot, RetryWrite};
 use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
@@ -66,6 +67,54 @@ where
     // ===================================================================
     // Segment accessors
     // ===================================================================
+
+
+    fn retry_expiry(&self, time: CompactDateTime) -> Result<CompactDateTime, Self::Error> {
+        self.operations.retry_expiry(time)
+    }
+
+    async fn retry_slot(&self, key: &Key) -> Result<Option<RetrySlot>, Self::Error> {
+        self.operations.retry_slot(key).await
+    }
+
+    async fn write_retry(&self, slot: &RetrySlot, write: RetryWrite) -> Result<(), Self::Error> {
+        let ops = &self.operations;
+        let old = match write {
+            RetryWrite::Keep => return ops.write_retry_slot(slot).await,
+            RetryWrite::Repair(stale) => Some(stale),
+            RetryWrite::Replace(old) => old,
+        };
+        let time = slot.trigger.time;
+        let slab = Slab::from_time(self.slab_size(), time);
+        let across = old.filter(|&at| Slab::from_time(self.slab_size(), at) != slab);
+        let prior = old.filter(|&at| at != time && across.is_none());
+        let move_slab = ops.move_retry_slab(slot, slab, prior);
+
+        // Within one slab the old wakeup covers the slot write. Across
+        // slabs it must stay until both new entries exist.
+        if matches!(write, RetryWrite::Repair(_)) {
+            move_slab.await?;
+        } else if across.is_some() || old.is_none() {
+            try_join!(ops.write_retry_slot(slot), move_slab)?;
+        } else {
+            ops.write_retry_slot(slot).await?;
+            move_slab.await?;
+        }
+        if let Some(at) = across {
+            let old_slab = Slab::from_time(self.slab_size(), at);
+            ops.delete_slab_trigger(&old_slab, TimerType::DeferredTimer, &slot.trigger.key, at).await?;
+        }
+        Ok(())
+    }
+
+    async fn remove_retry(&self, key: &Key, time: CompactDateTime) -> Result<(), Self::Error> {
+        let slab = Slab::from_time(self.slab_size(), time);
+        try_join!(
+            self.operations.delete_retry_slot(key),
+            self.operations.delete_slab_trigger(&slab, TimerType::DeferredTimer, key, time),
+        )?;
+        Ok(())
+    }
 
     fn segment(&self) -> Segment {
         self.operations.segment().clone()
