@@ -1,23 +1,7 @@
-//! Timer management and coordination for scheduled events.
-//!
-//! The [`TimerManager`] serves as the primary interface for scheduling,
-//! querying, and canceling timers within a specific segment. It coordinates
-//! between:
-//! - **Persistent Storage**: Durable [`TriggerStore`] for timer metadata.
-//! - **Scheduler actor**: Owns timer memory, preloads upcoming timer slabs, and
-//!   dispatches each timer from a delay queue.
-//! - **Application**: Delivers timers as an async stream of [`PendingTimer`].
-//! - **Per-Type Backpressure**: A [`TimerSemaphores`] array provides one
-//!   [`tokio::sync::Semaphore`] per [`TimerType`] variant, bounding in-flight
-//!   timer events independently so retry timers cannot starve application
-//!   timers; the stream blocks when all permits for a type are held and
-//!   terminates if the semaphore is closed.
-//!
-//! The manager ensures timers survive restarts, supports distributed ownership,
-//! and provides at-least-once delivery semantics for timer events.
+//! Each segment has a timer manager. Its scheduler preloads slabs and
+//! delivers pending timers. Each timer type has its own permit limit.
 
 mod inner;
-mod retry;
 
 use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::HeartbeatRegistry;
@@ -28,6 +12,7 @@ use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Partition, Topic};
 
 pub use crate::timers::error::TimerManagerError;
+use crate::timers::retry::{Authority, Completion, RetrySlot, RetryWrite};
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
 use crate::timers::store::SegmentVersion;
@@ -44,11 +29,11 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::Span;
 
-/// Configuration for a [`TimerManager`] instance.
-///
-/// It holds the stable settings that [`TimerManager::new`] takes. `T` is the
-/// [`TriggerStore`] backend for persistent timer data.
+const RETRY: TimerType = TimerType::DeferredTimer;
+
+/// The store and telemetry for one timer manager.
 #[derive(Clone)]
 pub struct TimerManagerConfig<T> {
     /// Persistent storage backend for timer triggers.
@@ -59,40 +44,18 @@ pub struct TimerManagerConfig<T> {
     pub source: Arc<str>,
 }
 
-/// Manages timer scheduling, storage, and delivery for a specific segment.
-///
-/// Partitions timers into time-based slabs, persists them in a
-/// [`TriggerStore`], schedules them in memory, and delivers them as an async
-/// stream of [`PendingTimer`]. Supports concurrent operations and
-/// automatically cleans up resources when dropped.
-///
-/// # Type Parameters
-///
-/// * `T`: The [`TriggerStore`] backend for persistent timer data.
+/// Schedules and delivers the timers of one segment.
 #[derive(Educe)]
 #[educe(Debug(bound = ""), Clone(bound()))]
 pub struct TimerManager<T: TriggerStore>(#[educe(Debug(ignore))] Arc<TimerManagerInner<T>>);
 
-impl<T> TimerManager<T>
-where
-    T: TriggerStore,
-{
-    /// Creates a new timer manager for the specified segment.
-    ///
-    /// Initializes a persistent segment record, creating or retrieving it,
-    /// and the scheduler actor that owns timer memory and preloads slabs.
-    ///
-    /// `shutdown_rx` signals partition shutdown; the scheduler actor serves
-    /// commands through `Draining` and exits at `>= ShutdownPhase::Cancelling`.
-    /// `semaphores` bounds in-flight timer
-    /// events per type (see module docs). Returns a [`Stream`] of
-    /// [`PendingTimer<T>`] alongside the [`TimerManager<T>`] used to
-    /// schedule and manage timers.
+impl<T: TriggerStore> TimerManager<T> {
+    /// Opens the segment and starts the scheduler. A closed semaphore ends
+    /// the stream. The scheduler serves commands until the cancellation phase.
     ///
     /// # Errors
     ///
-    /// Returns [`TimerManagerError`] if the segment metadata cannot be
-    /// created or retrieved, or if the scheduler fails to initialize.
+    /// Returns an error if the store cannot read or create the segment.
     pub async fn new(
         config: TimerManagerConfig<T>,
         heartbeats: HeartbeatRegistry,
@@ -100,21 +63,14 @@ where
         semaphores: Arc<TimerSemaphores>,
     ) -> Result<(impl Stream<Item = PendingTimer<T>> + use<T>, Self), TimerManagerError<T::Error>>
     {
-        // Ensure the segment exists in persistent storage.
         let segment = get_or_create_segment(&config.store).await?;
         let version = segment.version();
 
-        // The scheduler actor owns timer memory and slab metadata. The manager
-        // keeps its own `store` clone for row writes.
         let (trigger_rx, scheduler) =
             TriggerScheduler::new(config.store.clone(), segment, &heartbeats, shutdown_rx);
         let manager = Self::assemble(config, scheduler, version);
         let cloned_manager = manager.clone();
 
-        // Wrap the scheduler receiver into a PendingTimer stream, acquiring a
-        // per-type semaphore permit per timer to bound in-flight timer events.
-        // If the semaphore is closed the stream terminates rather than
-        // silently dropping timers.
         let timer_stream = stream! {
             let mut receiver = ReceiverStream::new(trigger_rx);
             while let Some(trigger) = receiver.next().await {
@@ -144,14 +100,12 @@ where
         }))
     }
 
-    /// Retrieves the scheduled execution times for a given key and timer
-    /// type: every time with a row or a waiting attempt in memory, except the
-    /// times whose delivery runs with no attempt waiting.
+    /// Lists stored and queued times. A delivery in progress appears only
+    /// when another attempt waits at the same time.
     ///
     /// # Errors
     ///
-    /// Returns [`TimerManagerError`] if the storage query fails or the
-    /// scheduler has shut down.
+    /// Returns an error if the store or scheduler cannot list the timers.
     pub async fn scheduled_times(
         &self,
         key: &Key,
@@ -173,23 +127,12 @@ where
         Ok(times)
     }
 
-    /// Schedules a new timer for future execution.
-    ///
-    /// Writes the row of the timer and, if its slab is owned, queues it in
-    /// memory. A timer that already waits keeps its attempt tag. During its
-    /// own delivery, the timer fires again after the delivery commits.
-    ///
-    /// **Singleton vs Overflow routing:**
-    /// - First timer for a key/type → written to singleton slot (via store
-    ///   layer)
-    /// - Second+ timer → promotes to overflow (clustering columns)
-    /// - Use [`clear_and_schedule`](Self::clear_and_schedule) for
-    ///   tombstone-free singleton overwrites
+    /// Queues a timer. A waiting attempt keeps its tag. A timer that the
+    /// handler schedules during its own delivery fires again after commit.
     ///
     /// # Errors
     ///
-    /// Returns [`TimerManagerError`] if the storage insert or the scheduler
-    /// fails.
+    /// Returns an error if the scheduler or store cannot add the timer.
     pub async fn schedule(&self, request: TimerRequest) -> Result<(), TimerManagerError<T::Error>> {
         self.schedule_trigger(request.into_trigger()).await
     }
@@ -216,16 +159,11 @@ where
         Ok(())
     }
 
-    /// Cancels a specific scheduled timer.
-    ///
-    /// Deletes the row of the timer and removes it from memory. A delivery in
-    /// progress is not reversed: its row stays for its commit, and only a
-    /// waiting attempt of the same timer goes.
+    /// Cancels a waiting attempt. A delivery in progress keeps its row.
     ///
     /// # Errors
     ///
-    /// Returns [`TimerManagerError`] if the scheduler or storage removal
-    /// fails.
+    /// Returns an error if the scheduler or store cannot remove the timer.
     pub async fn unschedule(
         &self,
         key: &Key,
@@ -238,16 +176,11 @@ where
         Ok(())
     }
 
-    /// Cancels all timers for a specific key and timer type.
-    ///
-    /// Deletes the rows concurrently, up to [`DELETE_CONCURRENCY`] at once. A
-    /// delivery in progress keeps its row, as in
-    /// [`unschedule`](Self::unschedule).
+    /// Cancels all waiting attempts of one key and type.
     ///
     /// # Errors
     ///
-    /// Returns [`TimerManagerError`] if a storage operation fails or the
-    /// scheduler has shut down.
+    /// Returns an error if the scheduler or store cannot remove a timer.
     pub async fn unschedule_all(
         &self,
         key: &Key,
@@ -257,13 +190,7 @@ where
             .await
     }
 
-    /// Cancels the timers of a key and type, except the timers at `kept`, as
-    /// [`unschedule_all`](Self::unschedule_all) does.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TimerManagerError`] if a storage operation fails or the
-    /// scheduler has shut down.
+    /// Cancels waiting attempts except those at the supplied times.
     pub(crate) async fn unschedule_except(
         &self,
         key: &Key,
@@ -302,24 +229,20 @@ where
         Ok(())
     }
 
-    /// Clears the key's other timers of the type and schedules a new one.
-    ///
-    /// This is the path for singleton timer overwrites. The store writes the
-    /// new row first, then deletes the rows of the key's other timers of the
-    /// type. A crash between the two can leave both timers. It always
-    /// leaves at least one timer. Memory follows the same change.
+    /// Stores the new timer before it deletes other times for this key and
+    /// type. After a crash both timers can remain.
     ///
     /// # Errors
     ///
-    /// Returns [`TimerManagerError`] if storage or scheduler operations
-    /// fail.
+    /// Returns an error if the scheduler or store cannot replace the timers.
     pub async fn clear_and_schedule(
         &self,
         request: TimerRequest,
     ) -> Result<(), TimerManagerError<T::Error>> {
-        if request.timer_type == TimerType::DeferredTimer {
+        if request.timer_type == RETRY {
             let slot = self.retry_slot(&request.key).await?;
-            self.install_retry(request.into_trigger(), slot.as_ref(), None)
+            self.0
+                .install_retry(request.into_trigger(), slot.as_ref(), None)
                 .await?;
             return Ok(());
         }
@@ -341,6 +264,84 @@ where
         Ok(())
     }
 
+    /// Inspect the whole slot. A partial move can change the time as well as the tag.
+    pub(crate) async fn retry_slot(
+        &self,
+        key: &Key,
+    ) -> Result<Option<RetrySlot>, TimerManagerError<T::Error>> {
+        self.store()
+            .retry_slot(key)
+            .await
+            .map_err(TimerManagerError::Store)
+    }
+
+    /// Only the current owner can reuse the snapshot that authorized dispatch.
+    pub(crate) async fn replace_retry(
+        &self,
+        key: &Key,
+        old: Option<&RetrySlot>,
+        time: CompactDateTime,
+        completion: Option<Completion>,
+    ) -> Result<RetrySlot, TimerManagerError<T::Error>> {
+        let trigger = Trigger::new(key.clone(), time, RETRY, Span::current());
+        self.0.install_retry(trigger, old, completion).await
+    }
+
+    /// A state commit on drain needs proof in the original slot.
+    pub(crate) async fn keep_retry(
+        &self,
+        slot: &RetrySlot,
+        completion: Completion,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        if !slot.matches(completion.retry)
+            || !matches!(completion.authority, Authority::State(_))
+            || completion.successor.is_some()
+            || slot.expires <= CompactDateTime::now()?
+        {
+            return Err(TimerManagerError::InvalidRetry);
+        }
+        let slot = RetrySlot {
+            trigger: slot.trigger.clone(),
+            completion: Some(completion),
+            expires: slot.expires,
+        };
+        self.store()
+            .write_retry(&slot, RetryWrite::Keep)
+            .await
+            .map_err(TimerManagerError::Store)
+    }
+
+    /// Repair a stale wakeup without changing the authoritative slot.
+    pub(crate) async fn repair_retry(
+        &self,
+        stale: &Trigger,
+        slot: &RetrySlot,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        if stale.timer_type != RETRY || stale.key != slot.trigger.key {
+            return Err(TimerManagerError::InvalidRetry);
+        }
+        self.0.move_retry(slot, RetryWrite::Repair(stale.time)).await
+    }
+
+    /// Retire a confirmed drain during admission, before the retry fires.
+    pub(crate) async fn retire_retry(
+        &self,
+        key: &Key,
+        retry: TimerEventRef,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        let id = TriggerId::new(key, retry.time, RETRY);
+        let ticket = self
+            .0
+            .scheduler
+            .unschedule(id)
+            .await?
+            .ok_or(TimerManagerError::InvalidRetry)?;
+        ticket
+            .run(self.store().remove_retry(key, retry.time))
+            .await
+            .map_err(TimerManagerError::Store)
+    }
+
     /// Starts the pending trigger only if its attempt is still the one that
     /// fires next.
     pub(crate) async fn fire(&self, trigger: &Trigger) -> bool {
@@ -351,16 +352,7 @@ where
         )
     }
 
-    /// Commits the delivery of the attempt with `tag`.
-    ///
-    /// The row goes unless the timer was scheduled again during its delivery:
-    /// then the waiting attempt keeps the row. A commit of an attempt whose
-    /// delivery does not run changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TimerManagerError`] if the storage write fails or the
-    /// scheduler has shut down.
+    /// Commits only the delivery with this tag. A replacement keeps its row.
     pub(crate) async fn complete(
         &self,
         key: &Key,
@@ -372,7 +364,7 @@ where
         if let Some(ticket) = self.0.scheduler.complete(id, tag).await? {
             ticket
                 .run(async {
-                    if timer_type == TimerType::DeferredTimer {
+                    if timer_type == RETRY {
                         self.0.store.remove_retry(key, time).await
                     } else {
                         self.0.store.remove_trigger(key, time, timer_type).await
@@ -384,13 +376,7 @@ where
         Ok(())
     }
 
-    /// Returns a point-in-time [`TimerSnapshot`] of the in-memory scheduler.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TimerManagerError`] if the system clock is outside the
-    /// 1970–2106 range or the scheduler has shut down; callers should skip
-    /// that tick.
+    /// Counts the active timers at the time of the request.
     pub(crate) async fn snapshot(&self) -> Result<TimerSnapshot, TimerManagerError<T::Error>> {
         Ok(self.0.scheduler.snapshot(CompactDateTime::now()?).await?)
     }
@@ -410,12 +396,7 @@ where
         self.0.version
     }
 
-    /// Writes `version` as the segment version. The value that
-    /// [`Self::version`] returns stays the same.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TimerManagerError::Store`] when the write fails.
+    /// Writes the new version. The acquisition version stays the same.
     pub(crate) async fn raise_version(
         &self,
         version: SegmentVersion,

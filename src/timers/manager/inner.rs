@@ -3,8 +3,10 @@
 
 use crate::Key;
 use crate::telemetry::partition::TelemetryPartitionSender;
+use crate::timers::active::Insert;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::error::TimerManagerError;
+use crate::timers::retry::{Completion, RetrySlot, RetryWrite};
 use crate::timers::scheduler::TriggerScheduler;
 use crate::timers::store::SegmentVersion;
 use crate::timers::store::TriggerStore;
@@ -48,6 +50,60 @@ impl<T: TriggerStore> TimerManagerInner<T> {
             .await
             .map_err(TimerManagerError::Store)?;
         Ok(true)
+    }
+
+    /// Move the retry and record the instruction for the preceding delivery.
+    pub(super) async fn install_retry(
+        &self,
+        mut trigger: Trigger,
+        old: Option<&RetrySlot>,
+        completion: Option<Completion>,
+    ) -> Result<RetrySlot, TimerManagerError<T::Error>> {
+        if old.is_some_and(|slot| slot.trigger.key != trigger.key)
+            || completion
+                .as_ref()
+                .is_some_and(|work| old.is_none_or(|slot| !slot.matches(work.retry)))
+        {
+            return Err(TimerManagerError::InvalidRetry);
+        }
+
+        let time = trigger.time;
+        if old.is_some_and(|slot| slot.trigger.tag == trigger.tag) {
+            trigger.tag = trigger.tag.wrapping_add(1);
+        }
+        let slot = RetrySlot {
+            trigger,
+            completion,
+            expires: self
+                .store
+                .retry_expiry(time)
+                .map_err(TimerManagerError::Store)?,
+        };
+        self.move_retry(
+            &slot,
+            RetryWrite::Replace(old.map(|slot| slot.trigger.time)),
+        )
+        .await?;
+        self.scheduled(&slot.trigger);
+        Ok(slot)
+    }
+
+    /// A successful move retires the old row. Its commit only releases the delivery.
+    pub(super) async fn move_retry(
+        &self,
+        slot: &RetrySlot,
+        write: RetryWrite,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        let action = write
+            .previous()
+            .filter(|&time| time != slot.trigger.time)
+            .map_or(Insert::Repair, Insert::Replace);
+        let insert = self.scheduler.insert(slot.trigger.clone(), action).await?;
+        insert
+            .ticket
+            .run(self.store.write_retry(slot, write))
+            .await
+            .map_err(TimerManagerError::Store)
     }
 
     /// Reports a scheduled timer to telemetry.

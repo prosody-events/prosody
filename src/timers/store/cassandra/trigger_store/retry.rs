@@ -29,7 +29,7 @@ pub(super) fn expiry(
     time: CompactDateTime,
 ) -> Result<CompactDateTime, Error> {
     let ttl = store.calculate_ttl(time);
-    if ttl <= 0 {
+    if ttl <= 0_i32 {
         return Err(Error::InvalidRetry);
     }
     now()?
@@ -85,7 +85,7 @@ pub(super) async fn read(
     }
     let time = raw.time.ok_or(Error::InvalidRetry)?;
     let expires = match ttl {
-        Some(seconds) if seconds > 0 => start
+        Some(seconds) if seconds > 0_i32 => start
             .add_duration(CompactDuration::new(seconds.cast_unsigned()))
             .map_err(|_| Error::InvalidRetry)?,
         None if raw.completion.is_none() => CompactDateTime::MAX,
@@ -197,7 +197,7 @@ pub(super) async fn move_slab(
     let tag = trigger.tag;
     // Some legacy slots have no TTL. Preserve that deadline on repair.
     let ttl = if slot.expires == CompactDateTime::MAX && slot.completion.is_none() {
-        0
+        0_i32
     } else {
         remaining(slot.expires)?
     };

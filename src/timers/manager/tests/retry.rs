@@ -47,7 +47,7 @@ async fn history(tag: i32, offset: u8) -> Result<()> {
     ))?;
     let other = first.add_duration(size)?;
     let trigger = Trigger::with_tag(key.clone(), first, retry, tag, Span::none());
-    let mut slot = manager.install_retry(trigger, None, None).await?;
+    let mut slot = manager.0.install_retry(trigger, None, None).await?;
 
     for time in [first, same, other] {
         let (stale, guard) = wait_and_fire(&mut stream, "stale wakeup").await?;
