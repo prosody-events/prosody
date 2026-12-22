@@ -1,84 +1,101 @@
-//! Encode a successor in both the clustering row and the minimum hint.
+//! Rows use unsigned times. Cassandra orders the same bits as signed integers.
 
-use super::{CassandraTimerDeferStore, DeferredNextTimer, StoredSuccessor, WaitingHint};
-use crate::consumer::middleware::defer::timer::store::{
-    CachedTimerEntry, Next, Successor, TimerConflict, Window,
-};
+use super::{CassandraTimerDeferStore, DeferredNextTimer, StoredSuccessor};
+use crate::consumer::middleware::defer::timer::store::{Next, Selected, TimerConflict, validate};
 use crate::timers::datetime::CompactDateTime;
+use opentelemetry::Context;
+use std::time::{Duration, Instant};
+
+/// Only a write can prove that the head is the sole live row. Deletions
+/// can leave the signed maximum high. This can add a probe but never skip one.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Bound {
+    OnlyHead,
+    AtMost(i32),
+}
+
+impl Bound {
+    pub(super) fn append(self, head: CompactDateTime, time: CompactDateTime) -> Self {
+        if time == head {
+            return self;
+        }
+        let previous = match self {
+            Self::OnlyHead => i32::from(head),
+            Self::AtMost(bound) => bound,
+        };
+        Self::AtMost(previous.max(i32::from(time)))
+    }
+}
+
+/// A copy of one live delivery. Never cache the dispatch span.
+#[derive(Clone, Debug)]
+pub(super) struct Row {
+    pub(super) time: CompactDateTime,
+    pub(super) tag: i32,
+    pub(super) context: Context,
+    pub(super) next: Option<Next>,
+    pub(super) expiry: Option<Instant>,
+    pub(super) legacy: bool,
+}
+
+impl Row {
+    pub(super) fn selected(selected: &Selected) -> Self {
+        Self {
+            time: selected.trigger.time,
+            tag: selected.trigger.tag,
+            context: selected.context.clone(),
+            next: selected.next.clone(),
+            expiry: selected.snapshot.and_then(|snapshot| snapshot.expiry),
+            legacy: false,
+        }
+    }
+
+    /// Do not renew an old row when it becomes the minimum.
+    pub(super) fn ttl(&self) -> Result<i32, TimerConflict> {
+        let Some(expiry) = self.expiry else { return Ok(0) };
+        let seconds = expiry.saturating_duration_since(Instant::now()).as_secs();
+        if seconds == 0 {
+            return Err(TimerConflict::Stale);
+        }
+        i32::try_from(seconds).map_err(|_| TimerConflict::Invalid)
+    }
+
+    pub(super) fn encode(&self, store: &CassandraTimerDeferStore) -> DeferredNextTimer {
+        DeferredNextTimer {
+            time: self.time,
+            tag: (!self.legacy).then_some(self.tag),
+            span: store.span_map_from_context(&self.context),
+            successor: self.next.as_ref().map(|next| StoredSuccessor {
+                tag: next.tag,
+                span: store.span_map_from_context(&next.context),
+            }),
+        }
+    }
+}
 
 impl DeferredNextTimer {
-    pub(super) fn entry(
-        &self,
-        store: &CassandraTimerDeferStore,
-        retry_count: u32,
-        pending: Option<CompactDateTime>,
-        waiting: Option<WaitingHint>,
-    ) -> Result<CachedTimerEntry, TimerConflict> {
-        let tag = self.tag.unwrap_or_default();
-        let successor = match &self.successor {
-            Some(saved) => saved.decode(store)?,
-            None => Successor::Empty,
-        };
-        successor.validate(tag)?;
-        if successor.pending() != (pending == Some(self.time)) {
+    pub(super) fn decode(&self, store: &CassandraTimerDeferStore, start: Instant, ttl: Option<i32>) -> Result<Row, TimerConflict> {
+        if self.tag.is_none() && self.successor.is_some() {
             return Err(TimerConflict::Invalid);
         }
-        Ok(CachedTimerEntry {
+        let tag = self.tag.unwrap_or_default();
+        let next = self.successor.as_ref().map(|saved| Next {
+            tag: saved.tag,
+            context: store.extract_context(&saved.span),
+        });
+        validate(tag, next.as_ref())?;
+        Ok(Row {
             time: self.time,
             tag,
             context: store.extract_context(&self.span),
-            successor,
-            pending,
-            waiting,
-            retry_count,
+            next,
+            expiry: expiry(start, ttl),
+            legacy: self.tag.is_none(),
         })
     }
 }
 
-impl StoredSuccessor {
-    pub(super) fn decode(
-        &self,
-        store: &CassandraTimerDeferStore,
-    ) -> Result<Successor, TimerConflict> {
-        let Some((tag, span, written, ttl)) = &self.delivery else {
-            return if self.cancelling.is_none() && self.assignment.is_none() {
-                Ok(Successor::Empty)
-            } else {
-                Err(TimerConflict::Invalid)
-            };
-        };
-        let next = Next {
-            tag: *tag,
-            context: store.extract_context(span),
-        };
-        let window = Window {
-            assignment: self.assignment.ok_or(TimerConflict::Invalid)?,
-            written: *written,
-            ttl: *ttl,
-        };
-        Ok(match self.cancelling {
-            None => Successor::Waiting(next, window),
-            Some(false) => Successor::Adding(next, window),
-            Some(true) => Successor::Cancelling(next, window),
-        })
-    }
-
-    pub(super) fn new(store: &CassandraTimerDeferStore, successor: &Successor) -> Self {
-        let (next, window, cancelling) = match successor {
-            Successor::Empty => return Self::default(),
-            Successor::Waiting(next, window) => (next, window, None),
-            Successor::Adding(next, window) => (next, window, Some(false)),
-            Successor::Cancelling(next, window) => (next, window, Some(true)),
-        };
-        Self {
-            delivery: Some((
-                next.tag,
-                store.span_map_from_context(&next.context),
-                window.written,
-                window.ttl,
-            )),
-            cancelling,
-            assignment: Some(window.assignment),
-        }
-    }
+pub(super) fn expiry(start: Instant, ttl: Option<i32>) -> Option<Instant> {
+    ttl.filter(|&seconds| seconds > 0)
+        .map(|seconds| start + Duration::from_secs(u64::from(seconds.cast_unsigned())))
 }

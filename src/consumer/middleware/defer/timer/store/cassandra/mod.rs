@@ -1,25 +1,15 @@
-//! Cassandra-backed timer defer store with internal write-through cache.
-//!
-//! Eliminates tombstone reads by maintaining a `next_timer` static UDT column
-//! that always equals the minimum live timer row. `get_next` becomes a single
-//! static-column read that resolves on the live tail of the partition
-//! (`ORDER BY original_time DESC LIMIT 1`), skipping the FIFO tombstone
-//! graveyard at low `original_time`.
-//!
-//! # Year 2038 Note
-//!
-//! `original_time` (u32 Unix timestamp) is stored as Cassandra `int` (i32).
-//! Post-2038 values appear negative and sort before positive. This only affects
-//! keys with timers spanning the 2038 boundary — unrealistic for retry delays.
+//! The minimum hint, row and completion stamp change in one partition.
+//! A reverse read skips tombstones from earlier deliveries.
 
 use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::cache::{AssignmentCache, Cached, SharedCache};
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::segment::{CassandraSegmentStore, LazySegment};
-use crate::consumer::middleware::defer::timer::store::CachedTimerEntry;
+use super::TimerConflict;
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::consumer::middleware::defer::timer::store::cassandra::queries::{
-    DeferredNextTimer, Queries, StoredSuccessor,
+    DeferredNextTimer, Queries,
 };
 use crate::consumer::middleware::defer::timer::store::provider::TimerDeferStoreProvider;
 use crate::otel::SpanRelation;
@@ -30,6 +20,7 @@ use crate::{Key, Partition, Topic};
 use opentelemetry::Context;
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use scylla::client::session::Session;
+use scylla::value::MaybeUnset;
 use scylla::response::query_result::QueryResult;
 use std::collections::HashMap;
 use std::fmt;
@@ -42,9 +33,27 @@ pub(crate) mod queries;
 mod ops;
 mod queue;
 mod row;
-mod waiting;
+pub(crate) use queries::StoredSuccessor;
+use row::Row;
+pub(super) use queue::Read;
+use row::Bound;
 
-pub(super) use waiting::WaitingHint;
+/// A cache miss or a destructive mutation ends the proof that a
+/// previously selected row still exists behind an earlier head.
+static REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn revision() -> u64 {
+    REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug)]
+struct CachedTimerEntry {
+    head: Row,
+    bound: Bound,
+    applied: Option<Uuid>,
+    retry_count: u32,
+    revision: u64,
+}
 
 /// A clustering row. A static row can have a null original time.
 type ProbedRow = (
@@ -55,26 +64,18 @@ type ProbedRow = (
     Option<i32>,
 );
 
-/// The head, retry count, tentative change, their TTLs and the live tail.
+/// Head, count, their TTLs, largest signed time, stage and stamp TTL.
 type StaticRow = (
     Option<DeferredNextTimer>,
     Option<i32>,
     Option<i32>,
     Option<i32>,
     Option<CompactDateTime>,
-    Option<i32>,
-    Option<CompactDateTime>,
-    Option<(i32, i32)>,
+    Option<Uuid>,
     Option<i32>,
 );
 
-/// A queue per segment and key. Each row holds the current tag, its
-/// trace context and at most one successor at the original time.
-///
-/// The static `next_timer` mirrors the earliest live row. Each mutation
-/// changes the row and its hint together. The shared retry count and the
-/// time of the tentative change are static. An earlier timer can take
-/// the head without a change to either value.
+/// A queue per segment and key. Clones share the assignment cache.
 #[derive(Clone)]
 pub struct CassandraTimerDeferStore {
     assignment: Uuid,
@@ -93,7 +94,7 @@ impl CassandraTimerDeferStore {
     /// `cache` is the view of this partition assignment into the shared
     /// write-through cache.
     #[must_use]
-    pub(crate) fn new(
+    fn new(
         store: CassandraStore,
         queries: Arc<Queries>,
         segment: LazySegment<CassandraSegmentStore>,
@@ -123,30 +124,20 @@ impl CassandraTimerDeferStore {
         Ok(segment.id())
     }
 
-    /// Deserializes span context from a span map and creates a linked span.
     fn extract_context(&self, span_map: &HashMap<String, String>) -> Context {
         self.propagator().extract(span_map)
     }
 
     /// Serializes a cached [`Context`] back into the W3C span-map storage form.
     fn span_map_from_context(&self, context: &Context) -> HashMap<String, String> {
-        let mut span_map: HashMap<String, String> = HashMap::with_capacity(2);
+        let mut span_map = HashMap::with_capacity(2);
         self.propagator().inject_context(context, &mut span_map);
         span_map
     }
 
-    /// Reconstructs the retry trigger from a stored context, carrying the
-    /// live reload span.
-    ///
-    /// The cache stores [`Context`], never [`tracing::Span`] — spans must
-    /// finish to flush, so a fresh span is created on every read. Reload time
-    /// is dispatch time for a deferred retry: this path never passes through
-    /// `set_dispatch_span`, so the `timer_defer.load` span built here per the
-    /// configured relation IS the dispatch span, and the trigger carries it
-    /// live for the handler. `cached` is `true` when served from the
-    /// in-memory write-through cache, `false` on a DB read. The trigger keeps
-    /// the stored tag.
-    fn reconstruct_trigger(&self, key: &Key, entry: &CachedTimerEntry, cached: bool) -> Trigger {
+    /// Each reload starts a dispatch span from the original trace.
+    /// The cache holds the context only, so the span can end after dispatch.
+    fn reconstruct_trigger(&self, key: &Key, entry: &Row, cached: bool) -> Trigger {
         let time = entry.time;
         let span = related_span!(
             self.timer_spans,
@@ -183,67 +174,81 @@ impl CassandraTimerDeferStore {
             .maybe_first_row::<StaticRow>()
             .map_err(CassandraStoreError::from)?;
 
-        let Some((
-            hint,
-            count,
-            next_ttl,
-            retry_ttl,
-            pending,
-            pending_ttl,
-            Some(_),
-            waiting,
-            retention,
-        )) = row_opt
-        else {
+        let Some((hint, count, next_ttl, retry_ttl, Some(last), applied, stamp_ttl)) = row_opt else {
             return Ok(Cached::lasting(None));
         };
-        let count = u32::try_from(count.unwrap_or_default()).unwrap_or_default();
-        let waiting = waiting
-            .map(|value| WaitingHint::new(value, retention))
-            .transpose()?;
-        let decode = |row: &DeferredNextTimer| row.entry(self, count, pending, waiting);
-        let (entry, ttl) = if let Some(row) = hint {
-            (decode(&row)?, next_ttl)
-        } else {
-            // Old rows have no hint. A later row can outlive the hint.
-            let probe = Instant::now();
-            let result = self
-                .session()
-                .execute_unpaged(&self.queries.probe_min, (segment_id, key.as_ref()))
-                .await
-                .map_err(CassandraStoreError::from)?;
-            let Some((row, remaining)) = probed(result)? else {
-                return Ok(Cached::lasting(None));
-            };
-            let entry = decode(&row)?;
-            let ttl = self.hint_ttl(&row, remaining, probe);
-            if ttl != 1_i32 {
-                self.store
-                    .execute_unpaged_discard(
-                        &self.queries.repair_next_timer,
-                        (ttl, &row, segment_id, key.as_ref()),
-                    )
-                    .await?;
+        let retry_count = u32::try_from(count.unwrap_or_default()).map_err(|_| TimerConflict::Invalid)?;
+        let bound = Bound::AtMost(i32::from(last));
+        let (head, ttl) = match hint {
+            Some(row) if row.tag.is_some() => (row.decode(self, start, next_ttl)?, next_ttl),
+            hint => {
+                let candidate = match hint {
+                    Some(hint) => self.lookup(*segment_id, key, hint.time).await?,
+                    None => None,
+                };
+                let mut row = match candidate {
+                    Some(row) => row,
+                    None => {
+                        let Some(row) = self.first(*segment_id, key, None, bound).await? else {
+                            return Ok(Cached::lasting(None));
+                        };
+                        row
+                    }
+                };
+                let ttl = row.ttl()?;
+                self.repair(*segment_id, key, &mut row, ttl).await?;
+                (row, Some(ttl))
             }
-            (entry, Some(ttl))
         };
         Ok(Cached::read(
-            Some(entry),
+            Some(CachedTimerEntry { head, bound, applied, retry_count, revision: revision() }),
             start,
-            [ttl, retry_ttl, pending_ttl, retention],
+            [ttl, retry_ttl, stamp_ttl],
         ))
     }
 
-    /// Never give a new hint a full retention period for an old row.
-    /// Deduct the probe time and one second for rounding. At one second
-    /// the caller omits the hint. A later read probes the minimum again.
-    fn hint_ttl(&self, row: &DeferredNextTimer, remaining: Option<i32>, probe: Instant) -> i32 {
-        let ttl = self.store.calculate_ttl(row.time);
-        remaining.map_or(ttl, |seconds| {
-            let elapsed = i32::try_from(probe.elapsed().as_secs()).unwrap_or(i32::MAX);
-            let limit = seconds.saturating_sub(elapsed).saturating_sub(1).max(1_i32);
-            if ttl == 0_i32 { limit } else { ttl.min(limit) }
-        })
+    async fn lookup(&self, segment: Uuid, key: &Key, time: CompactDateTime) -> Result<Option<Row>, CassandraDeferStoreError> {
+        let start = Instant::now();
+        let result = self.session().execute_unpaged(
+            &self.queries.probe_time, (segment, key.as_ref(), time),
+        ).await.map_err(CassandraStoreError::from)?;
+        Ok(probed(result)?.map(|(row, ttl)| row.decode(self, start, ttl)).transpose()?)
+    }
+
+    async fn repair(&self, segment: Uuid, key: &Key, row: &mut Row, ttl: i32) -> Result<(), CassandraDeferStoreError> {
+        let tag = MaybeUnset::from_option(row.legacy.then_some(row.tag));
+        row.legacy = false;
+        self.store.execute_unpaged_discard(
+            &self.queries.repair_next_timer,
+            (ttl, row.encode(self), tag, segment, key.as_ref(), row.time),
+        ).await?;
+        Ok(())
+    }
+
+    /// Find the unsigned minimum, optionally after a particular time.
+    /// A nonnegative maximum does not rule out rows in the negative half.
+    async fn first(
+        &self, segment: Uuid, key: &Key, after: Option<CompactDateTime>, bound: Bound,
+    ) -> Result<Option<Row>, CassandraDeferStoreError> {
+        let Bound::AtMost(last) = bound else { return Ok(None) };
+        let start = Instant::now();
+        let q = &self.queries;
+        let key = key.as_ref();
+        let result = match after {
+            Some(time) if i32::from(time) == last => None,
+            Some(time) => {
+                let query = if i32::from(time) < 0 { &q.probe_next_negative } else { &q.probe_next };
+                probed(self.session().execute_unpaged(query, (segment, key, time)).await.map_err(CassandraStoreError::from)?)?
+            }
+            None if last < 0 => None,
+            None => probed(self.session().execute_unpaged(&q.probe_min, (segment, key)).await.map_err(CassandraStoreError::from)?)?,
+        };
+        let row = if result.is_none() && after.is_none_or(|time| i32::from(time) >= 0) {
+            probed(self.session().execute_unpaged(&q.probe_negative, (segment, key)).await.map_err(CassandraStoreError::from)?)?
+        } else {
+            result
+        };
+        Ok(row.map(|(row, ttl)| row.decode(self, start, ttl)).transpose()?)
     }
 
     /// Resolves cache entry; falls back to a static-column DB read on miss.

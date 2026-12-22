@@ -3,13 +3,12 @@
 //! row, and updates the write-through cache.
 
 use super::queue::Queue;
-use super::{CassandraTimerDeferStore, StoredSuccessor};
+use super::{CachedTimerEntry, CassandraTimerDeferStore};
 use crate::Key;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
 use crate::consumer::middleware::defer::timer::store::{
-    CachedTimerEntry, Head, Retry, Successor, TimerConflict, TimerDeferStore,
-    TimerRetryCompletionResult,
+    Next, Prepared, Retry, Selected, Snapshot, Stamp, TimerDeferStore,
 };
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
@@ -17,14 +16,10 @@ use futures::TryStreamExt;
 use std::future::Future;
 use tokio::task::coop::cooperative;
 use tracing::{debug, instrument};
-use uuid::Uuid;
+
 
 impl TimerDeferStore for CassandraTimerDeferStore {
     type Error = CassandraDeferStoreError;
-
-    fn assignment(&self) -> Uuid {
-        self.assignment
-    }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
     async fn defer_first_timer(&self, trigger: &Trigger) -> Result<(), Self::Error> {
@@ -35,86 +30,41 @@ impl TimerDeferStore for CassandraTimerDeferStore {
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn read_head(&self, key: &Key) -> Result<Option<Head>, Self::Error> {
-        // Cache hit — a fresh span is created from the cached Context and
-        // attributed as cached
-        if let Some(cached) = self.cache.get(key) {
-            return Ok(cached.value.map(|entry| {
-                let trigger = self.reconstruct_trigger(key, &entry, true);
-                (
-                    trigger,
-                    entry.retry_count,
-                    entry.successor,
-                    entry.pending.is_some(),
-                )
-            }));
-        }
-
-        // Cache miss: single static-column + UDT read, reverse-scan skips
-        // the FIFO tombstone graveyard at low `original_time`.
-        let read = async {
-            let segment_id = self.segment_id().await?;
-            self.read_next_static(&segment_id, key).await
+    async fn get_next_deferred_timer(&self, key: &Key) -> Result<Option<Selected>, Self::Error> {
+        let cached = self.cache.get(key);
+        let hit = cached.is_some();
+        let value = match cached {
+            Some(entry) => entry,
+            None => self.resolve_cache_or_read(key).await?.1,
         };
-        let entry_opt = self.cache.read(key, read).await?.value;
-
-        Ok(entry_opt.map(|entry| {
-            let trigger = self.reconstruct_trigger(key, &entry, false);
-            (
-                trigger,
-                entry.retry_count,
-                entry.successor,
-                entry.pending.is_some(),
-            )
+        let Some(mut entry) = value.value.clone() else { return Ok(None) };
+        if entry.head.legacy {
+            let ttl = entry.head.ttl()?;
+            let segment = self.segment_id().await?;
+            let mut repaired = entry.clone();
+            repaired.head.legacy = false;
+            let write = self.repair(segment, key, &mut entry.head, ttl);
+            self.cache.write(key, value.then(Some(repaired), ttl), write).await?;
+        }
+        Ok(Some(Selected {
+            trigger: self.reconstruct_trigger(key, &entry.head, hit),
+            retry_count: entry.retry_count,
+            next: entry.head.next,
+            context: entry.head.context,
+            assignment: self.assignment,
+            snapshot: Some(Snapshot { revision: entry.revision, expiry: entry.head.expiry }),
         }))
     }
 
-    async fn pending(&self, key: &Key) -> Result<Option<(Trigger, Successor)>, Self::Error> {
-        let queue = Queue::new(self, key).await?;
-        let Some(time) = queue.pending() else {
-            return Ok(None);
-        };
-        let row = queue.row(time).await?.ok_or(TimerConflict::Invalid)?;
-        let cached = queue.head().is_some_and(|head| head.time == time);
-        Ok(Some((
-            self.reconstruct_trigger(key, &row, cached),
-            row.successor,
-        )))
+    async fn is_deferred(&self, key: &Key) -> Result<Option<u32>, Self::Error> {
+        let (_, cached) = self.resolve_cache_or_read(key).await?;
+        Ok(cached.value.map(|entry| entry.retry_count))
     }
 
-    async fn has_pending(&self, key: &Key) -> Result<bool, Self::Error> {
-        let queue = Queue::new(self, key).await?;
-        let Some(head) = queue.head() else {
-            return Ok(false);
-        };
-        if queue.pending().is_some() || !matches!(head.successor, Successor::Empty) {
-            return Ok(true);
-        }
-        let segment = self.segment_id().await?;
-        let mut rows = self
-            .session()
-            .execute_iter(self.queries.successors.clone(), (segment, key.as_ref()))
-            .await
-            .map_err(CassandraStoreError::from)?
-            .rows_stream::<(Option<StoredSuccessor>,)>()
-            .map_err(CassandraStoreError::from)?;
-        while let Some((value,)) = cooperative(rows.try_next())
-            .await
-            .map_err(CassandraStoreError::from)?
-        {
-            if let Some(saved) = value
-                && !matches!(saved.decode(self)?, Successor::Empty)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn scan(
+    fn deferred_times(
         &self,
         key: &Key,
-    ) -> impl Future<Output = Result<(Vec<CompactDateTime>, bool), Self::Error>> + Send + 'static
+    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static
     {
         let store = self.store.clone();
         let query = self.queries.get_deferred_times.clone();
@@ -128,55 +78,44 @@ impl TimerDeferStore for CassandraTimerDeferStore {
                 .execute_iter(query, (&segment_id, key.as_ref()))
                 .await
                 .map_err(CassandraStoreError::from)?
-                .rows_stream::<(Option<CompactDateTime>, Option<CompactDateTime>)>()
+                .rows_stream::<(Option<CompactDateTime>,)>()
                 .map_err(CassandraStoreError::from)?;
 
             let mut times = Vec::new();
-            let mut pending = false;
-            while let Some((time, change)) = cooperative(rows.try_next())
+            while let Some((time,)) = cooperative(rows.try_next())
                 .await
                 .map_err(CassandraStoreError::from)?
             {
                 times.extend(time);
-                pending |= change.is_some();
             }
-            Ok((times, pending))
+            let split = times.partition_point(|&time| i32::from(time) < 0);
+            times.rotate_left(split);
+            Ok(times)
         }
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn complete_retry_success(
-        &self,
-        key: &Key,
-        time: CompactDateTime,
-        tag: i32,
-    ) -> Result<TimerRetryCompletionResult, Self::Error> {
-        let queue = Queue::new(self, key).await?;
-        let Some(row) = queue.row(time).await?.filter(|row| row.tag == tag) else {
-            return Ok(if queue.head().is_some() {
-                TimerRetryCompletionResult::MoreTimers
-            } else {
-                TimerRetryCompletionResult::Completed
-            });
-        };
-        queue.complete(&row).await
+    async fn prepare(&self, selected: &Selected, next: Option<Next>, stage: Option<Stamp>) -> Result<Prepared, Self::Error> {
+        let queue = Queue::new(self, &selected.trigger.key).await?;
+        let row = queue.selected(selected).await?;
+        queue.plan(row, next, stage).await
     }
 
-    #[instrument(level = "debug", skip(self, next), err(level = "warn"))]
-    async fn set_successor(
-        &self,
-        key: &Key,
-        time: CompactDateTime,
-        tag: i32,
-        next: &Successor,
-    ) -> Result<(), Self::Error> {
-        let queue = Queue::new(self, key).await?;
-        let row = queue
-            .row(time)
-            .await?
-            .filter(|row| row.tag == tag)
-            .ok_or(TimerConflict::Stale)?;
-        queue.change(&row, next).await
+    async fn recover(&self, key: &Key, time: CompactDateTime, tag: i32, next: Option<Next>, stage: Option<Stamp>) -> Result<Prepared, Self::Error> {
+        Queue::new(self, key).await?.recover(time, tag, next, stage).await
+    }
+
+    async fn finish(&self, prepared: Prepared) -> Result<(), Self::Error> {
+        let Some(change) = prepared.change else { return Ok(()) };
+        Queue::new(self, &prepared.key).await?.finish(change).await
+    }
+
+    async fn set_successor(&self, selected: &Selected, next: Option<&Next>) -> Result<(), Self::Error> {
+        Queue::new(self, &selected.trigger.key).await?.change(selected, next).await
+    }
+
+    async fn clear_except(&self, selected: &Selected) -> Result<(), Self::Error> {
+        Queue::new(self, &selected.trigger.key).await?.clear_except(selected).await
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]
@@ -193,10 +132,7 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         key: &Key,
         time: CompactDateTime,
     ) -> Result<(), Self::Error> {
-        let queue = Queue::new(self, key).await?;
-        queue.guard(time)?;
-        queue.remove(time, Retry::Keep).await?;
-        Ok(())
+        Queue::new(self, key).await?.discard(time).await
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]

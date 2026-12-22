@@ -4,7 +4,7 @@ use super::verify::verify_head;
 use super::{TestKeyComponents, TimerDeferModel, TimerDeferOperation};
 use crate::Key;
 use crate::consumer::middleware::defer::timer::store::{
-    TimerDeferStore, TimerRetryCompletionResult,
+    TimerDeferStore,
 };
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
@@ -12,7 +12,7 @@ use color_eyre::eyre::{WrapErr, ensure};
 use tracing::Span;
 
 /// Creates a test trigger with the given key, time, and tag.
-pub(super) fn create_test_trigger(key: &Key, time: CompactDateTime, tag: i32) -> Trigger {
+pub(crate) fn create_test_trigger(key: &Key, time: CompactDateTime, tag: i32) -> Trigger {
     Trigger::with_tag(
         key.clone(),
         time,
@@ -54,13 +54,14 @@ pub(crate) async fn apply_operation<S: TimerDeferStore>(
             }
             TimerDeferOperation::CompleteRetrySuccess { time, .. } => {
                 let tag = model.tag(key, *time).unwrap_or_default();
-                let result = store.complete_retry_success(key, *time, tag).await?;
+                let plan = store.recover(key, *time, tag, None, None).await?;
                 model.apply(op, keys);
                 let expected = model.get_next(key);
                 ensure!(
-                    (result == TimerRetryCompletionResult::MoreTimers) == expected.is_some(),
-                    "the completion returned {result:?}, expected a head of {expected:?}"
+                    plan.drains() == expected.is_none(),
+                    "the completion returned {plan:?}, expected a head of {expected:?}"
                 );
+                store.finish(plan).await?;
                 return verify_head(store, model, key).await;
             }
             TimerDeferOperation::IncrementRetryCount {

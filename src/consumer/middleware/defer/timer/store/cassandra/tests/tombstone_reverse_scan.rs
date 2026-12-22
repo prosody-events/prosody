@@ -36,7 +36,6 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
                     Unset,
                     Unset,
                     Unset,
-                    Unset,
                     ttl,
                 ),
             )
@@ -72,7 +71,6 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
                 Unset,
                 0_i32,
                 &next_udt,
-                Unset,
                 live_ttl,
             ),
         )
@@ -82,7 +80,7 @@ async fn test_get_next_skips_low_time_tombstones() -> color_eyre::Result<()> {
     // Forward `LIMIT 1` walked the graveyard; reverse `LIMIT 1`
     // resolves on the live tail.
     let got = store.get_next_deferred_timer(&k).await?;
-    let (trigger, rc, _) = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
+    let Selected { trigger, retry_count: rc, .. } = got.ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;
     assert_eq!(trigger.time, live_time);
     assert_eq!(rc, 0);
 

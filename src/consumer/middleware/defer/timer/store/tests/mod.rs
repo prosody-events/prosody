@@ -21,7 +21,7 @@ pub type TestStoreResult = Result<(), String>;
 /// ```
 #[macro_export]
 macro_rules! timer_defer_store_tests {
-    ($store_constructor:expr $(, $cases:expr)?) => {
+    ($store_constructor:expr $(, $cases:expr, $peer:expr)?) => {
         use quickcheck::{QuickCheck, TestResult};
         use tokio::runtime::Builder;
         use tracing::Instrument;
@@ -56,7 +56,10 @@ macro_rules! timer_defer_store_tests {
             let input_dbg = format!("{input:#?}");
             // Call the async test function within the same runtime
             match runtime.block_on(
-                async { prop_timer_defer_store_model_equivalence(&store, input).await }
+                async {
+                    $(prop_timer_defer_store_model_equivalence(&$peer, &input).await?;)?
+                    prop_timer_defer_store_model_equivalence(&store, &input).await
+                }
                     .instrument(span),
             ) {
                 Ok(()) => TestResult::passed(),

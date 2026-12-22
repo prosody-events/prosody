@@ -19,6 +19,7 @@ use opentelemetry::Context;
 use std::error::Error;
 use std::future::Future;
 use uuid::Uuid;
+use std::time::Instant;
 
 pub use cassandra::{CassandraTimerDeferStore, CassandraTimerDeferStoreProvider};
 pub use memory::{MemoryTimerDeferStore, MemoryTimerDeferStoreProvider};
@@ -33,97 +34,112 @@ pub struct Next {
     pub context: Context,
 }
 
-/// The dedup retention that applied when the attempt wrote its timer change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Window {
-    /// The assignment that established this recovery window.
-    pub assignment: Uuid,
-    /// The original write time. Retries keep this time.
-    pub written: CompactDateTime,
-    /// Maximum age at which a missing record can prove an abort.
-    pub ttl: CompactDuration,
+/// The delivery that a retry selected. The owner protects this row until
+/// settlement, even if an earlier timer takes its place at the head.
+#[derive(Clone, Debug)]
+pub struct Selected {
+    /// The application timer to dispatch.
+    pub trigger: Trigger,
+    /// Number of failed attempts.
+    pub retry_count: u32,
+    /// Request from the last explicit commit.
+    pub next: Option<Next>,
+    context: Context,
+    assignment: Uuid,
+    snapshot: Option<Snapshot>,
 }
 
-/// The next delivery of a deferred timer. An explicit commit changes the
-/// request immediately. A final flush must wait for the outcome of the call.
-#[derive(Clone, Debug, Default)]
-pub enum Successor {
-    /// No request.
-    #[default]
-    Empty,
-    /// Keep the new request only if the call succeeds.
-    Adding(Next, Window),
-    /// Keep this request even if the call fails.
-    Waiting(Next, Window),
-    /// Drop the previous request only if the call succeeds.
-    Cancelling(Next, Window),
+/// A durable read can certify a displaced head until the cache changes
+/// or the original row expires.
+#[derive(Clone, Copy, Debug)]
+struct Snapshot {
+    revision: u64,
+    expiry: Option<Instant>,
 }
 
-impl Successor {
-    /// The delivery that takes the row after success.
+impl Selected {
+    /// Remaining retention of the selected row. Volatile stores need no proof.
     #[must_use]
-    pub fn replacement(&self) -> Option<&Next> {
-        match self {
-            Self::Adding(next, _) | Self::Waiting(next, _) => Some(next),
-            Self::Empty | Self::Cancelling(..) => None,
-        }
+    pub fn remaining(&self) -> CompactDuration {
+        let Some(snapshot) = self.snapshot else {
+            return CompactDuration::MIN;
+        };
+        snapshot.expiry.map_or(CompactDuration::MAX, |end| {
+            let left = end.saturating_duration_since(Instant::now());
+            let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+            CompactDuration::new(u32::try_from(seconds).unwrap_or(u32::MAX))
+        })
     }
 
-    /// Whether a later operation must wait for the outcome of this change.
-    #[must_use]
-    pub fn pending(&self) -> bool {
-        matches!(self, Self::Adding(..) | Self::Cancelling(..))
+    /// Leave a whole second for Cassandra to round the TTL down.
+    pub(crate) fn covers(&self, window: CompactDuration) -> bool {
+        self.snapshot.and_then(|snapshot| snapshot.expiry).is_none_or(|end| {
+            end.saturating_duration_since(Instant::now()).as_secs() > u64::from(window.seconds())
+        })
     }
 
-    /// Only one call per key can await an outcome. Its original time
-    /// identifies the row even if an earlier timer becomes the head.
-    fn pending_after(
-        &self,
-        time: CompactDateTime,
-        tag: i32,
-        pending: Option<CompactDateTime>,
-    ) -> Result<Option<CompactDateTime>, TimerConflict> {
-        self.validate(tag)?;
-        if !self.pending() {
-            return Ok(pending.filter(|&current| current != time));
+    fn check(&self, assignment: Uuid) -> Result<(), TimerConflict> {
+        if self.assignment != assignment || !self.covers(CompactDuration::MIN) {
+            return Err(TimerConflict::Stale);
         }
-        if pending.is_some_and(|current| current != time) {
-            return Err(TimerConflict::Pending);
-        }
-        Ok(Some(time))
-    }
-
-    fn validate(&self, tag: i32) -> Result<(), TimerConflict> {
-        match self {
-            Self::Adding(next, _) | Self::Waiting(next, _) | Self::Cancelling(next, _)
-                if next.tag == tag =>
-            {
-                Err(TimerConflict::Invalid)
-            }
-            _ => Ok(()),
-        }
+        Ok(())
     }
 }
 
-/// The earliest delivery, its retry count, its successor and whether
-/// any row of this key has a tentative change.
-pub type Head = (Trigger, u32, Successor, bool);
+/// The committed stage and the retention of its retry instruction.
+pub type Stamp = (Uuid, CompactDuration);
+
+/// An owner can spend this result once. A restart must use
+/// [`TimerDeferStore::recover`] to check the durable state again.
+#[derive(Debug)]
+pub struct Prepared {
+    key: Key,
+    drains: bool,
+    change: Option<Change>,
+}
+
+#[derive(Debug)]
+struct Change {
+    assignment: Uuid,
+    time: CompactDateTime,
+    tag: i32,
+    next: Option<Next>,
+    stage: Option<Stamp>,
+    read: Option<cassandra::Read>,
+}
+
+impl Prepared {
+    /// Key of the selected delivery.
+    #[must_use]
+    pub fn key(&self) -> &Key {
+        &self.key
+    }
+
+    /// Whether the queue will be empty after completion.
+    #[must_use]
+    pub fn drains(&self) -> bool {
+        self.drains
+    }
+
+    /// Whether the original delivery still needs completion.
+    #[must_use]
+    pub fn matches(&self) -> bool {
+        self.change.is_some()
+    }
+}
+
+fn validate(tag: i32, next: Option<&Next>) -> Result<(), TimerConflict> {
+    if next.is_some_and(|next| next.tag == tag) {
+        return Err(TimerConflict::Invalid);
+    }
+    Ok(())
+}
 
 /// How the mutation affects the shared retry count.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retry {
     Keep,
     Reset,
-}
-
-/// Outcome of completing a successful timer retry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimerRetryCompletionResult {
-    /// The queue still has a timer. Only a matching tag resets the retry count.
-    MoreTimers,
-
-    /// The queue is empty and the store deleted the key.
-    Completed,
 }
 
 /// Storage backend for deferred timer entries.
@@ -144,9 +160,6 @@ pub enum TimerRetryCompletionResult {
 pub trait TimerDeferStore: Clone + Send + Sync + 'static {
     /// Error type. Must implement [`ClassifyError`] for retry decisions.
     type Error: Error + ClassifyError + Send + Sync + 'static;
-
-    /// Each new partition assignment has a unique ID. Store clones share it.
-    fn assignment(&self) -> Uuid;
 
     /// Defers a timer on a fresh key (initializes retry count to 0).
     ///
@@ -170,23 +183,37 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         async move { self.append_deferred_timer(trigger).await }
     }
 
-    /// Updates the request only while the current delivery owns this row.
+    /// Persist an explicit request. Keep the selected row eligible.
     fn set_successor(
         &self,
-        key: &Key,
-        time: CompactDateTime,
-        tag: i32,
-        next: &Successor,
+        selected: &Selected,
+        next: Option<&Next>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Completes exactly one delivery. A replay with a stale tag changes
-    /// nothing.
-    fn complete_retry_success(
+    /// Remove every row except the selected delivery and its explicit request.
+    fn clear_except(&self, selected: &Selected) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Determine retry coverage. Hold the key until [`Self::finish`].
+    fn prepare(
+        &self,
+        selected: &Selected,
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> impl Future<Output = Result<Prepared, Self::Error>> + Send;
+
+    /// Match an instruction against the durable queue before replay.
+    fn recover(
         &self,
         key: &Key,
         time: CompactDateTime,
         tag: i32,
-    ) -> impl Future<Output = Result<TimerRetryCompletionResult, Self::Error>> + Send;
+        next: Option<Next>,
+        stage: Option<Stamp>,
+    ) -> impl Future<Output = Result<Prepared, Self::Error>> + Send;
+
+    /// Install the successor or remove the delivery. Reset the retry count
+    /// and record the stage in the same mutation.
+    fn finish(&self, prepared: Prepared) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Increments retry count after failed attempt; returns new count.
     fn increment_retry_count(
@@ -201,64 +228,27 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         }
     }
 
-    /// Read the [`Head`] in one operation.
-    fn read_head(
-        &self,
-        key: &Key,
-    ) -> impl Future<Output = Result<Option<Head>, Self::Error>> + Send;
-
-    /// Returns the oldest timer with its retry count and successor.
+    /// Read the earliest delivery and its explicit request.
     fn get_next_deferred_timer(
         &self,
         key: &Key,
-    ) -> impl Future<Output = Result<Option<(Trigger, u32, Successor)>, Self::Error>> + Send {
-        async move {
-            Ok(self
-                .read_head(key)
-                .await?
-                .map(|(timer, count, successor, _)| (timer, count, successor)))
-        }
-    }
+    ) -> impl Future<Output = Result<Option<Selected>, Self::Error>> + Send;
 
-    /// Returns the retry count for a deferred key.
+    /// Read the retry count of a live queue.
     fn is_deferred(
         &self,
         key: &Key,
     ) -> impl Future<Output = Result<Option<u32>, Self::Error>> + Send {
         async move {
-            Ok(self
-                .get_next_deferred_timer(key)
-                .await?
-                .map(|(_, count, _)| count))
+            Ok(self.get_next_deferred_timer(key).await?.map(|head| head.retry_count))
         }
     }
 
-    /// Finds the one tentative change, even if an earlier timer took the head.
-    /// Resolve this change before another call writes a tentative change.
-    fn pending(
-        &self,
-        key: &Key,
-    ) -> impl Future<Output = Result<Option<(Trigger, Successor)>, Self::Error>> + Send;
-
-    /// Checks all rows for an outstanding successor after incomplete admission.
-    /// This check includes explicit commits and can scan the queue.
-    fn has_pending(&self, key: &Key) -> impl Future<Output = Result<bool, Self::Error>> + Send;
-
-    /// Read all times in ascending order. The second value tells whether
-    /// any row has a tentative change.
-    fn scan(
-        &self,
-        key: &Key,
-    ) -> impl Future<Output = Result<(Vec<CompactDateTime>, bool), Self::Error>> + Send + 'static;
-
-    /// Returns all deferred times for a key in ascending order.
+    /// Read all original times in application order.
     fn deferred_times(
         &self,
         key: &Key,
-    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static {
-        let scan = self.scan(key);
-        async move { Ok(scan.await?.0) }
-    }
+    ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static;
 
     /// Append without a retry reset. A repeated schedule preserves both
     /// tags and the trace of a waiting successor.
@@ -285,38 +275,11 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
     fn delete_key(&self, key: &Key) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-/// Cached timer state: time, trace context, and retry count.
-///
-/// Caches `Context` rather than `Trigger` because spans get replaced with
-/// `Span::none()` after processing. Fresh spans are created at read time via
-/// [`related_span!`](crate::related_span).
-#[derive(Clone, Debug)]
-pub struct CachedTimerEntry {
-    /// Earliest timer's fire time.
-    pub time: CompactDateTime,
-    /// The current delivery keeps its tag until completion. Older rows
-    /// without a tag use zero.
-    pub tag: i32,
-    /// Request at the same time as this delivery.
-    pub successor: Successor,
-    /// Original time of the one tentative change of this key.
-    pub(super) pending: Option<CompactDateTime>,
-    /// The duplicate check for committed requests behind the queue head.
-    waiting: Option<cassandra::WaitingHint>,
-    /// Parent trace context for span reconstruction.
-    pub context: Context,
-    /// Retry count for backoff calculation.
-    pub retry_count: u32,
-}
-
 /// A deferred timer change that the owner cannot safely apply.
 #[derive(Debug, thiserror::Error)]
 pub enum TimerConflict {
-    /// The previous call has no known outcome.
-    #[error("A deferred timer still has a pending change")]
-    Pending,
     /// The original delivery no longer owns the row.
-    #[error("The deferred timer changed before its successor write")]
+    #[error("The selected timer expired or changed owners")]
     Stale,
     /// The stored change cannot identify a distinct delivery.
     #[error("The deferred timer has an invalid successor")]

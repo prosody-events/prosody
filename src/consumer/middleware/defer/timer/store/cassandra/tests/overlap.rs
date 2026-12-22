@@ -1,106 +1,66 @@
-//! A lost reply or an earlier timer cannot corrupt the duplicate check.
+//! Protect waiting pairs on both sides of the signed time boundary.
 
 use super::*;
-use crate::consumer::middleware::defer::timer::store::cassandra::waiting::request;
-use crate::consumer::middleware::defer::timer::store::{Next, Successor, TimerConflict, Window};
+use crate::consumer::middleware::defer::timer::store::Next;
 use crate::timers::duration::CompactDuration;
 use color_eyre::eyre::{OptionExt, Result};
 use quickcheck_macros::quickcheck;
-use std::collections::BTreeSet;
-use tracing::Span;
 
-/// Repeated writes renew retention. Only a new request changes the count.
+/// The signed bound can overestimate the tail after a delete.
 #[quickcheck]
-fn prop_waiting_hint_covers_each_request(calls: Vec<(u8, bool, u16)>) -> Result<()> {
-    let mut hint: Option<WaitingHint> = None;
-    let mut times = BTreeSet::new();
-    for (offset, add, ttl) in calls {
-        let time = CompactDateTime::from(u32::from(offset % 8));
-        if add {
-            hint = Some(request(hint, time, i32::from(ttl), !times.insert(time))?);
-        } else if times.remove(&time) {
-            hint = hint.ok_or_eyre("missing duplicate check")?.remove(time)?;
+fn prop_signed_bound_covers_every_append(first: u32, times: Vec<u32>) {
+    let mut head = CompactDateTime::from(first);
+    let mut bound = Bound::OnlyHead;
+    let mut maximum = i32::from(head);
+    let mut singleton = true;
+    for bits in times {
+        let time = CompactDateTime::from(bits);
+        bound = bound.append(head, time);
+        maximum = maximum.max(i32::from(time));
+        singleton &= head == time;
+        if !singleton {
+            assert!(matches!(bound, Bound::AtMost(last) if last == maximum), "the bound excluded a signed time");
         }
-
-        assert_eq!(
-            hint.is_none(),
-            times.is_empty(),
-            "the hint outlived the last request"
-        );
-        if let Some(saved) = hint {
-            let (count, _) = saved.value();
-            assert_eq!(
-                usize::try_from(count)?,
-                times.len(),
-                "the count changed on a repeated request"
-            );
-            assert!(times.iter().all(|&t| saved.may_include(t)));
-            if times.len() == 1 {
-                assert_eq!(saved.may_include(time), times.contains(&time));
-            }
-        }
+        head = head.min(time);
     }
-    Ok(())
 }
 
-#[test]
-fn a_full_hint_cannot_wrap() -> Result<()> {
-    let max = WaitingHint::new((-1_i32, 0_i32), Some(60_i32))?;
-    assert!(
-        matches!(
-            request(Some(max), CompactDateTime::MIN, 60, false),
-            Err(TimerConflict::Invalid)
-        ),
-        "the waiting count wrapped"
-    );
-    Ok(())
-}
-
-/// Two different reloads can leave waiting successors. Reread the static
-/// hint after each completion. A replay must never decrement it twice.
 #[tokio::test]
-async fn the_last_waiting_request_clears_the_duplicate_check() -> Result<()> {
+async fn a_replay_preserves_the_other_waiting_pair() -> Result<()> {
     let store = build_test_store().await?;
     let key = key("overlap");
-    let earlier = future_time(30);
-    let later = future_time(60);
-    let window = Window {
-        written: CompactDateTime::now()?,
-        ttl: CompactDuration::new(600),
-        assignment: store.assignment(),
-    };
-    let waiting = Successor::Waiting(
-        Next {
-            tag: 2,
-            context: Context::new(),
-        },
-        window,
-    );
-    for time in [later, earlier] {
-        let timer = Trigger::with_tag(key.clone(), time, TimerType::Application, 1, Span::none());
-        store.append_deferred_timer(&timer).await?;
-        for _ in 0_u8..2 {
-            store.set_successor(&key, time, timer.tag, &waiting).await?;
-            store.evict(&key);
-        }
+    let early = CompactDateTime::from(i32::MAX);
+    let late = CompactDateTime::from(i32::MIN);
+    let next = Next { tag: -1, context: Context::new() };
+    for time in [late, early] {
+        store.append_deferred_timer(&create_test_trigger(&key, time, 0)).await?;
+        let selected = store.get_next_deferred_timer(&key).await?.ok_or_eyre("missing head")?;
+        store.set_successor(&selected, Some(&next)).await?;
+        store.evict(&key);
     }
-    for time in [earlier, later] {
-        for _ in 0_u8..2 {
-            store.complete_retry_success(&key, time, 1).await?;
-            store.evict(&key);
-            let row = store
-                .resolve_cache_or_read(&key)
-                .await?
-                .1
-                .value
-                .ok_or_eyre("missing successor")?;
-            assert_eq!(
-                row.waiting.map(WaitingHint::value),
-                (time == earlier).then_some((1_i32, later.epoch_seconds().cast_signed())),
-                "a completion left the wrong duplicate check"
-            );
-        }
-    }
+    store.append_deferred_timer(&create_test_trigger(&key, late, 3)).await?;
+    let id = Uuid::new_v4();
+    let stage = Some((id, CompactDuration::new(600)));
+    let plan = store.recover(&key, early, 0, None, stage).await?;
+    assert!(!plan.drains(), "the negative half lost retry coverage");
+    store.finish(plan).await?;
+    store.evict(&key);
+    let segment = store.segment_id().await?;
+    let (_, _, _, _, _, stamp, ttl) = store.session()
+        .execute_unpaged(&store.queries.get_next_static, (segment, key.as_ref()))
+        .await?.into_rows_result()?.first_row::<StaticRow>()?;
+    assert_eq!(stamp, Some(id), "the advance lost the stage");
+    assert!(matches!(ttl, Some(540..=600)), "the stamp did not use the instruction TTL");
+    let late_row = store.get_next_deferred_timer(&key).await?.ok_or_eyre("the signed maximum hid a later timer")?;
+    assert_eq!((late_row.trigger.time, late_row.trigger.tag), (late, 0_i32), "the advance replaced the other delivery");
+    assert_eq!(late_row.next.map(|saved| saved.tag), Some(next.tag), "the advance lost the other request");
+
+    store.append_deferred_timer(&create_test_trigger(&key, early, 0)).await?;
+    store.evict(&key);
+    let stale = store.recover(&key, early, 0, None, stage).await?;
+    assert!(!stale.matches(), "the applied stage selected the reused tag");
+    store.finish(stale).await?;
+    assert_eq!(store.deferred_times(&key).await?, [early, late], "the replay deleted a later timer");
     store.delete_key(&key).await?;
     Ok(())
 }

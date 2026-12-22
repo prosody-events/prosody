@@ -1,8 +1,7 @@
 use super::*;
 use crate::cassandra::TABLE_DEFERRED_TIMERS;
-use crate::timers::duration::CompactDuration;
 use color_eyre::eyre::eyre;
-use uuid::Uuid;
+use crate::timers::duration::CompactDuration;
 
 /// Tolerance for the gap between our local clock reading of `target` and
 /// the wall-clock the cluster used when it bound the TTL: request latency
@@ -92,7 +91,8 @@ async fn test_complete_retry_success_fifo_ttl_matches_successor() -> color_eyre:
     let high = future_time(7200);
     let tag = seed_low_then_high(&store, &k, low, high).await?;
 
-    store.complete_retry_success(&k, low, tag).await?;
+    let plan = store.recover(&k, low, tag, None, None).await?;
+    store.finish(plan).await?;
 
     assert_next_timer_ttl_anchored(&store, &k, high, "complete_retry_success").await
 }
@@ -127,9 +127,9 @@ async fn test_legacy_repair_ttl_matches_min_clustering_row() -> color_eyre::Resu
 /// The queue can advance to an old row or repair the same row after its
 /// hint expires. Neither path can give the hint a fresh retention period.
 #[tokio::test]
-async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Result<()> {
+async fn a_rebuilt_hint_keeps_the_expiry_of_the_waiting_row() -> color_eyre::Result<()> {
     let store = build_test_store().await?;
-    let key = key("pending-expiry");
+    let key = key("waiting-expiry");
     let segment = store.segment_id().await?;
     let low = CompactDateTime::from(10_u32);
     let time = CompactDateTime::from(11_u32);
@@ -139,9 +139,7 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Res
 
     let span = HashMap::<String, String>::new();
     let saved = StoredSuccessor {
-        delivery: Some((32_i32, span.clone(), time, CompactDuration::new(600))),
-        cancelling: Some(false),
-        assignment: Some(Uuid::from_u128(2)),
+        tag: 32, span: span.clone(),
     };
     let ttl = 180_i32;
     store
@@ -157,7 +155,6 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Res
                 &saved,
                 Unset,
                 Unset,
-                time,
                 ttl,
             ),
         )
@@ -179,27 +176,31 @@ async fn a_rebuilt_hint_keeps_the_expiry_of_the_pending_row() -> color_eyre::Res
                 .await?;
         }
         store.evict(&key);
-        let (head, _, next) = store
+        let selected = store
             .get_next_deferred_timer(&key)
             .await?
-            .ok_or_else(|| eyre!("the live pending timer disappeared"))?;
+            .ok_or_else(|| eyre!("the live waiting timer disappeared"))?;
+        assert!(selected.covers(CompactDuration::new(60)), "the store rejected a covered recovery window");
+        assert!(!selected.covers(CompactDuration::new(180)), "the store accepted a short recovery window");
+        let Selected { trigger: head, next, .. } = selected;
         assert_eq!(
             (head.time, head.tag),
             (time, 31_i32),
             "the hint changed the delivery"
         );
         assert_eq!(
-            next.replacement().map(|saved| saved.tag),
+            next.map(|saved| saved.tag),
             Some(32_i32),
             "the hint lost the successor"
         );
         let remaining = read_next_timer_ttl(&store, &key).await?;
         assert!(
             matches!(remaining, Some(seconds) if seconds > 0_i32 && seconds <= ttl),
-            "the hint outlived its pending row after repair={repair}, ttl={remaining:?}"
+            "the hint outlived its waiting row after repair={repair}, ttl={remaining:?}"
         );
     }
-    store.complete_retry_success(&key, time, 31).await?;
+    let plan = store.recover(&key, time, 31, None, None).await?;
+    store.finish(plan).await?;
     store.delete_key(&key).await?;
     Ok(())
 }

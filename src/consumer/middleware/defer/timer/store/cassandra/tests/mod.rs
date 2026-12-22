@@ -7,7 +7,7 @@ mod ttl_drift;
 use super::*;
 use crate::cassandra::{CassandraConfiguration, CassandraStore};
 use crate::consumer::middleware::defer::timer::store::{
-    TimerDeferStore, TimerRetryCompletionResult,
+    MemoryTimerDeferStore, Selected, TimerDeferStore,
 };
 use crate::test_util::{TEST_KEYSPACE, integration_test_count};
 use crate::{ConsumerGroup, Partition, Topic};
@@ -54,19 +54,12 @@ impl CassandraTimerDeferStore {
             .await?
             .into_rows_result()?
             .maybe_first_row::<StaticRow>()?;
-        let (next_set, rc_set) = match static_row {
+        let (next_set, rc_set) = match &static_row {
             None => (false, false),
             Some((udt_opt, rc_opt, ..)) => (udt_opt.is_some(), rc_opt.is_some()),
         };
 
-        let probe = self
-            .session()
-            .execute_unpaged(&self.queries.probe_min, (&segment_id, key.as_ref()))
-            .await?
-            .into_rows_result()?
-            .maybe_first_row::<ProbedRow>()?;
-        let has_clustering = matches!(probe, Some((Some(_), ..)));
-
+        let has_clustering = static_row.is_some_and(|(_, _, _, _, time, ..)| time.is_some());
         Ok((has_clustering, next_set, rc_set))
     }
 
@@ -98,7 +91,6 @@ impl CassandraTimerDeferStore {
                         time,
                         &span_map,
                         None::<i32>,
-                        Unset,
                         Unset,
                         Unset,
                         Unset,
@@ -162,7 +154,8 @@ pub(crate) async fn build_test_store() -> color_eyre::Result<CassandraTimerDefer
 
 crate::timer_defer_store_tests!(
     async { build_test_store().await },
-    integration_test_count(25)
+    integration_test_count(25),
+    MemoryTimerDeferStore::default()
 );
 
 impl Reload for CassandraTimerDeferStore {
@@ -193,7 +186,7 @@ async fn test_cassandra_timer_defer_store() -> color_eyre::Result<()> {
     defer_store.defer_first_timer(&trigger).await?;
     assert_eq!(defer_store.is_deferred(&key).await?, Some(0));
 
-    let (retrieved, retry_count, _) = defer_store
+    let Selected { trigger: retrieved, retry_count, .. } = defer_store
         .get_next_deferred_timer(&key)
         .await?
         .ok_or_else(|| color_eyre::eyre::eyre!("expected timer"))?;

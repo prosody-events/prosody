@@ -1,97 +1,88 @@
-//! Prepared CQL statement management for Cassandra timer defer storage.
+//! Prepared statements for one deferred timer queue.
 
 use crate::cassandra::TABLE_DEFERRED_TIMERS;
 use crate::cassandra_queries;
 use crate::timers::datetime::CompactDateTime;
-use crate::timers::duration::CompactDuration;
 use scylla::{DeserializeValue, SerializeValue};
 use std::collections::HashMap;
-use uuid::Uuid;
 
-/// Only a final change sets the cancellation flag. Every request keeps
-/// its original tag, trace and dedup window.
-#[derive(Clone, Debug, Default, DeserializeValue, SerializeValue)]
-pub(super) struct StoredSuccessor {
-    pub delivery: Option<(
-        i32,
-        HashMap<String, String>,
-        CompactDateTime,
-        CompactDuration,
-    )>,
-    pub cancelling: Option<bool>,
-    pub assignment: Option<Uuid>,
+/// The row or completion supplies the time. A missing tag is invalid.
+#[derive(Clone, Debug, PartialEq, Eq, DeserializeValue, SerializeValue)]
+pub(crate) struct StoredSuccessor {
+    pub(crate) tag: i32,
+    pub(crate) span: HashMap<String, String>,
 }
 
-/// The `next_timer` hint keeps the time, trace, tag and successor together.
-/// Old hints omit the successor.
+/// The minimum hint mirrors the whole delivery, including its explicit request.
 #[derive(Clone, Debug, DeserializeValue, SerializeValue)]
-pub struct DeferredNextTimer {
-    /// `original_time` of the minimum live timer row.
+pub(super) struct DeferredNextTimer {
     pub time: CompactDateTime,
-    /// W3C trace context span map for context reconstruction.
     pub span: HashMap<String, String>,
-    /// The tag of the minimum live timer row. See the `tag` field of
-    /// [`CachedTimerEntry`](super::CachedTimerEntry).
     pub tag: Option<i32>,
-    pub(super) successor: Option<StoredSuccessor>,
+    pub successor: Option<StoredSuccessor>,
 }
 
 cassandra_queries! {
-    /// Container for all prepared Cassandra CQL statements used by the timer defer store.
+    /// Statements for deferred timers in one keyspace.
     pub struct Queries {
-        /// The live tail proves that a timer remains after the hint expires.
-        /// The reverse scan skips tombstones at earlier times.
+        /// The last signed time bounds the queue. A stamp alone has no time.
         get_next_static: (
-            "SELECT next_timer, retry_count, TTL(next_timer), TTL(retry_count), pending_change, TTL(pending_change), original_time, waiting, TTL(waiting) FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
+            "SELECT next_timer, retry_count, TTL(next_timer), TTL(retry_count), original_time, applied_stage_id, TTL(applied_stage_id) FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY original_time DESC LIMIT 1",
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// Successor probe: first clustering row with `original_time > ?`.
+        /// First time in the first half of the unsigned domain.
+        probe_min: (
+            "SELECT original_time, span, tag, successor, TTL(span) FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time >= 0 LIMIT 1",
+            TABLE_DEFERRED_TIMERS
+        ),
+
+        /// First time in the second half.
+        probe_negative: (
+            "SELECT original_time, span, tag, successor, TTL(span) FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time < 0 LIMIT 1",
+            TABLE_DEFERRED_TIMERS
+        ),
+
+        /// Next time after a nonnegative value.
         probe_next: (
             "SELECT original_time, span, tag, successor, TTL(span) FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time > ? LIMIT 1",
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// Reads a delivery that is no longer the queue head.
+        /// Next time after a negative value. Do not wrap to time zero.
+        probe_next_negative: (
+            "SELECT original_time, span, tag, successor, TTL(span) FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time > ? AND original_time < 0 LIMIT 1",
+            TABLE_DEFERRED_TIMERS
+        ),
+
+        /// Check a possible duplicate or a delivery behind the head.
         probe_time: (
             "SELECT original_time, span, tag, successor, TTL(span) FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time = ?",
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// Minimum-row probe for legacy on-read repair: lowest clustering row in the partition.
-        probe_min: (
-            "SELECT original_time, span, tag, successor, TTL(span) FROM $keyspace.{} WHERE segment_id = ? AND key = ? LIMIT 1",
-            TABLE_DEFERRED_TIMERS
-        ),
-
-        /// Legacy on-read repair: synthesize `next_timer` from probed min (LWW, no LWT).
+        /// Restore a missing hint and persist a missing legacy tag.
         repair_next_timer: (
-            "UPDATE $keyspace.{} USING TTL ? SET next_timer = ? WHERE segment_id = ? AND key = ?",
+            "UPDATE $keyspace.{} USING TTL ? SET next_timer = ?, tag = ? WHERE segment_id = ? AND key = ? AND original_time = ?",
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// A write leaves each unaffected static column unset.
+        /// The row and its hint share one expiry.
         put: (
-            "INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag, successor, retry_count, next_timer, pending_change) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
+            "INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag, successor, retry_count, next_timer) VALUES (?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?",
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// Set or clear the duplicate check with the row that changes it.
-        put_waiting: (
+        /// A replacement and the instruction that authorized it can expire at different times.
+        put_stamped: (
             "BEGIN UNLOGGED BATCH \
-             INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag, successor, retry_count, next_timer, pending_change) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?; \
-             UPDATE $keyspace.{} USING TTL ? SET waiting = ? WHERE segment_id = ? AND key = ?; \
+             INSERT INTO $keyspace.{} (segment_id, key, original_time, span, tag, successor, retry_count, next_timer) VALUES (?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?; \
+             UPDATE $keyspace.{} USING TTL ? SET applied_stage_id = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS
         ),
 
-        /// Only incomplete admission needs to check all committed requests.
-        successors: (
-            "SELECT successor FROM $keyspace.{} WHERE segment_id = ? AND key = ?",
-            TABLE_DEFERRED_TIMERS
-        ),
-
-        /// Updates the `retry_count` static column.
+        /// Update the shared retry count.
         update_retry_count: (
             "UPDATE $keyspace.{} USING TTL ? SET retry_count = ? WHERE segment_id = ? AND key = ?",
             TABLE_DEFERRED_TIMERS
@@ -101,27 +92,37 @@ cassandra_queries! {
         remove: (
             "BEGIN UNLOGGED BATCH \
              DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET next_timer = ?, retry_count = ?, pending_change = ? WHERE segment_id = ? AND key = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET waiting = ? WHERE segment_id = ? AND key = ?; \
+             UPDATE $keyspace.{} USING TTL ? SET next_timer = ?, retry_count = ? WHERE segment_id = ? AND key = ?; \
+             UPDATE $keyspace.{} USING TTL ? SET applied_stage_id = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS
         ),
 
-        /// Removes a specific clustering row (primitive, non-min removal).
+        /// Protect one time in both halves of the signed domain.
+        clear_except: (
+            "BEGIN UNLOGGED BATCH \
+             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time < ?; \
+             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time > ?; \
+             UPDATE $keyspace.{} USING TTL ? SET next_timer = ? WHERE segment_id = ? AND key = ?; \
+             APPLY BATCH",
+            TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS, TABLE_DEFERRED_TIMERS
+        ),
+
+        /// Remove a single row behind the head.
         remove_deferred_timer: (
             "DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND original_time = ?",
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// Deletes the entire partition including static columns.
+        /// Remove the partition and its static columns.
         delete_key: (
             "DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ?",
             TABLE_DEFERRED_TIMERS
         ),
 
-        /// Full-partition scan of all live timer times (ascending `original_time` order).
+        /// List live times for scheduled().
         get_deferred_times: (
-            "SELECT original_time, pending_change FROM $keyspace.{} WHERE segment_id = ? AND key = ?",
+            "SELECT original_time FROM $keyspace.{} WHERE segment_id = ? AND key = ?",
             TABLE_DEFERRED_TIMERS
         ),
     }
