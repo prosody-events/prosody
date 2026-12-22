@@ -105,7 +105,12 @@ pub(super) async fn execute_faulted(
     if kind == TimerType::Application {
         context.active_timers.lock().push((time, kind));
     }
-    let trigger = Trigger::for_testing(context.key().clone(), time, kind);
+    let trigger = match event {
+        TimerTraceEvent::ApplicationTimer(event) => event.trigger(context.key().clone()),
+        TimerTraceEvent::DeferredTimer(_) => {
+            Trigger::for_testing(context.key().clone(), time, kind)
+        }
+    };
     match fault {
         Some(Fault::Store(op, kind)) => harness.failable_store.next_fault.set(Some((op, kind))),
         Some(Fault::Timer(op, kind)) => context.next_fault.set(Some((op, kind))),

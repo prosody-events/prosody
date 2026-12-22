@@ -14,7 +14,10 @@
 //!   stored scheduling context per the configured relation (reload time is
 //!   dispatch time on the defer path)
 
+use crate::Key;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::{TimerType, Trigger};
+use tracing::Span;
 
 // ============================================================================
 // Application Timer Event Types
@@ -54,8 +57,22 @@ pub struct ApplicationTimerEvent {
     pub key_idx: usize,
     /// Original fire time of the timer.
     pub time: CompactDateTime,
+    /// Tag of this application delivery.
+    pub tag: i32,
     /// Expected handler result and deferral decision.
     pub outcome: ApplicationTimerOutcome,
+}
+
+impl ApplicationTimerEvent {
+    pub(super) fn trigger(&self, key: Key) -> Trigger {
+        Trigger::with_tag(
+            key,
+            self.time,
+            TimerType::Application,
+            self.tag,
+            Span::current(),
+        )
+    }
 }
 
 // ============================================================================

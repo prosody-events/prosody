@@ -98,57 +98,66 @@ fn prop_retry_increment(trace: TimerTrace, demand: DemandType) -> color_eyre::Re
     })
 }
 
-/// Property: Processing order is maintained for deferred timers.
-///
-/// **Invariant**: For a given key, timers are processed in chronological order
-/// by `original_time`. When a `DeferredTimer` fires, it processes the timer
-/// with the smallest `original_time` among all currently-deferred timers.
-///
-/// This test uses the model to predict which timer should be processed and
-/// verifies the trace agrees. It complements `prop_fifo_order` by focusing on
-/// the processing sequence rather than just the head match at each step.
+/// A completed retry promotes the saved delivery or advances to the next time.
 #[quickcheck]
 fn prop_processing_order(trace: TimerTrace) -> color_eyre::Result<()> {
     init_test_logging();
-    let TimerTrace { events, key_count } = trace;
 
     TEST_RUNTIME.block_on(async {
         let harness = TestHarness::new()?;
-        let mut model = TraceModel::new();
+        let mut model = TraceModel::default();
 
-        for event in &events {
-            // For DeferredTimer completions, verify processing matches model
-            if let TimerTraceEvent::DeferredTimer(def_event) = event {
-                let key = test_key(def_event.key_idx);
-
-                // Get what the model says should be at the head
-                let expected_head = model.get_head(&key);
-
-                // The trace's expected_time should match model's head
-                if let Some(head_time) = expected_head
-                    && def_event.expected_time != head_time
-                {
-                    return Err(color_eyre::eyre::eyre!(
-                        "Processing order mismatch for key={key}: model expects {:?} at head, \
-                         trace has {:?}",
-                        head_time,
-                        def_event.expected_time
-                    ));
-                }
-            }
-
-            // Execute and update model, ignoring expected permanent errors
-            let result = execute_event(&harness, event).await;
-            if let Err(e) = &result
-                && !is_expected_error(e)
-            {
-                return result;
-            }
-
-            update_model(&mut model, event);
+        for event in &trace.events {
+            check_event(&harness, &mut model, event).await?;
         }
+        Ok(())
+    })
+}
 
-        let _ = key_count; // Used by trace validation
+/// A retry leaves the second delivery at the same time queued.
+#[test]
+fn same_time_successor_keeps_key_deferred() -> color_eyre::Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let harness = TestHarness::new()?;
+        let mut model = TraceModel::default();
+        let time = CompactDateTime::from(8295_u32);
+        let application = |time, tag, outcome| {
+            TimerTraceEvent::ApplicationTimer(ApplicationTimerEvent {
+                key_idx: 0,
+                time,
+                tag,
+                outcome,
+            })
+        };
+        for event in [
+            application(time, 0, ApplicationTimerOutcome::Transient { defer: true }),
+            application(time, 1, ApplicationTimerOutcome::Queued),
+            TimerTraceEvent::DeferredTimer(DeferredTimerEvent {
+                key_idx: 0,
+                expected_time: time,
+                outcome: DeferredTimerOutcome::Success,
+            }),
+        ] {
+            check_event(&harness, &mut model, &event).await?;
+        }
+        let _ = harness.inner_handler.take_timer_calls();
+        harness.decider.set_next(false);
+        for (time, tag, outcome) in [
+            (5631_u32, 3, HandlerOutcome::Permanent),
+            (10183_u32, 4, HandlerOutcome::Transient),
+        ] {
+            harness.inner_handler.set_outcome(outcome);
+            let event = application(
+                CompactDateTime::from(time),
+                tag,
+                ApplicationTimerOutcome::Queued,
+            );
+            check_event(&harness, &mut model, &event).await?;
+            assert!(
+                harness.inner_handler.take_timer_calls().is_empty(),
+                "The handler ran before the queue drained"
+            );
+        }
         Ok(())
     })
 }
@@ -179,7 +188,7 @@ fn prop_span_restored(trace: TimerTrace) -> color_eyre::Result<()> {
 
     TEST_RUNTIME.block_on(async {
         let harness = TestHarness::new()?;
-        let mut model = TraceModel::new();
+        let mut model = TraceModel::default();
 
         for event in &events {
             // Execute and update model
