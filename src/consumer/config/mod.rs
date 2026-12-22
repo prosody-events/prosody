@@ -67,16 +67,17 @@ pub(crate) const MAX_UNCOMMITTED: usize = 1024;
 const MAX_FETCH_WAIT: Duration = Duration::from_secs(59);
 
 /// Configuration for the Kafka consumer.
-///
-/// This struct holds all the necessary configuration options for creating a
-/// Kafka consumer. It uses the Builder pattern for flexible initialization and
-/// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
 pub struct ConsumerConfiguration {
     /// Maximum number of simultaneous Kafka transactions for this client.
-    #[builder(default = "2")]
+    #[builder(default = "from_env_with_fallback(\"PROSODY_MAX_CONCURRENT_TRANSACTIONS\", 2)?")]
     #[validate(range(min = 1_usize, max = 1024_usize))]
     pub max_concurrent_transactions: usize,
+
+    /// Maximum number of sends per selected call.
+    #[builder(default = "1024")]
+    #[validate(range(min = 1024_usize, max = 10000_usize))]
+    pub max_transactional_sends_per_call: usize,
 
     /// Input topics whose context sends commit after keyed state.
     #[builder(default)]

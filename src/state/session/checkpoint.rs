@@ -82,7 +82,10 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();
     let staged = stage(inner, event, &names, evidence, STAGE, &alert).await;
-    staged.decide(&inner.attempt_gate, head, false).await?;
+    if let Err(error) = staged.decide(&inner.attempt_gate, head, false).await {
+        staged.abandon().await;
+        return Err(error);
+    }
     let persisted = match staged {
         StageResult::Clean(clean) => Persisted::Clean(clean),
         StageResult::Staged(staged) => staged

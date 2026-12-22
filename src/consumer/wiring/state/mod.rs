@@ -53,7 +53,7 @@ pub(crate) struct KeyedStateInputs {
     topics: Vec<Topic>,
     /// The base configuration of the client that fetches partition counts.
     kafka: ClientConfig,
-    limit: usize,
+    pool: Arc<Pool>,
     transactional: Vec<String>,
     mock: bool,
     /// The deduplication TTL, which is also the TTL of the commit evidence.
@@ -74,7 +74,14 @@ impl KeyedStateInputs {
         CompactDuration::try_from(consumer_config.slab_size)
             .map_err(ConsumerError::InvalidSlabSize)?;
         let registry = Arc::new(config.build_registry().map_err(KeyedStateInitError::from)?);
-        if !consumer_config.transactional_sends_from_topics.is_empty()
+        let selected = &consumer_config.transactional_sends_from_topics;
+        let subscribed = &consumer_config.subscribed_topics;
+        if selected.iter().enumerate().any(|(i, t)| {
+            t.starts_with('^') || selected[..i].contains(t) || !subscribed.contains(t)
+        }) {
+            return Err(ConsumerError::TransactionalSends);
+        }
+        if !selected.is_empty()
             && registry.collections().any(|(kind, name)| {
                 let def = registry.def_for(kind, name);
                 def.ttl.is_some() || def.commit_mode != CommitMode::ReadCommitted
@@ -82,7 +89,6 @@ impl KeyedStateInputs {
         {
             return Err(ConsumerError::TransactionalSends);
         }
-        let subscribed = &consumer_config.subscribed_topics;
         if registry.has_published()
             && let Some(pattern) = subscribed.iter().find(|name| name.starts_with('^'))
         {
@@ -92,6 +98,14 @@ impl KeyedStateInputs {
             .iter()
             .map(|topic| Topic::from(topic.as_str()))
             .collect();
+        let kafka = base_config(
+            if consumer_config.mock {
+                crate::mock_cluster_bootstrap()
+            } else {
+                consumer_config.bootstrap_servers.join(",")
+            },
+            consumer_config.connections_max_idle,
+        );
         Ok(Self {
             config,
             group: Arc::from(consumer_config.group_id.as_str()),
@@ -99,12 +113,13 @@ impl KeyedStateInputs {
             owned: OwnedPartitions::default(),
             registry,
             topics,
-            limit: consumer_config.max_concurrent_transactions,
-            transactional: consumer_config.transactional_sends_from_topics.clone(),
-            kafka: base_config(
-                consumer_config.bootstrap_servers.join(","),
-                consumer_config.connections_max_idle,
+            pool: Pool::new(
+                kafka.clone(),
+                consumer_config.max_concurrent_transactions,
+                consumer_config.max_transactional_sends_per_call,
             ),
+            transactional: selected.clone(),
+            kafka,
             mock: consumer_config.mock,
             dedup_ttl: CompactDuration::from(dedup_ttl),
         })
@@ -122,7 +137,7 @@ impl KeyedStateInputs {
             self.group.clone(),
             self.dedup_ttl,
         );
-        provider.pool = Pool::new(self.kafka.clone(), self.limit);
+        provider.pool = self.pool.clone();
         provider.transactional.clone_from(&self.transactional);
         provider
     }

@@ -331,6 +331,10 @@ impl EventMarker {
         }
     }
 
+    pub(crate) fn decision(&self) -> (StageId, Arc<[(StateType, StateName)]>) {
+        (self.stage(), self.inner.touched.clone())
+    }
+
     pub(crate) fn stage(&self) -> StageId {
         self.inner.stage
     }

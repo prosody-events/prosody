@@ -244,6 +244,9 @@ where
         && let Err(error) = value.decide(gate, lifecycle.message_marker(), true).await
     {
         error!(%error, "Prosody could not confirm the send decision.");
+        if let Some(stage) = stage {
+            stage.abandon().await;
+        }
         abandon_closed(handler, context, sources.abort(), &lifecycle, permit).await;
         return Settled::Abandoned;
     }

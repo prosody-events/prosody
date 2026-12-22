@@ -68,7 +68,7 @@ impl<F, L> StateManagerProvider<F, L> {
             consumer_group,
             dedup_ttl,
             transactional: Vec::new(),
-            pool: Pool::new(rdkafka::ClientConfig::new(), 2),
+            pool: Pool::new(rdkafka::ClientConfig::new(), 2, 1024),
             validated: Arc::new(OnceCell::new()),
         }
     }

@@ -71,7 +71,9 @@ impl StateKey {
 /// [`From`] impl produces; like [`CollectionKindId`], reads compare the stored
 /// raw `i8`, never decoding it back into the enum.
 #[repr(i8)]
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum StateType {
     /// User application state.
     Application = 0,
@@ -104,8 +106,19 @@ impl TryFrom<i8> for StateType {
 }
 
 /// Human-readable state collection name.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String")]
 pub struct StateName(Arc<str>);
+
+impl TryFrom<String> for StateName {
+    type Error = StateNameError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
 
 impl StateName {
     /// Creates a non-empty state name.

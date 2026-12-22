@@ -15,7 +15,6 @@ use crate::state::{EventRef, StateBackend, StateKey, TimerEventRef};
 use crate::state::{StateName, StateType};
 use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::oneshot;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -179,12 +178,19 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
         let Some((queue, key, event)) = gate.publisher.get() else {
             return Ok(());
         };
-        let Some(Transaction::Held(records)) = gate.transaction.lock().take() else {
-            return Ok(());
+        let records = {
+            let mut pending = gate.transaction.lock();
+            if pending.is_none() {
+                return Ok(());
+            }
+            let Some(Transaction::Held(records)) = pending.replace(Transaction::Failed) else {
+                return Err(StateAccessError::Terminated);
+            };
+            records
         };
         let (id, run) = match self {
             Self::Staged(s) => (
-                s.collections.first().map(|c| c.stage.marker().stage()),
+                s.collections.first().map(|c| c.stage.marker().decision()),
                 &s.later,
             ),
             Self::Clean(c) => (None, &c.0),
@@ -199,12 +205,7 @@ impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
             sources.push(EventRef::Message { dedup_id });
         }
         let origin = (key.clone(), id, sources);
-        let (reply, wait) = oneshot::channel();
-        queue
-            .send((origin, records, reply))
-            .await
-            .map_err(|_| StateAccessError::Terminated)?;
-        let promoted = wait.await.map_err(|_| StateAccessError::Terminated)?;
+        let promoted = queue.decide(origin, records).await?;
         *gate.transaction.lock() = Some(Transaction::Decided(promoted));
         Ok(())
     }

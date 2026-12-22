@@ -2,15 +2,15 @@
 
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
-use crate::error::ErrorCategory;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::kafka::LogContext;
-use crate::state::{EventRef, StateAccessError, marker::StageId};
+use crate::state::{EventRef, StateAccessError, StateName, StateType, marker::StageId};
 use crate::{Key, SegmentId, Topic};
 use futures::future::try_join_all;
 use parking_lot::Mutex;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::{KafkaError, KafkaResult};
-use rdkafka::message::{BorrowedHeaders, OwnedHeaders};
+use rdkafka::message::{BorrowedHeaders, Headers, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use smallvec::{SmallVec, smallvec};
@@ -20,19 +20,55 @@ use std::str::from_utf8;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::sleep;
 use uuid::Uuid;
 
+pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(60);
 pub(crate) type Prepared<'a> = FutureRecord<'a, str, [u8]>;
 type Sender = FutureProducer<LogContext>;
-type Origin = (Key, Option<StageId>, Vec<EventRef>);
-type Offsets = Vec<(String, i32, i64)>;
+type Stage = (StageId, Arc<[(StateType, StateName)]>);
+type Origin = (Key, Option<Stage>, Vec<EventRef>);
+type Offsets = (Vec<String>, Vec<(u8, i32, i64)>);
 pub(crate) type Decision = (Vec<Origin>, Offsets);
 type Promoted = oneshot::Sender<oneshot::Sender<()>>;
 type Member = (Origin, Vec<Output>, oneshot::Sender<Promoted>);
-pub(crate) type Publisher = mpsc::Sender<Member>;
+#[derive(Clone)]
+pub(crate) struct Publisher {
+    pub(crate) pool: Arc<Pool>,
+    queue: mpsc::Sender<Member>,
+}
+
+impl Publisher {
+    pub(crate) async fn decide(
+        &self,
+        origin: Origin,
+        records: Vec<Output>,
+    ) -> Result<Promoted, StateAccessError> {
+        let bytes = weight(&records);
+        if records.len() > self.pool.limit || bytes > MAX_BYTES {
+            return Err(StateAccessError::Terminated);
+        }
+        let pool = &self.pool;
+        let _slots = pool
+            .slots
+            .acquire_many(records.len() as u32)
+            .await
+            .map_err(failed)?;
+        let _bytes = pool
+            .bytes
+            .acquire_many(bytes as u32)
+            .await
+            .map_err(failed)?;
+        let (reply, wait) = oneshot::channel();
+        self.queue
+            .send((origin, records, reply))
+            .await
+            .map_err(|_| StateAccessError::Terminated)?;
+        wait.await.map_err(|_| StateAccessError::Terminated)
+    }
+}
 
 pub(crate) struct Output {
     pub(crate) topic: Topic,
@@ -43,22 +79,29 @@ pub(crate) struct Output {
 }
 
 pub(crate) enum Transaction {
+    Failed,
     Held(Vec<Output>),
     Decided(Promoted),
 }
 
 pub(crate) struct Pool {
     config: ClientConfig,
+    pub(crate) limit: usize,
+    slots: Semaphore,
+    bytes: Semaphore,
     permits: Arc<Semaphore>,
     idle: Mutex<Vec<Sender>>,
 }
 
 impl Pool {
-    pub(crate) fn new(config: ClientConfig, limit: usize) -> Arc<Self> {
+    pub(crate) fn new(config: ClientConfig, concurrency: usize, limit: usize) -> Arc<Self> {
         Arc::new(Self {
             config,
-            permits: Arc::new(Semaphore::new(limit)),
-            idle: Mutex::new(Vec::with_capacity(limit)),
+            limit,
+            slots: Semaphore::new(limit.max(8192)),
+            bytes: Semaphore::new(8 * MAX_BYTES),
+            permits: Arc::new(Semaphore::new(concurrency)),
+            idle: Mutex::new(Vec::with_capacity(concurrency)),
         })
     }
 
@@ -67,16 +110,19 @@ impl Pool {
         db: D,
         segment: SegmentId,
         mut shutdown: watch::Receiver<ShutdownPhase>,
-    ) -> Publisher {
+    ) -> (Publisher, JoinHandle<()>) {
         let (queue, receiver) = mpsc::channel(64);
         let pool = self.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = shutdown.wait_for(|phase| *phase >= ShutdownPhase::Cancelling) => {},
-                () = pool.run(db, segment, receiver) => {},
-            }
+        let worker = tokio::spawn(async move {
+            pool.run(db, segment, receiver, &mut shutdown).await;
         });
-        queue
+        (
+            Publisher {
+                pool: self.clone(),
+                queue,
+            },
+            worker,
+        )
     }
 
     async fn run<D: DeduplicationStore>(
@@ -84,54 +130,86 @@ impl Pool {
         db: D,
         segment: SegmentId,
         mut queue: mpsc::Receiver<Member>,
+        shutdown: &mut watch::Receiver<ShutdownPhase>,
     ) {
-        let mut next = queue.recv().await;
-        while let Some((origin, mut records, reply)) = next.take() {
+        let mut phase = shutdown.clone();
+        let cancelled = phase.wait_for(|phase| *phase >= ShutdownPhase::Cancelling);
+        tokio::pin!(cancelled);
+        let mut next = None;
+        let mut separate = Vec::new();
+        'work: loop {
+            let isolated = !separate.is_empty();
+            let member = if let Some(member) = separate.pop().or_else(|| next.take()) {
+                member
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    item = queue.recv() => match item { Some(m) => m, None => return },
+                }
+            };
+            let (origin, mut records, reply) = member;
             let mut origins: SmallVec<[_; 1]> = smallvec![origin];
-            let mut replies: SmallVec<[_; 1]> = smallvec![reply];
+            let mut replies: SmallVec<[_; 1]> = smallvec![(reply, 0)];
             let mut size = weight(&records);
-            while origins.len() < 64
+            while !isolated
+                && origins.len() < 64
                 && let Ok((origin, more, reply)) = queue.try_recv()
             {
                 size += weight(&more);
-                if records.len() + more.len() > 1024 || size > 8 * 1024 * 1024 {
+                if records.len() + more.len() > 1024 || size > MAX_BYTES {
                     next = Some((origin, more, reply));
                     break;
                 }
                 origins.push(origin);
+                replies.push((reply, records.len()));
                 records.extend(more);
-                replies.push(reply);
             }
             let publish = loop {
+                if *shutdown.borrow() >= ShutdownPhase::Cancelling
+                    || replies.iter().any(|(reply, _)| reply.is_closed())
+                {
+                    return;
+                }
                 match self.prepare(&db, segment, &origins, &records).await {
                     Ok(publish) => break publish,
-                    Err(e) => backoff(e).await,
+                    Err(e) if e.classify_error() == ErrorCategory::Permanent => {
+                        tracing::error!(%e, "Kafka rejected a batch before the decision.");
+                        if origins.len() > 1 {
+                            for (origin, (reply, start)) in origins.into_iter().zip(replies).rev() {
+                                separate.push((origin, records.split_off(start), reply));
+                            }
+                        }
+                        continue 'work;
+                    }
+                    Err(e) => tokio::select! {
+                        _ = &mut cancelled => return,
+                        () = backoff(e) => {}
+                    },
                 }
             };
             drop(records);
             // Release every key for promotion before we wait for any key.
-            let promotions = replies.into_iter().map(|reply| {
+            let promotions = replies.into_iter().map(|(reply, _)| {
                 let (promoted, wait) = oneshot::channel();
                 let _ = reply.send(promoted);
                 wait
             });
-            let Ok(acks) = try_join_all(promotions).await else {
-                return;
+            let acks = tokio::select! {
+                _ = &mut cancelled => return,
+                result = try_join_all(promotions) => match result { Ok(a) => a, Err(_) => return },
             };
             if let Err(e) = publish.await {
                 tracing::warn!(%e, "Prosody checks the unconfirmed transaction.");
-                while let Err(e) = self.resume(&db, segment, None).await {
-                    backoff(e).await;
+                while let Err(e) = self.resume(&db, segment).await {
+                    tokio::select! { _ = &mut cancelled => return, () = backoff(e) => {} }
                 }
             }
-            if next.is_none() && queue.is_empty() {
+            if separate.is_empty() && next.is_none() && queue.is_empty() {
                 save(&db, segment, &[]).await;
             }
             for ack in acks {
                 let _ = ack.send(());
-            }
-            if next.is_none() {
-                next = queue.recv().await;
             }
         }
     }
@@ -140,21 +218,36 @@ impl Pool {
         self: &Arc<Self>,
         db: &D,
         segment: SegmentId,
-        decision: Option<Decision>,
     ) -> Result<(), StateAccessError> {
-        let (origins, outputs) = if let Some(saved) = decision {
-            saved
-        } else {
-            let bytes = db.pending(segment, None).await.map_err(failed)?;
-            rmp_serde::from_slice(&bytes.unwrap_or_default()).map_err(failed)?
-        };
+        let bytes = db.pending(segment, None).await.map_err(failed)?;
+        let (origins, outputs): Decision =
+            rmp_serde::from_slice(&bytes.unwrap_or_default()).map_err(failed)?;
+        if let Some(records) = self.inspect(outputs).await? {
+            self.resend(db, segment, &origins, &records).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn inspect(
+        &self,
+        outputs: Offsets,
+    ) -> Result<Option<Vec<Output>>, StateAccessError> {
         let config = self.config.clone();
-        let records = spawn_blocking(move || recover(config, &outputs))
+        spawn_blocking(move || recover(config, &outputs))
             .await
             .map_err(failed)?
-            .map_err(failed)?;
+            .map_err(failed)
+    }
+
+    pub(crate) async fn resend<D: DeduplicationStore>(
+        self: &Arc<Self>,
+        db: &D,
+        segment: SegmentId,
+        origins: &[Origin],
+        records: &[Output],
+    ) -> Result<(), StateAccessError> {
         if !records.is_empty() {
-            let publish = self.prepare(db, segment, &origins, &records).await?;
+            let publish = self.prepare(db, segment, origins, records).await?;
             publish.await.map_err(failed)?;
         }
         Ok(())
@@ -170,27 +263,69 @@ impl Pool {
         let permits = self.permits.clone();
         let permit = permits.acquire_owned().await.map_err(failed)?;
         let sender = self.begin().await.map_err(failed)?;
-        let mut waits = Vec::with_capacity(records.len());
-        for m in records {
-            let mut send = FutureRecord::to(&m.topic).key(m.key.as_ref());
-            (send.payload, send.headers, send.partition) =
-                (m.value.as_deref(), m.headers.clone(), m.partition);
-            let wait = sender.send_result(send).map_err(|(e, _)| failed(e))?;
-            waits.push((m.topic, wait));
+        let decision = async {
+            let mut topics = SmallVec::<[&str; 2]>::new();
+            let mut waits = Vec::with_capacity(records.len());
+            for m in records {
+                let mut send = FutureRecord::to(&m.topic).key(m.key.as_ref());
+                (send.payload, send.headers, send.partition) =
+                    (m.value.as_deref(), m.headers.clone(), m.partition);
+                let wait = sender
+                    .send_result(send)
+                    .map_err(|(e, _)| StateAccessError::store(&e))?;
+                let index = topics
+                    .iter()
+                    .position(|t| *t == m.topic.as_ref())
+                    .unwrap_or_else(|| {
+                        topics.push(m.topic.as_ref());
+                        topics.len() - 1
+                    });
+                if index >= 32 {
+                    return Err(too_large());
+                }
+                waits.push((index as u8, wait));
+            }
+            let mut offsets = Vec::with_capacity(records.len());
+            for (topic, wait) in waits {
+                let sent = wait
+                    .await
+                    .map_err(failed)?
+                    .map_err(|(e, _)| StateAccessError::store(&e))?;
+                if sent.offset < 0 || sent.partition < 0_i32 {
+                    return Err(failed(KafkaError::NoMessageReceived));
+                }
+                offsets.push((topic, sent.partition, sent.offset));
+            }
+            let bytes =
+                rmp_serde::to_vec(&(origins, (topics.as_slice(), offsets))).map_err(failed)?;
+            let extra = records.len().saturating_sub(1024);
+            (bytes.len() <= 65536 + extra * 32)
+                .then_some(bytes)
+                .ok_or_else(too_large)
         }
-        let mut offsets = Vec::with_capacity(records.len());
-        for (topic, wait) in waits {
-            let sent = wait.await.map_err(failed)?.map_err(|(e, _)| failed(e))?;
-            offsets.push((topic.as_ref(), sent.partition, sent.offset));
-        }
-        let bytes = rmp_serde::to_vec(&(origins, offsets)).map_err(failed)?;
+        .await;
+        let bytes = match decision {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                spawn_blocking(move || sender.abort_transaction(WAIT))
+                    .await
+                    .map_err(failed)?
+                    .map_err(failed)?;
+                return Err(error);
+            }
+        };
         save(db, segment, &bytes).await;
         let pool = self.clone();
         // Only a confirmed commit returns a producer to the pool.
         Ok(async move {
             spawn_blocking(move || {
                 let _permit = permit;
-                sender.commit_transaction(WAIT)?;
+                loop {
+                    match sender.commit_transaction(WAIT) {
+                        Err(KafkaError::Transaction(e)) if e.is_retriable() => {}
+                        result => break result?,
+                    }
+                }
                 pool.idle.lock().push(sender);
                 Ok(())
             })
@@ -208,6 +343,7 @@ impl Pool {
             config
                 .set("transactional.id", Uuid::new_v4().to_string())
                 .set("partitioner", "consistent_random")
+                .set("linger.ms", "0")
                 .set("compression.codec", "lz4");
             spawn_blocking(move || {
                 let sender: Sender = config.create_with_context(LogContext)?;
@@ -222,10 +358,25 @@ impl Pool {
     }
 }
 
+fn too_large() -> StateAccessError {
+    StateAccessError::Store {
+        message: "Send decision exceeds capacity".into(),
+        category: ErrorCategory::Permanent,
+    }
+}
+
 fn weight(records: &[Output]) -> usize {
     records
         .iter()
-        .map(|r| r.key.len() + r.value.as_ref().map_or(0, |v| v.len()))
+        .map(|r| {
+            let headers = r
+                .headers
+                .iter()
+                .flat_map(Headers::iter)
+                .map(|h| h.key.len() + h.value.map_or(0, <[u8]>::len))
+                .sum::<usize>();
+            r.key.len() + r.value.as_ref().map_or(0, |v| v.len()) + headers
+        })
         .sum()
 }
 
@@ -246,11 +397,17 @@ async fn save<D: DeduplicationStore>(db: &D, segment: SegmentId, bytes: &[u8]) {
 
 /// A single visible record proves that Kafka committed the whole transaction.
 /// Wait until the last stable offset passes each surviving record.
-fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Vec<Output>> {
+fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Option<Vec<Output>>> {
+    let (topics, outputs) = outputs;
     let mut groups: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
     for (i, (topic, p, o)) in outputs.iter().enumerate() {
-        let partition = (topic.as_str(), *p);
-        groups.entry(partition).or_default().insert(*o, i);
+        let name = topics
+            .get(usize::from(*topic))
+            .ok_or(KafkaError::Canceled)?;
+        let partition = (name.as_str(), *p);
+        if *p < 0_i32 || *o < 0 || groups.entry(partition).or_default().insert(*o, i).is_some() {
+            return Err(KafkaError::Canceled);
+        }
     }
     let mut records: Vec<_> = (0..outputs.len()).map(|_| None).collect();
     config
@@ -281,7 +438,7 @@ fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Vec<Outpu
                     Ok(m) => {
                         if let Some(&slot) = slots.get(&m.offset()) {
                             if committed {
-                                return Ok(Vec::new());
+                                return Ok(None);
                             }
                             records[slot] = Some(Output {
                                 topic: Topic::from(topic),
@@ -298,7 +455,14 @@ fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Vec<Outpu
                             break;
                         }
                     }
-                    Err(KafkaError::PartitionEOF(_)) => break,
+                    Err(KafkaError::PartitionEOF(_)) => {
+                        let position = reader.position()?;
+                        if !matches!(position.find_partition(topic,p).map(|entry|entry.offset()), Some(Offset::Offset(n)) if n > last)
+                        {
+                            return Err(KafkaError::NoMessageReceived);
+                        }
+                        break;
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -309,7 +473,7 @@ fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Vec<Outpu
             tracing::error!(?at, "Prosody skips a missing Kafka record.");
         }
     }
-    Ok(records.into_iter().flatten().collect())
+    Ok(Some(records.into_iter().flatten().collect()))
 }
 
 #[cfg(test)]

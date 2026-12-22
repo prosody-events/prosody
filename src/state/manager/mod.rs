@@ -27,6 +27,7 @@ use crate::state::descriptor_identity::DescriptorIdentityStore;
 use crate::state::dirty::DirtyStore;
 use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
+use crate::state::resolve::finish_stage;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{EventSession, KeyedStateSession, SessionParts, TerminationWatch};
 #[cfg(test)]
@@ -45,8 +46,10 @@ use futures::FutureExt;
 use std::error::Error;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::slice::from_ref;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 /// The identity store error of a backend.
 type IdentityErr<B> = <<B as StateBackend>::Identity as DescriptorIdentityStore>::Error;
@@ -162,7 +165,7 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
         &self,
         timers: &TimerManager<T>,
         shutdown: &watch::Receiver<ShutdownPhase>,
-    ) -> impl Future<Output = Result<(), StateAccessError>> + Send;
+    ) -> impl Future<Output = Result<Option<JoinHandle<()>>, StateAccessError>> + Send;
 
     /// Repairs the key's durable state before its first dispatch.
     ///
@@ -320,13 +323,13 @@ where
         &self,
         timers: &TimerManager<T>,
         shutdown: &watch::Receiver<ShutdownPhase>,
-    ) -> Result<(), StateAccessError> {
+    ) -> Result<Option<JoinHandle<()>>, StateAccessError> {
         let inner = &self.inner;
         let segment = inner.segment_id;
         let db = &inner.dedup;
         let (version, store) = timers.acquired_segment();
         if version != SegmentVersion::V6 && !inner.selected {
-            return Ok(());
+            return Ok(None);
         }
         let saved = db.pending(segment, None).await.map_err(failed)?;
         let bytes = if version == SegmentVersion::V6 {
@@ -349,21 +352,38 @@ where
         };
         if !bytes.is_empty() {
             let decision: Decision = rmp_serde::from_slice(&bytes).map_err(failed)?;
+            if let Some(records) = inner.pool.inspect(decision.1).await? {
+                for (key, stage, _) in &decision.0 {
+                    if let Some(stage) = stage {
+                        let state = StateKey::new(segment, key.clone());
+                        finish_stage(&inner.cell, state, stage).await?;
+                    }
+                }
+                inner
+                    .pool
+                    .resend(db, segment, &decision.0, &records)
+                    .await?;
+            }
             let mut scope = AdmissionScope::new(shutdown);
             scope.required = true;
-            for (key, stage, sources) in &decision.0 {
-                self.admit_unchecked(key, timers, &scope, *stage, sources)
-                    .await
-                    .map_err(|_| StateAccessError::Terminated)?;
+            for (key, _, sources) in &decision.0 {
+                for source in sources {
+                    self.retire_source(key, *source, from_ref(source), &[], timers, &scope)
+                        .await
+                        .map_err(|_| StateAccessError::Terminated)?;
+                }
             }
-            inner.pool.resume(db, segment, Some(decision)).await?;
             db.pending(segment, Some(&[])).await.map_err(failed)?;
         }
-        if inner.selected {
-            let start = || inner.pool.start(db.clone(), segment, shutdown.clone());
-            inner.publisher.get_or_init(start);
+        if !inner.selected {
+            return Ok(None);
         }
-        Ok(())
+        let (publisher, worker) = inner.pool.start(db.clone(), segment, shutdown.clone());
+        inner
+            .publisher
+            .set(publisher)
+            .map_err(|_| StateAccessError::Terminated)?;
+        Ok(Some(worker))
     }
 
     async fn admit<T>(
@@ -385,7 +405,7 @@ where
             Ok(Some(false) | None) => {}
             Err(admission) => return admission,
         }
-        if let Err(admission) = self.admit_unchecked(&key, timers, &scope, None, &[]).await {
+        if let Err(admission) = self.admit_unchecked(&key, timers, &scope).await {
             return admission;
         }
         match admission_step(&scope, &key, "record the admission check", None, || {
@@ -413,7 +433,7 @@ pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionC
     StateManager {
         inner: Arc::new(StateManagerInner {
             cell,
-            pool: Pool::new(ClientConfig::new(), 2),
+            pool: Pool::new(ClientConfig::new(), 2, 1024),
             publisher: OnceLock::new(),
             selected: false,
             dirty: Arc::new(DirtyStore::new()),

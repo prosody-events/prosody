@@ -15,7 +15,7 @@ use tokio::time::timeout;
 fn pool() -> Arc<Pool> {
     let mut config = ClientConfig::new();
     config.set("bootstrap.servers", BOOTSTRAP);
-    Pool::new(config, 1)
+    Pool::new(config, 1, 1024)
 }
 
 fn output(topic: Topic, partition: i32, slot: u8, value: Option<Vec<u8>>) -> Output {
@@ -120,7 +120,7 @@ fn prop_transaction_waits_for_every_key() -> Result<()> {
                     let key = Key::from(format!("source-{slot}"));
                     let origin = (
                         key,
-                        Some(StageId::new()),
+                        None,
                         vec![EventRef::Message {
                             dedup_id: Uuid::new_v4(),
                         }],
@@ -136,12 +136,13 @@ fn prop_transaction_waits_for_every_key() -> Result<()> {
                     waits.push(wait);
                 }
                 drop(queue);
-                let worker = pool.run(db.clone(), id, rx);
+                let (_owner, mut shutdown) = watch::channel(ShutdownPhase::default());
+                let worker = pool.run(db.clone(), id, rx, &mut shutdown);
                 let caller = async {
                     let mut receipts = try_join_all(waits).await?;
                     let (members, offsets) = saved(&db, id).await?;
-                    ensure!(members == origins && offsets.len() == expected.len());
-                    let first = offsets[0].2;
+                    ensure!(members == origins && offsets.1.len() == expected.len());
+                    let first = offsets.1[0].2;
                     let held = receipts.swap_remove(last);
                     let mut acks = Vec::new();
                     for receipt in receipts {
@@ -216,7 +217,7 @@ fn prop_transaction_restart_keeps_only_survivors() -> Result<()> {
             let producer = controlled(&pool).await?;
             let publish = pool.prepare(&db, id, &origins, &records).await?;
             let (_, original) = saved(&db, id).await?;
-            let start = original[1].2;
+            let start = original.1[1].2;
             block_in_place(|| producer.abort_transaction(WAIT))?;
             drop(publish);
             let mut truncate = TopicPartitionList::new();
@@ -229,21 +230,79 @@ fn prop_transaction_restart_keeps_only_survivors() -> Result<()> {
             }
             records.retain(|m| m.partition == Some(1_i32));
             let config = pool.config.clone();
-            let survivors = spawn_blocking(move || recover(config, &original)).await??;
+            let survivors = spawn_blocking(move || recover(config, &original))
+                .await??
+                .ok_or_else(|| eyre!("aborted batch marked committed"))?;
             ensure!(survivors.len() == records.len());
             let second = controlled(&pool).await?;
             let replacement = pool.prepare(&db, id, &origins, &survivors).await?;
             block_in_place(|| second.abort_transaction(WAIT))?;
             drop(replacement);
             let (members, updated) = saved(&db, id).await?;
-            ensure!(members == origins && updated.len() == records.len());
-            ensure!(updated.iter().all(|(_, p, o)| *p == 1_i32 && *o > start));
-            pool.resume(&db, id, None).await?;
+            ensure!(members == origins && updated.1.len() == records.len());
+            ensure!(updated.1.iter().all(|(_, p, o)| *p == 1_i32 && *o > start));
+            pool.resume(&db, id).await?;
             let committed = saved(&db, id).await?;
-            pool.resume(&db, id, None).await?;
+            pool.resume(&db, id).await?;
             ensure!(saved(&db, id).await? == committed);
             block_in_place(|| verify(&pool, topic, start, &records))?;
         }
         Ok(())
+    }))
+}
+
+#[test]
+fn transaction_rejects_only_the_oversized_member() -> Result<()> {
+    TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
+        let topic = Topic::from(name);
+        let pool = pool();
+        let db = MemoryDeduplicationStore::new();
+        let id = Uuid::new_v4();
+        let (queue, rx) = mpsc::channel(2);
+        let (bad, rejected) = oneshot::channel();
+        let (good, accepted) = oneshot::channel();
+        for (key, value, reply) in [("bad", Some(vec![0; 2 << 20]), bad), ("good", None, good)] {
+            let member = (
+                (Key::from(key), None, vec![]),
+                vec![output(topic, 1, 0, value)],
+                reply,
+            );
+            queue.try_send(member).map_err(|_| eyre!("queue full"))?;
+        }
+        drop(queue);
+        let (_owner, mut shutdown) = watch::channel(ShutdownPhase::default());
+        let worker = pool.run(db.clone(), id, rx, &mut shutdown);
+        let caller = async {
+            ensure!(rejected.await.is_err());
+            let receipt = accepted.await?;
+            let (members, _) = saved(&db, id).await?;
+            ensure!(members.len() == 1 && members[0].0 == Key::from("good"));
+            let (ack, wait) = oneshot::channel();
+            receipt.send(ack).map_err(|_| eyre!("worker exited"))?;
+            wait.await?;
+            block_in_place(|| verify(&pool, topic, 0, &[output(topic, 1, 0, None)]))
+        };
+        let ((), result) = timeout(WAIT, async { tokio::join!(worker, caller) }).await?;
+        result
+    }))
+}
+
+#[test]
+fn transaction_fits_ten_thousand_offsets() -> Result<()> {
+    TEST_RUNTIME.block_on(with_topic(&Uuid::new_v4().to_string(), 2, async |name| {
+        let topic = Topic::from(name);
+        let pool = Pool::new(pool().config.clone(), 1, 10_000);
+        let db = MemoryDeduplicationStore::new();
+        let id = Uuid::new_v4();
+        let records: Vec<_> = (0_u16..10_000)
+            .map(|i| output(topic, 1, i as u8, None))
+            .collect();
+        let members = vec![(Key::from("large"), None, vec![])];
+        let producer = controlled(&pool).await?;
+        let publish = pool.prepare(&db, id, &members, &records).await?;
+        block_in_place(|| producer.abort_transaction(WAIT))?;
+        drop(publish);
+        pool.resume(&db, id).await?;
+        block_in_place(|| verify(&pool, topic, 0, &records))
     }))
 }

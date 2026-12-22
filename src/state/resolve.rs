@@ -1,18 +1,22 @@
 //! Resolves admitted cells and durable event residue.
 
-use super::CommitDecision;
 use super::SHARD_FANOUT_CONCURRENCY;
 use super::cell::{
     Cell, Committed, Projection, ProvisionalCell, ProvisionalWrite, resolve_for_reader,
 };
 use super::cell_key::{CellKey, CellRef};
 use super::identity::{CollectionId, CollectionRef};
+use super::marker::StageId;
 use super::marker::{EventMarker, MarkerState, ReaderEvidence};
 use super::store::{CellBuffer, CellStore, section_batches};
+use super::{
+    CommitDecision, STATE_FANOUT_CONCURRENCY, StateAccessError, StateKey, StateName, StateType,
+};
 use crate::error::{ClassifyError, ErrorCategory};
 use futures::{StreamExt, TryStreamExt, stream};
 use std::error::Error;
 use std::future::Future;
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::OnceCell;
 use tokio::task::coop::cooperative;
@@ -114,6 +118,65 @@ pub(crate) async fn resolve_event_marker<S: CellStore>(
     marker: &EventMarker,
     decision: CommitDecision,
 ) -> Result<(), S::Error> {
+    let writes = remaining_writes(store, collection, marker).await?;
+    match decision {
+        CommitDecision::Committed => store.commit_provisional(collection, marker, &writes).await,
+        CommitDecision::NotCommitted => store.abort_provisional(collection, &writes).await,
+    }
+}
+
+/// Only a matching commit permits missing provisional cells during a split
+/// promote.
+pub(crate) async fn finish_stage<S: CellStore>(
+    store: &S,
+    state: StateKey,
+    (id, names): &(StageId, Arc<[(StateType, StateName)]>),
+) -> Result<(), StateAccessError> {
+    let incomplete = || StateAccessError::Store {
+        message: format!("Incomplete state for send stage {id:?}"),
+        category: ErrorCategory::Transient,
+    };
+    if names.is_empty() {
+        return Err(incomplete());
+    }
+    stream::iter(names.iter().map(Ok))
+        .try_for_each_concurrent(STATE_FANOUT_CONCURRENCY, |(kind, name)| {
+            let collection =
+                CollectionRef::new(CollectionId::new(state.clone(), *kind, name.clone()), None);
+            async move {
+                let markers = store
+                    .marker_state(collection.id())
+                    .await
+                    .map_err(|e| StateAccessError::store(&e))?;
+                let committed = markers
+                    .committed
+                    .is_some_and(|c| c.stage == *id && c.touched == *names);
+                let Some(marker) = markers.staged else {
+                    return committed.then_some(()).ok_or_else(incomplete);
+                };
+                if marker.stage() != *id || marker.touched() != &**names {
+                    return Err(incomplete());
+                }
+                let writes = remaining_writes(store, &collection, &marker)
+                    .await
+                    .map_err(|e| StateAccessError::store(&e))?;
+                if !committed && writes.len() != marker.staged().len() {
+                    return Err(incomplete());
+                }
+                store
+                    .commit_provisional(&collection, &marker, &writes)
+                    .await
+                    .map_err(|e| StateAccessError::store(&e))
+            }
+        })
+        .await
+}
+
+async fn remaining_writes<S: CellStore>(
+    store: &S,
+    collection: &CollectionRef,
+    marker: &EventMarker,
+) -> Result<Vec<(CellKey, ProvisionalWrite)>, S::Error> {
     // Read each section in bounded batches.
     let reads = stream::iter(section_batches(marker.staged()))
         .map(|(section, batch)| async move {
@@ -155,10 +218,7 @@ pub(crate) async fn resolve_event_marker<S: CellStore>(
             ));
         }
     }
-    match decision {
-        CommitDecision::Committed => store.commit_provisional(collection, marker, &writes).await,
-        CommitDecision::NotCommitted => store.abort_provisional(collection, &writes).await,
-    }
+    Ok(writes)
 }
 
 /// An owner read failed in the store.

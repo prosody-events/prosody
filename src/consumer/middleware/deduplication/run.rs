@@ -121,14 +121,8 @@ where
         let first = match step::<T>(call(run.head()).await) {
             AfterCall::Next(output) => output,
             AfterCall::Abandon(result) => {
-                return halted(
-                    &self.inner,
-                    context.clone(),
-                    Halt::Abandon,
-                    run,
-                    vec![result],
-                )
-                .await;
+                let halt = Halt::Abandon;
+                return halted(&self.inner, context.clone(), halt, run, vec![result]).await;
             }
             AfterCall::Errored(error) => {
                 let halt = Halt::Split(SplitCause::CallFailed);
@@ -148,6 +142,10 @@ where
                 break;
             }
             next_call(&context).await;
+            if session.attempt_view().blocked() {
+                cut = Some(Cut::Failed);
+                break;
+            }
             let (halt, result) = match step::<T>(call(&run.records()[index]).await) {
                 AfterCall::Next(output) => {
                     rest.push(output);

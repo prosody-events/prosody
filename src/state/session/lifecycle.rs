@@ -61,6 +61,9 @@ where
     async fn stage_attempt(&self, run: LaterIds) -> StageStatus {
         let permit = self.close_state().await;
         let inner = &*self.inner;
+        if self.attempt_view().blocked() {
+            return store(self, StageResult::Abandoned);
+        }
         if let Some(earlier) = self.take_stage(&permit) {
             error!(
                 event = ?inner.event,

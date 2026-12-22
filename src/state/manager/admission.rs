@@ -7,7 +7,7 @@ use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, RetryAlert};
 use crate::state::CommitDecision;
-use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion, StageId};
+use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion};
 use crate::state::resolve::resolve_event_marker;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
@@ -149,8 +149,6 @@ where
         key: &Key,
         timers: &TimerManager<T>,
         scope: &AdmissionScope<'_>,
-        decided: Option<StageId>,
-        completed: &[EventRef],
     ) -> Result<(), Admission> {
         let states = self.load_markers(key, scope).await?;
         let mut legacy_events: SmallVec<[EventRef; 8]> = SmallVec::with_capacity(states.len());
@@ -193,7 +191,6 @@ where
         }
         let capacity = distinct.iter().map(|(.., run)| 2 + run.len()).sum();
         let mut sources: SmallVec<[EventRef; 32]> = SmallVec::with_capacity(capacity);
-        sources.extend_from_slice(completed);
         let mut retained = SmallVec::<[Origin<'_>; 16]>::with_capacity(distinct.len());
         let mut resolutions: SmallVec<[_; 8]> = SmallVec::with_capacity(states.len());
         for (collection, state) in &states {
@@ -204,9 +201,7 @@ where
             let Some(marker) = &state.staged else {
                 continue;
             };
-            let committed = if decided == Some(marker.stage()) {
-                true
-            } else if marker.version() == MarkerVersion::V1 {
+            let committed = if marker.version() == MarkerVersion::V1 {
                 legacy
                     .iter()
                     .any(|(event, decision)| *event == marker.event() && *decision == Some(true))
@@ -315,7 +310,7 @@ where
         Ok(())
     }
 
-    async fn retire_source<T: TriggerStore>(
+    pub(super) async fn retire_source<T: TriggerStore>(
         &self,
         key: &Key,
         source: EventRef,

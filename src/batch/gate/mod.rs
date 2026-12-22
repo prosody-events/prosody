@@ -197,6 +197,7 @@ impl AttemptGate {
         state.epoch = state.epoch.next();
         let source = state.run.as_ref().and_then(RunState::current);
         state.held.start_call(source.unwrap_or(event));
+        state.held.limit = self.publisher.get().map(|(p, ..)| p.pool.limit);
         if let Lifecycle::Idle = state.lifecycle {
             state.lifecycle = Lifecycle::InCall(Tickets::default());
         }

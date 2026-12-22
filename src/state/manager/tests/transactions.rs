@@ -32,9 +32,13 @@ async fn transaction_upgrade_survives_deselection() -> Result<()> {
     Arc::get_mut(&mut selected.inner)
         .ok_or_else(|| eyre!("shared manager"))?
         .selected = true;
-    selected.recover(&timers, &shutdown.subscribe()).await?;
+    let worker = selected
+        .recover(&timers, &shutdown.subscribe())
+        .await?
+        .ok_or_else(|| eyre!("no worker"))?;
     ensure!(db.pending(segment, None).await? == Some(Vec::new()));
     shutdown.send_replace(ShutdownPhase::Cancelling);
+    worker.await?;
 
     let (_next, timers, shutdown) =
         setup_timer_manager_with_store(triggers, ShutdownPhase::default(), &telemetry).await?;
@@ -128,7 +132,7 @@ async fn restart(items: Vec<(u8, u8)>) -> Result<bool> {
                 .await?
                 .staged
                 .ok_or_else(|| eyre!("missing stage"))?;
-            stage = Some(marker.stage());
+            stage = Some(marker.decision());
             expected.push((id.clone(), value));
             if mask & (1 << i) != 0 {
                 resolve_event_marker(
@@ -150,7 +154,7 @@ async fn restart(items: Vec<(u8, u8)>) -> Result<bool> {
         None,
         vec![EventRef::Message { dedup_id: clean }],
     ));
-    let decision: Decision = (members, Vec::new());
+    let decision: Decision = (members, Default::default());
     let bytes = rmp_serde::to_vec(&decision)?;
     // A second owner can see the same decision if the first clear did not reach
     // the store.
@@ -171,4 +175,87 @@ async fn restart(items: Vec<(u8, u8)>) -> Result<bool> {
     }
     shutdown.send_replace(ShutdownPhase::Cancelling);
     Ok(true)
+}
+
+/// A saved stage requires evidence for every collection and every fresh cell.
+#[tokio::test]
+async fn transaction_keeps_incomplete_decision() -> Result<()> {
+    for missing_marker in [false, true] {
+        let store = MemoryCellStore::new(MemoryCells::new());
+        let db = MemoryDeduplicationStore::new();
+        let mut layout = test_segment("incomplete", 300_u32);
+        layout.version = SegmentVersion::V6;
+        let segment = layout.id;
+        let names = [StateName::try_new("left")?, StateName::try_new("right")?];
+        let mut registry = CollectionDefRegistry::default();
+        for name in &names {
+            registry.register(
+                &value_state::<JsonCodec>(name.as_str()),
+                CollectionDef::new(None),
+            )?;
+        }
+        let manager = test_manager(
+            store.clone(),
+            db.clone(),
+            Arc::new(registry),
+            segment,
+            (),
+            (),
+        );
+        let (_stream, timers, shutdown) = setup_timer_manager_with_store(
+            memory_store(layout),
+            ShutdownPhase::default(),
+            &Telemetry::new(),
+        )
+        .await?;
+        let key = Key::from("k");
+        let dedup_id = Uuid::new_v4();
+        let event = EventRef::Message { dedup_id };
+        let (_tx, cancel) = watch::channel(false);
+        let scope = manager.session(
+            key.clone(),
+            event,
+            TerminationWatch::new(shutdown.subscribe(), cancel),
+        );
+        let session = scope.handle();
+        for name in &names {
+            session
+                .seed(StateType::Application, name, &value_cell(), Some(b"a"))
+                .await;
+        }
+        drop(stage_one_attempt(&session).await?);
+        let id = CollectionId::new(
+            StateKey::new(segment, key.clone()),
+            StateType::Application,
+            names[1].clone(),
+        );
+        let stage = store
+            .marker_state(&id)
+            .await?
+            .staged
+            .ok_or_else(|| eyre!("missing setup"))?
+            .decision();
+        let collection = CollectionRef::new(id, None);
+        if missing_marker {
+            store.abort_provisional(&collection, &[]).await?;
+        } else {
+            store
+                .write_resolved(&collection, &[(value_cell(), None)], &[])
+                .await?;
+        }
+        let decision: Decision = (vec![(key, Some(stage), vec![event])], Default::default());
+        let bytes = rmp_serde::to_vec(&decision)?;
+        db.pending(segment, Some(&bytes)).await?;
+        ensure!(
+            manager
+                .recover(&timers, &shutdown.subscribe())
+                .await
+                .is_err(),
+            "accepted incomplete stage, missing marker = {missing_marker}"
+        );
+        ensure!(!db.exists(dedup_id).await?);
+        ensure!(db.pending(segment, None).await? == Some(bytes));
+        shutdown.send_replace(ShutdownPhase::Cancelling);
+    }
+    Ok(())
 }

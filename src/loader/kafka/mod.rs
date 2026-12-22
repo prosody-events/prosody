@@ -328,6 +328,7 @@ fn client_config(config: &LoaderConfiguration, client_id: &str) -> ClientConfig 
         config.connections_max_idle,
     );
     client_config
+        .set("isolation.level", "read_committed")
         .set("client.id", client_id)
         .set("group.id", format!("{}.loader", config.group_id))
         .set("enable.auto.commit", "false")

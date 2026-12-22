@@ -11,13 +11,13 @@ pub(crate) use answer::{Unsent, hold_answer};
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
-use super::CancelSignal;
 use super::error::PhaseFailure;
 use super::method::flush_held;
+use super::{BatchAccessError, CancelSignal};
 use crate::Topic;
 use crate::consumer::event_context::EventContext;
-use crate::error::ClassifyError;
-use crate::producer::transaction::{Output, Transaction};
+use crate::error::{ClassifyError, ErrorCategory};
+use crate::producer::transaction::{MAX_BYTES, Output, Transaction};
 use crate::record::Sender;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -50,6 +50,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 /// the state of every time.
 #[derive(Default)]
 pub(crate) struct HeldWork {
+    pub(super) limit: Option<usize>,
     unflushed: Unflushed,
     attempt_timers: TimerChange,
     call: CallSends,
@@ -63,6 +64,7 @@ pub(crate) struct HeldWork {
 struct CallLayer {
     sends: usize,
     answers: usize,
+    bytes: usize,
     timers: Option<TimerChange>,
 }
 
@@ -81,6 +83,8 @@ struct CallSends {
     /// their identities still differ, because each identity hashes its topic
     /// and key.
     counts: SmallVec<[(u64, u32); 1]>,
+    total: usize,
+    bytes: usize,
 }
 
 /// The work that one flush applies: the records, the timer calls, and the
@@ -91,6 +95,8 @@ struct CallSends {
 /// retry holds the work again.
 #[derive(Default)]
 pub(crate) struct Unflushed {
+    bytes: usize,
+    exceeded: bool,
     sends: Sends,
     timers: Option<TimerChange>,
     answers: Answers,
@@ -101,7 +107,7 @@ impl HeldWork {
     pub(crate) fn start_call(&mut self, source: Uuid) {
         self.call = CallSends {
             source,
-            counts: SmallVec::new(),
+            ..Default::default()
         };
     }
 
@@ -116,8 +122,24 @@ impl HeldWork {
     }
 
     /// Holds `record` after the others.
-    pub(crate) fn push(&mut self, record: Record) {
-        self.unflushed.sends.push(record);
+    pub(crate) fn push(&mut self, record: Record) -> Result<(), BatchAccessError> {
+        let work = &mut self.unflushed;
+        if let Some(limit) = self.limit {
+            let size = record.key.len() + record.payload.as_ref().map_or(0, |p| p.len());
+            self.call.total += 1;
+            self.call.bytes += size;
+            work.bytes += size;
+            if self.call.total > limit
+                || self.call.bytes > MAX_BYTES
+                || work.bytes > MAX_BYTES
+                || (self.layer.sends != 0 && work.sends.len() >= 1024)
+            {
+                work.exceeded = true;
+                return Err(BatchAccessError::TransactionLimit);
+            }
+        }
+        work.sends.push(record);
+        Ok(())
     }
 
     /// Holds the answer of a call after the others.
@@ -140,6 +162,11 @@ impl HeldWork {
         }
     }
 
+    pub(super) fn at_send_limit(&self) -> bool {
+        self.limit.is_some()
+            && (self.unflushed.sends.len() >= 1024 || self.unflushed.bytes >= MAX_BYTES)
+    }
+
     pub(super) fn has_sends(&self) -> bool {
         !self.unflushed.sends.is_empty()
     }
@@ -147,7 +174,8 @@ impl HeldWork {
     /// Whether no work waits for a flush.
     pub(crate) fn is_empty(&self) -> bool {
         let unflushed = &self.unflushed;
-        unflushed.sends.is_empty()
+        !unflushed.exceeded
+            && unflushed.sends.is_empty()
             && unflushed.timers.is_none()
             && unflushed.answers.is_empty()
             && self.layer.timers.is_none()
@@ -168,8 +196,11 @@ impl HeldWork {
             sends,
             answers,
             timers,
+            bytes,
         } = &mut self.layer;
         self.unflushed.sends.truncate(*sends);
+        self.unflushed.exceeded = false;
+        self.unflushed.bytes = *bytes;
         self.unflushed.answers.truncate(*answers);
         *timers = None;
     }
@@ -183,6 +214,7 @@ impl HeldWork {
             (self.unflushed.timers.get_or_insert_default()).merge(&timers);
         }
         self.layer.sends = self.unflushed.sends.len();
+        self.layer.bytes = self.unflushed.bytes;
         self.layer.answers = self.unflushed.answers.len();
     }
 }
@@ -207,6 +239,10 @@ impl CallSends {
 }
 
 impl Unflushed {
+    pub(super) fn has_sends(&self) -> bool {
+        !self.sends.is_empty()
+    }
+
     /// Delivers only the answers, and drops the other work. An attempt whose
     /// commit failed after an `Ok` call calls it, so that call still answers.
     pub(crate) async fn answer<P, O>(self, outbox: &O, cancel: CancelSignal<'_>)
@@ -235,7 +271,15 @@ impl Unflushed {
             sends,
             timers,
             answers,
+            exceeded,
+            ..
         } = self;
+        if exceeded {
+            return Some(PhaseFailure::HeldWork {
+                batch: "prosody::send",
+                category: ErrorCategory::Permanent,
+            });
+        }
         let sends = (!sends.is_empty()).then(|| {
             flush_held("prosody::send", cancel, async {
                 let session = context
@@ -256,7 +300,9 @@ impl Unflushed {
                         partition: None,
                     });
                 }
-                *gate.transaction.lock() = Some(Transaction::Held(batch));
+                gate.transaction
+                    .lock()
+                    .get_or_insert(Transaction::Held(batch));
                 Ok(())
             })
         });

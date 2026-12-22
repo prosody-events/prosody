@@ -103,6 +103,7 @@ impl RunView<'_> {
         let mut guard = self.0.state.lock();
         let state = &mut *guard;
         let calls = state.run.as_mut().map_or(0, |run| {
+            run.at_limit |= state.held.at_send_limit();
             run.calls += 1;
             run.calls
         });

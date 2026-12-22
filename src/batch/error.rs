@@ -97,6 +97,9 @@ pub enum MissingMethod {
 /// setup mistake cannot drop a message.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum BatchAccessError {
+    /// The call exceeds the transaction limit.
+    #[error("the call exceeds the transaction limit")]
+    TransactionLimit,
     /// The handler call that owns the context has already returned.
     #[error(
         "the handler call of this context has already returned. Await all work that uses a batch \

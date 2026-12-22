@@ -165,7 +165,7 @@ where
     let (mut held, retired, unflushed, facts) = cleanup.take_attempt().await;
     let facts = facts.only_if(join);
     let stage = Stage {
-        run: !list.is_empty(),
+        run: !list.is_empty() || cleanup.gate.publisher.get().is_some() && unflushed.has_sends(),
         start: || end_attempt(context, list),
     };
     let failure =

@@ -273,6 +273,7 @@ pub(super) fn client_config(
     let prefetch = consumer_config.partition_prefetch.get();
     let mut config = base_config(bootstrap, consumer_config.connections_max_idle);
     config
+        .set("isolation.level", "read_committed")
         .set("client.id", hostname()?)
         .set("group.id", &consumer_config.group_id)
         .set("enable.auto.commit", "true")

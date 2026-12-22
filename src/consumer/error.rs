@@ -27,8 +27,14 @@ use validator::ValidationErrors;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConsumerError {
+    /// Consumers and producers share one cluster.
+    #[error("configure the same Kafka bootstrap servers for the consumer and producer")]
+    KafkaCluster,
+
     /// The consumer cannot recover transactional sends with these settings.
-    #[error("transactional sends require Pipeline mode and ReadCommitted state without a TTL")]
+    #[error(
+        "select distinct subscribed inputs in Pipeline mode with ReadCommitted state and no TTL"
+    )]
     TransactionalSends,
 
     /// Indicates invalid consumer configuration.

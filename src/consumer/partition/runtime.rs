@@ -227,12 +227,10 @@ async fn run_partition<T, D, S, M, P, Q>(
     };
 
     let resume = || state_manager.recover(&timer_manager, &shutdown_rx);
-    if retry_init(&shutdown_rx, &partition_info, "recover sends", resume)
-        .await
-        .is_none()
-    {
+    let Some(worker) = retry_init(&shutdown_rx, &partition_info, "recover sends", resume).await
+    else {
         return;
-    }
+    };
 
     spawn(metrics::run(
         timer_manager.clone(),
@@ -270,4 +268,10 @@ async fn run_partition<T, D, S, M, P, Q>(
             heartbeats.register("event processor"),
         )
         .await;
+    drop(state_manager);
+    if let Some(worker) = worker
+        && let Err(error) = worker.await
+    {
+        tracing::error!(%error, "The send worker failed.");
+    }
 }

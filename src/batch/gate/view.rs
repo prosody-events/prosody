@@ -31,14 +31,25 @@ impl<'a> AttemptView<'a> {
         Ok(())
     }
 
+    /// Only a successful publication releases a decided checkpoint.
+    pub(crate) fn blocked(&self) -> bool {
+        matches!(
+            &*self.gate.transaction.lock(),
+            Some(Transaction::Failed | Transaction::Decided(_))
+        )
+    }
+
     pub(crate) async fn publish(&self) -> Result<(), StateAccessError> {
-        let pending = self.gate.transaction.lock().take();
+        let transaction = &self.gate.transaction;
+        let pending = transaction.lock().take();
         if let Some(Transaction::Decided(promoted)) = pending {
+            *transaction.lock() = Some(Transaction::Failed);
             let (ack, wait) = oneshot::channel();
             promoted
                 .send(ack)
                 .map_err(|_| StateAccessError::Terminated)?;
             wait.await.map_err(|_| StateAccessError::Terminated)?;
+            transaction.lock().take();
         }
         Ok(())
     }

@@ -7,6 +7,7 @@ use super::{
 };
 use crate::cassandra::CassandraStore;
 use crate::cassandra::config::CassandraConfiguration;
+use crate::consumer::ConsumerError;
 use crate::high_level::config::ModeConfigurationBuildParams;
 use crate::high_level::ignored::log_ignored;
 use crate::high_level::topics::missing_topics;
@@ -43,6 +44,16 @@ where
     }
 
     let producer_config = producer_builder.build()?;
+    let consumer_state = ConsumerState::build(&ModeConfigurationBuildParams {
+        mode,
+        consumer_builders: &consumer_builders,
+    });
+    if !mock
+        && let ConsumerState::Configured { config } = &consumer_state
+        && config.consumer_config().bootstrap_servers != producer_config.bootstrap_servers
+    {
+        return Err(ConsumerError::KafkaCluster.into());
+    }
     let telemetry = Telemetry::new();
     let producer: ProsodyProducer<MessageCodec<T>> = match mode {
         Mode::Pipeline => {
@@ -64,10 +75,6 @@ where
         producer_config.mock,
     )?;
 
-    let consumer_state = ConsumerState::build(&ModeConfigurationBuildParams {
-        mode,
-        consumer_builders: &consumer_builders,
-    });
     let reader_config = match &consumer_state {
         ConsumerState::Configured { config } => {
             Some(super::deps::ReaderConfiguration::from_mode(config))
