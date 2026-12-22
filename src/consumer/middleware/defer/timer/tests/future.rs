@@ -198,7 +198,10 @@ async fn earlier_arrival(route: Arrival) -> Result<()> {
     let pending = timeout(Duration::from_secs(10), stream.next())
         .await?
         .ok_or_eyre("the scheduler stopped")?;
-    let firing = pending.fire().await.ok_or_eyre("the arrival was inactive")?;
+    let firing = pending
+        .fire()
+        .await
+        .ok_or_eyre("the arrival was inactive")?;
     assert_eq!(firing.trigger().time, due);
     let probe = OutcomeHandler::new();
     let handler = defer_handler(probe.clone(), queue.clone(), "arrival".into(), 0)?;
@@ -221,7 +224,8 @@ async fn earlier_arrival(route: Arrival) -> Result<()> {
             assert_eq!(rows, [due, future, later]);
         }
 
-        // Once the head is due, the queue can accept another due timer directly.
+        // Once the head is due, the queue can accept another due timer
+        // directly.
         let next = due.add_duration(1_u32.into())?;
         let direct = TimerDeferContext::new(context(), queue.clone(), key.clone());
         direct.schedule(next, APPLICATION).await?;
@@ -231,7 +235,8 @@ async fn earlier_arrival(route: Arrival) -> Result<()> {
     Ok(())
 }
 
-/// A failed move cannot commit the application source or append an uncovered row.
+/// A failed move cannot commit the application source or append an uncovered
+/// row.
 #[tokio::test(start_paused = true)]
 async fn a_failed_advance_keeps_the_application_source() -> Result<()> {
     let key = Key::from("failed-advance");
