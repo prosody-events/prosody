@@ -98,7 +98,7 @@ async fn controlled(pool: &Pool) -> Result<Sender> {
     })
     .await??;
     pool.idle.lock().clear();
-    pool.idle.lock().push(sender.clone());
+    pool.idle.lock().push((Instant::now(), sender.clone()));
     Ok(sender)
 }
 
@@ -133,7 +133,7 @@ fn prop_transaction_waits_for_every_key() -> Result<()> {
                     origins.push(origin.clone());
                     let record = output(topic, 1, slot, value.clone());
                     queue
-                        .try_send((origin, vec![record], reply))
+                        .try_send((origin, vec![record], Request::Offer(reply)))
                         .map_err(|_| eyre!("queue full"))?;
                     expected.push(output(topic, 1, slot, value));
                     waits.push(wait);
@@ -142,7 +142,15 @@ fn prop_transaction_waits_for_every_key() -> Result<()> {
                 let (_owner, mut shutdown) = watch::channel(ShutdownPhase::default());
                 let worker = pool.run(db.clone(), id, rx, &mut shutdown);
                 let caller = async {
-                    let mut receipts = try_join_all(waits).await?;
+                    let votes = try_join_all(waits)
+                        .await?
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ensure!(
+                        db.pending(id, None).await?.is_none(),
+                        "decision before settlement"
+                    );
+                    let mut receipts = try_join_all(votes.into_iter().map(Vote::decide)).await?;
                     let (members, offsets) = saved(&db, id).await?;
                     ensure!(members == origins && offsets.1.len() == expected.len());
                     let first = offsets.1[0].2;
@@ -180,6 +188,11 @@ fn prop_transaction_waits_for_every_key() -> Result<()> {
                 checked?;
                 ensure!(db.pending(id, None).await? == Some(Vec::new()));
                 ensure!(pool.permits.available_permits() == 1 && pool.idle.lock().len() == 1);
+                let last = pool.idle.lock()[0].0;
+                idle::expire(&pool, last + Duration::from_secs(299));
+                ensure!(pool.idle.lock().len() == 1);
+                idle::expire(&pool, last + Duration::from_secs(300));
+                ensure!(pool.idle.lock().is_empty());
             }
         }
         Ok(())
@@ -235,17 +248,26 @@ fn prop_transaction_restart_keeps_only_survivors() -> Result<()> {
                 partition.error()?;
             }
             records.retain(|m| m.partition == Some(1_i32));
-            let config = pool.config.clone();
-            let survivors = spawn_blocking(move || recover(config, &original))
-                .await??
+            let replay = inspect(&pool, original, &shutdown)
+                .await?
                 .ok_or_else(|| eyre!("aborted batch marked committed"))?;
-            ensure!(survivors.len() == records.len());
+            ensure!(replay.records.len() == records.len());
+            ensure!(
+                pool.recoveries.available_permits() == 0,
+                "recovery released capacity while it still held records"
+            );
+            let (revoke, closed) = watch::channel(ShutdownPhase::Running);
+            let mut pending = std::pin::pin!(inspect(&pool, Default::default(), &closed));
+            ensure!(futures::poll!(&mut pending).is_pending());
+            revoke.send_replace(ShutdownPhase::Cancelling);
+            ensure!(matches!(pending.await, Err(StateAccessError::Terminated)));
             let second = controlled(&pool).await?;
             let replacement = pool
-                .prepare(&db, id, &origins, &survivors, &shutdown)
+                .prepare(&db, id, &origins, &replay.records, &shutdown)
                 .await?;
             block_in_place(|| second.abort_transaction(WAIT))?;
             drop(replacement);
+            drop(replay);
             let (members, updated) = saved(&db, id).await?;
             ensure!(members == origins && updated.1.len() == records.len());
             ensure!(updated.1.iter().all(|(_, p, o)| *p == 1_i32 && *o > start));
@@ -273,27 +295,53 @@ fn transaction_rejects_only_the_oversized_member() -> Result<()> {
             let member = (
                 (Key::from(key), None, vec![]),
                 vec![output(topic, 1, 0, value)],
-                reply,
+                Request::Offer(reply),
             );
             queue.try_send(member).map_err(|_| eyre!("queue full"))?;
         }
-        drop(queue);
         let (_owner, mut shutdown) = watch::channel(ShutdownPhase::default());
         let worker = pool.run(db.clone(), id, rx, &mut shutdown);
         let caller = async {
-            ensure!(rejected.await.is_err());
-            let receipt = accepted.await?;
-            let (members, _) = saved(&db, id).await?;
-            ensure!(members.len() == 1 && members[0].0 == Key::from("good"));
-            let (ack, wait) = oneshot::channel();
-            receipt.send(ack).map_err(|_| eyre!("worker exited"))?;
-            wait.await?
-                .send(())
-                .map_err(|()| eyre!("retirement lost"))?;
-            block_in_place(|| verify(&pool, topic, 0, &[output(topic, 1, 0, None)]))
+            ensure!(matches!(rejected.await?,Err(error) if error.classify_error()==ErrorCategory::Permanent));
+            let (next, later) = oneshot::channel();
+            queue
+                .try_send((
+                    (Key::from("bad"), None, vec![]),
+                    vec![output(topic, 1, 1, None)],
+                    Request::Offer(next),
+                ))
+                .map_err(|_| eyre!("rejection stopped the partition"))?;
+            let (withdraw,wait_for_last) = oneshot::channel();
+            let mut last=Some(withdraw);
+            for (key, ready) in [("good", accepted), ("bad", later)] {
+                let receipt = ready.await??.decide().await?;
+                let (members, _) = saved(&db, id).await?;
+                ensure!(members.len() == 1 && members[0].0 == Key::from(key));
+                let (ack, wait) = oneshot::channel();
+                receipt.send(ack).map_err(|_| eyre!("worker exited"))?;
+                let done=wait.await?;
+                if key=="bad" {
+                    let last=last.take().ok_or_else(||eyre!("duplicate final request"))?;
+                    queue.try_send(((Key::from("last"),None,vec![]),vec![output(topic,1,2,None)],Request::Offer(last))).map_err(|_|eyre!("no capacity"))?;
+                }
+                done.send(())
+                    .map_err(|()| eyre!("retirement lost"))?;
+            }
+            drop(wait_for_last.await??);
+            drop(queue);
+            Ok::<_, color_eyre::Report>(())
         };
         let ((), result) = timeout(WAIT, async { tokio::join!(worker, caller) }).await?;
-        result
+        result?;
+        ensure!(db.pending(id,None).await?==Some(Vec::new()),"retired decision survived withdrawal");
+        block_in_place(|| {
+            verify(
+                &pool,
+                topic,
+                0,
+                &[output(topic, 1, 0, None), output(topic, 1, 1, None)],
+            )
+        })
     }))
 }
 
@@ -332,7 +380,9 @@ fn clean_timer_keeps_decision_until_retirement() -> Result<()> {
         let timer = TimerEventRef::new(TimerType::Application, CompactDateTime::now()?, 1);
         let source = (Key::from("timer"), None, vec![EventRef::Timer(timer)]);
         let receipt = client
-            .decide(source.clone(), vec![output(Topic::from(name), 1, 1, None)])
+            .offer(source.clone(), vec![output(Topic::from(name), 1, 1, None)])
+            .await?
+            .decide()
             .await?;
         let (ack, wait) = oneshot::channel();
         receipt.send(ack).map_err(|_| eyre!("worker exited"))?;
@@ -390,7 +440,7 @@ async fn transaction_cancels_checkout_on_revoke() -> Result<()> {
         .try_send((
             (Key::from("key"), None, vec![]),
             vec![output(Topic::from("test"), 1, 0, None)],
-            reply,
+            Request::Offer(reply),
         ))
         .map_err(|_| eyre!("empty queue refused send"))?;
     let mut worker = std::pin::pin!(pool.run(db.clone(), id, rx, &mut shutdown));

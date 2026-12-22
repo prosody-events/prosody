@@ -8,6 +8,7 @@ use super::tables::Tables;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::DispatchProof;
 use crate::producer::transaction::{Publisher, Transaction};
+use crate::state::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, OpPermit};
@@ -132,6 +133,18 @@ enum AttemptStatus {
 }
 
 impl AttemptGate {
+    pub(crate) async fn confirm(&self) -> Result<(), StateAccessError> {
+        let vote = match self.transaction.lock().take() {
+            None => return Ok(()),
+            Some(Transaction::Prepared(vote)) => vote,
+            _ => return Err(StateAccessError::Terminated),
+        };
+        *self.transaction.lock() = Some(Transaction::Failed);
+        let pending = vote.decide().await?;
+        *self.transaction.lock() = Some(Transaction::Decided(pending));
+        Ok(())
+    }
+
     /// A new gate, and the middleware scope of its first attempt.
     pub(crate) fn with_scope() -> (Self, HandleScope) {
         let scope = HandleScope::Middleware(MiddlewareScope(Epoch::default()));
@@ -213,6 +226,11 @@ impl AttemptGate {
     /// fails. Returns `false`, and drops nothing, when a current batch object
     /// can hold work of the call or a serve of the attempt failed.
     pub(in crate::batch) fn discard_call(&self) -> bool {
+        // A whole commit can take the prefix before it fails. Replay that
+        // prefix.
+        if self.transaction.lock().is_some() {
+            return false;
+        }
         let mut state = self.state.lock();
         let open = |open: &OpenAttempt| open.call_used == 0 && open.failed.is_none();
         if !matches!(&state.status, AttemptStatus::Open(attempt) if open(attempt)) {

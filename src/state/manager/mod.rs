@@ -20,7 +20,7 @@ mod tests;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::producer::transaction::{Decision, Pool, Publisher, failed};
+use crate::producer::transaction::{Decision, Pool, Publisher, failed, inspect};
 use crate::state::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::descriptor_identity::DescriptorIdentityStore;
@@ -349,16 +349,16 @@ where
         };
         if !bytes.is_empty() {
             let decision: Decision = rmp_serde::from_slice(&bytes).map_err(failed)?;
-            if let Some(records) = inner.pool.inspect(decision.1).await? {
+            if let Some(replay) = inspect(&inner.pool, decision.1, shutdown).await? {
                 for (key, stage, _) in &decision.0 {
                     if let Some(stage) = stage {
                         let state = StateKey::new(segment, key.clone());
-                        finish_stage(&inner.cell, state, stage, records.is_empty()).await?;
+                        finish_stage(&inner.cell, state, stage, replay.records.is_empty()).await?;
                     }
                 }
                 inner
                     .pool
-                    .resend(db, segment, &decision.0, &records, shutdown)
+                    .resend(db, segment, &decision.0, &replay.records, shutdown)
                     .await?;
             }
             let mut scope = AdmissionScope::new(shutdown);

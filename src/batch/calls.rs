@@ -53,9 +53,7 @@ where
     let live = view.gate().start_call(tables, session.send_source()).await;
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
     let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
-    if view.gate().publisher.get().is_some() {
-        session.wait_for_commit().await;
-    }
+    let failed = view.end_call(&session, failed).await;
     let output = result.map_err(AttemptError::Handler)?;
     if let Some(failure) = failed {
         return Err(AttemptError::Phase { output, failure });

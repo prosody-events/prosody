@@ -195,3 +195,25 @@ fn transaction_headers_count_across_commits() -> Result<()> {
     ensure!(work.push(record()).is_err());
     Ok(())
 }
+
+/// A failed whole commit took all earlier sends. Replay that prefix.
+#[tokio::test]
+async fn rejected_transaction_keeps_the_prefix_for_replay() -> Result<()> {
+    use crate::producer::transaction::Transaction;
+    let context = context(StageStatus::Ready);
+    let session = context.state(Registered::new(LifecycleAccess))?;
+    let view = session.attempt_view();
+    let gate = view.gate();
+    let id = Uuid::new_v4();
+    let first = gate.start_call(&(), id).await;
+    view.held_work(|held| held.push(Record::new(Topic::from("out"), "first", None, id.into())))??;
+    drop(first);
+    let second = gate.start_call(&(), Uuid::new_v4()).await;
+    view.held_work(|held| drop(held.take_unflushed()))?;
+    drop(second);
+    for pending in [Transaction::Rejected, Transaction::Held(Vec::new())] {
+        *gate.transaction.lock() = Some(pending);
+        ensure!(!gate.discard_call(), "lost the earlier sends");
+    }
+    Ok(())
+}

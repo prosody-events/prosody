@@ -130,11 +130,22 @@ impl FallibleHandler for Writer {
         C: EventContext<Payload = Value>,
     {
         let seq = message.payload()["seq"].clone();
+        if message.payload()["check"] == true {
+            assert!(
+                context.state(self.ledger)?.get().await?.is_none(),
+                "a rejected send promoted state"
+            );
+        }
         context
             .state(self.ledger)?
             .set(json!({ "seq": seq }))
             .await?;
-        let payload = json!({ "seq": seq, "sent_us": now_micros() });
+        let reject = message.payload()["reject"] == true;
+        let payload = if reject {
+            json!({"body":"x".repeat(2<<20)})
+        } else {
+            json!({ "seq": seq, "sent_us": now_micros() })
+        };
         let key = message.key();
         match self.workload {
             Workload::Empty => {}
@@ -151,6 +162,10 @@ impl FallibleHandler for Writer {
                     FlushError::HeldSends
                 )))
             ));
+            if reject {
+                assert!(context.commit().await.is_err());
+                return Ok(());
+            }
             context.commit().await?;
             assert_eq!(ledger.commit().await?, StoreOutcome::NoOp);
         }
@@ -351,22 +366,7 @@ async fn timed(
     source: Topic,
     output: &mut Output,
 ) -> Result<(f64, Option<Duration>)> {
-    let ledger = client.register(value_state("tx_ledger")).await?;
-    let (settled, mut settles) = channel(usize::try_from(records)?);
-    let writer = Writer {
-        workload,
-        output: output.topic,
-        direct: ProsodyProducer::new(
-            &ProducerConfiguration::builder()
-                .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-                .source_system("tx-baseline-direct")
-                .build()?,
-            Telemetry::new().sender(),
-        )?,
-        ledger,
-        settled,
-    };
-
+    let (writer, mut settles) = writer(client, workload, records, output.topic).await?;
     stream::iter(0..records)
         .map(|seq| {
             let payload = json!({ "id": Uuid::new_v4().to_string(), "seq": seq });
@@ -444,3 +444,30 @@ fn now_micros() -> u64 {
         .unwrap_or_default();
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
+
+async fn writer(
+    client: &CassandraHighLevelClient<Writer>,
+    workload: Workload,
+    records: u64,
+    output: Topic,
+) -> Result<(Writer, Receiver<Settle>)> {
+    let ledger = client.register(value_state("tx_ledger")).await?;
+    let (settled, settles) = channel(usize::try_from(records)?);
+    let writer = Writer {
+        workload,
+        output,
+        direct: ProsodyProducer::new(
+            &ProducerConfiguration::builder()
+                .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
+                .source_system("tx-baseline-direct")
+                .build()?,
+            Telemetry::new().sender(),
+        )?,
+        ledger,
+        settled,
+    };
+
+    Ok((writer, settles))
+}
+
+mod rejection;

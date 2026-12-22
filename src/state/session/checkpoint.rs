@@ -1,16 +1,22 @@
 //! Checkpoints: the stage and the promote of keyed state inside a handler
 //! call.
 
-use super::SessionInner;
-use super::sealed::{Clean, Persisted, StageResult, StateLifecycle};
+use super::lifecycle::offer;
+use super::sealed::MessageMarker;
+use super::sealed::{Clean, Persisted, StageResult, StateLifecycle, restore};
 use super::stage::{new_evidence, stage};
+use super::{SessionInner, StageStatus};
+use crate::batch::AttemptGate;
 use crate::batch::{EarlierCalls, Emptied, FlushError, holds_object};
-use crate::error::RetryAlert;
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::producer::transaction::Transaction;
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
+use crate::state::backend::AdmissionChecks;
 use crate::state::dirty::TouchedCollectionNames;
 use crate::state::identity::CollectionId;
 use crate::state::retry::Step;
+use crate::state::store::CellStore;
 use std::panic::resume_unwind;
 use tokio::{select, spawn};
 use tracing::Instrument;
@@ -74,7 +80,7 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     let run = run.unwrap_or_default();
     if names.is_empty() {
         let clean = StageResult::<B::Cell, B::Checks>::Clean(Clean(run.clone()));
-        clean.decide(&inner.attempt_gate, head, false).await?;
+        commit_sends(&clean, &inner.attempt_gate, head).await?;
         return Ok(returned.map(|returned| (Persisted::Clean(Clean(run)), returned)));
     }
     let evidence = new_evidence(inner, &names, head, run);
@@ -82,8 +88,14 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
     let alert = RetryAlert::default();
     let shutdown = || inner.termination.is_shutdown();
     let staged = stage(inner, event, &names, evidence, STAGE, &alert).await;
-    if let Err(error) = staged.decide(&inner.attempt_gate, head, false).await {
-        staged.abandon().await;
+    if let Err(error) = commit_sends(&staged, &inner.attempt_gate, head).await {
+        if error.classify_error() == ErrorCategory::Permanent {
+            if restore(Some(staged), &alert, shutdown).await.is_none() {
+                return Err(StateAccessError::Terminated);
+            }
+        } else {
+            staged.abandon().await;
+        }
         return Err(error);
     }
     let persisted = match staged {
@@ -151,4 +163,30 @@ where
             Err(_) => Err(StateAccessError::Terminated),
         },
     }
+}
+
+async fn commit_sends<S: CellStore, K: AdmissionChecks>(
+    stage: &StageResult<S, K>,
+    gate: &AttemptGate,
+    head: Option<MessageMarker>,
+) -> Result<(), StateAccessError> {
+    let Some((_, key, _)) = gate.publisher.get() else {
+        return Ok(());
+    };
+    {
+        let mut pending = gate.transaction.lock();
+        if pending.is_none() {
+            return Ok(());
+        }
+        if stage.status() != StageStatus::Ready {
+            *pending = Some(if stage.status() == StageStatus::Rejected {
+                Transaction::Rejected
+            } else {
+                Transaction::Failed
+            });
+            return Ok(());
+        }
+    }
+    offer(gate, stage.origin(key, head, None)?).await?;
+    gate.confirm().await
 }

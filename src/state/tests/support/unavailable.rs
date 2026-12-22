@@ -321,7 +321,10 @@ where
         self.attempt_gate.attempt_view(self.scope)
     }
 
-    /// Flushes the held work as a real session does, and stages nothing.
+    fn prepare_sends(&self) -> impl Future<Output = Result<(), StateAccessError>> + Send {
+        ready(Ok(()))
+    }
+
     async fn wait_for_commit(&self) {
         drop(self.gate.lock().await);
     }

@@ -7,9 +7,12 @@ use super::super::table::{BatchRegistration, Row};
 use super::run::RunState;
 use super::scope::{Lifecycle, Request};
 use super::{Access, Accesses, AttemptGate, AttemptStatus, Emptied, HandleScope, RunView};
+use crate::batch::error::PhaseFailure;
+use crate::error::ErrorCategory;
 use crate::producer::transaction::Transaction;
 use crate::state::access::StateAccessError;
 use crate::state::session::OpPermit;
+use crate::state::session::sealed::StateLifecycle;
 use std::marker::PhantomData;
 use std::mem::replace;
 use std::pin::pin;
@@ -35,6 +38,28 @@ impl<'a> AttemptView<'a> {
             Request::Context
         };
         self.request(access, permit, request).await
+    }
+
+    /// A detached commit can lose its ticket after the serve takes the sends.
+    /// Retry that attempt. Keep an explicit rejection permanent.
+    pub(in crate::batch) async fn end_call<F>(
+        &self,
+        session: &impl StateLifecycle,
+        failure: Option<PhaseFailure<F>>,
+    ) -> Option<PhaseFailure<F>> {
+        if self.gate.publisher.get().is_none() {
+            return failure;
+        }
+        session.wait_for_commit().await;
+        let category = match &*self.gate.transaction.lock() {
+            Some(Transaction::Rejected) => ErrorCategory::Permanent,
+            Some(Transaction::Held(_)) if failure.is_none() => ErrorCategory::Transient,
+            _ => return failure,
+        };
+        Some(PhaseFailure::HeldWork {
+            batch: "prosody::send",
+            category,
+        })
     }
 
     /// Only a successful publication releases a decided checkpoint.
@@ -206,7 +231,7 @@ impl<'a> AttemptView<'a> {
         request: Request,
     ) -> Result<Emptied<'p>, StateAccessError> {
         let gate = self.gate;
-        if gate.publisher.get().is_some() && self.blocked() {
+        if gate.publisher.get().is_some() && gate.transaction.lock().is_some() {
             return Err(StateAccessError::Terminated);
         }
         let mut ticket = None;

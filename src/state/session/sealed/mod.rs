@@ -1,10 +1,10 @@
 use super::SessionInner;
 use super::stage::{abort_collections, abort_stages, resolve_collections};
 use crate::Key;
-use crate::batch::{AttemptGate, AttemptView, CallScope, EarlierCalls};
+use crate::batch::{AttemptView, CallScope, EarlierCalls};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::error::RetryAlert;
-use crate::producer::transaction::Transaction;
+use crate::producer::transaction::Origin;
 use crate::state::access::StateAccessError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
@@ -169,45 +169,30 @@ pub struct Rejection<S: CellStore> {
 }
 
 impl<S: CellStore, K: AdmissionChecks> StageResult<S, K> {
-    pub(crate) async fn decide(
+    pub(super) fn origin(
         &self,
-        gate: &AttemptGate,
+        key: &Key,
         head: Option<MessageMarker>,
-        final_call: bool,
-    ) -> Result<(), StateAccessError> {
-        let Some((queue, key, event)) = gate.publisher.get() else {
-            return Ok(());
-        };
-        let records = {
-            let mut pending = gate.transaction.lock();
-            if pending.is_none() {
-                return Ok(());
-            }
-            let Some(Transaction::Held(records)) = pending.replace(Transaction::Failed) else {
-                return Err(StateAccessError::Terminated);
-            };
-            records
-        };
+        event: Option<EventRef>,
+    ) -> Result<Origin, StateAccessError> {
         let (id, run) = match self {
             Self::Staged(s) => (
                 s.collections.first().map(|c| c.stage.marker().decision()),
                 &s.later,
             ),
             Self::Clean(c) => (None, &c.0),
-            _ => return Ok(()),
+            _ => return Err(StateAccessError::Terminated),
         };
         let mut sources = Vec::with_capacity(run.len() + 2);
-        if final_call && matches!(event, EventRef::Timer(_)) {
-            sources.push(*event);
+        if let Some(timer @ EventRef::Timer(_)) = event {
+            sources.push(timer);
         }
         let first = head.map(MessageMarker::into_uuid);
         for dedup_id in first.into_iter().chain(run.ids()) {
             sources.push(EventRef::Message { dedup_id });
         }
-        let origin = (key.clone(), id, sources);
-        let promoted = queue.decide(origin, records).await?;
-        *gate.transaction.lock() = Some(Transaction::Decided(promoted));
-        Ok(())
+
+        Ok((key.clone(), id, sources))
     }
 
     /// The status of this result at the end of an attempt.
@@ -379,6 +364,9 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     /// The attempt gate of the attempts' batch objects, seen from this clone's
     /// scope.
     fn attempt_view(&self) -> AttemptView<'_>;
+
+    /// Await Kafka delivery before the leaf returns success.
+    fn prepare_sends(&self) -> impl Future<Output = Result<(), StateAccessError>> + Send;
 
     /// Wait for a detached commit before the next call or flush takes its work.
     fn wait_for_commit(&self) -> impl Future<Output = ()> + Send;

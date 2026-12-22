@@ -245,8 +245,9 @@ where
     let shutdown = || context.is_shutdown();
     let stage = lifecycle.take_stage(&permit);
     let gate = lifecycle.attempt_view().gate();
-    if let (Settlement::Final, None, Some(value)) = (settlement, category, &stage)
-        && let Err(error) = value.decide(gate, lifecycle.message_marker(), true).await
+    if matches!((settlement, category), (Settlement::Final, None))
+        && gate.publisher.get().is_some()
+        && let Err(error) = gate.confirm().await
     {
         error!(%error, "Prosody could not confirm the send decision.");
         if let Some(stage) = stage {

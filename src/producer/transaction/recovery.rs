@@ -1,6 +1,9 @@
 //! Resolve Kafka visibility before a replacement transaction starts.
 
-use super::{LogContext, Offsets, Output, WAIT};
+use super::{
+    LogContext, MAX_BYTES, Offsets, Output, Pool, ShutdownPhase, StateAccessError, WAIT, failed,
+    header_bytes,
+};
 use crate::{Key, Topic};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::{KafkaError, KafkaResult};
@@ -8,13 +11,43 @@ use rdkafka::message::BorrowedHeaders;
 use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use std::collections::BTreeMap;
 use std::str::from_utf8;
+use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::task::spawn_blocking;
+
+/// Keep capacity from the first raw copy through the final replacement.
+pub(crate) struct Replay {
+    pub(crate) records: Vec<Output>,
+    _capacity: OwnedSemaphorePermit,
+}
+
+pub(crate) async fn inspect(
+    pool: &Pool,
+    outputs: Offsets,
+    shutdown: &watch::Receiver<ShutdownPhase>,
+) -> Result<Option<Replay>, StateAccessError> {
+    let mut phase = shutdown.clone();
+    let capacity = tokio::select! {
+        biased;
+        _ = phase.wait_for(|p| *p >= ShutdownPhase::Cancelling) => return Err(StateAccessError::Terminated),
+        permit = pool.recoveries.clone().acquire_owned() => permit.map_err(failed)?,
+    };
+    let config = pool.config.clone();
+    spawn_blocking(move || {
+        recover(config, &outputs).map(|batch| {
+            batch.map(|records| Replay {
+                records,
+                _capacity: capacity,
+            })
+        })
+    })
+    .await
+    .map_err(failed)?
+    .map_err(failed)
+}
 
 /// A single visible record proves that Kafka committed the whole transaction.
 /// Wait until the last stable offset passes each surviving record.
-pub(super) fn recover(
-    mut config: ClientConfig,
-    outputs: &Offsets,
-) -> KafkaResult<Option<Vec<Output>>> {
+fn recover(mut config: ClientConfig, outputs: &Offsets) -> KafkaResult<Option<Vec<Output>>> {
     let (topics, outputs) = outputs;
     let mut groups: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
     for (i, (topic, p, o)) in outputs.iter().enumerate() {
@@ -26,6 +59,7 @@ pub(super) fn recover(
             return Err(KafkaError::Canceled);
         }
     }
+    let mut remaining = MAX_BYTES;
     let mut records: Vec<_> = (0..outputs.len()).map(|_| None).collect();
     config
         .set("group.id", "prosody-recovery")
@@ -64,6 +98,13 @@ pub(super) fn recover(
                             if committed {
                                 return Ok(None);
                             }
+                            remaining = remaining
+                                .checked_sub(
+                                    m.key().map_or(0, <[u8]>::len)
+                                        + m.payload().map_or(0, <[u8]>::len)
+                                        + header_bytes(m.headers()),
+                                )
+                                .ok_or(KafkaError::Canceled)?;
                             records[slot] = Some(Output {
                                 topic: Topic::from(topic),
                                 key: Key::from(

@@ -121,9 +121,7 @@ where
     let mut cleanup = AttemptCleanup::new(view.gate(), tables);
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
     let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
-    if view.gate().publisher.get().is_some() {
-        session.wait_for_commit().await;
-    }
+    let failed = view.end_call(&session, failed).await;
 
     let error = match (result, failed) {
         (Ok(output), None) => {
@@ -167,13 +165,27 @@ where
     let started = Instant::now();
     let (mut held, retired, unflushed, facts) = cleanup.take_attempt().await;
     let facts = facts.only_if(join);
+    let transactional = cleanup.gate.publisher.get().is_some() && unflushed.has_sends();
     let stage = Stage {
-        run: !list.is_empty() || cleanup.gate.publisher.get().is_some() && unflushed.has_sends(),
+        run: !list.is_empty() || transactional,
         start: || end_attempt(context, list),
     };
-    let failure =
+    let mut failure =
         flush_all::<T, _, _, _, _>(&mut held, unflushed, facts, context, outbox, floor, stage)
             .await;
+    if failure.is_none() && transactional {
+        let prepare = async {
+            let session = context.state(Registered::new(LifecycleAccess))?;
+            session.prepare_sends().await
+        };
+        if let Err(error) = prepare.await {
+            tracing::error!(%error,"Kafka did not accept the held sends.");
+            failure = Some(PhaseFailure::HeldWork {
+                batch: "prosody::send",
+                category: error.classify_error(),
+            });
+        }
+    }
     phases_ended(started, failure.as_ref().map(ClassifyError::classify_error));
     match failure {
         None => Ok(Flushed::new(output, T::objects(held, retired))),

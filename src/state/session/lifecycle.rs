@@ -7,10 +7,11 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
-use crate::batch::{AttemptView, CallScope, HandleScope};
+use crate::batch::{AttemptGate, AttemptView, CallScope, HandleScope};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
-use crate::error::RetryAlert;
+use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::producer::transaction::{Origin, Transaction};
 use crate::record::timer_source;
 use crate::state::access::StateAccessError;
 use crate::state::identity::CollectionId;
@@ -101,6 +102,21 @@ where
 
     fn attempt_view(&self) -> AttemptView<'_> {
         self.inner.attempt_gate.attempt_view(self.scope)
+    }
+
+    async fn prepare_sends(&self) -> Result<(), StateAccessError> {
+        let gate = &self.inner.attempt_gate;
+        let Some((_, key, event)) = gate.publisher.get() else {
+            return Ok(());
+        };
+        let origin = self
+            .inner
+            .stage
+            .lock()
+            .as_ref()
+            .ok_or(StateAccessError::Terminated)?
+            .origin(key, self.message_marker(), Some(*event))?;
+        offer(gate, origin).await
     }
 
     async fn wait_for_commit(&self) {
@@ -229,4 +245,28 @@ fn store<B: StateBackend, L>(
     let status = result.status();
     *session.inner.stage.lock() = Some(result);
     status
+}
+
+/// A permanent refusal belongs to this attempt. A lost worker leaves the source
+/// for its next owner.
+pub(super) async fn offer(gate: &AttemptGate, origin: Origin) -> Result<(), StateAccessError> {
+    let Some((publisher, ..)) = gate.publisher.get() else {
+        return Err(StateAccessError::Terminated);
+    };
+    let Some(Transaction::Held(records)) = gate.transaction.lock().replace(Transaction::Failed)
+    else {
+        return Err(StateAccessError::Terminated);
+    };
+    match publisher.offer(origin, records).await {
+        Ok(vote) => {
+            *gate.transaction.lock() = Some(Transaction::Prepared(vote));
+            Ok(())
+        }
+        Err(error) => {
+            if error.classify_error() == ErrorCategory::Permanent {
+                *gate.transaction.lock() = Some(Transaction::Rejected);
+            }
+            Err(error)
+        }
+    }
 }

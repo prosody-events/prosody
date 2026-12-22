@@ -6,36 +6,41 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::kafka::LogContext;
 use crate::state::{EventRef, StateAccessError, StateName, StateType, marker::StageId};
 use crate::{Key, SegmentId, Topic};
-use futures::future::try_join_all;
+use futures::future::{join_all, try_join_all};
 use parking_lot::Mutex;
 use rdkafka::ClientConfig;
 use rdkafka::error::{KafkaError, KafkaResult};
 use rdkafka::message::{Headers, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
-use recovery::recover;
+
 use rmp_serde::encode;
 use smallvec::{SmallVec, smallvec};
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, spawn_blocking};
-use tokio::time::sleep;
+use tokio::time::Instant;
 use uuid::Uuid;
 
+mod idle;
 mod recovery;
+pub(crate) use recovery::inspect;
+mod vote;
+use vote::{Delivery, Request, Vote};
+use vote::{backoff, save};
 
 pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(60);
 pub(crate) type Prepared<'a> = FutureRecord<'a, str, [u8]>;
 type Sender = FutureProducer<LogContext>;
 type Stage = (StageId, Arc<[(StateType, StateName)]>);
-type Origin = (Key, Option<Stage>, Vec<EventRef>);
+pub(crate) type Origin = (Key, Option<Stage>, Vec<EventRef>);
 type Offsets = (Vec<String>, Vec<(u8, i32, i64)>);
 pub(crate) type Decision = (Vec<Origin>, Offsets);
 type Published = oneshot::Sender<oneshot::Sender<()>>;
 type Promoted = oneshot::Sender<Published>;
-type Member = (Origin, Vec<Output>, oneshot::Sender<Promoted>);
+type Member = (Origin, Vec<Output>, Request);
 #[derive(Clone)]
 pub(crate) struct Publisher {
     pub(crate) pool: Arc<Pool>,
@@ -47,11 +52,11 @@ impl Publisher {
         self.queue.is_closed()
     }
 
-    pub(crate) async fn decide(
+    pub(crate) async fn offer(
         &self,
         origin: Origin,
         records: Vec<Output>,
-    ) -> Result<Promoted, StateAccessError> {
+    ) -> Result<Vote, StateAccessError> {
         let bytes = weight(&records);
         if records.len() > self.pool.limit || bytes > MAX_BYTES {
             return Err(StateAccessError::Terminated);
@@ -69,10 +74,10 @@ impl Publisher {
             .map_err(failed)?;
         let (reply, wait) = oneshot::channel();
         self.queue
-            .send((origin, records, reply))
+            .send((origin, records, Request::Offer(reply)))
             .await
             .map_err(|_| StateAccessError::Terminated)?;
-        wait.await.map_err(|_| StateAccessError::Terminated)
+        wait.await.map_err(|_| StateAccessError::Terminated)?
     }
 }
 
@@ -87,6 +92,8 @@ pub(crate) struct Output {
 pub(crate) enum Transaction {
     Failed,
     Held(Vec<Output>),
+    Prepared(Vote),
+    Rejected,
     Decided(Promoted),
     Published(oneshot::Sender<()>),
 }
@@ -97,7 +104,9 @@ pub(crate) struct Pool {
     slots: Semaphore,
     bytes: Semaphore,
     permits: Arc<Semaphore>,
-    idle: Mutex<Vec<Sender>>,
+    recoveries: Arc<Semaphore>,
+    idle: Mutex<Vec<(Instant, Sender)>>,
+    sweep: OnceLock<JoinHandle<()>>,
 }
 
 impl Pool {
@@ -108,6 +117,8 @@ impl Pool {
             slots: Semaphore::new(limit.max(8192)),
             bytes: Semaphore::new(8 * MAX_BYTES),
             permits: Arc::new(Semaphore::new(concurrency)),
+            recoveries: Arc::new(Semaphore::new(concurrency.min(8))),
+            sweep: OnceLock::new(),
             idle: Mutex::new(Vec::with_capacity(concurrency)),
         })
     }
@@ -144,8 +155,16 @@ impl Pool {
         tokio::pin!(cancelled);
         let mut next = None;
         let mut separate = Vec::new();
+        let mut retired = false;
         'work: loop {
             let isolated = !separate.is_empty();
+            // Rejection or withdrawal can also end a run of decisions.
+            if retired && !isolated && next.is_none() && queue.is_empty() {
+                if !save(&db, segment, &[], shutdown).await {
+                    return;
+                }
+                retired = false;
+            }
             let member = if let Some(member) = separate.pop().or_else(|| next.take()) {
                 member
             } else {
@@ -172,31 +191,23 @@ impl Pool {
                 replies.push((reply, records.len()));
                 records.extend(more);
             }
-            let publish = loop {
+            let (bytes, delivery) = loop {
                 let delivery = tokio::select! {
                     biased;
                     _ = &mut cancelled => return,
                     result = self.deliver(&origins, &records) => result,
                 };
                 match delivery {
-                    Ok((bytes, publish)) => {
-                        if replies.iter().any(|(reply, _)| reply.is_closed())
-                            || !save(&db, segment, &bytes, shutdown).await
-                        {
-                            return;
-                        }
-                        break publish;
-                    }
+                    Ok(result) => break result,
                     Err(e) if e.classify_error() == ErrorCategory::Permanent => {
-                        tracing::error!(%e, "Kafka rejected a batch before the decision.");
                         if origins.len() > 1 {
                             for (origin, (reply, start)) in origins.into_iter().zip(replies).rev() {
                                 separate.push((origin, records.split_off(start), reply));
                             }
+                        } else if let Some((Request::Offer(reply), _)) = replies.pop() {
+                            let _ = reply.send(Err(e));
                         } else {
-                            // A rejected source cannot release later work on
-                            // its key.
-                            queue.close();
+                            return;
                         }
                         continue 'work;
                     }
@@ -206,38 +217,82 @@ impl Pool {
                     },
                 }
             };
+            // Middleware can still fail after Kafka accepts the records.
+            // Only settlement authorizes a durable decision.
+            let approvals = tokio::select! {
+                _ = &mut cancelled => return,
+                approvals=join_all(replies.into_iter().map(|(request,start)| async move{(request.approve().await,start)}))=>approvals,
+            };
+            if approvals
+                .iter()
+                .any(|(reply, _)| reply.as_ref().is_none_or(oneshot::Sender::is_closed))
+            {
+                if let Err(error) = delivery.abort().await {
+                    tracing::warn!(%error,"Kafka did not confirm the abort.");
+                }
+                for (origin, (reply, start)) in origins.into_iter().zip(approvals).rev() {
+                    let outputs = records.split_off(start);
+                    if let Some(reply) = reply.filter(|r| !r.is_closed()) {
+                        separate.push((origin, outputs, Request::Ready(reply)));
+                    }
+                }
+                continue 'work;
+            }
+            if !save(&db, segment, &bytes, shutdown).await {
+                return;
+            }
             drop(records);
-            // Release every key for promotion before we wait for any key.
-            let promotions = replies.into_iter().map(|(reply, _)| {
+            if !self
+                .publish(&db, segment, shutdown, delivery, approvals)
+                .await
+            {
+                return;
+            }
+            retired = true;
+        }
+    }
+
+    async fn publish<D: DeduplicationStore>(
+        self: &Arc<Self>,
+        db: &D,
+        segment: SegmentId,
+        shutdown: &watch::Receiver<ShutdownPhase>,
+        delivery: Delivery,
+        approvals: Vec<(Option<oneshot::Sender<Promoted>>, usize)>,
+    ) -> bool {
+        let mut phase = shutdown.clone();
+        let cancelled = phase.wait_for(|p| *p >= ShutdownPhase::Cancelling);
+        tokio::pin!(cancelled);
+        // Release every key for promotion before we wait for any key.
+        let promotions = approvals
+            .into_iter()
+            .filter_map(|(reply, _)| reply)
+            .map(|reply| {
                 let (promoted, wait) = oneshot::channel();
                 let _ = reply.send(promoted);
                 wait
             });
-            let acks = tokio::select! {
-                _ = &mut cancelled => return,
-                result = try_join_all(promotions) => match result { Ok(a) => a, Err(_) => return },
-            };
-            if let Err(e) = publish.await {
-                tracing::warn!(%e, "Prosody checks the unconfirmed transaction.");
-                while let Err(e) = self.resume(&db, segment, shutdown).await {
-                    tokio::select! { _ = &mut cancelled => return, () = backoff(e) => {} }
-                }
-            }
-            // A clean timer has no other evidence until its trigger retires.
-            let retired = acks.into_iter().map(|ack| {
-                let (done, wait) = oneshot::channel();
-                let _ = ack.send(done);
-                wait
-            });
-            tokio::select! {
-                _ = &mut cancelled => return,
-                result = try_join_all(retired) => if result.is_err() {return;},
-            }
-            let idle = separate.is_empty() && next.is_none() && queue.is_empty();
-            if idle && !save(&db, segment, &[], shutdown).await {
-                return;
+        let acks = tokio::select! {
+            _ = &mut cancelled => return false,
+            result = try_join_all(promotions) => match result { Ok(a) => a, Err(_) => return false },
+        };
+        if let Err(e) = delivery.commit().await {
+            tracing::warn!(%e, "Prosody checks the unconfirmed transaction.");
+            while let Err(e) = self.resume(db, segment, shutdown).await {
+                tokio::select! { _ = &mut cancelled => return false, () = backoff(e) => {} }
             }
         }
+        // A clean timer has no other evidence until its trigger retires.
+        let retired = acks.into_iter().map(|ack| {
+            let (done, wait) = oneshot::channel();
+            let _ = ack.send(done);
+            wait
+        });
+        tokio::select! {
+            _ = &mut cancelled => return false,
+            result = try_join_all(retired) => if result.is_err() {return false;},
+        }
+        true
     }
 
     pub(crate) async fn resume<D: DeduplicationStore>(
@@ -249,22 +304,11 @@ impl Pool {
         let bytes = db.pending(segment, None).await.map_err(failed)?;
         let (origins, outputs): Decision =
             rmp_serde::from_slice(&bytes.unwrap_or_default()).map_err(failed)?;
-        if let Some(records) = self.inspect(outputs).await? {
-            self.resend(db, segment, &origins, &records, shutdown)
+        if let Some(replay) = inspect(self, outputs, shutdown).await? {
+            self.resend(db, segment, &origins, &replay.records, shutdown)
                 .await?;
         }
         Ok(())
-    }
-
-    pub(crate) async fn inspect(
-        &self,
-        outputs: Offsets,
-    ) -> Result<Option<Vec<Output>>, StateAccessError> {
-        let config = self.config.clone();
-        spawn_blocking(move || recover(config, &outputs))
-            .await
-            .map_err(failed)?
-            .map_err(failed)
     }
 
     pub(crate) async fn resend<D: DeduplicationStore>(
@@ -302,14 +346,14 @@ impl Pool {
             .await
             .map_err(failed)?
             .ok_or(StateAccessError::Unavailable)?;
-        Ok(publish)
+        Ok(publish.commit())
     }
 
     async fn deliver(
         self: &Arc<Self>,
         origins: &[Origin],
         records: &[Output],
-    ) -> Result<(Vec<u8>, impl Future<Output = KafkaResult<()>> + use<>), StateAccessError> {
+    ) -> Result<(Vec<u8>, Delivery), StateAccessError> {
         let mut topics = SmallVec::<[&str; 2]>::new();
         let mut offsets = Vec::with_capacity(records.len());
         for m in records {
@@ -372,28 +416,19 @@ impl Pool {
                 return Err(error);
             }
         };
-        let pool = self.clone();
-        // Only a confirmed commit returns a producer to the pool.
-        Ok((bytes, async move {
-            spawn_blocking(move || {
-                let _permit = permit;
-                loop {
-                    match sender.commit_transaction(WAIT) {
-                        Err(KafkaError::Transaction(e)) if e.is_retriable() => {}
-                        result => break result?,
-                    }
-                }
-                pool.idle.lock().push(sender);
-                Ok(())
-            })
-            .await
-            .map_err(|_| KafkaError::Canceled)?
-        }))
+        Ok((
+            bytes,
+            Delivery {
+                pool: self.clone(),
+                sender,
+                _permit: permit,
+            },
+        ))
     }
 
     async fn begin(&self) -> KafkaResult<Sender> {
         let idle = self.idle.lock().pop();
-        let sender = if let Some(sender) = idle {
+        let sender = if let Some((_, sender)) = idle {
             sender
         } else {
             let mut config = self.config.clone();
@@ -415,14 +450,7 @@ impl Pool {
     }
 }
 
-fn too_large() -> StateAccessError {
-    StateAccessError::Store {
-        message: "Send decision exceeds capacity".into(),
-        category: ErrorCategory::Permanent,
-    }
-}
-
-pub(crate) fn header_bytes(headers: Option<&OwnedHeaders>) -> usize {
+pub(crate) fn header_bytes(headers: Option<&impl Headers>) -> usize {
     headers
         .into_iter()
         .flat_map(Headers::iter)
@@ -439,31 +467,15 @@ fn weight(records: &[Output]) -> usize {
         .sum()
 }
 
+fn too_large() -> StateAccessError {
+    StateAccessError::Store {
+        message: "Send decision exceeds capacity".into(),
+        category: ErrorCategory::Permanent,
+    }
+}
+
 pub(crate) fn failed(e: impl Error) -> StateAccessError {
     StateAccessError::store_as(&e, ErrorCategory::Transient)
-}
-
-async fn backoff(e: impl Error) {
-    tracing::warn!(%e, "Prosody retries the transaction.");
-    sleep(Duration::from_secs(1)).await;
-}
-
-/// Finish each issued write before handoff. Never start a retry after
-/// revocation.
-async fn save<D: DeduplicationStore>(
-    db: &D,
-    segment: SegmentId,
-    bytes: &[u8],
-    shutdown: &watch::Receiver<ShutdownPhase>,
-) -> bool {
-    while *shutdown.borrow() < ShutdownPhase::Cancelling && shutdown.has_changed().is_ok() {
-        match db.pending(segment, Some(bytes)).await {
-            Ok(Some(_)) => return true,
-            Ok(None) => return false,
-            Err(e) => backoff(e).await,
-        }
-    }
-    false
 }
 
 #[cfg(test)]
