@@ -291,6 +291,10 @@ where
         self.outbox.excise(topic, key, sender)
     }
 
+    fn source_system(&self) -> &str {
+        self.outbox.source_system()
+    }
+
     fn send_timeout(&self) -> Option<Duration> {
         self.outbox.send_timeout()
     }

@@ -39,6 +39,7 @@ use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
 use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::run::process_run;
@@ -126,6 +127,7 @@ async fn crash(
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &first,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let alert = RetryAlert::default();
     let process = Box::pin(process_run(run, &handler, services, IDENTITY, &alert));
@@ -161,6 +163,7 @@ async fn crash(
         shutdown_rx: &next_rx,
         timer_manager: &timers,
         state_manager: &next,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let limit = Runs::new(length).filter(|_| runs);
     redeliver(&script, limit, &dedup, services).await?;
@@ -230,12 +233,12 @@ async fn crash_checkpoint(
     };
     let first = owner(&raw, blocking.clone(), segment)?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown_rx = shutdown.subscribe();
     let handler = stack(Leaf::new(script.clone(), None), blocking)?;
     let services = Services {
-        shutdown_rx: &shutdown_rx,
+        shutdown_rx: &shutdown.subscribe(),
         timer_manager: &timers,
         state_manager: &first,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let alert = RetryAlert::default();
     let process = async {
@@ -298,6 +301,7 @@ async fn crash_checkpoint(
         shutdown_rx: &next_rx,
         timer_manager: &timers,
         state_manager: &next,
+        stop: &Stop::new("test-topic".into(), 0),
     };
     let counting = Arc::new(Script::one_key(&vec![Step::Count; length], length));
     let limit = Runs::new(length).filter(|_| runs);
@@ -320,7 +324,7 @@ async fn crash_checkpoint(
 
 /// The state manager of one owner of the partition `segment`, over the cells
 /// of `raw`, which outlive each owner.
-fn owner<D: DeduplicationStore>(
+pub(super) fn owner<D: DeduplicationStore>(
     raw: &MemoryCellStore,
     dedup: D,
     segment: Uuid,

@@ -89,10 +89,10 @@ async fn retry_redispatch_reloads_the_unchanged_head() -> Result<()> {
     Ok(())
 }
 
-/// The reload override is last-wins. A durable queue advance followed by a
-/// transient failure makes attempt 2 load the NEW head. The settle boundary
-/// then records the new head's id. A set-once override would record attempt
-/// 2's work under M1's identity.
+/// The reload override is last-wins. A permanent failure advances the queue
+/// in the stack. A transient failure after that advance makes attempt 2 load
+/// the NEW head. The settle boundary then records the new head's id. A
+/// set-once override would record attempt 2's work under M1's identity.
 #[tokio::test(start_paused = true)]
 async fn retry_redispatch_records_under_the_new_head_id() -> Result<()> {
     let fx = Fixture::new()?;
@@ -110,8 +110,10 @@ async fn retry_redispatch_records_under_the_new_head_id() -> Result<()> {
     let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
-    // Poison the retry-count reset, which runs after the schedule and after
-    // the pop. Attempt 1 advances the queue durably, then fails Transient.
+    // M1 fails permanently. Poison the retry-count reset, which runs after
+    // the schedule and after the pop. Attempt 1 advances the queue durably,
+    // then fails Transient.
+    fx.leaf.fail_next(ErrorCategory::Permanent);
     fx.defer_store
         .next_fault
         .set(Some((StoreOp::IncrementRetryCount, FaultKind::Transient)));
@@ -216,6 +218,22 @@ fn settlement_classification_table() {
         (
             "Inner(None) delegates to dedup's Bypassed (dedup hit)",
             Ok(MessageDeferOutput::Inner(None)),
+            Settlement::Bypassed,
+        ),
+        (
+            "Reloaded(Some) delegates through dedup to the leaf's Final",
+            Ok(MessageDeferOutput::Reloaded(
+                Some(Flushed::default()),
+                Completion::new(Key::from(KEY), 0),
+            )),
+            Settlement::Final,
+        ),
+        (
+            "Reloaded(None) delegates to dedup's Bypassed (a recorded reload)",
+            Ok(MessageDeferOutput::Reloaded(
+                None,
+                Completion::new(Key::from(KEY), 0),
+            )),
             Settlement::Bypassed,
         ),
         (

@@ -5,6 +5,7 @@ use thiserror::Error;
 use validator::Validate;
 
 use super::loader_capacity;
+use crate::KafkaCluster;
 use crate::cassandra::validate_ttl;
 use crate::consumer::ConsumerConfiguration;
 use crate::consumer::startup::MaxUncommitted;
@@ -15,10 +16,8 @@ use crate::util::{from_duration_env_with_fallback, from_env_with_fallback, valid
 /// Internal Kafka loader settings derived from consumer configuration.
 #[derive(Clone, Debug)]
 pub struct LoaderConfiguration {
-    /// Kafka broker addresses.
-    ///
-    /// List of host:port pairs for initial connection to the Kafka cluster.
-    pub bootstrap_servers: Vec<String>,
+    /// The cluster of the client that owns this loader.
+    pub kafka: KafkaCluster,
 
     /// Consumer group ID base name. The loader appends `.loader`.
     pub group_id: String,
@@ -76,6 +75,8 @@ impl LoaderConfiguration {
     /// The connection and concurrency fields come from
     /// [`ConsumerConfiguration`]; the loader-specific tuning comes from its
     /// [`KafkaLoaderConfiguration`]. Its permits follow `max_uncommitted`.
+    /// The loader of a mock consumer reads the mock cluster, as the consumer
+    /// does.
     #[must_use]
     pub(crate) fn for_consumer(
         consumer_config: &ConsumerConfiguration,
@@ -83,7 +84,7 @@ impl LoaderConfiguration {
         responder: Option<&SubsystemName>,
     ) -> Self {
         Self {
-            bootstrap_servers: consumer_config.bootstrap_servers.clone(),
+            kafka: consumer_config.kafka.clone(),
             group_id: consumer_config.group_id.clone(),
             rack: consumer_config.rack.clone(),
             connections_max_idle: consumer_config.connections_max_idle,

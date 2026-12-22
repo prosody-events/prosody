@@ -4,8 +4,8 @@
 
 use crate::cassandra::{CassandraStore, Ttl};
 use crate::consumer::ProsodyConsumer;
-use crate::consumer::config::ConsumerConfiguration;
-use crate::consumer::config::startup::MaxUncommitted;
+use crate::consumer::config::startup::{MaxUncommitted, Producer, StartupError};
+use crate::consumer::config::{ConsumerConfiguration, check_sends};
 use crate::consumer::error::{ConsumerError, KeyedStateInitError};
 use crate::consumer::handler::{EventHandler, HandlerProvider};
 use crate::consumer::kafka_context::PartitionProviders;
@@ -13,7 +13,7 @@ use crate::consumer::middleware::deduplication::{
     DEFAULT_IDEMPOTENCE_VERSION, MemoryDeduplicationStoreProvider,
 };
 use crate::consumer::partition::Singles;
-use crate::consumer::storage::StoreCreationError;
+use crate::consumer::storage::{SegmentRows, StoreCreationError};
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::consumer::wiring::state::{KeyedStateInputs, memory_state_provider};
 use crate::heartbeat::HeartbeatRegistry;
@@ -23,7 +23,6 @@ use crate::state::config::KeyedStateConfiguration;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore};
 use crate::state::publisher::Routes;
 use crate::telemetry::Telemetry;
-use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::timers::store::memory::InMemoryTriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
@@ -70,6 +69,7 @@ where
         T::Handler: EventHandler<Payload = C::Payload>,
     {
         consumer_config.validate()?;
+        let cassandra = trigger_store_config.cassandra(&consumer_config.kafka)?;
         keyed_state_config.validate()?;
 
         // The `settle` durability boundary never runs on this path, so a
@@ -77,6 +77,10 @@ where
         // rather than silently accept a non-functional registration.
         if keyed_state_config.has_registrations() {
             return Err(KeyedStateInitError::StateUnsupported.into());
+        }
+        let sends = check_sends(consumer_config, &keyed_state_config, Producer::Missing);
+        if let Some(rule) = sends.into_iter().flatten().next() {
+            return Err(StartupError::from(rule).into());
         }
 
         let heartbeats = HeartbeatRegistry::new(
@@ -104,8 +108,8 @@ where
             max_uncommitted: MaxUncommitted::without_scheduler(consumer_config),
         };
 
-        match (consumer_config.mock, trigger_store_config) {
-            (true, _) | (false, TriggerStoreConfiguration::InMemory) => {
+        match cassandra {
+            None => {
                 initialize_direct::<T, _, C>(
                     consumer_config,
                     handler_provider,
@@ -115,7 +119,7 @@ where
                 )
                 .await
             }
-            (false, TriggerStoreConfiguration::Cassandra(config)) => {
+            Some(config) => {
                 let store = CassandraStore::new(config)
                     .await
                     .map_err(StoreCreationError::from)?;
@@ -144,18 +148,20 @@ async fn initialize_direct<T, P, C>(
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,
-    P: TriggerStoreProvider,
+    P: SegmentRows,
     C: Codec,
     C::Payload: EventIdentity + EventType + Clone,
 {
-    let state = memory_state_provider::<C>(
+    let state = memory_state_provider::<C, _>(
         keyed_state,
         MemoryDeduplicationStoreProvider::new(),
         MemoryCells::new(),
         MemoryDescriptorIdentityStore::new(),
         MemoryLoader::new(),
         Routes::Unpublished,
-    );
+        &trigger,
+    )
+    .await?;
     initialize_consumer::<_, _, _, C, _>(
         consumer,
         handler,

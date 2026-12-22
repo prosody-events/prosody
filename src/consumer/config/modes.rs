@@ -11,8 +11,10 @@ use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::middleware::timeout::TimeoutConfiguration;
 use crate::consumer::middleware::topic::FailureTopicConfiguration;
 use crate::high_level::config::TriggerStoreConfiguration;
+use crate::producer::ProducerConfiguration;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state_reader::StateReaderDependencies;
+use crate::telemetry::sender::TelemetrySender;
 
 /// Configuration shared by every consumer mode (pipeline, low-latency, and
 /// best-effort).
@@ -67,7 +69,7 @@ pub struct LowLatencyMiddlewareConfiguration {
 /// These three sections are one parameter because constructors consume them as
 /// a unit. The constructor selects a backend once, then enters typed wiring.
 pub struct ConsumerSetup<'a> {
-    /// Kafka consumer settings: group, topics, mock mode, stall threshold.
+    /// Kafka consumer settings: group, topics, cluster, stall threshold.
     pub consumer: &'a ConsumerConfiguration,
     /// Backend settings for the timer trigger store.
     pub trigger_store: &'a TriggerStoreConfiguration,
@@ -80,4 +82,25 @@ pub(crate) struct TypedConsumerSetup<'a, C: Codec, B> {
     pub(crate) consumer: &'a ConsumerConfiguration,
     pub(crate) common: &'a CommonConfiguration,
     pub(crate) deps: StateReaderDependencies<C, B>,
+    /// The producer of a high-level client. A consumer without one keeps a
+    /// decided transactional batch and stops its partition.
+    pub(crate) producer: Option<TransactionalProducer>,
+}
+
+/// Ordinary and transactional producers share the client configuration.
+#[derive(Clone)]
+pub(crate) struct TransactionalProducer {
+    config: ProducerConfiguration,
+    telemetry: TelemetrySender,
+}
+
+impl TransactionalProducer {
+    pub(crate) fn new(config: ProducerConfiguration, telemetry: TelemetrySender) -> Self {
+        Self { config, telemetry }
+    }
+
+    /// The producer settings and the telemetry.
+    pub(crate) fn into_parts(self) -> (ProducerConfiguration, TelemetrySender) {
+        (self.config, self.telemetry)
+    }
 }

@@ -22,8 +22,11 @@ use validator::ValidationError;
 
 use crate::error::log_at;
 
+mod cluster;
 #[cfg(test)]
 mod tests;
+
+pub use cluster::{KafkaCluster, KafkaClusterError};
 
 /// librdkafka's socket timeout. Prosody keeps the 60-second default.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
@@ -152,14 +155,24 @@ fn line_level(level: RDKafkaLogLevel, fac: &str) -> Level {
 /// Maps a librdkafka client error to a tracing level. A connection failure
 /// that librdkafka retries logs at warn.
 fn error_level(error: &KafkaError) -> Level {
-    match error.rdkafka_error_code() {
+    if is_connection_failure(error) {
+        Level::WARN
+    } else {
+        Level::ERROR
+    }
+}
+
+/// Whether `error` reports a failed broker connection or a timeout. librdkafka
+/// retries these by itself.
+pub(crate) fn is_connection_failure(error: &KafkaError) -> bool {
+    matches!(
+        error.rdkafka_error_code(),
         Some(
             RDKafkaErrorCode::BrokerTransportFailure
-            | RDKafkaErrorCode::Resolve
-            | RDKafkaErrorCode::OperationTimedOut
-            | RDKafkaErrorCode::RequestTimedOut
-            | RDKafkaErrorCode::NetworkException,
-        ) => Level::WARN,
-        _ => Level::ERROR,
-    }
+                | RDKafkaErrorCode::Resolve
+                | RDKafkaErrorCode::OperationTimedOut
+                | RDKafkaErrorCode::RequestTimedOut
+                | RDKafkaErrorCode::NetworkException,
+        )
+    )
 }

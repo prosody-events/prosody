@@ -43,13 +43,15 @@ pub use crate::error::ErrorCategory;
 
 // ── Wire up the high-level client ────────────────────────────────────────────
 
+/// Kafka cluster for all components of one client.
+pub use crate::KafkaCluster;
 /// Peer listener, routing, and request configuration.
 pub use crate::PeerConfiguration;
 /// Cassandra connection configuration (required for production timer storage).
 pub use crate::cassandra::config::CassandraConfigurationBuilder;
 /// Codecs for JSON, empty values, and uninhabited errors.
 pub use crate::codec::{InfallibleCodec, JsonCodec, UnitCodec};
-/// Consumer bootstrap and subscription configuration.
+/// Consumer tuning and subscription configuration.
 pub use crate::consumer::ConsumerConfiguration;
 /// High-level client using Cassandra storage.
 pub use crate::high_level::CassandraHighLevelClient;
@@ -63,7 +65,7 @@ pub use crate::high_level::MemoryHighLevelClient;
 pub use crate::high_level::mode::Mode;
 /// High-level handler codec contracts.
 pub use crate::high_level::{ClientHandler, Codecs, JsonCodecs};
-/// Producer bootstrap and delivery configuration.
+/// Producer delivery configuration.
 pub use crate::producer::ProducerConfiguration;
 /// Errors for a complete request and for each subsystem response.
 pub use crate::requester::{RequestError, ResponseError, SubsystemOutcomes};

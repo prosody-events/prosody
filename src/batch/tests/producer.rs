@@ -1,5 +1,6 @@
 //! The producer outbox against the in-process mock cluster.
 
+use crate::KafkaCluster;
 use crate::batch::Outbox;
 use crate::batch::held::Sends;
 use crate::batch::signal::Canceller;
@@ -34,10 +35,8 @@ async fn every_record_carries_its_identity() -> Result<()> {
     let name = format!("outbox-{}", Uuid::new_v4());
     create_mock_topic(&name).map_err(|error| eyre!(error))?;
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec!["localhost:9094".to_owned()])
         .source_system("outbox-tests")
-        .mock(true)
-        .build()?;
+        .build(&KafkaCluster::mock())?;
     let outbox = Arc::new(ProsodyProducer::<JsonCodec>::new(
         &config,
         Telemetry::new().sender(),

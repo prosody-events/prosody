@@ -2,22 +2,24 @@
 //! state providers built from them.
 
 use crate::cassandra::Ttl;
+use crate::consumer::TransactionalProducer;
 use crate::consumer::config::ConsumerConfiguration;
 use crate::consumer::error::{ConsumerError, KeyedStateInitError, RoutingError};
 use crate::consumer::middleware::deduplication::{
     CassandraDeduplicationStoreProvider, MemoryDeduplicationStoreProvider,
 };
+use crate::consumer::storage::SegmentRows;
 use crate::error::ClassifyError;
 use crate::kafka::{LogContext, base_config};
 use crate::loader::{KafkaLoader, MemoryLoader};
-use crate::state::cassandra::{
-    CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
-};
+use crate::state::cassandra::CassandraPublicationStore;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state::fjall::{FjallClient, OwnedPartitions};
 use crate::state::manager::StateManagerProvider;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
-use crate::state::production::{CassandraStateBackendFactory, MemoryStateBackendFactory};
+use crate::state::production::{
+    CassandraStateBackendFactory, ClientSends, MemoryStateBackendFactory, SendInputs,
+};
 use crate::state::publisher::Routes;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state_reader::PartitionCount;
@@ -30,13 +32,13 @@ use rdkafka::metadata::Metadata;
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
 
-pub(crate) type MemoryStateProvider<P> = StateManagerProvider<
-    MemoryStateBackendFactory<MemoryDeduplicationStoreProvider>,
-    MemoryLoader<P>,
+pub(crate) type MemoryStateProvider<C, D> = StateManagerProvider<
+    MemoryStateBackendFactory<MemoryDeduplicationStoreProvider, C, D>,
+    MemoryLoader<<C as Codec>::Payload>,
 >;
 
 pub(crate) type CassandraStateProvider<C> = StateManagerProvider<
-    CassandraStateBackendFactory<CassandraDeduplicationStoreProvider>,
+    CassandraStateBackendFactory<CassandraDeduplicationStoreProvider, C>,
     KafkaLoader<C>,
 >;
 
@@ -54,6 +56,8 @@ pub(crate) struct KeyedStateInputs {
     mock: bool,
     /// The deduplication TTL, which is also the TTL of the commit evidence.
     dedup_ttl: CompactDuration,
+    /// The inputs of the transactional sends of the client.
+    sends: SendInputs,
 }
 
 impl KeyedStateInputs {
@@ -88,19 +92,49 @@ impl KeyedStateInputs {
             registry,
             topics,
             kafka: base_config(
-                consumer_config.bootstrap_servers.join(","),
+                consumer_config.kafka.bootstrap_servers().join(","),
                 consumer_config.connections_max_idle,
             ),
-            mock: consumer_config.mock,
+            mock: consumer_config.kafka.is_mock(),
             dedup_ttl: CompactDuration::from(dedup_ttl),
+            sends: SendInputs::new(consumer_config)?,
         })
+    }
+
+    /// Gives the transactional sends of the client its producer.
+    pub(in crate::consumer) fn with_producer(&mut self, producer: TransactionalProducer) {
+        self.sends.with_producer(producer);
+    }
+
+    /// The transactional sends of the client. Their decision rows live in
+    /// the store that [`SegmentRows`] pairs with `triggers`.
+    pub(in crate::consumer) async fn sends<C: Codec, P: SegmentRows>(
+        &self,
+        triggers: &P,
+    ) -> Result<ClientSends<C, P::Rows>, ConsumerError> {
+        let (version, registry, group) = (
+            self.version.clone(),
+            self.registry.clone(),
+            self.group.clone(),
+        );
+        Ok(ClientSends::new(
+            &self.sends,
+            triggers.rows().await?,
+            version,
+            registry,
+            group,
+        )?)
     }
 
     /// Builds the per-partition keyed-state provider over a branch's
     /// backend and loader. The partition loop acquires one state manager
     /// per assignment from it; the pending-index scanner travels inside
     /// the backend the factory mints.
-    fn provider<B, L>(&self, backend: B, loader: L) -> StateManagerProvider<B, L> {
+    pub(in crate::consumer) fn provider<B, L>(
+        &self,
+        backend: B,
+        loader: L,
+    ) -> StateManagerProvider<B, L> {
         StateManagerProvider::new(
             backend,
             loader,
@@ -187,56 +221,24 @@ impl KeyedStateInputs {
 /// and the caller's in-memory message loader, wrapped in the partition state
 /// provider. The pipeline also hands this loader to message defer. Other arms
 /// take their concrete bundle's loader.
-/// The returned provider supports any trigger backend.
-pub(in crate::consumer) fn memory_state_provider<C: Codec>(
+/// The decision rows live in the store of `triggers`.
+pub(in crate::consumer) async fn memory_state_provider<C: Codec, P: SegmentRows>(
     keyed_state: &KeyedStateInputs,
     dedup_provider: MemoryDeduplicationStoreProvider,
     cells: MemoryCells,
     identities: MemoryDescriptorIdentityStore,
     loader: MemoryLoader<C::Payload>,
     routes: Routes<MemoryPublicationStore>,
-) -> MemoryStateProvider<C::Payload>
+    triggers: &P,
+) -> Result<MemoryStateProvider<C, P::Rows>, ConsumerError>
 where
     C::Payload: EventType + Clone + EventIdentity + Send + Sync + 'static,
 {
     // `cells` and `identities` come from the shared bundle. A reader built from
     // the same bundle observes this consumer's committed writes.
-    let backend = MemoryStateBackendFactory::new(
-        cells,
-        identities,
-        dedup_provider,
-        keyed_state.group.clone(),
-        routes,
-    );
-    keyed_state.provider(backend, loader)
-}
-
-/// Builds the keyed-state provider for a Cassandra backend: the backend
-/// factory over the opened cache and the caller's Kafka loader, wrapped in the
-/// partition state provider. The pipeline hands the same loader to its
-/// message-defer middleware.
-pub(in crate::consumer) fn cassandra_state_provider<C: Codec>(
-    keyed_state: &KeyedStateInputs,
-    dedup_provider: CassandraDeduplicationStoreProvider,
-    cell_store: CassandraCellResources,
-    identity_store: CassandraDescriptorIdentityStore,
-    cache: FjallClient,
-    loader: KafkaLoader<C>,
-    routes: Routes<CassandraPublicationStore>,
-) -> CassandraStateProvider<C>
-where
-    C::Payload: EventType + Clone + EventIdentity + Send + Sync + 'static,
-{
-    let backend = CassandraStateBackendFactory::new(
-        cache,
-        cell_store,
-        identity_store,
-        keyed_state.registry.clone(),
-        dedup_provider,
-        keyed_state.group.clone(),
-        routes,
-    );
-    keyed_state.provider(backend, loader)
+    let sends = keyed_state.sends(triggers).await?;
+    let backend = MemoryStateBackendFactory::new(cells, identities, dedup_provider, routes, sends);
+    Ok(keyed_state.provider(backend, loader))
 }
 
 /// Reads every topic's partition count from broker metadata.

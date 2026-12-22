@@ -1,9 +1,9 @@
 //! The per-event keyed-state session and its operations.
 
-use super::checkpoint::{Extent, checkpoint, run_to_end};
+use super::checkpoint::{Extent, Publish, checkpoint, refuse_after_recovery, run_to_end};
 use super::sealed::{MutatePermit, OpPermit, SessionGate};
 use super::{SessionInner, SessionParts};
-use crate::batch::{Access, AttemptGate, HandleScope};
+use crate::batch::{Access, AttemptGate, CommitKind, HandleScope};
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
@@ -20,6 +20,7 @@ use futures::stream::{Stream, StreamExt};
 use parking_lot::Mutex as SyncMutex;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// The real per-event session over a partition's cell store.
 ///
@@ -81,11 +82,15 @@ where
             dedup_ttl,
             checks,
             routes,
+            transactional,
             termination,
         } = parts;
         let (attempt_gate, scope) = AttemptGate::with_scope();
         let inner = Arc::new(SessionInner {
             stage: SyncMutex::new(None),
+            transactional,
+            prepared: SyncMutex::new(Publish::Idle),
+            recovery: AtomicBool::new(false),
             overlay: Overlay::new(dirty, cell),
             dedup,
             loader,
@@ -366,7 +371,8 @@ where
             let view = inner.attempt_gate.attempt_view(session.scope);
             let access = view.lock_accesses().await;
             let permit = session.mutate_permit().await?;
-            let emptied = view.flush(access, &permit).await?;
+            refuse_after_recovery(&session)?;
+            let emptied = view.flush(access, &permit, CommitKind::Collection).await?;
             if !inner.overlay.dirty().collection_dirty(&id) {
                 return Ok(StoreOutcome::NoOp);
             }

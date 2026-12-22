@@ -94,11 +94,11 @@
 //!
 //! // Create and start the consumer
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let kafka = prosody::KafkaCluster::new(vec!["kafka:9092".to_string()])?;
 //! let config = ConsumerConfiguration::builder()
-//!     .bootstrap_servers(vec!["kafka:9092".to_string()])
 //!     .group_id("my-consumer-group")
 //!     .subscribed_topics(vec!["my-topic".to_string()])
-//!     .build()?;
+//!     .build(&kafka)?;
 //!
 //! let telemetry = Telemetry::new();
 //!
@@ -126,13 +126,17 @@
 //! - **Best effort processing**: Failed messages are logged and discarded
 
 pub use crate::consumer::config::{
-    Assignor, CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
-    ConsumerConfigurationBuilderError, ConsumerSetup, LowLatencyMiddlewareConfiguration,
-    MockConfigurationError, ParseAssignorError, PipelineMiddlewareConfiguration, StartupError,
+    Assignor, CallLimitError, CommonConfiguration, ConsumerConfiguration,
+    ConsumerConfigurationBuilder, ConsumerConfigurationBuilderError, ConsumerSetup,
+    LowLatencyMiddlewareConfiguration, ParseAssignorError, PipelineMiddlewareConfiguration,
+    StartupError, TransactionalLimitError, TransactionalSendLimits,
 };
-pub(crate) use crate::consumer::config::{MAX_UNCOMMITTED, TypedConsumerSetup, startup};
+pub(crate) use crate::consumer::config::{
+    MAX_UNCOMMITTED, TransactionalProducer, TypedConsumerSetup, decision_limits, startup,
+};
 pub use crate::consumer::error::{
     ConsumerError, KeyedStateInitError, PeerInitError, RoutingError, ShutdownError,
+    TransactionalInitError,
 };
 pub use crate::consumer::event_context::{EventContext, TerminationSignals};
 pub use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Keyed, Uncommitted};
@@ -147,6 +151,7 @@ use crate::consumer::probes::ProbeServer;
 pub(crate) use crate::consumer::wiring::state::{
     CassandraStateProvider, KeyedStateInputs, MemoryStateProvider,
 };
+pub use crate::decision::TransactionalSource;
 use crate::heartbeat::HeartbeatRegistry;
 pub use crate::otel::SpanRelation;
 pub use crate::state::config::{KeyedStateConfiguration, KeyedStateConfigurationBuilderError};

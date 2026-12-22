@@ -1,6 +1,8 @@
 //! The stateless session stub, which contexts without keyed state mount.
 
-use crate::batch::{self, AttemptGate, CallScope, HandleScope};
+use crate::batch::{self, AttemptGate, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
+use crate::coordinator::{Completes, Plan, Transactional};
+
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
@@ -11,7 +13,9 @@ use crate::state::descriptor::StructuralIdentity;
 use crate::state::marker::LaterIds;
 use crate::state::memory::MemoryCellStore;
 use crate::state::registry::CollectionDef;
-use crate::state::session::sealed::{Checkpoint, Clean, MarkerIdentity, StateLifecycle};
+use crate::state::session::sealed::{
+    Checkpoint, Clean, DecisionRun, MarkerIdentity, StateLifecycle,
+};
 use crate::state::session::{
     MessageMarker, MutatePermit, OpPermit, Reload, SessionGate, StageResult, StageStatus,
 };
@@ -19,6 +23,7 @@ use crate::state::store::{Answers, ReadBatch};
 use crate::state::{StateName, StateType, StoreOutcome};
 use color_eyre::eyre::Result;
 use futures::stream::{self, Stream};
+use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, ready};
 use std::ops::{Deref, DerefMut};
@@ -301,6 +306,51 @@ where
 {
     type Cell = MemoryCellStore;
     type Checks = ();
+    type Transactional = ();
+
+    fn transactional(&self) -> &() {
+        &()
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        sends: Sends,
+        plan: Plan,
+        cancel: CancelSignal<'a>,
+    ) -> Result<impl Future<Output = Result<(), Infallible>> + Send + 'a, Sends> {
+        let prepare = ().prepare(sends, self, plan, cancel)?;
+        Ok(async move { prepare.await.map(drop) })
+    }
+
+    fn take_prepared(&self, _permit: &OpPermit<'_>) -> Option<Infallible> {
+        None
+    }
+
+    fn publishing(&self) -> bool {
+        false
+    }
+
+    async fn wait_for_checkpoint(&self) {
+        drop(self.gate.lock().await);
+    }
+
+    fn give_to_recovery(&self) {}
+
+    fn recovery_owns(&self) -> bool {
+        false
+    }
+
+    fn planned_len(&self, _plan: Plan) -> usize {
+        0
+    }
+
+    fn decision_run(
+        &self,
+        _stage: &StageResult<MemoryCellStore, ()>,
+        _completes: Completes<'_>,
+    ) -> Option<DecisionRun> {
+        None
+    }
 
     async fn close_state(&self) -> OpPermit<'_> {
         // Inert session: nothing contends, so no wait tags are needed.
@@ -322,13 +372,18 @@ where
     }
 
     /// Flushes the held work as a real session does, and stages nothing.
-    async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+    async fn checkpoint(&self) -> Result<Checkpoint<'_, Infallible>, StateAccessError> {
         let access = self.attempt_view().lock_accesses().await;
         let permit = MutatePermit::witness(self.gate.lock().await);
-        drop(self.attempt_view().flush(access, &permit).await?);
+        drop(
+            self.attempt_view()
+                .flush(access, &permit, CommitKind::Whole)
+                .await?,
+        );
         Ok(Checkpoint {
             _permit: permit,
             completed: None,
+            batch: None,
         })
     }
 

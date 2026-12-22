@@ -212,7 +212,7 @@ fn process_poll_result<C: Codec>(
     // issued have offsets below `pending_seek` and are NOT deleted — they
     // just arrived late and need a fresh seek. Only offsets in the range
     // `[pending_seek, msg_offset)` were genuinely skipped by the broker
-    // (i.e., deleted via retention/compaction).
+    // (removed by retention, compaction, or a transaction gap).
     //
     // When `pending_seek` is None (sequential read, no seek was issued), fall
     // back to the current minimum offset as the split boundary — the original
@@ -260,7 +260,8 @@ fn notify_deleted_offsets<P>(
             requested_offset = requested_offset,
             next_offset = next_offset,
             affected_requests = senders.len(),
-            "Message offset no longer exists (deleted by retention or compaction)"
+            "Message offset holds no readable record (removed by retention, compaction, or a \
+             transaction gap)"
         );
         let error = KafkaLoaderError::OffsetDeleted {
             topic,

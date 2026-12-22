@@ -2,10 +2,11 @@
 
 use super::BatchAccessError;
 use super::gate::CallScope;
-use super::held::{HeldWork, Outbox};
+use super::held::{HeldWork, Outbox, Record};
 use crate::Topic;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
+use crate::coordinator::Transactional;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
@@ -74,6 +75,21 @@ impl<C: EventContext, O> HoldingContext<C, O> {
             .map_err(|_| BatchAccessError::Terminated)?
             .attempt_view()
             .held_work(change)
+    }
+
+    /// Holds `record` in the attempt of this context. A partition that sends
+    /// transactionally measures it now, and checks the limit of the call. See
+    /// [`HeldWork::push`].
+    fn push(&self, record: Record) -> Result<(), BatchAccessError>
+    where
+        O: Outbox<C::Payload>,
+    {
+        let session = self.session().map_err(|_| BatchAccessError::Terminated)?;
+        let limit = (session.transactional().call_limit())
+            .map(|limit| (limit, record.bytes(self.outbox.source_system())));
+        session
+            .attempt_view()
+            .held_work(|held| held.push(record, limit))?
     }
 }
 
@@ -185,15 +201,15 @@ impl<C: EventContext, O: Outbox<C::Payload>> EventContext for HoldingContext<C, 
     }
 
     fn send(&self, topic: Topic, key: &str, payload: C::Payload) -> Result<(), O::SendError> {
-        let sender = self.held(|held| held.next_sender(topic, key))?;
+        let sender = self.held(|held| held.next_sender(topic, key))??;
         let record = self.outbox.hold(topic, key, sender, payload)?;
-        Ok(self.held(|held| held.push(record))?)
+        Ok(self.push(record)?)
     }
 
     fn excise(&self, topic: Topic, key: &str) -> Result<(), BatchAccessError> {
-        let sender = self.held(|held| held.next_sender(topic, key))?;
+        let sender = self.held(|held| held.next_sender(topic, key))??;
         let record = self.outbox.excise(topic, key, sender)?;
-        self.held(|held| held.push(record))
+        self.push(record)
     }
 
     fn state<DESC>(

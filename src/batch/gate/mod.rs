@@ -1,10 +1,10 @@
 //! The attempt gate records which attempt of a session can use batch objects
 //! and hold work. A `commit()` asks that attempt to flush through tickets.
 
-use super::FlushError;
 use super::held::{HeldWork, Unflushed};
 use super::table::{BatchRegistration, Row, Used};
 use super::tables::Tables;
+use super::{FlushError, PhaseFailure};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::DispatchProof;
 use crate::state::descriptor::Registered;
@@ -84,7 +84,11 @@ pub(super) struct OpenAttempt {
     /// retired their objects. A current object of such a definition can
     /// hold work of the call. It clears when a call of a run returns `Ok`.
     pub(super) call_used: u8,
-    /// The error of the first serve that failed. It never changes.
+    /// The error of the first failure of the attempt: a failed serve, a whole
+    /// commit that aborted its Kafka transaction, or a call that returned
+    /// before its whole commit saved its decision. It never changes after it
+    /// is set. It refuses the later commits and serves of the attempt and the
+    /// discard of a call, and it fails the attempt.
     failed: Option<FlushError>,
 }
 
@@ -199,6 +203,11 @@ impl AttemptGate {
             gate: self,
             call: state.epoch,
         }
+    }
+
+    /// The failure of the running call when its held work refused it.
+    pub(in crate::batch) fn refusal<F>(&self) -> Option<PhaseFailure<F>> {
+        self.state.lock().held.refusal()
     }
 
     /// Drops the held work of the failed call: the work that it held since
@@ -343,6 +352,6 @@ mod view;
 pub(crate) use locks::{AccessLocks, Accesses};
 pub(crate) use run::{EarlierCalls, RunView, with_run_view};
 pub(crate) use scope::{Access, CallScope, HandleScope, LiveCall};
-pub(crate) use serve::Emptied;
 pub(in crate::batch) use serve::ServeView;
+pub(crate) use serve::{CommitKind, Emptied, unpublished};
 pub(crate) use view::AttemptView;

@@ -3,7 +3,7 @@
 use super::handler::OutcomeHandler;
 use super::harness::TestHarness;
 use super::store::StoreOp;
-use super::types::{MessageEvent, Trace, TraceEvent};
+use super::types::{MessageEvent, MessageOutcome, TimerOutcome, Trace, TraceEvent};
 use crate::consumer::DemandType;
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedMessage};
@@ -126,6 +126,7 @@ pub(super) async fn execute_faulted(
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
         phase.fire(trigger.as_ref().map(|source| source.time));
+        let before = harness.store().get_next_deferred_message(&key).await?;
         let mut tracker = None;
         let mut timer_commits = None;
         match event {
@@ -158,6 +159,9 @@ pub(super) async fn execute_faulted(
         if committed && let Some(time) = phase.fired() {
             harness.capture().record_clear(&key, time);
         }
+        if !committed && let Some((prior, _)) = before {
+            check_head(event, prior, head)?;
+        }
         passes.push(Pass {
             consumed,
             committed,
@@ -176,6 +180,23 @@ pub(super) async fn execute_faulted(
         bail!("{op:?} left a non-empty queue without a retry timer that fires again");
     }
     Ok(passes)
+}
+
+/// An aborted attempt can prepend an earlier message. Only a permanent
+/// failure can discard the previous head.
+fn check_head(event: &TraceEvent, prior: i64, head: Option<(i64, u32)>) -> color_eyre::Result<()> {
+    let discards = match event {
+        TraceEvent::Message(e) => matches!(e.outcome, MessageOutcome::Permanent),
+        TraceEvent::Timer(e) => matches!(
+            e.outcome,
+            TimerOutcome::Permanent | TimerOutcome::LoaderPermanent
+        ),
+    };
+    ensure!(
+        discards || head.is_some_and(|(offset, _)| offset <= prior),
+        "An aborted source must keep its queue head"
+    );
+    Ok(())
 }
 
 /// Attaches a real offset guard to the message source.

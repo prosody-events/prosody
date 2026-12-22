@@ -8,6 +8,7 @@
 use crate::common::handler::FallibleTestHandler;
 use crate::common::receive::collect_messages_with_timeout;
 use color_eyre::eyre::{Result, ensure};
+use prosody::KafkaCluster;
 use prosody::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
 use prosody::consumer::middleware::defer::DeferConfigurationBuilder;
 use prosody::consumer::middleware::monopolization::MonopolizationConfigurationBuilder;
@@ -48,6 +49,7 @@ async fn test_pipeline_deduplication_of_same_event_id() -> Result<()> {
     let topic: Topic = Uuid::new_v4().to_string().as_str().into();
     let bootstrap = vec!["localhost:9094".to_owned()];
     let admin_client = ProsodyAdminClient::cached(&AdminConfiguration::new(bootstrap.clone())?)?;
+    let kafka = KafkaCluster::new(bootstrap)?;
 
     admin_client
         .create_topic(
@@ -60,16 +62,14 @@ async fn test_pipeline_deduplication_of_same_event_id() -> Result<()> {
         .await?;
 
     let producer_config = ProducerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .source_system("test-producer")
-        .build()?;
+        .build(&kafka)?;
 
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(bootstrap)
         .group_id(Uuid::new_v4().to_string())
         .probe_port(None)
         .subscribed_topics(&[topic.to_string()])
-        .build()?;
+        .build(&kafka)?;
 
     let (messages_tx, mut messages_rx) = channel(10);
     let handler = FallibleTestHandler { messages_tx };

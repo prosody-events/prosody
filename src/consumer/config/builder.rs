@@ -1,21 +1,27 @@
 //! What high-level clients read from a consumer builder before they build it.
 
-use super::{ConsumerConfigurationBuilder, PROSODY_GROUP_ID};
-use crate::util::from_env_with_fallback;
+use super::{
+    ConsumerConfiguration, ConsumerConfigurationBuilder, ConsumerConfigurationBuilderError,
+    PROSODY_GROUP_ID,
+};
+use crate::KafkaCluster;
 use std::env::var;
-use thiserror::Error;
 
 impl ConsumerConfigurationBuilder {
-    /// Resolves only the configured mock mode.
+    /// Apply this consumer's settings to the client's Kafka cluster.
     ///
-    /// This does not build or validate unrelated consumer fields. High-level
-    /// clients use it to select a concrete backend while retaining consumer
-    /// configuration failures until subscription.
-    pub(crate) fn configured_mock(&self) -> Result<bool, MockConfigurationError> {
-        match self.mock {
-            Some(mock) => Ok(mock),
-            None => from_env_with_fallback("PROSODY_MOCK", false).map_err(MockConfigurationError),
+    /// # Errors
+    ///
+    /// A required setting is missing or an environment value is invalid.
+    pub fn build(
+        &self,
+        kafka: &KafkaCluster,
+    ) -> Result<ConsumerConfiguration, ConsumerConfigurationBuilderError> {
+        Self {
+            kafka: Some(kafka.clone()),
+            ..self.clone()
         }
+        .finish()
     }
 
     /// Retrieves the currently configured consumer group.
@@ -27,8 +33,3 @@ impl ConsumerConfigurationBuilder {
         self.group_id.clone().or_else(|| var(PROSODY_GROUP_ID).ok())
     }
 }
-
-/// The `PROSODY_MOCK` environment value is not a boolean.
-#[derive(Debug, Error)]
-#[error("invalid mock-mode configuration: {0}")]
-pub struct MockConfigurationError(String);

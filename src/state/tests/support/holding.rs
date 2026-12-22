@@ -13,6 +13,7 @@ pub(crate) struct HoldingCellStore<S> {
 #[derive(Default)]
 pub(crate) struct Holds {
     read: Hold,
+    stage: Hold,
     write_resolved: Hold,
     commit_provisional: Hold,
     promotions: scc::HashMap<StateName, Arc<Hold>, ahash::RandomState>,
@@ -51,7 +52,7 @@ impl Hold {
     }
 
     /// Parks until [`Self::release`] when the hold is armed.
-    async fn park(&self) {
+    pub(crate) async fn park(&self) {
         let parked = self
             .armed
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -79,6 +80,11 @@ impl<S> HoldingCellStore<S> {
 impl Holds {
     pub(crate) fn read(&self) -> &Hold {
         &self.read
+    }
+
+    /// Parks each `write_provisional` before it reaches the inner store.
+    pub(crate) fn stage(&self) -> &Hold {
+        &self.stage
     }
 
     pub(crate) fn write_resolved(&self) -> &Hold {
@@ -152,12 +158,13 @@ where
         provisional_point_loop(self, collection, section, batch)
     }
 
-    fn write_provisional<'a>(
+    async fn write_provisional<'a>(
         &'a self,
         collection: &'a CollectionRef,
         stage: ProvisionalStage<'a>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a, S> {
-        self.inner.write_provisional(collection, stage)
+    ) -> Result<(), Self::Error> {
+        self.holds.stage.park().await;
+        self.inner.write_provisional(collection, stage).await
     }
 
     async fn write_resolved<'a>(

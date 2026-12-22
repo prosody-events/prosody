@@ -340,7 +340,10 @@ async fn run_trace(trace: Trace) -> Result<bool> {
     // A publishing process never acquires a topic that it does not subscribe
     // to.
     let unsubscribed = Topic::from("orders-unsubscribed");
-    let acquired = harness.processes[0].acquire(unsubscribed, 0, ()).await;
+    let (_, phase) = watch::channel(ShutdownPhase::Running);
+    let acquired = harness.processes[0]
+        .acquire(unsubscribed, 0, (), phase)
+        .await;
     Ok(matches!(acquired, Err(StateAcquireError::Unrouted(topic)) if topic == unsubscribed))
 }
 

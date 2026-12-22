@@ -359,3 +359,74 @@ fn cart_context() -> Result<(
     let (session, cells, _dirty, _recorded) = recording_session(registry, key.clone(), event);
     Ok((MockEventContext::new().with_session(session), cells, key))
 }
+
+/// A send can arrive after a collection asks to flush a timer. The collection
+/// must leave both for the whole commit or the end of the attempt.
+#[tokio::test]
+async fn a_collection_commit_leaves_work_held_when_a_send_arrives_before_service() -> Result<()> {
+    use crate::batch::{CommitKind, Record};
+    use crate::decision::limits::TRANSACTION;
+    use crate::record::RecordId;
+    use crate::state::session::SessionGate;
+    use crate::timers::TimerChange;
+    use futures::{FutureExt, poll};
+    use std::pin::pin;
+
+    let (gate, scope) = AttemptGate::with_scope();
+    let _call = gate.start_call(&(), Uuid::nil()).await;
+    let view = gate.attempt_view(scope);
+    view.held_work(|work| work.hold_timer(TimerChange::clear))?;
+    let access = view.lock_accesses().await;
+    let session = SessionGate::new();
+    let permit = session.lock().await;
+    let mut commit = pin!(view.flush(access, &permit, CommitKind::Collection));
+    ensure!(poll!(&mut commit).is_pending());
+
+    let send = Record::new("out".into(), "key", None, RecordId::fresh());
+    let bytes = send.bytes("source");
+    view.held_work(|work| work.push(send, Some((TRANSACTION.into(), bytes))))??;
+    ensure!(
+        gate.serve_view().asked().now_or_never().is_none(),
+        "the collection took the timer and send"
+    );
+    ensure!(matches!(
+        commit.now_or_never(),
+        Some(Err(StateAccessError::Flush(FlushError::Batch {
+            category: ErrorCategory::Transient,
+            ..
+        })))
+    ));
+    ensure!(view.held_work(|work| !work.is_empty())?);
+    Ok(())
+}
+
+/// The abort and the end of the handler can run on different workers.
+/// Only a stage rejection that wins the gate before the return is permanent.
+#[tokio::test]
+async fn an_abort_after_the_call_returns_cannot_skip_the_message() -> Result<()> {
+    use crate::batch::unpublished;
+    use ErrorCategory::{Permanent, Terminal, Transient};
+
+    for (before_return, cause, expected) in [
+        (true, Permanent, Permanent),
+        (false, Permanent, Transient),
+        (false, Terminal, Terminal),
+    ] {
+        let (gate, scope) = AttemptGate::with_scope();
+        let live = gate.start_call(&(), Uuid::nil()).await;
+        let abort = || gate.attempt_view(scope).abort_commit(cause);
+        if before_return {
+            abort();
+            drop(live);
+        } else {
+            drop(live);
+            abort();
+        }
+        let failed = gate.serve_view().left(Some(Transient));
+        ensure!(
+            failed == Some(unpublished(expected)),
+            "abort with {cause:?} gave {failed:?}, expected {expected:?}"
+        );
+    }
+    Ok(())
+}

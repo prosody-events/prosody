@@ -1,18 +1,19 @@
 //! The leaf handler's run of one attempt: the handler call, the commits that
 //! it asks for, and the two phases at its end.
 
-use super::Flushed;
 use super::context::HoldingContext;
 use super::error::{AttemptError, PhaseFailure};
-use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt};
-use super::held::{Outbox, Unflushed};
+use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt, ServeView};
+use super::held::{Outbox, SEND, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
 use super::tables::{Stage, Tables, phases};
+use super::{CommitKind, Flushed};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
-use crate::error::ClassifyError;
+use crate::coordinator::Plan;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
@@ -120,7 +121,15 @@ where
     let live = view.gate().start_call(tables, session.send_source()).await;
     let mut cleanup = AttemptCleanup::new(view.gate(), tables);
     let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
-    let (result, failed) = serve(live, tables, &context, outbox, pin!(call(holding))).await;
+    let (result, failed) = serve(
+        live,
+        tables,
+        &context,
+        &session,
+        outbox,
+        pin!(call(holding)),
+    )
+    .await;
 
     let error = match (result, failed) {
         (Ok(output), None) => {
@@ -163,9 +172,15 @@ where
 {
     let started = Instant::now();
     let (mut held, retired, unflushed, facts) = cleanup.take_attempt().await;
-    let facts = facts.only_if(join);
+    // The group can form before checkout fixes the members of a transaction.
+    // A group across transactions could hold one lease and wait for another.
+    let transactional = unflushed.transactional(context);
+    let facts = facts.only_if(join && !transactional);
+    // A transaction keeps its records only with its stage, so a rejected
+    // stage fails an attempt that sends transactionally.
     let stage = Stage {
-        run: !list.is_empty(),
+        rejects: !list.is_empty() || transactional,
+        publish: Some(Plan::Attempt { later: list.len() }),
         start: || end_attempt(context, list),
     };
     let failure =
@@ -187,7 +202,9 @@ where
 /// serve answers the ticket. The next access makes a fresh object. The call
 /// keeps running during a serve. When the call returns during a serve, the
 /// call ends at once, and then the serve ends. The first failed serve ends
-/// the serves, and returns with the call's output.
+/// the serves, and returns with the call's output. A call that returns after
+/// a commit of the attempt failed, or that left the Kafka transaction of a
+/// serve to no commit, also fails the attempt.
 ///
 /// The leaf handler serves the commits, because only the leaf handler knows
 /// the batch types. The caller pins the call, so the attempt's future holds it
@@ -197,6 +214,7 @@ pub(super) async fn serve<T, C, O, F>(
     live: LiveCall<'_>,
     tables: &T,
     context: &C,
+    session: &C::State,
     outbox: &O,
     mut call: Pin<&mut F>,
 ) -> (F::Output, Option<PhaseFailure<T::Error>>)
@@ -207,12 +225,16 @@ where
     F: Future,
 {
     let serves = live.gate.serve_view();
-    loop {
+    let mut checkpoint = None;
+    let output = loop {
         let (used, unflushed, ticket, access) = select! {
             biased;
-            output = &mut call => return (output, None),
+            output = &mut call => break output,
             asked = serves.asked() => asked,
         };
+        if unflushed.transactional(context) {
+            checkpoint = Some(session);
+        }
         let mut flush = pin!(async move {
             let mut held = used.map_or_else(T::Entries::default, |used| tables.take(used));
             drop(access);
@@ -220,7 +242,10 @@ where
             // result is `Ready`.
             let stage = Stage {
                 start: || ready(StageStatus::Ready),
-                run: false,
+                rejects: false,
+                publish: (ticket.kind == CommitKind::Whole).then_some(Plan::Commit {
+                    calls: ticket.calls,
+                }),
             };
             let (facts, floor) = (JoinFacts::default(), Duration::ZERO);
             let failure = flush_all::<T, _, _, _, _>(
@@ -236,13 +261,40 @@ where
             failure = &mut flush => failure,
             output = &mut call => {
                 drop(live);
-                return (output, flush.await);
+                let failure = flush.await;
+                return (output, failure.or(left(serves, checkpoint).await));
             }
         };
         if failure.is_some() {
             return (call.await, failure);
         }
-    }
+    };
+    drop(live);
+    (output, left(serves, checkpoint).await)
+}
+
+/// A call can leave a commit before Kafka reports its outcome. Close the
+/// call scope first so no new commit can start. Check the last decision
+/// before the next call or the final flush.
+async fn left<F>(
+    serves: ServeView<'_>,
+    checkpoint: Option<&impl StateLifecycle>,
+) -> Option<PhaseFailure<F>> {
+    let session = checkpoint?;
+    // Record a return before the decision while the abort can still wait.
+    // A later stage rejection must not turn this retry into a permanent error.
+    let early = session.publishing().then_some(ErrorCategory::Transient);
+    let failure = serves.left(early);
+    session.wait_for_checkpoint().await;
+    let error = if session.recovery_owns() {
+        serves.left(Some(ErrorCategory::Terminal))
+    } else {
+        failure
+    }?;
+    Some(PhaseFailure::HeldWork {
+        batch: SEND,
+        category: error.classify_error(),
+    })
 }
 
 /// Runs both phases on the objects of `held` and on the unflushed work of
@@ -277,7 +329,7 @@ where
     let cancel = canceller.signal();
     // The held flush is most of the size of an attempt's future. Every
     // middleware layer above holds that future, so the heap keeps the flush.
-    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel));
+    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel, stage.publish));
     let phases = pin!(phases::<T, _, _, _>(
         held,
         facts,

@@ -25,7 +25,7 @@ use crate::consumer::wiring::{
 };
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::heartbeat::HeartbeatRegistry;
-use crate::high_level::config::TriggerStoreConfiguration;
+use crate::high_level::mode::Mode;
 use crate::loader::MessageLoader;
 use crate::peer::Router;
 use crate::state::fjall::OwnedPartitions;
@@ -212,14 +212,15 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T>,
     {
-        match (setup.consumer.mock, setup.trigger_store) {
-            (true, _) | (false, TriggerStoreConfiguration::InMemory) => {
+        match setup.trigger_store.cassandra(&setup.consumer.kafka)? {
+            None => {
                 let deps = memory_deps(&setup);
                 Self::pipeline_consumer_with_policy(
                     TypedConsumerSetup {
                         consumer: setup.consumer,
                         common: setup.common,
                         deps,
+                        producer: None,
                     },
                     pipeline_config,
                     telemetry,
@@ -228,13 +229,14 @@ where
                 )
                 .await
             }
-            (false, TriggerStoreConfiguration::Cassandra(config)) => {
+            Some(config) => {
                 let deps = cassandra_deps(&setup, config, response.request_subsystem()).await?;
                 Self::pipeline_consumer_with_policy(
                     TypedConsumerSetup {
                         consumer: setup.consumer,
                         common: setup.common,
                         deps,
+                        producer: None,
                     },
                     pipeline_config,
                     telemetry,
@@ -265,7 +267,7 @@ where
             defer,
         } = pipeline_config;
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup).await?;
+            build_typed_state(&setup, Mode::Pipeline).await?;
         let (messages, timers) = setup
             .deps
             .backend()

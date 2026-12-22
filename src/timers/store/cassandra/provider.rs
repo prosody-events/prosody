@@ -76,6 +76,11 @@ impl CassandraTriggerStoreProvider {
         let queries = Arc::new(Queries::new(store.session(), keyspace).await?);
         Ok(Self { store, queries })
     }
+
+    /// The store of the segments of this provider.
+    pub(crate) fn store(&self) -> &CassandraStore {
+        &self.store
+    }
 }
 
 impl TriggerStoreProvider for CassandraTriggerStoreProvider {

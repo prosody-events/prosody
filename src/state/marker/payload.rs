@@ -111,7 +111,7 @@ fn encode_payload(
     if let Some(dedup) = marker.dedup() {
         buf.extend_from_slice(dedup.as_bytes());
     }
-    buf.extend_from_slice(marker.stage().0.as_bytes());
+    buf.extend_from_slice(marker.stage().as_uuid().as_bytes());
     Ok(Bytes::from(buf))
 }
 
@@ -193,7 +193,7 @@ pub(in crate::state) fn decode_marker_payload(
                         .map_err(|_| MarkerPayloadError::Truncated)?,
                 )),
             };
-            let stage = StageId(Uuid::from_bytes(
+            let stage = StageId::from_uuid(Uuid::from_bytes(
                 cursor
                     .take(16)?
                     .try_into()

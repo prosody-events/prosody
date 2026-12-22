@@ -12,7 +12,7 @@ use crate::common::handler::ChannelHandler;
 use color_eyre::eyre::{Result, ensure, eyre};
 use prosody::tracing::init_test_logging;
 use prosody::{
-    JsonCodec,
+    JsonCodec, KafkaCluster,
     consumer::middleware::CloneProvider,
     consumer::{ConsumerConfiguration, KeyedStateConfiguration, ProsodyConsumer},
     producer::{ProducerConfiguration, ProsodyProducer},
@@ -58,20 +58,18 @@ async fn run_scenario(
 ) -> Result<()> {
     // Create a unique single-partition Kafka topic for the test.
     let (topic, admin_client) = common::kafka::create_topic_with_partitions(1).await?;
-    let bootstrap = vec!["localhost:9094".to_owned()];
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
 
     // Build producer and consumer configurations.
     let producer_config = ProducerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .source_system(source_system)
-        .build()?;
+        .build(&kafka)?;
 
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .group_id(group_id)
         .probe_port(None)
         .subscribed_topics(&[topic.to_string()])
-        .build()?;
+        .build(&kafka)?;
 
     // Set up a channel to communicate received messages.
     let (tx, mut rx) = channel(10);
@@ -94,7 +92,8 @@ async fn run_scenario(
         producer.send([], topic, key, payload.clone()).await?;
         producer.send([], topic, key, Value::Null).await?;
 
-        // Check whether the messages are received or not, based on `expect_messages`.
+        // Check whether the messages are received or not, based on
+        // `expect_messages`.
         if expect_messages {
             // Ensure that the message is received.
             let recv_result = timeout(RECEIVE_TIMEOUT, rx.recv()).await?;

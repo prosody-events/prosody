@@ -10,7 +10,7 @@ use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::handler::tests::context::TimerCapture;
 use crate::consumer::middleware::defer::message::handler::tests::store::FailableStore;
 use crate::consumer::middleware::defer::message::handler::{
-    MessageDeferHandler, MessageDeferOutput,
+    Completion, MessageDeferHandler, MessageDeferOutput,
 };
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;

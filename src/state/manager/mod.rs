@@ -11,15 +11,19 @@
 
 mod admission;
 mod provider;
+mod recover;
 
 use admission::{AdmissionScope, admission_step};
 pub use provider::{StateAcquireError, StateManagerProvider};
+pub(crate) use recover::Recover;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
+#[cfg(test)]
+use crate::coordinator::Transactional;
 use crate::error::ClassifyError;
 use crate::state::backend::AdmissionChecks;
 use crate::state::descriptor_identity::DescriptorIdentityStore;
@@ -160,9 +164,9 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     /// An interrupted event can leave a Staged row and provisional cells in a
     /// collection. This happens when a stage of the event touched the
     /// collection and no promote or restore resolved it. Admission reads the
-    /// marker rows of every discovered collection and decides each Staged row. A Committed
-    /// row with the same stage id certifies a version 2 row. The old commit
-    /// point certifies a version 1 row.
+    /// marker rows of every discovered collection and decides each Staged row.
+    /// A Committed row with the same stage id certifies a version 2 row. The
+    /// old commit point certifies a version 1 row.
     ///
     /// - A certified row promotes, registered or not.
     /// - An uncertified row in a registered collection aborts with the registry
@@ -181,6 +185,24 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
         timers: &'a TimerManager<T>,
         shutdown: &'a watch::Receiver<ShutdownPhase>,
     ) -> impl Future<Output = Admission> + Send + use<'a, Self, T>
+    where
+        T: TriggerStore;
+
+    /// The error that stops the partition at [`Self::recover`].
+    type RecoverError: Error + Send + Sync + 'static;
+
+    /// Finishes the transactional batch that an earlier owner of the
+    /// partition decided and did not finish. The partition calls it before
+    /// each admission, as the `Recover` trait of its backend describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Self::RecoverError`] when the batch cannot finish. The
+    /// partition must then process no events.
+    fn recover<'a, T>(
+        &'a self,
+        timers: &'a TimerManager<T>,
+    ) -> impl Future<Output = Result<(), Self::RecoverError>> + Send + use<'a, Self, T>
     where
         T: TriggerStore;
 }
@@ -215,7 +237,8 @@ pub trait PartitionStateProvider<T>: Clone + Send + Sync + 'static {
 
     /// Acquires the manager for `(topic, partition)` and validates descriptor
     /// identities against the group-wide identity table.
-    /// Passes the partition's `triggers` handle to the backend factory.
+    /// Passes the partition's `triggers` handle and its shutdown `phase` to
+    /// the backend factory.
     ///
     /// # Errors
     ///
@@ -226,6 +249,7 @@ pub trait PartitionStateProvider<T>: Clone + Send + Sync + 'static {
         topic: Topic,
         partition: Partition,
         triggers: T,
+        phase: watch::Receiver<ShutdownPhase>,
     ) -> impl Future<Output = Result<Self::Manager, Self::AcquireError>> + Send + use<'_, Self, T>;
 }
 
@@ -246,6 +270,7 @@ where
     dedup_ttl: CompactDuration,
     checks: B::Checks,
     routes: TopicRoutes<B::Publications>,
+    transactional: B::Transactional,
 }
 
 /// Owns a partition's cell store, dedup store, dirty workspace, and loader.
@@ -271,9 +296,10 @@ where
 
 impl<B, L> PartitionStateManager for StateManager<B, L>
 where
-    B: StateBackend,
+    B: StateBackend<Transactional: Recover<B::Cell, B::Dedup>>,
     L: Clone + Send + Sync + 'static,
 {
+    type RecoverError = <B::Transactional as Recover<B::Cell, B::Dedup>>::Error;
     type Session = KeyedStateSession<B, L>;
 
     fn session(
@@ -293,6 +319,7 @@ where
             dedup_ttl: self.inner.dedup_ttl,
             checks: self.inner.checks.clone(),
             routes: self.inner.routes.clone(),
+            transactional: self.inner.transactional.clone(),
             termination,
         }))
     }
@@ -328,8 +355,23 @@ where
             Err(admission) => admission,
         }
     }
+
+    fn recover<'a, T>(
+        &'a self,
+        timers: &'a TimerManager<T>,
+    ) -> impl Future<Output = Result<(), Self::RecoverError>> + Send + use<'a, B, L, T>
+    where
+        T: TriggerStore,
+    {
+        let inner = &*self.inner;
+        inner
+            .transactional
+            .recover(&inner.cell, inner.segment_id, &inner.dedup, timers)
+    }
 }
 
+/// A test manager over `cell` and `dedup`, whose partition never sends
+/// transactionally.
 #[cfg(test)]
 pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionChecks>(
     cell: S,
@@ -339,6 +381,30 @@ pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionC
     checks: K,
     loader: L,
 ) -> StateManager<PartitionBackend<D, MemoryDescriptorIdentityStore, S, K, MemoryPublicationStore>, L>
+{
+    transactional_test_manager(cell, dedup, registry, segment_id, checks, loader, ())
+}
+
+/// A test manager whose partition sends transactionally through
+/// `transactional`, as [`test_manager`] builds it otherwise.
+#[cfg(test)]
+pub(crate) fn transactional_test_manager<S, D, L, K, T>(
+    cell: S,
+    dedup: D,
+    registry: Arc<CollectionDefRegistry>,
+    segment_id: SegmentId,
+    checks: K,
+    loader: L,
+    transactional: T,
+) -> StateManager<
+    PartitionBackend<D, MemoryDescriptorIdentityStore, S, K, MemoryPublicationStore, T>,
+    L,
+>
+where
+    S: CellStore,
+    D: DeduplicationStore,
+    K: AdmissionChecks,
+    T: Transactional,
 {
     StateManager {
         inner: Arc::new(StateManagerInner {
@@ -351,6 +417,7 @@ pub(crate) fn test_manager<S: CellStore, D: DeduplicationStore, L, K: AdmissionC
             dedup_ttl: CompactDuration::new(30),
             checks,
             routes: TopicRoutes::Unpublished,
+            transactional,
         }),
     }
 }

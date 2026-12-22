@@ -99,9 +99,8 @@ fn producer_with_topic(topic: &str) -> Result<ProducerFixture> {
     cluster.create_topic(topic, 1, 1)?;
 
     let config = ProducerConfiguration::builder()
-        .bootstrap_servers(vec![bootstrap])
         .source_system("test")
-        .build()?;
+        .build(&crate::KafkaCluster::new(vec![bootstrap])?)?;
 
     let producer = ProsodyProducer::pipeline_producer(config, Telemetry::new().sender())?;
     Ok(ProducerFixture {

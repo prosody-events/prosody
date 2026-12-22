@@ -1,9 +1,10 @@
 //! Optional type erasure for foreign-language client wrappers.
 
+use crate::KafkaCluster;
+use crate::KafkaClusterError;
 use crate::batch::erased::{ErasedDefinition, ErasedHandle};
 use crate::cassandra::config::{CassandraConfigurationBuilder, CassandraConfigurationBuilderError};
 use crate::codec::ErasedStateCodec;
-use crate::consumer::MockConfigurationError;
 use crate::high_level::state::ConsumerState;
 use crate::high_level::{
     CassandraHighLevelClient, ClientHandler, ConsumerBuilders, HighLevelClient,
@@ -448,6 +449,7 @@ where
 /// Backend selection and backend-specific configuration validation happen
 /// here so every foreign-language client follows the same construction path.
 pub async fn new_erased<T>(
+    kafka: &KafkaCluster,
     mode: Mode,
     producer: &mut ProducerConfigurationBuilder,
     consumers: &ConsumerBuilders,
@@ -459,16 +461,19 @@ where
     T::Output: Sync + 'static,
     T::Error: Sync + 'static,
 {
-    let mock = consumers.consumer.configured_mock()?;
-
-    if mock {
+    if kafka.is_mock() {
+        if cassandra.has_nodes() {
+            return Err(
+                HighLevelClientError::KafkaCluster(KafkaClusterError::MockWithCassandra).into(),
+            );
+        }
         Ok(SharedHighLevelClient::new(Box::new(ErasedClient(
             MemoryHighLevelClient::new(mode, producer, consumers).await?,
         ))))
     } else {
         let cassandra = cassandra.build()?;
         Ok(SharedHighLevelClient::new(Box::new(ErasedClient(
-            CassandraHighLevelClient::new(cassandra, mode, producer, consumers).await?,
+            CassandraHighLevelClient::new(cassandra, kafka, mode, producer, consumers).await?,
         ))))
     }
 }
@@ -479,9 +484,6 @@ pub enum ErasedClientBuildError<E>
 where
     E: StdError + Send + Sync + 'static,
 {
-    /// The existing mock-mode environment override could not be parsed.
-    #[error(transparent)]
-    MockConfiguration(#[from] MockConfigurationError),
     /// Cassandra configuration failed for a live client.
     #[error(transparent)]
     CassandraConfiguration(#[from] CassandraConfigurationBuilderError),

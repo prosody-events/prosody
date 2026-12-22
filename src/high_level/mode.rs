@@ -20,7 +20,7 @@ pub const LOW_LATENCY_MODE: &str = "low-latency";
 pub const BEST_EFFORT_MODE: &str = "best-effort";
 
 /// Operational modes for the Prosody client.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
     /// Pipeline mode for standard processing.
     #[default]

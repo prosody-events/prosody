@@ -11,7 +11,7 @@ use crate::common::receive::collect_messages_with_timeout;
 use color_eyre::eyre::{Result, ensure};
 use prosody::tracing::init_test_logging;
 use prosody::{
-    Topic,
+    KafkaCluster, Topic,
     admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration},
     cassandra::config::CassandraConfigurationBuilder,
     consumer::ConsumerConfigurationBuilder,
@@ -86,16 +86,13 @@ async fn create_high_level_client(
     regex_pattern: String,
     consumer_group: String,
 ) -> Result<CassandraHighLevelClient<FallibleTestHandler>> {
-    let bootstrap = vec![BOOTSTRAP_SERVER.to_owned()];
+    let kafka = KafkaCluster::new(vec![BOOTSTRAP_SERVER.to_owned()])?;
 
     let mut producer_builder = ProducerConfigurationBuilder::default();
-    producer_builder
-        .bootstrap_servers(bootstrap.clone())
-        .source_system("regex-test-producer");
+    producer_builder.source_system("regex-test-producer");
 
     let mut consumer_builder = ConsumerConfigurationBuilder::default();
     consumer_builder
-        .bootstrap_servers(bootstrap)
         .group_id(consumer_group)
         .probe_port(None)
         .subscribed_topics(vec![regex_pattern]);
@@ -114,6 +111,7 @@ async fn create_high_level_client(
 
     Ok(Box::pin(CassandraHighLevelClient::new(
         cassandra_builder.build()?,
+        &kafka,
         Mode::BestEffort,
         &mut producer_builder,
         &consumer_builders,
@@ -159,7 +157,8 @@ fn verify_messages(messages: &[(String, Value)], topics: &[TestTopic]) -> Result
         );
     }
 
-    // Verify we got messages from all matching topics and none from non-matching
+    // Verify we got messages from all matching topics and none from
+    // non-matching
     let received_sources: HashSet<String> = messages
         .iter()
         .filter_map(|(_, payload)| {

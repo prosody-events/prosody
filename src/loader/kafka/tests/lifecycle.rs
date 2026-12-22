@@ -82,7 +82,7 @@ impl Harness {
             max_permits,
             // A short seek, so each pass of a busy poll thread ends soon.
             seek_timeout: Duration::from_millis(1),
-            ..loader_config()
+            ..loader_config()?
         };
         // A prune that waits for a heartbeat interval misses the deadline.
         let heartbeats = HeartbeatRegistry::new("test".to_owned(), Duration::from_hours(1));
@@ -271,7 +271,7 @@ fn a_failed_start_lets_the_next_load_start_again() -> Result<()> {
     let heartbeats = HeartbeatRegistry::test();
     let config = LoaderConfiguration {
         max_permits: 1,
-        ..loader_config()
+        ..loader_config()?
     };
     let loader = test_loader(config, &heartbeats)?;
     // A consumer requires `fetch.max.bytes` >= `message.max.bytes`.

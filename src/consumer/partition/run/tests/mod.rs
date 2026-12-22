@@ -35,9 +35,9 @@ use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
-use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::keyed::{Gather, Runs, Unit};
+use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::error::{ErrorCategory, RetryAlert};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
@@ -255,6 +255,7 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
+        stop: &Stop::new("test-topic".into(), 0),
     };
 
     let total = script.messages.len();
@@ -421,6 +422,7 @@ impl Codec for IndexCodec {
     }
 }
 
+mod commits;
 mod crash;
 mod failure;
 mod gates;

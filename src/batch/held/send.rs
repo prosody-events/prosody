@@ -45,7 +45,7 @@ pub struct Record {
 /// drops the records of that call only, and the replay of its message sends
 /// them again.
 #[derive(Default)]
-pub(crate) struct Sends(SmallVec<[Record; 1]>);
+pub struct Sends(SmallVec<[Record; 1]>);
 
 /// Where the held records of a leaf go. `()` has no producer, so each send
 /// fails `Unregistered`.
@@ -79,6 +79,10 @@ pub trait Outbox<P>: Clone + Send + Sync + 'static {
     ///
     /// Returns `Unregistered` without a producer.
     fn excise(&self, topic: Topic, key: &str, sender: Sender) -> Result<Record, BatchAccessError>;
+
+    /// The source system that each record of this outbox carries in a
+    /// header. [`Record::bytes`] counts it.
+    fn source_system(&self) -> &str;
 
     /// The longest wait of one flush for room in the producer queue. `None`
     /// waits until the signal fires.
@@ -129,7 +133,7 @@ impl Record {
     /// The span of a send or an excise, as a child of the call's trace
     /// context. It has the fields of the span of `ProsodyProducer::send_owned`.
     /// One span covers the enqueue and the delivery of the record.
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         let span = if let Some(payload) = &self.payload {
             info_span!(
                 "send",
@@ -157,6 +161,22 @@ impl Record {
         context_with_parent(&span, self.context.clone());
         span
     }
+
+    /// The bytes of the record before compression: its key, its value, and
+    /// the headers that the producer adds for `source_system`, as
+    /// [`header_bytes`](crate::producer::header_bytes) counts them.
+    ///
+    /// This is the one measure of a record. The call check at its push and
+    /// the capacity of its transaction each call it. Do not store the size in
+    /// the record, box `Err(Sends)`, or make `Sends` a `Vec` to save the
+    /// second pass, because each costs more than a few additions.
+    pub(crate) fn bytes(&self, source_system: &str) -> usize {
+        use crate::producer::header_bytes;
+
+        self.key.len()
+            + self.payload.as_ref().map_or(0, |payload| payload.len())
+            + header_bytes(source_system, &self.id, &self.context)
+    }
 }
 
 impl Sends {
@@ -168,6 +188,11 @@ impl Sends {
     /// Holds `record` after the others.
     pub(crate) fn push(&mut self, record: Record) {
         self.0.push(record);
+    }
+
+    /// The held records, in call order.
+    pub(crate) fn records(&self) -> &[Record] {
+        &self.0
     }
 
     /// The count of held records.
@@ -260,6 +285,11 @@ impl<P: Send + Sync + 'static> Outbox<P> for () {
         _sender: Sender,
     ) -> Result<Record, BatchAccessError> {
         Err(BatchAccessError::Unregistered)
+    }
+
+    /// No record reaches it, because each hold fails.
+    fn source_system(&self) -> &'static str {
+        ""
     }
 
     fn send_timeout(&self) -> Option<Duration> {

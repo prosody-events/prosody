@@ -403,6 +403,7 @@ async fn rejected_stage_discards_overlay_keeping_floor() -> Result<()> {
         dedup_ttl: CompactDuration::new(30),
         checks: (),
         routes: TopicRoutes::Unpublished,
+        transactional: (),
         termination: TerminationWatch::new(shutdown_rx, cancel_rx),
     });
     let context = MockEventContext::new().with_session(session);

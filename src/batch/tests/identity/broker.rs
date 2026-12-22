@@ -62,6 +62,10 @@ impl Outbox<Value> for Broker {
         Ok(Record::new(topic, key, None, id))
     }
 
+    fn source_system(&self) -> &'static str {
+        ""
+    }
+
     fn send_timeout(&self) -> Option<Duration> {
         None
     }

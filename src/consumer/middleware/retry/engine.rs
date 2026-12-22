@@ -11,7 +11,7 @@ use super::{RetryHandler, RetryWaitResult, wait_with_cancellation};
 use crate::Offset;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::{ClassifyError, ErrorCategory, next_attempt};
+use crate::consumer::middleware::{ClassifyError, ErrorCategory, next_attempt, recovery_owns};
 use crate::error::{RetryAlert, log_at};
 use crate::timers::Trigger;
 
@@ -254,6 +254,13 @@ impl<T> RetryHandler<T> {
                     // counts as transient.
                     let expired = current.clone();
                     current = next_attempt(current).await;
+                    // The reset waited for each step of the failed attempt,
+                    // also a commit that gave the event to recovery after its
+                    // decision write. Such an event abandons, so no handler
+                    // call runs for it again.
+                    if recovery_owns(&current) {
+                        return (Resolution::Abort(error), current);
+                    }
                     apply_abort(expired, error).await;
                 }
                 ErrorCategory::Permanent => {

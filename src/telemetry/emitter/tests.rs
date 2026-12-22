@@ -315,7 +315,12 @@ fn spawn_emitter_disabled_returns_false() -> Result<()> {
     };
     let telemetry = Telemetry::new();
     ensure!(
-        !spawn_telemetry_emitter(&config, &[], None, &telemetry, false)?,
+        !spawn_telemetry_emitter(
+            &config,
+            &crate::KafkaCluster::new(vec!["kafka:9092".to_owned()])?,
+            None,
+            &telemetry
+        )?,
         "disabled emitter must not spawn"
     );
     Ok(())
@@ -323,15 +328,13 @@ fn spawn_emitter_disabled_returns_false() -> Result<()> {
 
 #[test]
 fn spawn_emitter_mock_returns_false() -> Result<()> {
-    // Enabled, but mock mode must short-circuit before any producer is
-    // built — the unresolvable bootstrap would otherwise trigger the bug.
     let config = TelemetryEmitterConfiguration {
         topic: "test".to_owned(),
         enabled: true,
     };
     let telemetry = Telemetry::new();
     ensure!(
-        !spawn_telemetry_emitter(&config, &["kafka:9092".to_owned()], None, &telemetry, true)?,
+        !spawn_telemetry_emitter(&config, &crate::KafkaCluster::mock(), None, &telemetry)?,
         "mock-mode emitter must not spawn"
     );
     Ok(())

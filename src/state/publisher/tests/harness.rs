@@ -136,7 +136,8 @@ impl Harness {
         self.publications.fail_writes_with(failure);
         let removes = self.publications.removes();
         let acquired = join_all(slots.iter().map(|&(topic, partition)| {
-            provider.acquire(Topic::from(TOPICS[topic].0), partition, ())
+            let (_, phase) = watch::channel(ShutdownPhase::Running);
+            provider.acquire(Topic::from(TOPICS[topic].0), partition, (), phase)
         }))
         .await;
         self.publications.fail_writes_with(None);
