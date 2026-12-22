@@ -187,6 +187,7 @@ pub(super) async fn clear_and_schedule(
         time: trigger.time,
         span: span_map,
         tag: trigger.tag,
+        retry: None,
     });
 
     let (handle, cached) = store
@@ -325,6 +326,7 @@ impl PendingKeyTrigger {
             time: self.id.time,
             span: self.span_map,
             tag: self.tag,
+            retry: None,
         });
         (self.id, state)
     }

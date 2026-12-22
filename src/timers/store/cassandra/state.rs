@@ -77,6 +77,14 @@ pub struct InlineTimer {
     pub span: HashMap<String, String>,
     /// Queued attempt identity. `0` for pre-migration rows (tag column absent).
     pub tag: i32,
+    /// Only a slot read or a confirmed write supplies the retry deadline.
+    pub(super) retry: Option<RetryMetadata>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RetryMetadata {
+    pub(super) expires: CompactDateTime,
+    pub(super) completion: Option<StoredCompletion>,
 }
 
 /// Resolved three-state enum for a `(key, timer_type)` pair within a partition.
@@ -114,7 +122,7 @@ pub(super) struct RawTimerState {
 }
 
 /// Only the stage and successor can be absent. Zero and negative tags are valid.
-#[derive(Clone, Debug, scylla::DeserializeValue, scylla::SerializeValue)]
+#[derive(Clone, Debug, PartialEq, Eq, scylla::DeserializeValue, scylla::SerializeValue)]
 pub(super) struct StoredCompletion {
     pub(super) retry_time: CompactDateTime,
     pub(super) retry_tag: i32,
@@ -130,6 +138,7 @@ impl From<PeekedTrigger> for InlineTimer {
             time,
             span,
             tag: tag.unwrap_or(0_i32),
+            retry: None,
         }
     }
 }
@@ -146,7 +155,7 @@ impl SerializeValue for TimerState {
                 time: Some(timer.time),
                 span: Some(timer.span.clone()),
                 tag: Some(timer.tag),
-                completion: None,
+                completion: timer.retry.as_ref().and_then(|retry| retry.completion.clone()),
             },
             Self::Overflow => RawTimerState {
                 inline: Some(false),
@@ -181,6 +190,7 @@ impl<'frame, 'metadata> DeserializeValue<'frame, 'metadata> for TimerState {
                     time,
                     span: raw.span.unwrap_or_default(),
                     tag: raw.tag.unwrap_or(0_i32),
+                    retry: None,
                 })),
                 None => Ok(Self::Overflow),
             }

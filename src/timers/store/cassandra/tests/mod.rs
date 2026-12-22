@@ -36,6 +36,7 @@ use uuid::Uuid;
 mod hold;
 mod invariant;
 mod migration;
+mod retry;
 mod state;
 mod tombstones;
 

@@ -29,13 +29,23 @@ impl<T: TriggerStore> TimerManager<T> {
         time: CompactDateTime,
         completion: Option<Completion>,
     ) -> Result<RetrySlot, TimerManagerError<T::Error>> {
-        if old.is_some_and(|slot| &slot.trigger.key != key)
-            || completion.as_ref().is_some_and(|work| !old.is_some_and(|slot| slot.matches(work.retry)))
+        let trigger = Trigger::new(key.clone(), time, RETRY, Span::current());
+        self.install_retry(trigger, old, completion).await
+    }
+
+    pub(super) async fn install_retry(
+        &self,
+        mut trigger: Trigger,
+        old: Option<&RetrySlot>,
+        completion: Option<Completion>,
+    ) -> Result<RetrySlot, TimerManagerError<T::Error>> {
+        if old.is_some_and(|slot| slot.trigger.key != trigger.key)
+            || completion.as_ref().is_some_and(|work| old.is_none_or(|slot| !slot.matches(work.retry)))
         {
             return Err(TimerManagerError::InvalidRetry);
         }
 
-        let mut trigger = Trigger::new(key.clone(), time, RETRY, Span::current());
+        let time = trigger.time;
         if old.is_some_and(|slot| slot.trigger.tag == trigger.tag) {
             trigger.tag = trigger.tag.wrapping_add(1);
         }
