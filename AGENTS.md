@@ -855,22 +855,22 @@ Choose the reviewer’s settings independently of the author’s settings.
 
 | Assignment | Codex | Claude Code |
 | --- | --- | --- |
-| Run a prepared check, extract results or move files | `gpt-6-luna` high | Haiku 5.5 low |
-| Look up facts, summarize results or report PR status | `gpt-6.2-sol` low | Haiku 5.5 medium |
-| Research documentation or trace a known code path | `gpt-6.2-sol` low | Haiku 5.5 medium |
-| Trace behavior across multiple components | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| Make a narrow edit with a complete check, such as a rename | `gpt-6.2-sol` low | Sonnet 5.5 medium |
-| Verify one review finding against a known criterion | `gpt-6.2-sol` low | Sonnet 5.5 high |
-| Implement a specified change, diagnose CI or reproduce and fix a defect | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| Write tests or design fault injection checks | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| Verify acceptance at the PR head or follow a release procedure | `gpt-6.2-sol` medium | Opus 5.5 medium |
-| Refactor, optimize or design within known constraints | `gpt-6.2-sol` medium | Opus 5.5 medium |
-| Update the project, reconcile PRs or coordinate routine work | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| Review a complete diff against an agreed design | `gpt-6.1-terra` medium | Opus 5.5 high |
-| Resolve dependencies across issues or plan a release across components | `gpt-6.3-astra` medium | Opus 5.5 medium |
-| Design a new protocol or resolve conflicting guarantees across components | `gpt-6.3-astra` high | Fable 5.2 high |
-| Investigate a defect that the available evidence cannot explain | `gpt-6.3-astra` high | Fable 5.2 low |
-| Independently challenge a feature’s correctness, recovery or rollback guarantees | `gpt-6.3-astra` high | Opus 5.5 high |
+| Run a prepared check, extract results or move files | Luna high | Haiku low |
+| Look up facts, summarize results or report PR status | Sol low | Haiku medium |
+| Research documentation or trace a known code path | Sol low | Haiku medium |
+| Trace behavior across multiple components | Sol medium | Sonnet high |
+| Make a narrow edit with a complete check, such as a rename | Sol low | Sonnet medium |
+| Verify one review finding against a known criterion | Sol low | Sonnet high |
+| Implement a specified change, diagnose CI or reproduce and fix a defect | Sol medium | Sonnet high |
+| Write tests or design fault injection checks | Sol medium | Sonnet high |
+| Verify acceptance at the PR head or follow a release procedure | Sol medium | Opus medium |
+| Refactor, optimize or design within known constraints | Sol medium | Opus medium |
+| Update the project, reconcile PRs or coordinate routine work | Sol medium | Sonnet high |
+| Review a complete diff against an agreed design | Terra medium | Opus high |
+| Resolve dependencies across issues or plan a release across components | Astra medium | Opus medium |
+| Design a new protocol or resolve conflicting guarantees across components | Astra high | Fable high |
+| Investigate a defect that the available evidence cannot explain | Astra high | Fable low |
+| Independently challenge a feature’s correctness, recovery or rollback guarantees | Astra high | Opus high |
 
 ### Escalate only the unresolved question
 
