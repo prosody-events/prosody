@@ -1,8 +1,8 @@
-//! Probes around the coordinator: a decision store that counts its writes,
-//! can lose the acknowledgment of a decision, and can park the clear of a
-//! decision, and a transactional wrapper that counts the prepares and those
-//! that succeeded, signals each commit request and each awaited abort, can
-//! park each retire, and samples a dedup record when each Kafka commit returns.
+//! Observe the coordinator and control the order of its steps.
+//!
+//! The decision store can pause a write or lose its reply. The wrapper
+//! counts prepares and aborts. It can pause retirement and check a dedup
+//! record at Kafka commit.
 
 use super::broker::Owner;
 use crate::SegmentId;
@@ -39,6 +39,8 @@ pub(super) struct Decisions {
     /// While set, a decision lands but its acknowledgment is lost, and the
     /// owner loses the partition.
     losing: Arc<AtomicBool>,
+    /// Parks the next decision before it replaces the previous one.
+    pub(super) deciding: Arc<Hold>,
     /// Parks each clear of the segment row before it reaches the store.
     clearing: Arc<Hold>,
     owner: Owner,
@@ -114,7 +116,9 @@ impl DecisionStore for Decisions {
     async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Lost> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         let decides = !pending.is_empty();
-        if !decides {
+        if decides {
+            self.deciding.park().await;
+        } else {
             self.clearing.park().await;
         }
         self.inner
@@ -300,11 +304,11 @@ impl<T: Transactional> Transactional for Watched<T> {
         &'a self,
         committed: T::Committed,
         recorded: &'a Recorded,
-    ) -> impl Future<Output = ()> + Send + 'a {
+    ) -> impl Future<Output = bool> + Send + 'a {
         let retire = self.inner.retire(committed, recorded);
         async move {
             self.seen.retiring.park().await;
-            retire.await;
+            retire.await
         }
     }
 }
