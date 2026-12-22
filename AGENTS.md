@@ -843,50 +843,62 @@ reference implementation.
 
 ## Workflows
 
-Run simple commands directly. Choose the cheapest qualified setting.
-**Choose the model and effort for each subagent based on the current task.**
-Set both explicitly when you launch a Codex or Claude Code subagent.
-Before you reuse a subagent, check that its model, effort and context fit
-the new task. Otherwise, start a new subagent with the required settings.
-Apply the same acceptance criteria to both clients. Verify each delegated result before approval.
-Archive a subagent’s thread after you verify its work and finish all follow-up tasks.
-Check that all its subagents have finished first.
+### Choose a model and effort
 
-| Task | Codex | Claude Code |
+Run simple commands yourself. Before you delegate, define the result and how to check it.
+Choose the least expensive model and effort that can do that work.
+Use the same rules for unattended work, reviews, `seti2-decomplect` and `seti2-feature-delivery`.
+
+**Choose the model and effort for each subagent based on the decision it must make.**
+Use the feature’s risks to decide what to verify.
+Choose the reviewer’s settings independently of the author’s settings.
+
+| Assignment | Codex | Claude Code |
 | --- | --- | --- |
-| Grep, checks, file moves, extraction | `gpt-6-luna` high | Haiku 5.5 low |
-| Lookups, summaries, PR inventory and status | `gpt-6.2-sol` low | Haiku 5.5 medium |
-| Documentation research and code tracing | Parent agent | Opus 5.5 medium |
-| Narrow edits with a complete check | `gpt-6.2-sol` low | Sonnet 5.5 medium |
-| General implementation | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| CI diagnosis, reproduction and fixes | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| Write tests and falsify properties | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| Local refactors and simplification | `gpt-6.2-sol` medium | Opus 5.5 medium |
-| Design within existing constraints | `gpt-6.2-sol` medium | Opus 5.5 medium |
-| Complex architecture or simplification | `gpt-6.3-astra` high | Fable 5.2 high |
-| Focused review and finding checks | `gpt-6.2-sol` low | Sonnet 5.5 high |
-| Broader review of a diff | `gpt-6.1-terra` medium | Opus 5.5 high |
-| Optimize allocation, layout and I/O | `gpt-6.3-astra` high | Opus 5.5 high |
-| Find and fix repository defects | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| Investigate unresolved defects | `gpt-6.3-astra` high | Fable 5.2 low |
-| Critical code and adversarial verification | `gpt-6.3-astra` high | Opus 5.5 high |
-| Plan issues, dependencies, tests and handoffs | `gpt-6.3-astra` medium | Opus 5.5 medium |
-| Update GitHub projects and reconcile PRs | `gpt-6.2-sol` medium | Sonnet 5.5 high |
-| Supervise workers, capacity, blockers and merge order | `gpt-6.3-astra` high | Opus 5.5 high |
-| Verify acceptance at the PR head | `gpt-6.2-sol` medium | Opus 5.5 medium |
-| Independent feature composition review | `gpt-6.3-astra` high | Opus 5.5 high |
-| Verify integration, release and rollback | `gpt-6.3-astra` high | Opus 5.5 high |
+| Run a prepared check, extract results or move files | `gpt-6-luna` high | Haiku 5.5 low |
+| Look up facts, summarize results or report PR status | `gpt-6.2-sol` low | Haiku 5.5 medium |
+| Research documentation or trace a known code path | `gpt-6.2-sol` low | Haiku 5.5 medium |
+| Trace behavior across multiple components | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| Make a narrow edit with a complete check, such as a rename | `gpt-6.2-sol` low | Sonnet 5.5 medium |
+| Verify one review finding against a known criterion | `gpt-6.2-sol` low | Sonnet 5.5 high |
+| Implement a specified change, diagnose CI or reproduce and fix a defect | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| Write tests or design fault injection checks | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| Verify acceptance at the PR head or follow a release procedure | `gpt-6.2-sol` medium | Opus 5.5 medium |
+| Refactor, optimize or design within known constraints | `gpt-6.2-sol` medium | Opus 5.5 medium |
+| Update the project, reconcile PRs or coordinate routine work | `gpt-6.2-sol` medium | Sonnet 5.5 high |
+| Review a complete diff against an agreed design | `gpt-6.1-terra` medium | Opus 5.5 high |
+| Resolve dependencies across issues or plan a release across components | `gpt-6.3-astra` medium | Opus 5.5 medium |
+| Design a new protocol or resolve conflicting guarantees across components | `gpt-6.3-astra` high | Fable 5.2 high |
+| Investigate a defect that the available evidence cannot explain | `gpt-6.3-astra` high | Fable 5.2 low |
+| Independently challenge a feature’s correctness, recovery or rollback guarantees | `gpt-6.3-astra` high | Opus 5.5 high |
 
-- **Routine.** Treat a configuration rename as a narrow edit.
-- **Standard.** Start with the task row. Escalate only unresolved work.
-- **Complex.** Use critical settings for transactions, concurrency, durability and state machines.
-  Trace retries and restarts. Use complex design settings for changes to ownership, ordering or recovery.
-  Apply the same rules to reviews and simplification.
-- For unattended runs, choose for the hardest decision. Final reviewers must match or exceed the author's settings.
-- Use the task rows for `seti2-decomplect` and `seti2-feature-delivery`.
-- In Codex, set `fork_turns="none"`, `model` and `reasoning_effort`. Include the task context in the prompt.
-- In Claude Code, disable the advisor in each agent prompt.
-- Do not use `max` or fast mode. Reserve `xhigh` for measured gains.
+### Escalate only the unresolved question
+
+Start with the matching row. Keep routine checks at the listed settings.
+For Astra high, name the unresolved question or specific failure to investigate in the prompt.
+
+If a subagent finds a new risk, collect the evidence and reassess that question separately.
+
+For example, use Sol medium to verify that a test detects a lost timer.
+Use Astra high to determine whether an outage can leave a live timer without a wakeup.
+
+### Launch, reuse and archive
+
+Set the model and effort explicitly for each subagent.
+In Codex, set `fork_turns="none"`, `model` and `reasoning_effort`.
+Include the relevant context in the prompt.
+In Claude Code, disable the advisor in each prompt.
+Do not use `max` or fast mode. Reserve `xhigh` for measured gains.
+
+Select the model and effort again before each follow-up.
+Reuse a subagent only if its model, effort and context fit the new task.
+Otherwise, start a new subagent.
+Use a fresh independent reviewer when the task requires one.
+
+Apply the same acceptance criteria to both clients. Verify each delegated result before approval.
+For transactions, concurrency, durable state and state machines, trace failures, retries and restarts.
+Confirm that all child agents have finished before you archive a thread.
+Archive each subagent’s thread after verification and all follow-up work.
 
 ### Workflow execution
 
