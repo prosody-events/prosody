@@ -232,7 +232,12 @@ where
     let mut model = SegmentModel::new(operations.segment().clone());
 
     // Apply all operations to both store and model, verifying queries inline
-    let prefix = [SegmentOperation::Insert, SegmentOperation::Get];
+    let prefix = [
+        SegmentOperation::Insert,
+        SegmentOperation::Get,
+        SegmentOperation::SetVersion(SegmentVersion::V7),
+        SegmentOperation::Get,
+    ];
     // The trailing `Get` checks the final state.
     let ops = prefix.iter().chain(&input.operations);
     for (op_idx, op) in ops.chain([&SegmentOperation::Get]).enumerate() {

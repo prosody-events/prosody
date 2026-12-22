@@ -11,8 +11,6 @@ pub(super) const MIGRATION: &str = "20261221_add_deferred_successors.cql";
 const SPAN: &str = "frozen<map<text, text>>";
 const SUCCESSOR: &str = "frozen<deferred_timer_successor>";
 
-type Fields = &'static [(&'static str, &'static str)];
-
 const TYPES: &[(&str, Fields)] = &[
     ("deferred_timer_successor", &[("tag", "int"), ("span", SPAN)]),
     ("deferred_timer_completion", &[
@@ -56,6 +54,8 @@ const COLUMNS: &[(&str, &str, &str, &str)] = &[
     (TABLE_TYPED_KEYS, "span", "regular", SPAN),
     (TABLE_TYPED_KEYS, "state", "static", "map<tinyint, frozen<key_timer_state>>"),
 ];
+
+type Fields = &'static [(&'static str, &'static str)];
 
 /// An interrupted upgrade can lack any V7 addition. Every declaration
 /// that exists must already match. Cassandra can skip it on a repeat.

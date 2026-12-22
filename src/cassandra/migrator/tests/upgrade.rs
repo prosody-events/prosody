@@ -4,7 +4,7 @@ use super::{CassandraMigrator, cleanup_keyspace, create_test_session, random_key
 use crate::cassandra::migrator::layout::MIGRATION;
 use crate::cassandra::migrator::loader::{Migration, parse_cql_statements};
 use crate::cassandra::migrator::MigrationError;
-use crate::cassandra::{CassandraStoreError, TABLE_DEFERRED_TIMERS, TABLE_TYPED_KEYS};
+use crate::cassandra::{CassandraConfiguration, CassandraStoreError, TABLE_DEFERRED_TIMERS, TABLE_TYPED_KEYS};
 use crate::consumer::middleware::defer::timer::store::cassandra::StoredSuccessor;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::test_util::test_cassandra_config;
@@ -84,8 +84,10 @@ async fn an_interrupted_upgrade_keeps_v6_timers() -> Result<()> {
         )>()?;
         ensure!(row == (200, -2, -2, None, None, None), "V6 timer changed to {row:?}");
 
-        let mut config = test_cassandra_config();
-        config.keyspace = keyspace.to_owned();
+        let config = CassandraConfiguration {
+            keyspace: keyspace.to_owned(),
+            ..test_cassandra_config()
+        };
         let store = cassandra_store(&config, segment).await?;
         let slot = store.retry_slot(&"a".into()).await?.ok_or_else(|| eyre!("lost V6 retry"))?;
         ensure!(i32::from(slot.trigger.time) == 300 && slot.trigger.tag == 0 && slot.completion.is_none(), "V6 retry changed to {slot:?}");
