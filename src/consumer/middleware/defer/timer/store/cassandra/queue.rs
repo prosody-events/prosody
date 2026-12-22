@@ -288,7 +288,10 @@ impl<'a> Queue<'a> {
         };
         let cached = self
             .cached
-            .then((), stage.map_or(0_i32, |(_, retention)| i32::from(retention)))
+            .then(
+                (),
+                stage.map_or(0_i32, |(_, retention)| i32::from(retention)),
+            )
             .then(
                 Some(CachedTimerEntry {
                     head,

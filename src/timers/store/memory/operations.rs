@@ -471,6 +471,9 @@ impl TriggerOperations for InMemoryTriggerStore {
             return Ok(None);
         };
         // entry.get() returns &BTreeMap<...>; then look up by clustering key.
-        Ok(entry.get().get(&clustering_key).map(|(trigger, _)| trigger.clone()))
+        Ok(entry
+            .get()
+            .get(&clustering_key)
+            .map(|(trigger, _)| trigger.clone()))
     }
 }

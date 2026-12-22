@@ -158,7 +158,10 @@ async fn interrupt_promotion(
     );
     let (stream, shared, _shutdown) = fixture.start().await?;
     let mut stream = pin!(stream);
-    shared.timers.schedule_trigger(fixture.wakeup.clone()).await?;
+    shared
+        .timers
+        .schedule_trigger(fixture.wakeup.clone())
+        .await?;
     let event = UncommittedEvent::Timer(fixture.fired(stream.as_mut()).await?);
     let handler = retry(timer_handler(&shared, LeafHandler::new(earlier(fixture)))?)?;
     select! {
@@ -251,7 +254,11 @@ async fn message_first(
         .get_next_deferred_timer(key)
         .await?
         .ok_or_eyre("lost the earlier head")?;
-    let tag = if committed { next } else { fixture.original.tag };
+    let tag = if committed {
+        next
+    } else {
+        fixture.original.tag
+    };
     let state =
         committed_json_value(&fixture.raw, StateKey::new(segment, key.clone()), COUNT).await?;
     ensure!(
@@ -298,7 +305,10 @@ async fn admit_again(fixture: &Fixture) -> Result<Admission> {
 /// the committed stage must match both parts of the retry identity.
 async fn reuse(fixture: &Fixture, retry: TimerEventRef) -> Result<()> {
     let key = &fixture.original.key;
-    fixture.queue.append_deferred_timer(&fixture.original).await?;
+    fixture
+        .queue
+        .append_deferred_timer(&fixture.original)
+        .await?;
     let slot = fixture
         .store
         .retry_slot(key)
@@ -320,7 +330,10 @@ async fn reuse(fixture: &Fixture, retry: TimerEventRef) -> Result<()> {
             .as_mut()
             .ok_or_eyre("missing instruction")?
             .retry = changed;
-        fixture.store.write_retry(&damaged, RetryWrite::Keep).await?;
+        fixture
+            .store
+            .write_retry(&damaged, RetryWrite::Keep)
+            .await?;
         ensure!(
             admit_again(fixture).await? == Admission::Incomplete,
             "admission accepted a conflicting retry {changed:?}"

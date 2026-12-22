@@ -122,7 +122,9 @@ pub(super) async fn incomplete(fixture: &Fixture, publisher: &Publisher) -> Resu
     let mut stream = pin!(stream);
     let event = fixture.fired(stream.as_mut()).await?;
     let fired = identity(event.trigger());
-    let crashed = fixture.dispatch(publisher, event, &shared, &blocked).await?;
+    let crashed = fixture
+        .dispatch(publisher, event, &shared, &blocked)
+        .await?;
     ensure!(
         !crashed && shared.stop.is_set() && cells.marker_reads() > 0,
         "incomplete admission did not stop the owner"
@@ -180,7 +182,10 @@ async fn conflicts(fixture: &Fixture) -> Result<()> {
             .as_mut()
             .ok_or_eyre("missing instruction")?;
         change(work);
-        fixture.store.write_retry(&damaged, RetryWrite::Keep).await?;
+        fixture
+            .store
+            .write_retry(&damaged, RetryWrite::Keep)
+            .await?;
 
         let broker = restart(fixture);
         let owner = selected::owner(
@@ -192,7 +197,9 @@ async fn conflicts(fixture: &Fixture) -> Result<()> {
         )?;
         let (_stream, shared, _shutdown) = fixture.start().await?;
         ensure!(
-            timeout(GUARD, owner.recover(&shared.timers)).await?.is_err(),
+            timeout(GUARD, owner.recover(&shared.timers))
+                .await?
+                .is_err(),
             "recovery accepted a conflicting instruction {damaged:?}"
         );
         check_crash(fixture, Stall::Clearing).await?;

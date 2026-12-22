@@ -117,11 +117,22 @@ async fn history(tag: i32, offset: u8) -> Result<()> {
     };
     manager.keep_retry(&slot, work).await?;
     guard.commit().await;
-    assert!(manager.retry_slot(&key).await?.is_none(), "the drain left a retry");
+    assert!(
+        manager.retry_slot(&key).await?.is_none(),
+        "the drain left a retry"
+    );
 
     manager.replace_retry(&key, None, other, None).await?;
-    let saved = manager.retry_slot(&key).await?.ok_or_eyre("no retry for admission")?;
-    manager.retire_retry(&key, TimerEventRef::new(retry, other, saved.trigger.tag)).await?;
-    assert!(manager.retry_slot(&key).await?.is_none(), "admission left a retry");
+    let saved = manager
+        .retry_slot(&key)
+        .await?
+        .ok_or_eyre("no retry for admission")?;
+    manager
+        .retire_retry(&key, TimerEventRef::new(retry, other, saved.trigger.tag))
+        .await?;
+    assert!(
+        manager.retry_slot(&key).await?.is_none(),
+        "admission left a retry"
+    );
     Ok(())
 }

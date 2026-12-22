@@ -323,7 +323,8 @@ where
         let mut pending = RetryMove(Some(context));
         self.schedule_retry_timer(context, retry_count.saturating_add(1))
             .await?;
-        let count = self.store
+        let count = self
+            .store
             .increment_retry_count(key, retry_count)
             .await
             .map_err(DeferError::Store)?;

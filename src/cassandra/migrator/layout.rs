@@ -154,9 +154,10 @@ impl Layout {
                 None if self == Self::Upgrade
                     && matches!(column, "successor" | "applied_stage_id") => {}
                 _ => {
-                    return Err(
-                        MigrationError::TimerLayout(format!("{keyspace}.{table}.{column}")).into(),
-                    );
+                    return Err(MigrationError::TimerLayout(format!(
+                        "{keyspace}.{table}.{column}"
+                    ))
+                    .into());
                 }
             }
         }

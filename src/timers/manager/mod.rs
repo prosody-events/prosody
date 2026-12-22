@@ -320,7 +320,9 @@ impl<T: TriggerStore> TimerManager<T> {
         if stale.timer_type != RETRY || stale.key != slot.trigger.key {
             return Err(TimerManagerError::InvalidRetry);
         }
-        self.0.move_retry(slot, RetryWrite::Repair(stale.time)).await
+        self.0
+            .move_retry(slot, RetryWrite::Repair(stale.time))
+            .await
     }
 
     /// Retire a confirmed drain during admission, before the retry fires.

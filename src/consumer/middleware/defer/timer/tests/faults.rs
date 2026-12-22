@@ -9,7 +9,6 @@ use super::{HandlerOutcome, OutcomeHandler, TestHarness};
 use crate::Key;
 use crate::consumer::EventHandler;
 use crate::consumer::event_context::EventContext;
-use crate::error::ErrorCategory;
 use crate::consumer::middleware::defer::timer::store::{Selected, TimerDeferStore};
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::TimerError;
@@ -18,6 +17,7 @@ use crate::consumer::middleware::tests::test_support::faults::{retry, verify_pas
 use crate::consumer::middleware::tests::test_support::{MockEventContext, RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
+use crate::error::ErrorCategory;
 use crate::state::session::sealed::StateLifecycle;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
@@ -305,7 +305,9 @@ async fn a_failed_retry_move_stops_dispatch() -> color_eyre::Result<()> {
         let fired = CompactDateTime::from(1001_u32);
         let (scope, trigger) = dispatch(key, Uuid::new_v4(), fired);
         let context = MockEventContext::new().with_session(scope.handle());
-        context.clear_and_schedule(fired, TimerType::DeferredTimer).await?;
+        context
+            .clear_and_schedule(fired, TimerType::DeferredTimer)
+            .await?;
         let fault = &harness.failable_store.next_fault;
         let context = if fail_count {
             fault.set(Some((StoreOp::IncrementRetryCount, FaultKind::Transient)));
@@ -317,8 +319,15 @@ async fn a_failed_retry_move_stops_dispatch() -> color_eyre::Result<()> {
         let (timer, committed, aborted) = RecordingTimer::new(trigger);
         let handler = retry(harness.handler.clone())?;
         EventHandler::on_timer(&handler, context.clone(), timer, DemandType::Normal).await;
-        assert_eq!(harness.inner_handler.timer_calls(), std::slice::from_ref(key), "the stale retry ran the handler again");
-        assert!(scope.handle().recovery_owns(), "an uncertain retry stayed with the handler");
+        assert_eq!(
+            harness.inner_handler.timer_calls(),
+            std::slice::from_ref(key),
+            "the stale retry ran the handler again"
+        );
+        assert!(
+            scope.handle().recovery_owns(),
+            "an uncertain retry stayed with the handler"
+        );
         assert_eq!(committed.load(Ordering::SeqCst), 0);
         assert_eq!(aborted.load(Ordering::SeqCst), 1);
         assert_eq!(harness.store.deferred_times(key).await?, [time]);
@@ -328,7 +337,11 @@ async fn a_failed_retry_move_stops_dispatch() -> color_eyre::Result<()> {
         assert_eq!(retries.len(), 1);
         if fail_count {
             assert_eq!(fault.phase().take_consumed(), Some(FaultKind::Transient));
-            assert_ne!(retries, [fired], "the count write failed before the retry moved");
+            assert_ne!(
+                retries,
+                [fired],
+                "the count write failed before the retry moved"
+            );
         } else {
             assert_eq!(retries, [fired]);
         }
