@@ -249,22 +249,22 @@ impl Fixture {
 
         let timer = self.wakeup.timer_type == TimerType::DeferredTimer;
         let prepared = if timer {
-            paused(self.instruction(traffic, writes))?
+            paused(recovery::instruction(self, traffic, writes))?
         } else {
             None
         };
         if let Some(point) = stall {
-            paused(self.check_crash(point))?;
+            paused(recovery::check_crash(self, point))?;
             if point == Stall::Deciding && timer {
-                paused(self.incomplete(&publisher))?;
+                paused(recovery::incomplete(self, &publisher))?;
             }
             if timer && point == Stall::Decided {
-                paused(self.lose_reply())?;
+                paused(recovery::lose_reply(self))?;
             }
             if matches!(point, Stall::Decided | Stall::Clearing) {
-                paused(self.interrupt())?;
+                paused(recovery::interrupt(self))?;
             }
-            paused(self.resume(&publisher, point))?;
+            paused(recovery::resume(self, &publisher, point))?;
         }
 
         self.verify(traffic, stall, prepared)
@@ -308,7 +308,7 @@ impl Fixture {
                 "the final decision remains"
             );
             if timer {
-                self.deliver(prepared.filter(|_| stall != Some(Stall::Deciding)))
+                recovery::deliver(self, prepared.filter(|_| stall != Some(Stall::Deciding)))
                     .await?;
                 ensure!(
                     self.dedup.requests.load(Ordering::Relaxed) == 0,
