@@ -7,14 +7,21 @@ use crate::common::receive::expect_event;
 use crate::common::{TEST_KEYSPACE, TEST_RUNTIME, test_cassandra_config};
 use crate::output::{GUARD, Output};
 use color_eyre::eyre::{Result, ensure, eyre};
+use futures::TryStreamExt;
 use prosody::Topic;
 use prosody::cassandra::{CassandraStore, TABLE_PENDING_SENDS, TABLE_SEGMENTS};
 use prosody::consumer::middleware::defer::segment::Segment;
 use prosody::high_level::CassandraHighLevelClient;
 use prosody::timers::duration::CompactDuration;
-use prosody::timers::store::{Segment as TimerSegment, SegmentVersion};
+use prosody::timers::store::cassandra::CassandraTriggerStoreProvider;
+use prosody::timers::store::{
+    Segment as TimerSegment, SegmentVersion, TriggerStore, TriggerStoreProvider,
+};
+use prosody::timers::{CompactDateTime, TimerType, Trigger};
 use prosody::tracing::init_test_logging;
 use serde_json::json;
+use std::pin::pin;
+use tracing::Span;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug)]
@@ -25,7 +32,7 @@ enum Selection {
 
 /// Only orders add a marker when the client selects orders.
 /// With the default selection, neither input adds a marker.
-/// Each client acquires a new segment and upgrades an older one to V6.
+/// Assignment upgrades stored segments to V6 and keeps the live V5 timer.
 #[test]
 fn only_selected_inputs_send_in_transactions() -> Result<()> {
     init_test_logging();
@@ -93,6 +100,19 @@ async fn check(
         )
         .await?;
 
+    let live_timer = if matches!(selection, Selection::Orders) {
+        let provider = Box::pin(CassandraTriggerStoreProvider::with_store(
+            store.clone(),
+            TEST_KEYSPACE,
+        ))
+        .await?;
+        let segment = timer(orders);
+        let trigger = Box::pin(seed_v5_timer(store, &provider, &segment)).await?;
+        Some((provider, segment, trigger))
+    } else {
+        None
+    };
+
     let client = pipeline_client::<Writer>(&[orders, returns], selected, &group).await?;
     let result = Box::pin(dispatch(&client, orders, returns, notifications, markers)).await;
     let stopped = client.shutdown().await;
@@ -132,6 +152,62 @@ async fn check(
         ensure!(
             matches!(row, Some((Some(data),)) if data.is_empty()),
             "{selection:?} left {topic} without an idle row"
+        );
+    }
+    if let Some((provider, segment, trigger)) = live_timer {
+        Box::pin(check_timer(&provider.create_store(segment), &trigger)).await?;
+    }
+    Ok(())
+}
+
+/// Write a live application timer in the V5 layout before assignment.
+async fn seed_v5_timer(
+    store: &CassandraStore,
+    provider: &CassandraTriggerStoreProvider,
+    segment: &TimerSegment,
+) -> Result<Trigger> {
+    let time = CompactDateTime::now()?.add_duration(CompactDuration::new(86_400))?;
+    let trigger = Trigger::with_tag(
+        "order".into(),
+        time,
+        TimerType::Application,
+        37,
+        Span::none(),
+    );
+    let timers = provider.create_store(segment.clone());
+    timers.insert_segment().await?;
+    let slab = time.epoch_seconds() / segment.slab_size.seconds();
+    store
+        .session()
+        .query_unpaged(
+            format!("INSERT INTO {TEST_KEYSPACE}.{TABLE_SEGMENTS} (id, slab_id) VALUES (?, ?)"),
+            (segment.id, slab.cast_signed()),
+        )
+        .await?;
+    timers.add_trigger(trigger.clone()).await?;
+    Box::pin(check_timer(
+        &provider.create_store(segment.clone()),
+        &trigger,
+    ))
+    .await?;
+    Ok(trigger)
+}
+
+/// Use a fresh store to read both indexes and the slab entry from Cassandra.
+async fn check_timer(timers: &impl TriggerStore, trigger: &Trigger) -> Result<()> {
+    let slab = trigger.time.epoch_seconds() / timers.slab_size().seconds();
+    let mut slabs = pin!(timers.get_slab_range(slab..=slab));
+    let mut by_slab = pin!(timers.get_slab_triggers_all_types(slab));
+    let mut by_key = pin!(timers.get_key_triggers(trigger.timer_type, &trigger.key));
+    let (registered, slab_trigger, key_trigger) =
+        tokio::try_join!(slabs.try_next(), by_slab.try_next(), by_key.try_next())?;
+    ensure!(registered == Some(slab), "the V5 timer slab is missing");
+    for (index, actual) in [("slab", slab_trigger), ("key", key_trigger)] {
+        ensure!(
+            actual
+                .as_ref()
+                .is_some_and(|actual| actual == trigger && actual.tag == trigger.tag),
+            "the V5 timer changed in the {index} index: {actual:?}"
         );
     }
     Ok(())
