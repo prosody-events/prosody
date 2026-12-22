@@ -39,16 +39,13 @@ impl TimerPlan {
         timers: &TimerManager<T>,
         slot: RetrySlot,
     ) -> Option<Prepared> {
-        let Self {
-            request,
-            authority,
-            window,
-        } = self;
+        let authority = self.authority;
+        let window = self.window;
         let FinalTimer {
             selected,
             next,
             retry_time,
-        } = request;
+        } = self.request;
         let queue = timers.store().queue()?;
         let fired = &slot.trigger;
         let original = &selected.trigger;
@@ -112,12 +109,8 @@ impl TimerPlan {
         }
         let result = if change.drains() {
             // A Kafka decision already names both deliveries on drain.
-            if let Some(
-                work @ Completion {
-                    authority: Authority::State(_),
-                    ..
-                },
-            ) = instruction
+            if let Some(work) = instruction
+                && matches!(work.authority, Authority::State(_))
             {
                 timers
                     .keep_retry(&slot, work, coverage)

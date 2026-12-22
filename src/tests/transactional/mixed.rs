@@ -329,7 +329,7 @@ async fn rejoin_timer(delay: u32, covered: bool) -> Result<()> {
         work.retry == fired
             && work.original == original
             && work.authority == Authority::Kafka
-            && work.successor.is_some_and(|next| next.tag == 18),
+            && work.successor.is_some_and(|next| next.tag == 18_i32),
         "the retry did not carry the successor"
     );
     Ok(())
