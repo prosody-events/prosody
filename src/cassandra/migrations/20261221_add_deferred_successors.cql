@@ -1,4 +1,4 @@
--- A V6 row has no successor. A V6 retry has no completion.
+-- V5 rows have no successor. V5 retries have no completion.
 -- Add each column separately so an interrupted upgrade can resume.
 CREATE TYPE IF NOT EXISTS {{KEYSPACE}}.deferred_timer_successor (
     tag int,

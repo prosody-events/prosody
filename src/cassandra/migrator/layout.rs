@@ -79,7 +79,7 @@ const COLUMNS: &[(&str, &str, &str, &str)] = &[
 
 type Fields = &'static [(&'static str, &'static str)];
 
-/// An interrupted upgrade can lack any V7 addition. Every declaration
+/// An interrupted upgrade can lack any new timer field. Every declaration
 /// that exists must already match. Cassandra can skip it on a repeat.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layout {
