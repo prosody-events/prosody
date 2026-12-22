@@ -10,10 +10,14 @@ use crate::decision::limits::{Budget, TRANSACTION};
 mod batches;
 pub(crate) mod broker;
 mod capacity;
+mod destinations;
 mod dispatch;
 mod failures;
 mod fixture;
 mod handler;
+mod large;
+mod limit;
+mod mixed;
 mod oracle;
 mod order;
 pub(crate) mod probes;
@@ -21,6 +25,7 @@ mod publish;
 mod restart;
 mod retire;
 mod visibility;
+mod workload;
 
 /// The call limit of the release requirement: 10,000 records and 8 MiB.
 const REQUIRED: Budget = Budget {

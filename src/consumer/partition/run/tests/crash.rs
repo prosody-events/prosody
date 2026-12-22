@@ -325,7 +325,7 @@ async fn crash_checkpoint(
 
 /// The state manager of one owner of the partition `segment`, over the cells
 /// of `raw`, which outlive each owner.
-fn owner<D: DeduplicationStore>(
+pub(super) fn owner<D: DeduplicationStore>(
     raw: &MemoryCellStore,
     dedup: D,
     segment: Uuid,

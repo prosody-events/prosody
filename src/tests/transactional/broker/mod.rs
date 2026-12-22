@@ -84,6 +84,8 @@ struct Log {
     failing: AtomicBool,
     /// The failure of the next enqueue, once.
     failing_send: Mutex<Option<KafkaError>>,
+    /// The failure of the next delivery, once.
+    failing_delivery: Mutex<Option<KafkaError>>,
     /// Parks each delivery before it completes, while armed.
     deliveries: Hold,
     /// The clock at the first enqueue.
@@ -267,6 +269,11 @@ impl Broker {
     /// Fails the next enqueue of a record with `error`, once.
     pub(super) fn fail_next_send(&self, error: KafkaError) {
         *self.log.failing_send.lock() = Some(error);
+    }
+
+    /// Fails the next delivery after the broker accepts the record.
+    pub(crate) fn fail_next_delivery(&self, error: KafkaError) {
+        *self.log.failing_delivery.lock() = Some(error);
     }
 
     /// The gate of each delivery. It parks a delivery after its record
