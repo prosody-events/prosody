@@ -96,6 +96,15 @@ cassandra_queries! {
             TABLE_TYPED_SLABS
         ),
 
+        /// Both coordinates belong to the same slab and have distinct times.
+        move_retry: (
+            "BEGIN UNLOGGED BATCH \
+             INSERT INTO $keyspace.{} (segment_id, slab_size, id, timer_type, key, time, span, tag) VALUES (?, ?, ?, ?, ?, ?, ?, ?) USING TTL ?; \
+             DELETE FROM $keyspace.{} WHERE segment_id = ? AND slab_size = ? AND id = ? AND timer_type = ? AND key = ? AND time = ?; \
+             APPLY BATCH",
+            TABLE_TYPED_SLABS, TABLE_TYPED_SLABS
+        ),
+
         /// Deletes a specific trigger from a slab
         delete_slab_trigger: (
             "DELETE FROM $keyspace.{} WHERE segment_id = ? AND slab_size = ? AND id = ? AND timer_type = ? AND key = ? AND time = ?",
@@ -247,6 +256,12 @@ cassandra_queries! {
         /// See `get_state` for the rationale behind the reverse scan.
         get_state_entry: (
             "SELECT state[?] FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY timer_type DESC, time DESC LIMIT 1",
+            TABLE_TYPED_KEYS
+        ),
+
+        /// A repair must keep the deadline of the authoritative slot.
+        retry_slot: (
+            "SELECT state[?], TTL(state[?]) FROM $keyspace.{} WHERE segment_id = ? AND key = ? ORDER BY timer_type DESC, time DESC LIMIT 1",
             TABLE_TYPED_KEYS
         ),
 

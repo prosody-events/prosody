@@ -10,11 +10,13 @@
 //! keeps the resolved state hot between operations and serialises mutations
 //! per `(key, timer_type)`. Callers clone the handle out of the cache before
 //! awaiting the mutex, so no `quick_cache` shard lock is held across an await.
-//! Every state-mutating operation in the trigger store holds this mutex for
-//! its full read-decide-write sequence; that is the only synchronisation
-//! point that makes those operations linearisable against each other.
+//! Ordinary timer operations hold this lock across each change. The sole
+//! owner of a deferred retry reads its slot with its TTL and invalidates
+//! the cached state before a write.
 
 use crate::Key;
+use crate::consumer::middleware::defer::timer::store::cassandra::StoredSuccessor;
+use uuid::Uuid;
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::cassandra::error::CassandraTriggerStoreError;
@@ -97,19 +99,29 @@ pub enum TimerState {
 }
 
 /// Cassandra UDT serde type for `key_timer_state`.
-///
-/// Private implementation detail of the `TimerState` serde impls.
 #[derive(Clone, Debug, scylla::DeserializeValue, scylla::SerializeValue)]
-struct RawTimerState {
+pub(super) struct RawTimerState {
     /// `true` = inline data present; `false`/`null` = overflow marker.
-    inline: Option<bool>,
+    pub(super) inline: Option<bool>,
     /// Timer time (present only when `inline = true`).
-    time: Option<CompactDateTime>,
+    pub(super) time: Option<CompactDateTime>,
     /// Span context (present only when `inline = true`).
-    span: Option<HashMap<String, String>>,
+    pub(super) span: Option<HashMap<String, String>>,
     /// Queued attempt identity (added by the `20260506_add_tag` migration).
     /// `None` for rows written before migration; normalised to `0`.
-    tag: Option<i32>,
+    pub(super) tag: Option<i32>,
+    pub(super) completion: Option<StoredCompletion>,
+}
+
+/// Only the stage and successor can be absent. Zero and negative tags are valid.
+#[derive(Clone, Debug, scylla::DeserializeValue, scylla::SerializeValue)]
+pub(super) struct StoredCompletion {
+    pub(super) retry_time: CompactDateTime,
+    pub(super) retry_tag: i32,
+    pub(super) original_time: CompactDateTime,
+    pub(super) original_tag: i32,
+    pub(super) stage_id: Option<Uuid>,
+    pub(super) successor: Option<StoredSuccessor>,
 }
 
 impl From<PeekedTrigger> for InlineTimer {
@@ -134,12 +146,14 @@ impl SerializeValue for TimerState {
                 time: Some(timer.time),
                 span: Some(timer.span.clone()),
                 tag: Some(timer.tag),
+                completion: None,
             },
             Self::Overflow => RawTimerState {
                 inline: Some(false),
                 time: None,
                 span: None,
                 tag: None,
+                completion: None,
             },
             Self::Absent => {
                 return Err(SerializationError::new(
