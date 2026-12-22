@@ -29,7 +29,6 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
-use uuid::Uuid;
 
 /// Counts each marker read that admission skips after a permanent rejection.
 static CORRUPT_MARKER: LazyLock<Counter<u64>> = LazyLock::new(|| {

@@ -208,6 +208,17 @@ where
             }
         };
 
+        self.succeeded(&trigger, original_time, retry_count, demand);
+        Ok(TimerDeferOutput::Inner(output))
+    }
+
+    fn succeeded(
+        &self,
+        trigger: &Trigger,
+        original_time: CompactDateTime,
+        retry_count: u32,
+        demand: DemandType,
+    ) {
         self.sender.timer_succeeded(
             trigger.key.clone(),
             trigger.time,
@@ -217,15 +228,13 @@ where
         );
 
         info!(
-            key = %key,
+            key = %trigger.key,
             original_time = %original_time,
             retry_count = retry_count,
             topic = %self.topic,
             partition = self.partition,
             "A deferred timer succeeded on retry"
         );
-
-        Ok(TimerDeferOutput::Inner(output))
     }
 
     /// Defers a timer for the first time after the inner handler returned a
