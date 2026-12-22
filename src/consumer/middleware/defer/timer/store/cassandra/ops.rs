@@ -70,6 +70,10 @@ impl TimerDeferStore for CassandraTimerDeferStore {
             .map(|entry| (entry.head.time, entry.retry_count)))
     }
 
+    async fn has_time(&self, key: &Key, time: CompactDateTime) -> Result<bool, Self::Error> {
+        Ok(Queue::new(self, key).await?.row(time).await?.is_some())
+    }
+
     fn deferred_times(
         &self,
         key: &Key,

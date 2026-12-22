@@ -1,18 +1,19 @@
-//! V6 could leave a future timer at the head after a prior delivery.
+//! V5 could leave a future timer at the head after a prior delivery.
 
-use super::{OutcomeHandler, defer_handler};
+use super::store::StoreOp;
+use super::{FailableTimerStore, OutcomeHandler, TimerCapture, defer_handler};
 use crate::Key;
 use crate::consumer::event_context::{EventContext, PartitionEventContext};
-use crate::consumer::middleware::defer::timer::context::TimerDeferContext;
+use crate::consumer::middleware::defer::timer::context::{SCHEDULE_TIME, TimerDeferContext};
 use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
-use crate::consumer::middleware::tests::test_support::faults::retry;
+use crate::consumer::middleware::tests::test_support::faults::{FaultKind, retry};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, RecordingTimer, recording_session,
 };
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::{DemandType, EventHandler};
-use crate::error::ErrorCategory;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::SpanRelation;
 use crate::state::manager::EventStateScope;
 use crate::state::registry::CollectionDefRegistry;
@@ -132,6 +133,99 @@ async fn a_future_queue_head_moves_only_the_retry() -> Result<()> {
     Ok(())
 }
 
+/// Repeat a future schedule at the head and behind it. A different
+/// application timer lets the test dispatch both orders on every run.
+#[tokio::test]
+async fn a_repeated_future_schedule_delivers_once() -> Result<()> {
+    for held in [false, true] {
+        for behind in [false, true] {
+            for order in [[RETRY, APPLICATION], [APPLICATION, RETRY]] {
+                repeated_schedule(held, behind, order).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn repeated_schedule(held: bool, behind: bool, order: [TimerType; 2]) -> Result<()> {
+    let key = Key::from("repeat");
+    let [before, time, other] = [10_u32, 20, 30].map(CompactDateTime::from);
+    let queue = MemoryTimerDeferStore::default();
+    let original = Trigger::for_testing(key.clone(), time, APPLICATION);
+    queue.defer_first_timer(&original).await?;
+    if behind {
+        queue
+            .defer_additional_timer(&Trigger::for_testing(key.clone(), before, APPLICATION))
+            .await?;
+    }
+    let context = MockEventContext::<Value>::new();
+    context.clear_and_schedule(time, RETRY).await?;
+    let store = FailableTimerStore::new(queue.clone(), TimerCapture::default());
+    let fault = store.next_fault.clone();
+    let wrapped = TimerDeferContext::new(context.clone(), store, key.clone());
+    let repeat = async || {
+        if held {
+            let mut change = TimerChange::default();
+            change.schedule(time, Context::new());
+            wrapped.apply_timers(&change).await
+        } else {
+            wrapped.schedule(time, APPLICATION).await
+        }
+    };
+
+    // Schedule before all three times. Dispatch after all three are due.
+    if behind {
+        fault.set(Some((StoreOp::HasTime, FaultKind::Transient)));
+        let failed = SCHEDULE_TIME.scope(CompactDateTime::MIN, repeat()).await;
+        assert!(
+            matches!(failed, Err(error) if error.classify_error() == ErrorCategory::Transient),
+            "the schedule ignored a failed probe"
+        );
+        assert_eq!(context.durable_scheduled(APPLICATION), []);
+    }
+    SCHEDULE_TIME.scope(CompactDateTime::MIN, repeat()).await?;
+    if behind {
+        queue.remove_deferred_timer(&key, before).await?;
+    }
+    let row = queue
+        .get_next_deferred_timer(&key)
+        .await?
+        .ok_or_eyre("lost row")?;
+    assert_eq!((row.trigger.time, row.trigger.tag), (time, original.tag));
+    SCHEDULE_TIME
+        .scope(CompactDateTime::MIN, wrapped.schedule(other, APPLICATION))
+        .await?;
+    assert_eq!(wrapped.scheduled(APPLICATION).await?, [time, other]);
+    let applications = context.durable_scheduled(APPLICATION);
+
+    // The application timer can join the queue before the retry fires.
+    // In that order a second retry delivers the other timer.
+    let probe = OutcomeHandler::new();
+    let handler = retry(defer_handler(probe.clone(), queue, "repeat".into(), 0)?)?;
+    for kind in order.into_iter().chain([RETRY]) {
+        for at in context.durable_scheduled(kind) {
+            let source = Trigger::for_testing(key.clone(), at, kind);
+            let (timer, committed, _) = RecordingTimer::new(source);
+            EventHandler::on_timer(&handler, context.clone(), timer, DemandType::Normal).await;
+            assert_eq!(committed.load(Ordering::SeqCst), 1);
+            context.unschedule(at, kind).await?;
+        }
+    }
+    assert_eq!(
+        probe.timer_calls().len(),
+        2,
+        "a repeated schedule changed the delivery count"
+    );
+    assert_eq!(
+        applications,
+        [other],
+        "the manager also owned the queued time"
+    );
+    assert_eq!(wrapped.scheduled(APPLICATION).await?, []);
+    assert_eq!(context.durable_scheduled(RETRY), []);
+    Ok(())
+}
+
 /// A retry in thirty days cannot cover a new row with seven days of retention.
 #[tokio::test(start_paused = true)]
 async fn a_due_arrival_advances_a_legacy_retry() -> Result<()> {
@@ -159,7 +253,9 @@ async fn earlier_arrival(route: Arrival) -> Result<()> {
         .await?;
     queue.set_retry_count(&key, 3).await?;
 
-    let store = memory_store(test_segment("earlier", 300_u32)).with_queue(queue.clone());
+    let mut segment = test_segment("earlier", 300_u32);
+    segment.version = SegmentVersion::V6;
+    let store = memory_store(segment).with_queue(queue.clone());
     let due = own_past_slabs(&store).await?;
     let (stream, manager, shutdown) =
         setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new()).await?;
@@ -208,7 +304,7 @@ async fn earlier_arrival(route: Arrival) -> Result<()> {
     EventHandler::on_timer(&retry(handler)?, context(), firing, DemandType::Normal).await;
     let rows = queue.deferred_times(&key).await?;
     if matches!(route, Arrival::Clear) {
-        assert!(rows.is_empty());
+        assert_eq!(rows, []);
         assert_eq!(probe.timer_calls(), [key]);
     } else {
         let retry = manager.retry_slot(&key).await?.ok_or_eyre("lost retry")?;
@@ -216,7 +312,7 @@ async fn earlier_arrival(route: Arrival) -> Result<()> {
             retry.trigger.time <= CompactDateTime::now()?,
             "the retry stayed in the future"
         );
-        assert!(probe.timer_calls().is_empty());
+        assert_eq!(probe.timer_calls(), [] as [Key; 0]);
         assert_eq!(queue.head(&key).await?, Some((due, 3)));
         if matches!(route, Arrival::RemoveHead) {
             assert_eq!(rows, [due, later]);
@@ -230,7 +326,7 @@ async fn earlier_arrival(route: Arrival) -> Result<()> {
         let direct = TimerDeferContext::new(context(), queue.clone(), key.clone());
         direct.schedule(next, APPLICATION).await?;
         assert!(queue.deferred_times(&key).await?.contains(&next));
-        assert!(manager.scheduled_times(&key, APPLICATION).await?.is_empty());
+        assert_eq!(manager.scheduled_times(&key, APPLICATION).await?, []);
     }
     Ok(())
 }

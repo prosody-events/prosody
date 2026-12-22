@@ -111,6 +111,10 @@ impl Case {
                 store.evict(key);
             }
             store.append_deferred_timer(&duplicate).await?;
+            assert!(
+                store.has_time(key, time).await?,
+                "the probe missed a queued time"
+            );
             assert_eq!(
                 store.deferred_times(key).await?,
                 [low.time, time, high.time],
@@ -118,6 +122,10 @@ impl Case {
             );
             store.clear_except(&selected).await?;
             store.evict(key);
+            assert!(
+                !store.has_time(key, high.time).await?,
+                "the probe found a cleared time"
+            );
             assert_eq!(
                 store.deferred_times(key).await?,
                 [time],

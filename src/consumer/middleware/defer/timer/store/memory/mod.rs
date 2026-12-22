@@ -282,6 +282,14 @@ impl TimerDeferStore for MemoryTimerDeferStore {
         }))
     }
 
+    async fn has_time(&self, key: &Key, time: CompactDateTime) -> Result<bool, Self::Error> {
+        Ok(self
+            .queues
+            .get_async(&self.address(key))
+            .await
+            .is_some_and(|entry| entry.get().timers.contains_key(&time)))
+    }
+
     fn deferred_times(
         &self,
         key: &Key,

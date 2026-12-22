@@ -26,6 +26,8 @@ pub enum StoreOp {
     GetNext,
     /// Deletes the key.
     DeleteKey,
+    /// Checks one time behind the head.
+    HasTime,
     /// Reads all deferred times.
     DeferredTimes,
     /// Appends a timer without a retry count change.
@@ -255,6 +257,14 @@ impl<S: TimerDeferStore> TimerDeferStore for FailableTimerStore<S> {
             self.inner.set_retry_count(key, retry_count),
         )
         .await
+    }
+
+    async fn has_time(&self, key: &Key, time: CompactDateTime) -> Result<bool, Self::Error> {
+        self.check(StoreOp::HasTime)?;
+        self.inner
+            .has_time(key, time)
+            .await
+            .map_err(FailableStoreError::Inner)
     }
 
     fn deferred_times(

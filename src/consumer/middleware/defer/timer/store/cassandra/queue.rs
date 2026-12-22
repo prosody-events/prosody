@@ -67,7 +67,10 @@ impl<'a> Queue<'a> {
     }
 
     /// Only a possible duplicate behind the minimum needs a point read.
-    async fn row(&self, time: CompactDateTime) -> Result<Option<Row>, CassandraDeferStoreError> {
+    pub(super) async fn row(
+        &self,
+        time: CompactDateTime,
+    ) -> Result<Option<Row>, CassandraDeferStoreError> {
         let Some(entry) = self.entry() else {
             return Ok(None);
         };
@@ -172,11 +175,7 @@ impl<'a> Queue<'a> {
         {
             return self.plan(row, next, stage).await;
         }
-        Ok(Prepared {
-            key: self.key.clone(),
-            drains: self.entry().is_none(),
-            change: None,
-        })
+        Ok(Prepared::unchanged(self.key.clone(), self.entry().is_none()))
     }
 
     pub(super) async fn plan(

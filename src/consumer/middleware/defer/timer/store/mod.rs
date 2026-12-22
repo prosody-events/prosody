@@ -377,6 +377,13 @@ pub trait TimerDeferStore: Clone + Send + Sync + 'static {
         async move { Ok(self.head(key).await?.map(|(_, count)| count)) }
     }
 
+    /// Check whether the queue already holds a delivery at this time.
+    fn has_time(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+
     /// Read all original times in application order.
     fn deferred_times(
         &self,

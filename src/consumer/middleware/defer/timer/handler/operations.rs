@@ -92,7 +92,7 @@ where
         Err(DeferError::Handler(error))
     }
 
-    /// V6 could append a future timer behind a deferred timer. An early
+    /// V5 could append a future timer behind a deferred timer. An early
     /// retry moves only the wakeup. The delivery and its count stay intact.
     async fn due<C: EventContext>(
         &self,

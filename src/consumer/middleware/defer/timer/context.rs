@@ -23,6 +23,17 @@ use std::sync::atomic::Ordering;
 use tracing::{Instrument, Span, info_span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static SCHEDULE_TIME: CompactDateTime;
+}
+
+enum Schedule {
+    Append,
+    Waiting,
+    Manager,
+}
+
 /// A key with deferred timers can also have timers in the timer manager.
 /// A reload keeps its row and its retry timer until the delivery ends.
 #[derive(Clone)]
@@ -111,24 +122,42 @@ where
             .map_err(TimerDeferContextError::Store)
     }
 
-    /// A future head can have a retry weeks away. Route new timers through
-    /// the manager so their delivery can advance that retry before the append.
-    fn queue_at(
+    /// Only one store can own a waiting time. V5 could queue future timers.
+    /// The manager handles new arrivals before a future head so they can
+    /// advance the retry when they fire.
+    async fn route(
         &self,
         head: CompactDateTime,
         time: CompactDateTime,
-    ) -> Result<bool, TimerDeferContextError<C::Error, S::Error>> {
+    ) -> Result<Schedule, TimerDeferContextError<C::Error, S::Error>> {
         if let Some(row) = &self.replacement {
             if row.time == time {
-                return Ok(true);
+                return Ok(Schedule::Append);
             }
             if row.cleared.load(Ordering::Acquire) {
-                return Ok(false);
+                return Ok(Schedule::Manager);
             }
         }
-        Ok(time.max(head)
-            <= CompactDateTime::now()
-                .map_err(|_| TimerDeferContextError::Replacement(ReplacementError::Uncertain))?)
+        let now = CompactDateTime::now()
+            .map_err(|_| TimerDeferContextError::Replacement(ReplacementError::Uncertain))?;
+        #[cfg(test)]
+        let now = SCHEDULE_TIME.try_with(|time| *time).unwrap_or(now);
+        if time.max(head) <= now {
+            return Ok(Schedule::Append);
+        }
+        if time < head {
+            return Ok(Schedule::Manager);
+        }
+        if time == head
+            || self
+                .store
+                .has_time(&self.key, time)
+                .await
+                .map_err(TimerDeferContextError::Store)?
+        {
+            return Ok(Schedule::Waiting);
+        }
+        Ok(Schedule::Manager)
     }
 
     /// Remove a queued timer. The completion owns the active row.
@@ -259,16 +288,21 @@ where
     ) -> Result<(), Self::Error> {
         if !self.pass_through(timer_type)?
             && let Some(head) = self.head().await?
-            && self.queue_at(head, time)?
         {
-            self.append(time, Span::current().context(), Flush::Commit)
-                .await
-        } else {
-            self.inner
-                .schedule(time, timer_type)
-                .await
-                .map_err(TimerDeferContextError::Context)
+            match self.route(head, time).await? {
+                Schedule::Append => {
+                    return self
+                        .append(time, Span::current().context(), Flush::Commit)
+                        .await;
+                }
+                Schedule::Waiting => return Ok(()),
+                Schedule::Manager => {}
+            }
         }
+        self.inner
+            .schedule(time, timer_type)
+            .await
+            .map_err(TimerDeferContextError::Context)
     }
 
     async fn clear_and_schedule(
@@ -313,15 +347,7 @@ where
         time: CompactDateTime,
         timer_type: TimerType,
     ) -> Result<(), Self::Error> {
-        if self.pass_through(timer_type)? {
-            return self
-                .inner
-                .unschedule(time, timer_type)
-                .await
-                .map_err(TimerDeferContextError::Context);
-        }
-
-        if self.head().await?.is_some() {
+        if !self.pass_through(timer_type)? && self.head().await?.is_some() {
             if self.replacement_at(time).is_some() {
                 return self.remove(time, Flush::Commit).await;
             }
@@ -334,7 +360,7 @@ where
             Ok(())
         } else {
             self.inner
-                .unschedule(time, TimerType::Application)
+                .unschedule(time, timer_type)
                 .await
                 .map_err(TimerDeferContextError::Context)
         }
@@ -402,10 +428,10 @@ where
         let mut managed = TimerChange::default();
         for (time, entry) in entries {
             if let Entry::Schedule(context) = entry {
-                if self.queue_at(head, *time)? {
-                    self.append(*time, context.clone(), change.1).await?;
-                } else {
-                    managed.schedule(*time, context.clone());
+                match self.route(head, *time).await? {
+                    Schedule::Append => self.append(*time, context.clone(), change.1).await?,
+                    Schedule::Waiting => {}
+                    Schedule::Manager => managed.schedule(*time, context.clone()),
                 }
             }
         }
