@@ -79,8 +79,7 @@ pub(crate) use raw::{
     RawBatchTrace, run_raw_batch_ascending_output, run_raw_batch_no_side_effects,
     run_raw_batch_parity_trace,
 };
-use resume::Cut;
-pub(crate) use resume::{Fault, ResumeCase, run_resume_equivalence, run_resume_stops};
+pub(crate) use resume::{Cut, Fault, ResumeCase, run_resume_equivalence, run_resume_stops};
 use scan::{
     ScanReq, SeedClear, collect_scan, collect_scan_coordinates, scan_oracle, seed_section_clear,
 };
