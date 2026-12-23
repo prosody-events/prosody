@@ -100,29 +100,31 @@ Use **1** to serialize them. Accept a positive `u16`. Use
 `PROSODY_MAX_CONCURRENT_TRANSACTIONS` as the environment default.
 This limit never enables transactions.
 
-**Large calls.** One input can produce thousands of records with
-different keys. Set the largest number of sends that one call can make.
-Include every record, even if two records have the same key.
+**Choose the call limit.** Keep the default of 1,024 unless one handler
+call needs more records. For example, an import can contain 5,000 orders.
+If the handler sends one record per order, set the limit to 5,000.
 
 ```rust
 builders.consumer
     .transactional_sends_from_topics(vec!["orders".to_owned()])
-    .max_transactional_sends_per_call(16_384);
+    .max_transactional_sends_per_call(5_000);
 ```
 
-Set `max_transactional_sends_per_call` to a value from 1,024 to 16,384.
-The default is 1,024. The only supported value for
-`max_transactional_bytes_per_call` is the default of 8 MiB (`ByteSize`).
-Neither setting selects inputs or changes the targets for small calls.
-For one transaction, hold all sends until settlement. An explicit
-[context commit](#context-commits) publishes its own flush.
+Set the same limit on every owner. Choose a value from 1,024 to 16,384.
+Count each `context.send()` and `context.excise()`, even for the same key.
+A [context commit](#context-commits) publishes its own records and leaves
+the count intact. In this example, record 5,001 fails the attempt.
+Prosody retries the input. Earlier successful commits still stand.
 
-Before activation, read `transactional_send_limits()` on the resolved
-consumer configuration. Expose the target, call, queue, destination
-and decision limits. Let the caller check a worst case without creating
-a producer. Include header allowances and the metadata budget for
-the requested record count. Use the same calculation at admission. Report the limiting field, required amount and available
-amount. A count alone cannot guarantee that a call fits.
+A higher limit does not reserve space for the records at startup.
+Calls above 1,024 records run alone and can delay other partitions
+that share the queue. The target for small calls stays at 1,024.
+
+Before activation, call `transactional_send_limits()` on the consumer
+configuration. Use `check_call()` for the largest expected record count,
+output size and number of destination topics. The 8 MiB limit includes
+keys, values and headers before compression. Use `check_decision()` to
+verify that the source key and other metadata fit the recovery record.
 
 **Use the same rules with every store.** Memory and Cassandra run the
 same validation, decision, promotion, recovery and error paths. Never

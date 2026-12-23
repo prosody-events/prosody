@@ -273,10 +273,13 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL`
     /// Default: 1,024
     ///
-    /// Count every record of the call, also two records with the same key. A
-    /// call above the batch target runs alone in its batch. This setting never
-    /// enables transactional sends, and never enlarges a batch of small calls.
-    /// Set a value from 1,024 through 16,384. See
+    /// Keep 1,024 unless one handler call needs more records. For example,
+    /// set 5,000 if one import can produce up to 5,000 records. The maximum
+    /// is 16,384. Count every send and excise, including repeated keys and
+    /// records before a context commit. An excess fails the attempt.
+    ///
+    /// A call above 1,024 runs alone. The batch target stays at 1,024.
+    /// Check the 8 MiB output limit and the decision size with
     /// [`transactional_send_limits`](ConsumerConfiguration::transactional_send_limits).
     ///
     /// Upgrade every owner to a release that reads larger decisions before

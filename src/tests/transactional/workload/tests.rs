@@ -100,7 +100,7 @@ fn a_call_over_the_limit_is_rejected_before_the_decision() -> Result<()> {
     })
 }
 
-/// The release requirement: one call with 16,384 small outputs publishes in
+/// One call with 10,000 or 16,384 small outputs publishes in
 /// one transaction under one decision, and a broker abort after the decision
 /// keeps that decision. One record over the call limit fails before the
 /// decision.
@@ -108,22 +108,25 @@ fn a_call_over_the_limit_is_rejected_before_the_decision() -> Result<()> {
 fn a_full_call_publishes_in_one_transaction() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
-        let case = Case::REQUIRED;
-        let observed = Box::pin(run(case, MemoryDecisionStore::default(), Fault::None)).await?;
-        report("published", case, &observed)?;
-        published(case, &observed)?;
+        for case in Case::large() {
+            let observed = Box::pin(run(case, MemoryDecisionStore::default(), Fault::None)).await?;
+            report("published", case, &observed)?;
+            published(case, &observed)?;
 
-        let observed = Box::pin(run(case, MemoryDecisionStore::default(), Fault::Abort)).await?;
-        report("aborted", case, &observed)?;
-        kept(case, &observed, End::Injected)?;
+            let observed =
+                Box::pin(run(case, MemoryDecisionStore::default(), Fault::Abort)).await?;
+            report("aborted", case, &observed)?;
+            kept(case, &observed, End::Injected)?;
 
-        let over = Case {
-            records: case.records + 1,
-            ..case
-        };
-        let observed = Box::pin(run(over, MemoryDecisionStore::default(), Fault::None)).await?;
-        report("rejected", over, &observed)?;
-        rejected(&observed)
+            let over = Case {
+                records: case.records + 1,
+                ..case
+            };
+            let observed = Box::pin(run(over, MemoryDecisionStore::default(), Fault::None)).await?;
+            report("rejected", over, &observed)?;
+            rejected(&observed)?;
+        }
+        Ok(())
     })
 }
 

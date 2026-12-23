@@ -107,7 +107,7 @@ pub(super) struct Resent {
     rss: [u64; 4],
 }
 
-/// A broker abort after the decision of 16,384 outputs, then a new owner.
+/// The broker aborts a call of 10,000 or 16,384 outputs after the decision.
 /// The new owner resends the batch in one transaction, so a committed
 /// reader sees each output key exactly once, in call order. Both
 /// collections hold the state of the call.
@@ -117,12 +117,7 @@ pub(super) struct Resent {
 #[test]
 fn a_full_call_resends_once_after_a_broker_abort() -> Result<()> {
     init_test_logging();
-    TEST_RUNTIME.block_on(async {
-        let case = Case::REQUIRED;
-        let store = MemoryDecisionStore::default();
-        let resent = Box::pin(resend(case, store, prover(case.limits()?)?, Fault::Abort)).await?;
-        exactly_once(case, &resent, End::Injected)
-    })
+    TEST_RUNTIME.block_on(check_resend(MemoryDecisionStore::default()))
 }
 
 /// The same resend with the segment row in Cassandra. The row keeps the
@@ -133,12 +128,24 @@ fn a_full_call_resends_once_after_a_broker_abort() -> Result<()> {
 fn a_full_call_resends_once_through_cassandra() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
-        let case = Case::REQUIRED;
         let shared = test_cassandra_store().await?.clone();
         let store = CassandraDecisionStore::new(shared, TEST_KEYSPACE).await?;
-        let resent = Box::pin(resend(case, store, prover(case.limits()?)?, Fault::Abort)).await?;
-        exactly_once(case, &resent, End::Injected)
+        check_resend(store).await
     })
+}
+
+async fn check_resend(store: impl DecisionStore + Clone) -> Result<()> {
+    for case in Case::large() {
+        let resent = Box::pin(resend(
+            case,
+            store.clone(),
+            prover(case.limits()?)?,
+            Fault::Abort,
+        ))
+        .await?;
+        exactly_once(case, &resent, End::Injected)?;
+    }
+    Ok(())
 }
 
 /// The same resend for 16,384 outputs whose bytes fill the call limit

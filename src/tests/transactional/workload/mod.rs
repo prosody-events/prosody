@@ -74,10 +74,19 @@ impl Case {
     /// One record over the default call limit. Admission rejects it before
     /// any decision.
     pub(super) const OVER: Self = Self::small(TRANSACTION.records + 1, TRANSACTION);
-    /// One call with the maximum number of small outputs.
-    pub(super) const REQUIRED: Self = Self::small(REQUIRED.records, REQUIRED);
     /// The full grouping target under the default call limit.
     pub(super) const TARGET: Self = Self::small(TRANSACTION.records, TRANSACTION);
+
+    /// Check the original workload and the maximum at their own limits.
+    pub(super) fn large() -> [Self; 2] {
+        [10_000, REQUIRED.records].map(|records| {
+            let call = Budget {
+                records,
+                ..REQUIRED
+            };
+            Self::small(records, call)
+        })
+    }
 
     /// `records` small outputs under the call limit `call`.
     const fn small(records: usize, call: Budget) -> Self {
