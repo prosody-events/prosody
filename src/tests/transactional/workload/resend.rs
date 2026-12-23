@@ -33,7 +33,7 @@ use crate::decision::store::{
     CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, Pending,
 };
 use crate::decision::{Decision, RecordFingerprint, SegmentKey};
-use crate::loader::{LoaderConfiguration, OutcomeReader};
+use crate::loader::{KafkaFetcher, KafkaProof, LoaderConfiguration};
 use crate::otel::SpanRelation;
 use crate::recovery::{Prove, Recovering, Sending};
 use crate::state::manager::Recover;
@@ -443,7 +443,7 @@ fn report(case: Case, resent: &Resent) -> Result<()> {
 }
 
 /// The outcome reader of a client under `limits` on the local broker.
-pub(super) fn prover(limits: Limits) -> Result<OutcomeReader> {
+pub(super) fn prover(limits: Limits) -> Result<KafkaProof> {
     let config = LoaderConfiguration {
         kafka: crate::KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?,
         group_id: "prosody-test".to_owned(),
@@ -457,5 +457,5 @@ pub(super) fn prover(limits: Limits) -> Result<OutcomeReader> {
         message_spans: SpanRelation::default(),
         responder: None,
     };
-    Ok(OutcomeReader::new(&config, limits)?)
+    Ok(KafkaProof::new(KafkaFetcher::standalone(config)?, limits))
 }

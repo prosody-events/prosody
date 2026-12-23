@@ -7,7 +7,6 @@ use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::recovery::Prove;
 use std::str::from_utf8;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// The outcome of the outputs of `targets` in the log of `broker` now.
 fn outcome(broker: &Broker, targets: &Targets) -> Result<Proof, OutcomeError> {
@@ -51,38 +50,34 @@ enum Proof {
 }
 
 impl Prove for Broker {
-    /// Answers from the log now, under one of the proof permits of the
-    /// broker. A replay keeps its permit. A proof that finds an open
-    /// transaction waits for the next change of a transaction state before
-    /// it returns [`Outcome::Unresolved`], as a real proof waits for its
-    /// reads.
-    async fn prove(
-        &self,
-        targets: &Arc<Targets>,
-        _wait: Duration,
-    ) -> Result<Outcome, OutcomeError> {
-        let permit = (self.log.permits.0.clone())
-            .acquire_owned()
-            .await
-            .map_err(|_| OutcomeError::Closed)?;
+    /// Wait for the broker to resolve an open transaction.
+    async fn prove(&self, targets: &Arc<Targets>) -> Result<Outcome, OutcomeError> {
         let mut changes = self.log.changes.subscribe();
-        let proof = outcome(self, targets);
-        let unresolved = matches!(proof, Ok(Proof::Unresolved));
-        self.log.proofs.send_modify(|proofs| {
-            proofs.total += 1;
-            proofs.unresolved += usize::from(unresolved);
-        });
-        if unresolved {
-            drop(permit);
-            // The sender lives in the log, so the wait ends at a change.
-            drop(changes.changed().await);
-            return Ok(Outcome::Unresolved);
+        loop {
+            let permit = self
+                .log
+                .permits
+                .0
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| OutcomeError::Closed)?;
+            let proof = outcome(self, targets);
+            self.log.proofs.send_modify(|proofs| {
+                proofs.total += 1;
+                proofs.unresolved += usize::from(matches!(proof, Ok(Proof::Unresolved)));
+            });
+            match proof? {
+                Proof::Committed => return Ok(Outcome::Committed),
+                Proof::Replay(records, slots) => {
+                    return Ok(Outcome::Replay(Replay::new(records, slots, permit)));
+                }
+                Proof::Unresolved => {
+                    drop(permit);
+                    changes.changed().await.map_err(|_| OutcomeError::Closed)?;
+                }
+            }
         }
-        Ok(match proof? {
-            Proof::Committed => Outcome::Committed,
-            Proof::Replay(records, slots) => Outcome::Replay(Replay::new(records, slots, permit)),
-            Proof::Unresolved => Outcome::Unresolved,
-        })
     }
 }
 

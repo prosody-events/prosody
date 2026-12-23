@@ -12,7 +12,10 @@ use super::{OutcomeError, RawRecord, Reason};
 use crate::Offset;
 use crate::decision::RecordFingerprint;
 use crate::record::RecordId;
+use parking_lot::Mutex;
+use std::mem::take;
 use std::str::from_utf8;
+use std::sync::Arc;
 
 /// A record that a read received.
 pub(super) trait Received {
@@ -36,28 +39,60 @@ pub(super) enum Proof {
     Committed,
     /// No output is visible. Keep the surviving records and their original slots.
     Replay(Vec<RawRecord>, Vec<usize>),
-    /// The evidence is not complete.
-    Unresolved,
 }
 
-/// A proof reads visible records first. Only a gap needs the full log.
-enum Scan<'a> {
-    Visible(&'a mut [bool]),
-    Verify(&'a [bool]),
+/// Only the replay pass can copy records. It charges the budget first.
+enum Scan {
+    Visible(Vec<bool>),
+    Verify(Vec<bool>),
     Replay {
-        records: &'a mut [Option<RawRecord>],
+        records: Vec<Option<RawRecord>>,
         remaining: usize,
         limit: usize,
     },
 }
 
-pub(super) struct Pass<'a> {
-    targets: &'a Targets,
-    next: &'a mut [usize],
-    scan: Scan<'a>,
+pub(super) struct Pass {
+    targets: Arc<Targets>,
+    next: Vec<usize>,
+    scan: Scan,
 }
 
-impl Pass<'_> {
+impl Pass {
+    pub(super) fn visible(&self) -> bool {
+        matches!(self.scan, Scan::Visible(_))
+    }
+
+    /// Prepare the second pass only if Kafka skipped at least one output.
+    fn needs_full_log(&mut self, max_bytes: usize) -> Result<bool, OutcomeError> {
+        let Scan::Visible(seen) = &mut self.scan else {
+            return Err(OutcomeError::Closed);
+        };
+        if seen.iter().all(|&visible| visible) {
+            return Ok(false);
+        }
+        self.scan = if seen.iter().any(|&visible| visible) {
+            Scan::Verify(take(seen))
+        } else {
+            Scan::Replay {
+                records: vec![None; self.targets.slots()],
+                remaining: max_bytes,
+                limit: max_bytes,
+            }
+        };
+        self.next.fill(0);
+        Ok(true)
+    }
+
+    fn target(&self, index: usize) -> Option<Target> {
+        let partition = self.targets.partitions().get(index)?;
+        partition.targets.get(*self.next.get(index)?).copied()
+    }
+
+    pub(super) fn next(&self, index: usize) -> Option<Offset> {
+        Some(self.target(index)?.at.offset)
+    }
+
     /// A record at a saved offset must match the exact identity.
     pub(super) fn record(
         &mut self,
@@ -111,74 +146,39 @@ impl Pass<'_> {
     /// Takes the next open output on partition `index` when `accept` holds
     /// for its offset.
     fn take(&mut self, index: usize, accept: impl Fn(Offset) -> bool) -> Option<Target> {
+        let target = self.target(index)?;
         let next = self.next.get_mut(index)?;
-        let target = *self.targets.partitions().get(index)?.targets.get(*next)?;
         accept(target.at.offset).then(|| {
             *next += 1;
             target
         })
     }
-
-    /// Whether partition `index` has no open output.
-    pub(super) fn done(&self, index: usize) -> bool {
-        match (self.next.get(index), self.targets.partitions().get(index)) {
-            (Some(&next), Some(partition)) => next >= partition.targets.len(),
-            _ => true,
-        }
-    }
 }
 
-/// Read the full log only for a gap. If any output is visible, check
-/// the gaps for contradictory evidence without copying any records.
-///
-/// # Errors
-///
-/// Returns the error of a read, or [`OutcomeError::Stopped`] when the
-/// evidence contradicts itself.
-pub(super) fn conclude(
-    targets: &Targets,
+/// A visible output proves a commit. Check gaps against the full log.
+/// Keep the surviving records in their original order for a replay.
+pub(super) async fn conclude<F: Future<Output = Result<(), OutcomeError>>>(
+    targets: &Arc<Targets>,
     max_bytes: usize,
-    committed: impl FnOnce(&mut Pass<'_>) -> Result<bool, OutcomeError>,
-    uncommitted: impl FnOnce(&mut Pass<'_>) -> Result<bool, OutcomeError>,
+    read: impl Fn(Arc<Mutex<Pass>>) -> F,
 ) -> Result<Proof, OutcomeError> {
-    let mut next = vec![0; targets.partitions().len()];
-    let mut seen = vec![false; targets.slots()];
-    if !committed(&mut Pass {
-        targets,
-        next: &mut next,
-        scan: Scan::Visible(&mut seen),
-    })? {
-        return Ok(Proof::Unresolved);
-    }
-    if seen.iter().all(|&visible| visible) {
+    let pass = Arc::new(Mutex::new(Pass {
+        targets: targets.clone(),
+        next: vec![0; targets.partitions().len()],
+        scan: Scan::Visible(vec![false; targets.slots()]),
+    }));
+    read(pass.clone()).await?;
+    if !pass.lock().needs_full_log(max_bytes)? {
         return Ok(Proof::Committed);
     }
-    next.fill(0);
-    let mut raw;
-    let scan = if seen.iter().any(|&visible| visible) {
-        raw = Vec::new();
-        Scan::Verify(&seen)
-    } else {
-        raw = vec![None; targets.slots()];
-        Scan::Replay {
-            records: &mut raw,
-            remaining: max_bytes,
-            limit: max_bytes,
-        }
+    read(pass.clone()).await?;
+    let mut pass = pass.lock();
+    let Scan::Replay { records: raw, .. } = &mut pass.scan else {
+        return Ok(Proof::Committed);
     };
-    if !uncommitted(&mut Pass {
-        targets,
-        next: &mut next,
-        scan,
-    })? {
-        return Ok(Proof::Unresolved);
-    }
-    if raw.is_empty() {
-        return Ok(Proof::Committed);
-    }
     let mut slots = Vec::with_capacity(raw.len());
     let mut records = Vec::with_capacity(raw.len());
-    for (slot, record) in raw.into_iter().enumerate() {
+    for (slot, record) in raw.drain(..).enumerate() {
         if let Some(record) = record {
             slots.push(slot);
             records.push(record);

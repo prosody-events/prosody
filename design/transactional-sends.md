@@ -133,15 +133,14 @@ memory stores. A process exit loses those stores.
 
 ## Read mixed traffic
 
-**Always use `isolation.level=read_committed` for normal reads.**
-The topic selection controls only new sends.
-Set isolation explicitly on the [consumer](../src/consumer/wiring/runtime.rs)
-and [Kafka loader](../src/loader/kafka/mod.rs). This matches the
-[librdkafka default][librdkafka-config]. No receive option or
-producer lease is necessary.
+Use `read_committed` on the [consumer](../src/consumer/wiring/runtime.rs)
+and on external readers that process new events. Topic selection controls
+only new sends.
 
-Require the same isolation on external readers and bootstrap tools.
-Only the private recovery reader may inspect aborted data.
+The [Kafka loader](../src/loader/kafka/mod.rs) uses `read_uncommitted`
+for exact offsets. Deferral and keyed state use offsets from records the
+consumer already delivered. Recovery can also request the original bytes
+of a record that Kafka aborted.
 
 [Kafka][isolation] delivers ordinary records and committed transactional
 records in partition order. It skips aborted records. An open transaction
@@ -551,23 +550,19 @@ key. Leave unrelated stages alone.
 
 ### Prove the Kafka outcome
 
-Keep this logic private to [`loader::kafka`](../src/loader/kafka/mod.rs).
-Reuse [assignment and seek](../src/loader/kafka/request.rs) with no offset
-reset. Read bytes before [decoding](../src/loader/kafka/worker.rs).
-Bypass shared caches. Create recovery readers only for a nonempty batch.
+Recovery uses the existing [loader](../src/loader/kafka/worker.rs).
+It bypasses the caches and inspects the bytes before decoding.
+One poll thread serves all requests.
 
-- Use `read_committed`. Wait until the fresh committed end exceeds the
-  target offset. Start a fresh assignment at the first saved offset.
-  Verify each exact coordinate and record ID fingerprint.
-- At the end of an idle partition,
-  check `position()` after polling. Require a valid position beyond
-  the target before treating it as skipped. Never infer progress from EOF.
-- If the committed reader passes a target, read the full log. Only
-  records that survive there can be sent again.
-- Log an error for each record absent from both reads. Skip that record.
-  A timeout, bare EOF or cached watermark cannot establish loss.
-- Stop on conflicting identities, a log end behind a saved offset, or a
-  mix of committed and aborted records.
+- Check visibility with a private `read_committed` Kafka handle.
+  Kafka sets isolation per handle. An open transaction keeps the check
+  pending. A slow read keeps its progress.
+- Verify each exact offset and record ID. A later record or a valid
+  position past the offset proves a gap. An empty poll proves nothing.
+- For a gap, use the loader's `read_uncommitted` handle to check the
+  full log. Resend only records that survived an abort.
+- Log an error for each record absent from both views. Skip that record.
+- Stop on conflicting identities or a mix of committed and aborted records.
 
 Group offsets by destination partition. Read adjacent offsets in one
 pass and restore call order from the saved slots. A retired batch can still

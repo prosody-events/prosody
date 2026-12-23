@@ -59,7 +59,7 @@ fn a_prune_drops_exactly_the_cancelled_loads(
             topic,
             partition,
             offset: i64::from(offset % 4),
-            waiter: Waiter {
+            waiter: Waiter::Load {
                 tx,
                 permit: semaphore.clone().try_acquire_owned()?,
             },

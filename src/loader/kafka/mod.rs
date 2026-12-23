@@ -1,52 +1,12 @@
-//! Kafka message loader for loading messages by offset.
+//! Load records by topic, partition and offset.
 //!
-//! This module provides [`KafkaFetcher`], which loads specific messages from
-//! Kafka by their exact offset coordinates (topic, partition, offset), and
-//! [`KafkaLoader`], which puts the cache tiers in front of it. The deferral and
-//! keyed state share the same loader.
+//! Deferral, keyed state and recovery share one [`KafkaFetcher`]. Its poll
+//! thread assigns partitions manually and never commits offsets. Ordinary
+//! loads use the caches of [`KafkaLoader`]. Recovery needs the original bytes.
 //!
-//! # Architecture
-//!
-//! - **Dedicated consumer**: Uses a separate [`BaseConsumer`] with manual
-//!   partition assignment to avoid interfering with the primary consumer's
-//!   group coordination
-//! - **Background polling thread**: Single blocking thread polls Kafka and
-//!   fulfills load requests
-//! - **Backpressure**: each request carries a loader permit, so the permits
-//!   bound the queued requests
-//! - **Lazy validation**: Detects deleted offsets by comparing requested vs
-//!   received offsets after polling
-//! - **Seek optimization**: Balances seeking cost against sequential read
-//!   bandwidth
-//!
-//! # Deleted Offset Handling
-//!
-//! Three Kafka mechanisms can make an offset unreadable:
-//!
-//! - **Truncation** (time-based retention, `delete_records`): a contiguous
-//!   prefix of the partition is removed and the Log Start Offset (LSO)
-//!   advances. Seeking to a deleted offset auto-resets to the LSO.
-//! - **Compaction**: individual messages are removed by key, leaving holes
-//!   anywhere in the log. The LSO does not move; seeking to a compacted offset
-//!   delivers the next surviving message after the hole.
-//! - **Transaction gap**: the loader reads committed records only, so it never
-//!   delivers an aborted record or a transaction marker. Seeking to one
-//!   delivers the next readable message. A load behind an open transaction
-//!   waits until the transaction ends.
-//!
-//! The loader handles all three cases identically:
-//!
-//! 1. **Assign/seek**: rdkafka automatically positions past the missing offset
-//!    in each case.
-//! 2. **Lazy validation**: when a message arrives at offset M, any pending
-//!    requests in `[pending_seek, M)` are classified as deleted.
-//! 3. **Explicit errors**: returns [`KafkaLoaderError::OffsetDeleted`] carrying
-//!    `next_offset` — the offset of the first message the broker actually
-//!    delivered. For truncation this equals the LSO. For a compaction hole or a
-//!    transaction gap, it is the next readable message after the gap.
-//!
-//! This approach avoids upfront offset validation (which requires metadata
-//! queries) and lets rdkafka handle offset recovery automatically.
+//! Retention, compaction and control records can leave gaps. When Kafka
+//! delivers a later record, [`KafkaLoaderError::OffsetDeleted`] identifies
+//! the first readable offset after the gap.
 
 use super::cassandra::CassandraTier;
 use super::tiered::{Backstop, Coordinates, RecordTier, TieredLoader};
@@ -74,7 +34,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
-use tracing::{debug, error, instrument, warn};
+use tracing::{debug, instrument, warn};
 
 use crate::Codec;
 use crate::state::RESOLVE_FANOUT;
@@ -118,23 +78,33 @@ struct PartitionState<P> {
 /// a message on one partition does not clear the flag for another.
 type ActiveRequests<P> = HashMap<(Topic, Partition), PartitionState<P>>;
 
-/// One load that waits for the poll thread. It holds its decode permit until
-/// the poll thread answers it or drops it, so the permit count bounds the
-/// request queue and the loads that wait in the poll thread.
-struct Waiter<P> {
-    tx: oneshot::Sender<Response<P>>,
-    permit: OwnedSemaphorePermit,
+/// An ordinary load holds its decode permit. A recovery check holds
+/// one place in the partition limit for its proof.
+enum Waiter<P> {
+    Load {
+        tx: oneshot::Sender<Response<P>>,
+        permit: OwnedSemaphorePermit,
+    },
+    Inspect(outcome::Inspection),
 }
 
 impl<P> Waiter<P> {
-    /// Fails the load and releases its permit.
     fn fail(self, error: KafkaLoaderError) {
-        let _ = self.tx.send(Err(error));
+        match self {
+            Self::Load { tx, .. } => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Inspect(check) => {
+                let _ = check.tx.send(Err(error.into()));
+            }
+        }
     }
 
-    /// Whether the caller cancelled the load.
     fn is_cancelled(&self) -> bool {
-        self.tx.is_closed()
+        match self {
+            Self::Load { tx, .. } => tx.is_closed(),
+            Self::Inspect(check) => check.tx.is_closed(),
+        }
     }
 }
 
@@ -146,7 +116,7 @@ mod worker;
 
 pub use config::{KafkaLoaderConfigError, KafkaLoaderConfiguration, LoaderConfiguration};
 pub use error::KafkaLoaderError;
-pub(crate) use outcome::{Outcome, OutcomeError, OutcomeReader, RawRecord, Targets};
+pub(crate) use outcome::{KafkaProof, Outcome, OutcomeError, RawRecord, Targets};
 #[cfg(test)]
 pub(crate) use outcome::{Reason, Replay};
 pub type KafkaLoaderConfigurationBuilder = config::KafkaLoaderConfigurationBuilder;
@@ -154,6 +124,9 @@ use worker::Lifecycle;
 
 /// The production [`MessageLoader`](super::MessageLoader): a memory tier, the
 /// Cassandra tier, and Kafka as the backstop.
+///
+/// Kafka reads use `read_uncommitted`. An exact offset can return a record
+/// from an open or aborted transaction.
 ///
 /// All clones share one poll thread. The first load that reaches Kafka starts
 /// it, and the thread ends after the last clone drops.
@@ -253,6 +226,12 @@ where
 }
 
 impl<C: Codec> KafkaFetcher<C> {
+    /// The memory backend has no Kafka backstop for its cached records.
+    pub(crate) fn standalone(config: LoaderConfiguration) -> Result<Self, KafkaLoaderError> {
+        let heartbeats = HeartbeatRegistry::new(config.group_id.clone(), Duration::from_mins(1));
+        Self::new(config, &heartbeats)
+    }
+
     /// Validates the consumer configuration. The poll thread starts at the
     /// first fetch.
     ///
@@ -296,7 +275,7 @@ impl<C: Codec> Backstop for KafkaFetcher<C> {
             topic,
             partition,
             offset,
-            waiter: Waiter { tx, permit },
+            waiter: Waiter::Load { tx, permit },
         })?;
 
         rx.await.map_err(|_| KafkaLoaderError::Closed)?
@@ -318,8 +297,8 @@ fn loader_capacity(max_uncommitted: usize) -> usize {
 
 /// The loader consumer's librdkafka configuration. It joins the group
 /// `{group_id}.loader` but never commits, and it fetches the rack's replica
-/// when [`LoaderConfiguration::rack`] is set. Like the primary consumer, it
-/// reads ordinary records and committed transactional records only.
+/// when [`LoaderConfiguration::rack`] is set. Exact offsets can refer to
+/// aborted records that recovery must send again.
 ///
 /// Point lookups do not benefit from prefetch, so the queue holds one message.
 /// A full queue postpones the next fetch by `fetch.queue.backoff.ms`, and the
@@ -335,7 +314,7 @@ fn client_config(config: &LoaderConfiguration, client_id: &str) -> ClientConfig 
     client_config
         .set("client.id", client_id)
         .set("group.id", format!("{}.loader", config.group_id))
-        .set("isolation.level", "read_committed")
+        .set("isolation.level", "read_uncommitted")
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "earliest")

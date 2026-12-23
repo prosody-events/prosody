@@ -27,8 +27,6 @@ pub(super) struct PartitionTargets {
     pub(super) targets: Vec<Target>,
     /// The output with the lowest saved offset.
     pub(super) first: At,
-    /// The output with the highest saved offset.
-    pub(super) last: At,
 }
 
 /// The outputs of a decision that has at least one output, grouped by
@@ -75,12 +73,10 @@ impl Targets {
             })
             .filter_map(|group| {
                 let (_, lowest) = group.first()?;
-                let (_, highest) = group.last()?;
                 Some(PartitionTargets {
                     topic: lowest.destination.name,
                     partition: lowest.partition,
                     first: at(lowest),
-                    last: at(highest),
                     targets: group
                         .iter()
                         .map(|&(slot, output)| Target {

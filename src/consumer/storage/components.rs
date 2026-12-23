@@ -154,7 +154,7 @@ where
         let trigger = CassandraTriggerStoreProvider::with_store(store.clone(), keyspace)
             .await
             .map_err(creation_error)?;
-        let sends = keyed_state.sends(&trigger).await?;
+        let sends = keyed_state.sends(&trigger, loader.backstop.clone()).await?;
         Ok::<_, ConsumerError>((trigger, sends))
     };
     let ((trigger, sends), dedup_queries, routes, cache) = try_join!(

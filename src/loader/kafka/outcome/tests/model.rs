@@ -4,9 +4,9 @@
 //! the outputs of the batch. Each output committed or aborted, and
 //! compaction can remove it. The model derives what a `read_committed` and a
 //! `read_uncommitted` read observe, interleaves the partitions, and can cut
-//! either read short, as a timeout does. The byte limit of the proof is the
+//! either read short, as cancellation does. The byte limit of the proof is the
 //! size of the batch, one byte less, or unbounded. The proof must equal the
-//! model, or be [`Proof::Unresolved`] when a read was cut. The copies never
+//! model, or return [`OutcomeError::Closed`] when a read was cut. The copies never
 //! pass the byte limit, so the pass must count each record before it copies
 //! the record.
 
@@ -15,6 +15,7 @@ use super::super::targets::PartitionTargets;
 use super::*;
 use crate::test_util::ModelProperty;
 use color_eyre::Result;
+use futures::executor::block_on;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::cell::Cell;
 
@@ -51,9 +52,9 @@ struct Case {
     picks: Vec<u8>,
     /// The choices that order the outputs into slots.
     order: Vec<u8>,
-    /// Where a timeout cuts the `read_committed` read.
+    /// Where cancellation cuts the `read_committed` read.
     committed_cut: Option<u8>,
-    /// Where a timeout cuts the `read_uncommitted` read.
+    /// Where cancellation cuts the `read_uncommitted` read.
     uncommitted_cut: Option<u8>,
     /// Whether the byte limit is the size of the batch, one byte less, or
     /// unbounded.
@@ -91,9 +92,9 @@ struct Logs {
     slots: Vec<(Partition, Offset)>,
     /// The choices that interleave the partitions of each read.
     picks: Vec<u8>,
-    /// Where a timeout cuts the `read_committed` read.
+    /// Where cancellation cuts the `read_committed` read.
     committed_cut: Option<u8>,
-    /// Where a timeout cuts the `read_uncommitted` read.
+    /// Where cancellation cuts the `read_uncommitted` read.
     uncommitted_cut: Option<u8>,
     /// The byte limit of the proof.
     max_bytes: usize,
@@ -119,7 +120,7 @@ fn matches_model(case: Case) -> Result<bool> {
     let proof = prove(&targets, &logs, &cut);
     let expected = logs.expected();
     let matches = match (&proof, expected) {
-        (Ok(Proof::Unresolved), _) => cut.get(),
+        (Err(OutcomeError::Closed), _) => cut.get(),
         (Ok(proof), Ok(expected)) => *proof == expected,
         (Err(error), Err(expected)) => stop(error) == Some(expected),
         _ => false,
@@ -136,44 +137,43 @@ fn stop(error: &OutcomeError) -> Option<Stop> {
     }
 }
 
-/// Proves the outcome from the reads of the model logs, as
-/// [`read::outcome`](super::super::read) does after its offset checks. Sets
-/// `cut` when a read stops at its cut.
+/// Stop at the cut to simulate cancellation.
 fn prove(targets: &Arc<Targets>, logs: &Logs, cut: &Cell<bool>) -> Result<Proof, OutcomeError> {
-    conclude(
-        targets,
-        logs.max_bytes,
-        |pass| drive(pass, logs.events(targets, true), logs.committed_cut, cut),
-        |pass| drive(pass, logs.events(targets, false), logs.uncommitted_cut, cut),
-    )
+    block_on(conclude(targets, logs.max_bytes, |pass| async move {
+        let mut pass = pass.lock();
+        let visible = pass.visible();
+        let at = if visible {
+            logs.committed_cut
+        } else {
+            logs.uncommitted_cut
+        };
+        drive(&mut pass, logs.events(targets, visible), at, cut)
+    }))
 }
 
-/// Applies `events` to `pass` until every output has evidence. A cut stops
-/// the read before event `at`, sets `cut`, and returns `false` as a timeout
-/// does. A read that ends with no cut and no evidence also returns `false`,
-/// which the property rejects.
 fn drive(
     pass: &mut Pass,
     events: Vec<Event>,
     at: Option<u8>,
     cut: &Cell<bool>,
-) -> Result<bool, OutcomeError> {
+) -> Result<(), OutcomeError> {
     let partitions = PARTITIONS;
-    let done = |pass: &Pass| (0..partitions).all(|index| pass.done(index));
+    let done = |pass: &Pass| (0..partitions).all(|index| pass.next(index).is_none());
     for (count, event) in events.into_iter().enumerate() {
         if done(pass) {
-            return Ok(true);
+            return Ok(());
         }
         if at.is_some_and(|at| count >= usize::from(at)) {
             cut.set(true);
-            return Ok(false);
+            return Err(OutcomeError::Closed);
         }
         match event {
             Event::Record(index, seen) => pass.record(index, &seen)?,
             Event::Position(index, offset) => pass.position(index, offset),
         }
     }
-    Ok(done(pass))
+    assert!(done(pass));
+    Ok(())
 }
 
 impl Logs {

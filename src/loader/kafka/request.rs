@@ -53,27 +53,12 @@ pub(super) fn handle_request<P>(
     );
 }
 
-/// Seeks partitions to their first active offset when beneficial.
+/// Seek when a sequential read costs more than a seek or cannot reach the
+/// target. Let a pending seek finish unless an earlier request arrives.
+/// A repeated seek can prevent Kafka from reaching the new log start.
 ///
-/// Seeks are a performance optimization: reading 100 messages (~1-10ms) is
-/// faster than seeking (~10-100ms) when within the discard threshold.
-///
-/// **Strategy:** Seeks to deleted offsets succeed and auto-position at LSO
-/// (same as assign behavior). Lazy validation in [`process_poll_result`]
-/// detects deletions when messages arrive. Seek failures (network errors,
-/// Kafka down) trigger retry via the caller's continue loop.
-///
-/// Partitions whose `pending_seek` flag is already set are skipped: a seek is
-/// only materialised (position advances out of Invalid) after the consumer
-/// receives a message from the broker. Re-seeking before that point resets the
-/// consumer back to the (possibly deleted) target offset on every iteration,
-/// preventing the broker's auto-reset from delivering the LSO message.
-/// `pending_seek` is set here for each partition whose seek succeeds and is
-/// cleared in [`process_poll_result`] when a message is received.
-///
-/// On a seek failure, the caller must NOT poll — the consumer's position is
-/// unknown and polling would risk misclassifying pending offsets as deleted.
-/// The caller should retry the seek on the next iteration.
+/// After a failed seek, retry before the next poll. A poll at an unknown
+/// position can report a false gap.
 pub(super) fn seek_to_first_active_offset<P>(
     active: &mut ActiveRequests<P>,
     consumer: &BaseConsumer<LogContext>,
@@ -192,15 +177,8 @@ pub(super) fn seek_to_first_active_offset<P>(
     Ok(())
 }
 
-/// Assigns a partition at the requested offset.
-///
-/// The `auto.offset.reset` setting of `consumer` decides what happens when
-/// Kafka deleted the offset. The loader resets to the Log Start Offset (LSO),
-/// and lazy validation in [`process_poll_result`] detects this case by
-/// comparing requested and received offsets.
-///
-/// `incremental_assign` adds to the existing assignments. It pairs with the
-/// `incremental_unassign` in [`unassign_partition`].
+/// Assign the partition at the requested offset. Kafka resets to the log
+/// start if retention has removed that offset.
 pub(super) fn assign_partition(
     consumer: &BaseConsumer<LogContext>,
     topic: Topic,

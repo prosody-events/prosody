@@ -1,12 +1,10 @@
 //! The errors of an outcome proof.
 
+use super::super::KafkaLoaderError;
 use crate::decision::{BatchId, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::{Offset, Partition, Topic};
-use rdkafka::error::KafkaError;
 use std::fmt::{self, Display, Formatter};
-use std::io;
-use std::sync::Arc;
 use thiserror::Error;
 
 /// The coordinates of one output. A report names them, never a payload.
@@ -28,8 +26,6 @@ pub(crate) enum Reason {
     Mixed,
     /// The record at a saved offset has another identity.
     Mismatch,
-    /// The full log ends before a saved offset.
-    Truncated,
 }
 
 /// The error of an outcome proof.
@@ -70,21 +66,13 @@ pub(crate) enum OutcomeError {
         max_bytes: usize,
     },
 
-    /// A Kafka request failed.
-    #[error("Kafka error: {0:#}")]
-    Kafka(#[from] KafkaError),
-
-    /// The thread for the reads did not start.
-    #[error("failed to start the thread that reads the Kafka outcome: {0:#}")]
-    Thread(Arc<io::Error>),
+    /// The loader could not read a saved offset.
+    #[error(transparent)]
+    Loader(#[from] KafkaLoaderError),
 
     /// The reads stopped with no answer.
     #[error("the reads of the Kafka outcome stopped with no answer")]
     Closed,
-
-    /// Failed to retrieve the hostname for the consumer client id.
-    #[error("failed to get hostname: {0:#}")]
-    Hostname(Arc<whoami::Error>),
 }
 
 impl Display for At {
@@ -98,7 +86,6 @@ impl Display for Reason {
         f.write_str(match self {
             Self::Mixed => "some outputs committed and others did not",
             Self::Mismatch => "the record at the saved offset has another identity",
-            Self::Truncated => "the log no longer holds the saved offset",
         })
     }
 }
@@ -107,9 +94,8 @@ impl ClassifyError for OutcomeError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
             Self::Stopped { .. } => ErrorCategory::Permanent,
-            Self::Kafka(error) => error.classify_error(),
-            Self::Oversized { .. } | Self::Thread(_) | Self::Closed => ErrorCategory::Transient,
-            Self::Hostname(_) => ErrorCategory::Terminal,
+            Self::Loader(error) => error.classify_error(),
+            Self::Oversized { .. } | Self::Closed => ErrorCategory::Transient,
         }
     }
 }

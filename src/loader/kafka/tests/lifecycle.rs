@@ -299,16 +299,8 @@ fn a_failed_start_lets_the_next_load_start_again() -> Result<()> {
 #[quickcheck]
 fn an_idle_poll_loop_beats_before_a_stall(threshold_millis: u32, busy: bool) -> bool {
     let threshold = Duration::from_millis(u64::from(threshold_millis) + 1);
-    let mut active = ActiveRequests::<()>::default();
-    if busy {
-        active.insert(
-            (*TOPIC, 0_i32),
-            PartitionState {
-                offsets: BTreeMap::new(),
-                pending_seek: None,
-            },
-        );
-    }
-    let wait = request_wait(&active, &Heartbeat::new("kafka loader", threshold));
-    wait.is_zero() == busy && wait < threshold
+    let heartbeat = Heartbeat::new("kafka loader", threshold);
+    let wait = request_wait(!busy, false, &heartbeat);
+    let poll = request_wait(!busy, true, &heartbeat);
+    wait.is_zero() == busy && poll.is_zero() == busy && poll <= wait && wait < threshold
 }

@@ -8,10 +8,11 @@ use crate::consumer::error::{ConsumerError, KeyedStateInitError, RoutingError};
 use crate::consumer::middleware::deduplication::{
     CassandraDeduplicationStoreProvider, MemoryDeduplicationStoreProvider,
 };
-use crate::consumer::storage::SegmentRows;
+use crate::consumer::startup::MaxUncommitted;
+use crate::consumer::storage::{SegmentRows, StoreCreationError};
 use crate::error::ClassifyError;
 use crate::kafka::{LogContext, base_config};
-use crate::loader::{KafkaLoader, MemoryLoader};
+use crate::loader::{KafkaFetcher, KafkaLoader, LoaderConfiguration, MemoryLoader};
 use crate::state::cassandra::CassandraPublicationStore;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state::fjall::{FjallClient, OwnedPartitions};
@@ -58,6 +59,7 @@ pub(crate) struct KeyedStateInputs {
     dedup_ttl: CompactDuration,
     /// The inputs of the transactional sends of the client.
     sends: SendInputs,
+    loader: LoaderConfiguration,
 }
 
 impl KeyedStateInputs {
@@ -98,6 +100,11 @@ impl KeyedStateInputs {
             mock: consumer_config.kafka.is_mock(),
             dedup_ttl: CompactDuration::from(dedup_ttl),
             sends: SendInputs::new(consumer_config)?,
+            loader: LoaderConfiguration::for_consumer(
+                consumer_config,
+                MaxUncommitted::without_scheduler(consumer_config),
+                None,
+            ),
         })
     }
 
@@ -111,6 +118,7 @@ impl KeyedStateInputs {
     pub(in crate::consumer) async fn sends<C: Codec, P: SegmentRows>(
         &self,
         triggers: &P,
+        loader: KafkaFetcher<C>,
     ) -> Result<ClientSends<C, P::Rows>, ConsumerError> {
         let (version, registry, group) = (
             self.version.clone(),
@@ -119,6 +127,7 @@ impl KeyedStateInputs {
         );
         Ok(ClientSends::new(
             &self.sends,
+            loader,
             triggers.rows().await?,
             version,
             registry,
@@ -236,7 +245,9 @@ where
 {
     // `cells` and `identities` come from the shared bundle. A reader built from
     // the same bundle observes this consumer's committed writes.
-    let sends = keyed_state.sends(triggers).await?;
+    let kafka =
+        KafkaFetcher::standalone(keyed_state.loader.clone()).map_err(StoreCreationError::from)?;
+    let sends = keyed_state.sends(triggers, kafka).await?;
     let backend = MemoryStateBackendFactory::new(cells, identities, dedup_provider, routes, sends);
     Ok(keyed_state.provider(backend, loader))
 }

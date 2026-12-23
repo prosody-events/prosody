@@ -1,33 +1,17 @@
-//! Proof of the Kafka outcome of a decided transactional batch.
-//!
-//! A new owner of a source partition can find a saved [`Decision`]. The
-//! transaction of that batch committed, aborted, or is still open. Elapsed
-//! time proves none of these. [`OutcomeReader::prove`] reads the saved offsets
-//! and returns an [`Outcome`] only from evidence that the broker gives now:
-//!
-//! A visible record proves a commit. A gap requires a second read of
-//! the full log. Only records present there and absent from the committed
-//! log need a resend. Recovery skips records absent from both logs.
-//!
-//! A timeout, an end of partition, or a cached watermark proves neither, so
-//! the reader returns [`Outcome::Unresolved`] and the caller tries again.
-//! Evidence that no transaction can give stops recovery with a
-//! [`OutcomeError::Stopped`] error.
-//!
-//! The reader uses its own consumers, with no offset reset and no cache. It
-//! creates them only for a batch with outputs, and it never uses a producer.
+//! Recovery checks saved offsets before it sends any record again.
+//! The loader checks visibility first. Only a gap needs the full log.
+//! Recovery skips records that Kafka removed from both views.
 
-use super::{LoaderConfiguration, client_config};
+use super::{KafkaFetcher, Request, Waiter};
 use crate::decision::limits::Limits;
 use crate::recovery::Prove;
-use crate::{Partition, Topic};
-use pass::record_bytes;
-use rdkafka::config::ClientConfig;
+use crate::{Codec, JsonCodec, Partition, Topic};
+use educe::Educe;
+use futures::{TryStreamExt, stream};
+use pass::{Proof, conclude, record_bytes};
+pub(super) use read::Inspection;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::error;
-use whoami::hostname;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 mod error;
 mod pass;
@@ -39,10 +23,10 @@ mod tests;
 pub(crate) use error::{At, OutcomeError, Reason};
 pub(crate) use targets::Targets;
 
-/// The most proofs that one reader and its clones run at a time. Each proof
-/// holds a thread and two consumers until its reads stop. Later proofs wait
-/// for a permit.
+/// A permit bounds both the concurrent reads and the retained replay bytes.
 const PROOFS: usize = 8;
+const PARTITIONS: usize = 32;
+pub(super) const REQUESTS: usize = PROOFS * PARTITIONS;
 
 /// The result of one proof.
 #[derive(Debug)]
@@ -51,9 +35,6 @@ pub(crate) enum Outcome {
     Committed,
     /// No output is visible. Only the surviving records can be sent again.
     Replay(Replay),
-    /// The evidence is not complete. The transaction can still be open, or a
-    /// read did not finish in time.
-    Unresolved,
 }
 
 /// The records of an aborted batch, in the order of the outputs in the
@@ -122,73 +103,62 @@ impl RawRecord {
     }
 }
 
-/// Proves the outcome of decided batches. It holds no consumer between
-/// proofs.
-///
-/// A client makes one reader and gives a clone to each partition. The clones
-/// share one limit of [`PROOFS`] concurrent proofs.
-#[derive(Clone, Debug)]
-pub(crate) struct OutcomeReader {
-    client: ClientConfig,
+/// Recovery shares the loader and its poll thread with ordinary lookups.
+/// Each proof can hold at most one batch of raw records.
+#[derive(Educe)]
+#[educe(Clone(bound()))]
+pub(crate) struct KafkaProof<C: Codec = JsonCodec> {
+    loader: KafkaFetcher<C>,
     proofs: Arc<Semaphore>,
     max_bytes: usize,
 }
 
-impl OutcomeReader {
-    /// A reader for the brokers of `config`. Each proof copies at most the
-    /// call bytes of `limits` in raw records. No batch of the client holds
-    /// more.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the hostname for the client id is unavailable,
-    /// or when librdkafka rejects the configuration.
-    pub(crate) fn new(config: &LoaderConfiguration, limits: Limits) -> Result<Self, OutcomeError> {
-        let client_id = hostname().map_err(|error| OutcomeError::Hostname(Arc::new(error)))?;
-        let mut client = client_config(config, &client_id);
-        client
-            .set("auto.offset.reset", "error")
-            .set("enable.partition.eof", "false");
-        client.create_native_config()?;
-        Ok(Self {
-            client,
+impl<C: Codec> KafkaProof<C> {
+    pub(crate) fn new(loader: KafkaFetcher<C>, limits: Limits) -> Self {
+        Self {
+            loader,
             proofs: Arc::new(Semaphore::new(PROOFS)),
             max_bytes: limits.call().bytes,
-        })
+        }
     }
 }
 
-impl Prove for OutcomeReader {
-    /// Proves the outcome of the transaction of `targets`. The proof waits
-    /// for a permit, and then reads for up to `wait`. It returns
-    /// [`Outcome::Unresolved`] only after `wait` passes with no complete
-    /// evidence, so the caller can try again at once.
-    ///
-    /// The reads run on a thread of their own. If the caller drops the proof, the
-    /// reads stop within about five seconds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OutcomeError::Stopped`] for evidence that no transaction can
-    /// give, [`OutcomeError::Oversized`] for records over the byte limit, and
-    /// a Kafka error when a broker request fails.
-    async fn prove(&self, targets: &Arc<Targets>, wait: Duration) -> Result<Outcome, OutcomeError> {
-        let permit = Arc::clone(&self.proofs)
+impl<C: Codec> Prove for KafkaProof<C> {
+    async fn prove(&self, targets: &Arc<Targets>) -> Result<Outcome, OutcomeError> {
+        let permit = self
+            .proofs
+            .clone()
             .acquire_owned()
             .await
-            // Nothing closes the semaphore, so this error cannot occur.
             .map_err(|_| OutcomeError::Closed)?;
-        let deadline = Instant::now() + wait;
-        let outcome = read::outcome(&self.client, targets, self.max_bytes, permit, deadline)
-            .await
-            .inspect_err(|error| {
-                if matches!(error, OutcomeError::Oversized { .. }) {
-                    error!(
-                        %error,
-                        "Use a client release that supports a larger byte limit."
-                    );
-                }
-            })?;
-        Ok(outcome)
+        let proof = conclude(targets, self.max_bytes, |pass| async move {
+            let pass = &pass;
+            let partitions = targets.partitions().iter().enumerate();
+            stream::iter(partitions.map(Ok))
+                .try_for_each_concurrent(PARTITIONS, |(index, partition)| async move {
+                    let (tx, rx) = oneshot::channel();
+                    self.loader.lifecycle.lock().load(Request {
+                        topic: partition.topic,
+                        partition: partition.partition,
+                        offset: partition.first.offset,
+                        waiter: Waiter::Inspect(Inspection {
+                            pass: pass.clone(),
+                            index,
+                            tx,
+                        }),
+                    })?;
+                    rx.await.map_err(|_| OutcomeError::Closed)?
+                })
+                .await
+        })
+        .await?;
+        Ok(match proof {
+            Proof::Committed => Outcome::Committed,
+            Proof::Replay(records, slots) => Outcome::Replay(Replay {
+                records,
+                slots,
+                _permit: permit,
+            }),
+        })
     }
 }

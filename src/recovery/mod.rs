@@ -16,8 +16,8 @@
 //!   offsets in one update before it requests the commit. The batch keeps its
 //!   identity. With no surviving records, recovery skips the transaction.
 //!   It retires all sources in both cases.
-//! - **Unresolved.** The transaction can still be open. Recovery proves again.
-//!   Elapsed time never proves an abort.
+//!
+//! An open transaction keeps the proof pending.
 //!
 //! The clear of the row comes last. Only then can the partition decide its
 //! next batch. Evidence that no transaction can give stops recovery, keeps
@@ -42,19 +42,14 @@ use crate::timers::store::{SegmentVersion, TriggerStore};
 use std::error::Error;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::warn;
 
 mod keyed;
 mod partition;
 
 pub(crate) use keyed::Keyed;
 pub(crate) use partition::{Recovering, Sending};
-
-/// The longest read of one proof. A proof without complete evidence then
-/// returns, and recovery proves again.
-const WAIT: Duration = Duration::from_secs(5);
 
 /// The step that raises the segment version on assignment.
 const RAISE: Step<'static> = Step {
@@ -92,7 +87,7 @@ const RESEND: Step<'static> = Step {
 /// Proves the Kafka outcome of a decision from the brokers.
 pub(crate) trait Prove: Send + Sync {
     /// Proves the outcome of the transaction of `targets`, the outputs of a
-    /// decision. The proof uses no producer, and reads for up to `wait`.
+    /// decision. The proof waits for Kafka to resolve the transaction.
     ///
     /// `targets` is never empty. A valid decision always has an output, so a
     /// decision without one is corrupt data. Recovery then stops before any
@@ -109,7 +104,6 @@ pub(crate) trait Prove: Send + Sync {
     fn prove(
         &self,
         targets: &Arc<Targets>,
-        wait: Duration,
     ) -> impl Future<Output = Result<Outcome, OutcomeError>> + Send;
 }
 
@@ -191,14 +185,13 @@ where
         let transactions = self.transactions.ok_or(RecoveryError::NoProducer)?;
 
         loop {
-            let targets = Targets::new(segment, &decision)?;
-            let replay = match self
-                .prove(segment, &Arc::new(targets), &decision, &alert)
-                .await?
-            {
-                Outcome::Committed => break,
-                Outcome::Unresolved => continue,
-                Outcome::Replay(replay) => replay,
+            let targets = Arc::new(Targets::new(segment, &decision)?);
+            let prove = || self.prover.prove(&targets);
+            let replay = match retry_step(&alert, lost, PROVE, prove).await {
+                StepOutcome::Done(Outcome::Committed) => break,
+                StepOutcome::Done(Outcome::Replay(replay)) => replay,
+                StepOutcome::Skip(error) => return Err(RecoveryError::Outcome(error)),
+                StepOutcome::Abandon => return Err(RecoveryError::Revoked),
             };
             let records = replay.records();
             let intent = if records.is_empty() {
@@ -236,32 +229,6 @@ where
 
         self.keyed.retire(decision.runs(), &alert, lost).await?;
         Ok(writer.write(Update::CLEAR, &alert, lost).await?)
-    }
-
-    /// Proves the outcome of `decision` until the proof succeeds or stops.
-    async fn prove<E: Error + 'static>(
-        &self,
-        segment: SegmentKey,
-        targets: &Arc<Targets>,
-        decision: &Decision,
-        alert: &RetryAlert,
-    ) -> Result<Outcome, RecoveryError<E, C::Error>> {
-        let lost = || !self.owner.owned();
-        let prove = || self.prover.prove(targets, WAIT);
-        match retry_step(alert, lost, PROVE, prove).await {
-            StepOutcome::Done(Outcome::Unresolved) => {
-                debug!(
-                    ?segment,
-                    batch = ?decision.batch(),
-                    "The transaction of a decided batch has no proven outcome yet. Prosody proves \
-                     it again."
-                );
-                Ok(Outcome::Unresolved)
-            }
-            StepOutcome::Done(outcome) => Ok(outcome),
-            StepOutcome::Skip(error) => Err(RecoveryError::Outcome(error)),
-            StepOutcome::Abandon => Err(RecoveryError::Revoked),
-        }
     }
 
     /// Sends `records` again in a fresh transaction. Returns the open

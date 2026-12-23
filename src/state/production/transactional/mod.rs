@@ -1,7 +1,7 @@
 //! The transactional sends that a client shares across its partitions.
 
 use crate::consumer::partition::{Assignment, ShutdownPhase};
-use crate::consumer::startup::{MaxUncommitted, TRANSACTION_TIMEOUT};
+use crate::consumer::startup::TRANSACTION_TIMEOUT;
 use crate::consumer::{
     ConsumerConfiguration, TransactionalLimitError, TransactionalProducer, decision_limits,
 };
@@ -10,7 +10,7 @@ use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::DecisionStore;
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::loader::{LoaderConfiguration, OutcomeError, OutcomeReader};
+use crate::loader::{KafkaFetcher, KafkaProof};
 use crate::producer::ProducerConfiguration;
 use crate::producer::transaction::{
     Factory, FactoryError, KafkaFactory, TransactionConfiguration, Transactions,
@@ -26,7 +26,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 /// The transactional sends of one partition of a client.
-pub(crate) type PartitionSends<C, S> = Recovering<KafkaFactory<C>, Assignment, OutcomeReader, S>;
+pub(crate) type PartitionSends<C, S> = Recovering<KafkaFactory<C>, Assignment, KafkaProof<C>, S>;
 
 /// What each partition of a client needs to recover and to send
 /// transactionally. Clones share the producers and the decision store.
@@ -40,7 +40,7 @@ pub(crate) struct ClientSends<C: Codec, S> {
     pub(crate) transactions: Option<Arc<Transactions<KafkaFactory<C>>>>,
     /// The source topics whose handlers send transactionally.
     pub(crate) selected: Arc<[Topic]>,
-    pub(crate) prover: OutcomeReader,
+    pub(crate) prover: KafkaProof<C>,
     pub(crate) store: S,
     pub(crate) settings: Settings,
     pub(crate) registry: Arc<CollectionDefRegistry>,
@@ -70,10 +70,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`SendsInitError`] when the producers or the reader of Kafka
-    /// outcomes cannot start.
+    /// Returns [`SendsInitError`] when the producers cannot start.
     pub(crate) fn new(
         inputs: &SendInputs,
+        loader: KafkaFetcher<C>,
         store: S,
         version: Arc<str>,
         registry: Arc<CollectionDefRegistry>,
@@ -98,7 +98,7 @@ where
         Ok(Self {
             transactions,
             selected: inputs.selected.clone(),
-            prover: OutcomeReader::new(&inputs.loader, inputs.limits)?,
+            prover: KafkaProof::new(loader, inputs.limits),
             store,
             settings,
             registry,
@@ -149,7 +149,6 @@ pub(crate) struct SendInputs {
     producer: Option<(ProducerConfiguration, TelemetrySender)>,
     max_concurrent_transactions: NonZeroU16,
     selected: Arc<[Topic]>,
-    loader: LoaderConfiguration,
     limits: Limits,
 }
 
@@ -161,7 +160,6 @@ impl SendInputs {
     /// Returns [`SendsInitError`] for limits that the consumer
     /// validation rejects.
     pub(crate) fn new(consumer: &ConsumerConfiguration) -> Result<Self, SendsInitError> {
-        let max_uncommitted = MaxUncommitted::without_scheduler(consumer);
         let selected = (consumer.transactional_sends_from_topics.iter())
             .map(|topic| Topic::from(topic.as_str()))
             .collect();
@@ -169,7 +167,6 @@ impl SendInputs {
             producer: None,
             max_concurrent_transactions: consumer.max_concurrent_transactions,
             selected,
-            loader: LoaderConfiguration::for_consumer(consumer, max_uncommitted, None),
             limits: decision_limits(consumer)?,
         })
     }
@@ -190,10 +187,6 @@ pub(crate) enum SendsInitError {
     /// The pool of transactional producers cannot start.
     #[error("the pool of transactional producers cannot start: {0:#}")]
     Pool(#[from] BuildError),
-
-    /// The reader of Kafka outcomes cannot start.
-    #[error("the reader of transactional outcomes cannot start: {0:#}")]
-    Prover(#[from] OutcomeError),
 
     /// The per-call settings are not supported.
     #[error(transparent)]

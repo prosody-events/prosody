@@ -1,10 +1,5 @@
-//! An open transaction blocks later records on its partition.
-//! Both read paths resume after Kafka commits or aborts it.
-//!
-//! The records and the marker of an aborted transaction leave offsets without
-//! a readable record. The loader answers each such offset with the next
-//! readable offset. The consumer commits past the gap only after it handles
-//! every earlier record.
+//! The consumer waits for a commit. The loader can read any data record
+//! by exact offset, even if the transaction is open or Kafka aborted it.
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use common::kafka::{BOOTSTRAP, ConsumerEnv};
@@ -24,7 +19,6 @@ use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
 use rdkafka::{ClientConfig, TopicPartitionList};
 use serde_json::{Value, json};
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::select;
@@ -103,7 +97,7 @@ impl EventHandler for GatedHandler {
 /// Check both outcomes of an open transaction. Then hold one source
 /// across an aborted transaction on the same partition.
 #[tokio::test]
-async fn consumer_and_loader_wait_for_open_transactions_and_cross_gaps() -> Result<()> {
+async fn only_the_consumer_waits_for_commit_and_skips_aborted_records() -> Result<()> {
     init_test_logging();
 
     let (offsets_tx, mut offsets) = channel(8);
@@ -160,7 +154,7 @@ async fn consumer_and_loader_wait_for_open_transactions_and_cross_gaps() -> Resu
         let free = send(&ordinary, topic, "held", json!({})).await?;
         let held = send(&ordinary, topic, "held", json!({ "hold": true })).await?;
         transactional.begin_transaction()?;
-        send(&transactional, topic, "aborted", json!({})).await?;
+        let first_aborted = send(&transactional, topic, "aborted", json!({})).await?;
         let aborted = send(&transactional, topic, "aborted", json!({})).await?;
         let producer = transactional.clone();
         spawn_blocking(move || producer.abort_transaction(HANG_GUARD)).await??;
@@ -174,7 +168,13 @@ async fn consumer_and_loader_wait_for_open_transactions_and_cross_gaps() -> Resu
         }
         seen.sort_unstable();
         ensure!(seen == [free, held, last], "handled {seen:?}");
-        check_loads(&loader, topic, free, &[free, held, last]).await?;
+        check_loads(
+            &loader,
+            topic,
+            free,
+            &[free, held, first_aborted, aborted, last],
+        )
+        .await?;
 
         await_committed(&committed, topic, held).await?;
         gate.notify_one();
@@ -194,9 +194,7 @@ async fn consumer_and_loader_wait_for_open_transactions_and_cross_gaps() -> Resu
     outcome
 }
 
-/// Both readers must see the earlier record while the later load waits.
-/// The group commit confirms progress. One key keeps the handler calls in
-/// partition order.
+/// Only the consumer waits for the transaction to end.
 async fn check_open_transactions(
     topic: Topic,
     ordinary: &FutureProducer,
@@ -213,14 +211,11 @@ async fn check_open_transactions(
 
         let first = expect_event(offsets, HANG_GUARD).await?;
         ensure!(first == before, "handled {first} instead of {before}");
-        let mut waiting = pin!(load(loader, topic, later));
         select! {
             biased;
-            answer = &mut waiting => bail!("loaded {answer:?} past the open transaction"),
             early = offsets.recv() => bail!("handled {early:?} past the open transaction"),
             progress = async {
-                let answer = load(loader, topic, before).await?;
-                ensure!(answer == Ok(before), "the earlier load answered {answer:?}");
+                check_loads(loader, topic, before, &[before, inside, later]).await?;
                 await_committed(committed, topic, inside).await
             } => progress?,
         }
@@ -231,9 +226,6 @@ async fn check_open_transactions(
             End::Abort => producer.abort_transaction(HANG_GUARD),
         })
         .await??;
-        let answer = waiting.await?;
-        ensure!(answer == Ok(later), "the waiting load answered {answer:?}");
-
         let last = after_marker(ordinary, committed, topic, later + 1).await?;
         let readable: &[Offset] = match end {
             End::Commit => &[inside, later, last],
@@ -243,7 +235,7 @@ async fn check_open_transactions(
             let actual = expect_event(offsets, HANG_GUARD).await?;
             ensure!(actual == expected, "handled {actual} instead of {expected}");
         }
-        check_loads(loader, topic, inside, readable).await?;
+        check_loads(loader, topic, inside, &[inside, later, last]).await?;
 
         await_committed(committed, topic, last + 1).await?;
         let extra = offsets.try_recv();
