@@ -9,7 +9,6 @@ use crate::heartbeat::Heartbeat;
 use crate::kafka::{is_connection_failure, log_error};
 use rdkafka::types::RDKafkaErrorCode;
 use std::iter::once;
-use std::mem::take;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread;
 
@@ -179,15 +178,7 @@ fn poll<C: Codec>(
             true
         }
         Some(Err(error)) => {
-            log_error(&error, "message loader poll failed");
-            if !retried(&error) {
-                // A failed fetch can hide a record. No later gap proves its absence.
-                for state in active.values_mut() {
-                    for waiter in take(&mut state.offsets).into_values().flatten() {
-                        waiter.fail(KafkaLoaderError::Kafka(error.clone()));
-                    }
-                }
-            }
+            poll_failed(active, &error);
             return false;
         }
         None => false,
@@ -206,6 +197,19 @@ fn poll<C: Codec>(
         }
     }
     received
+}
+
+/// A poll error has no record coordinates. It cannot reject an ordinary load.
+/// Discard incomplete evidence so recovery checks visibility again.
+pub(super) fn poll_failed<P>(active: &mut ActiveRequests<P>, error: &KafkaError) {
+    log_error(error, "message loader poll failed");
+    if !retried(error) {
+        for state in active.values_mut() {
+            for waiters in state.offsets.values_mut() {
+                waiters.retain(|waiter| matches!(waiter, Waiter::Load { .. }));
+            }
+        }
+    }
 }
 
 pub(super) fn retried(error: &KafkaError) -> bool {
