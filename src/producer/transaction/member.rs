@@ -5,17 +5,15 @@ use super::lease::Failure;
 use super::{SendError, TransactionConfiguration};
 use crate::Codec;
 use crate::batch::{EnqueueError, Record};
-use crate::coordinator::{DestinationError, describe};
 use crate::kafka::LogContext;
 use crate::loader::RawRecord;
 use crate::producer::config::transactional_config;
 use crate::producer::{ProducerConfiguration, ProsodyProducer};
 use crate::propagator::new_propagator;
 use crate::telemetry::sender::TelemetrySender;
-use crate::{Offset, Partition, Topic};
+use crate::{Offset, Partition};
 use deadpool::managed::{Manager, Metrics, RecycleError, RecycleResult};
 use rdkafka::ClientConfig;
-use rdkafka::admin::AdminClient;
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::error::{KafkaError, KafkaResult};
 use rdkafka::message::{Header, OwnedHeaders};
@@ -29,7 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::Handle;
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 use tracing::Span;
@@ -103,14 +101,6 @@ pub(crate) trait Factory: Send + Sync + 'static {
     /// The source system that each record of its members carries in a
     /// header.
     fn source_system(&self) -> &str;
-
-    /// Checks that `topic` keeps each record for at least `window`, so
-    /// recovery can read it at its saved offset.
-    fn verify(
-        &self,
-        topic: Topic,
-        window: Duration,
-    ) -> impl Future<Output = Result<(), DestinationError>> + Send;
 }
 
 /// One place in the pool.
@@ -153,8 +143,6 @@ pub(crate) struct KafkaFactory<C> {
     telemetry: TelemetrySender,
     /// The longest wait to initialize transactions.
     timeout: Duration,
-    /// The admin client of [`Factory::verify`], created at its first use.
-    admin: OnceCell<Arc<AdminClient<LogContext>>>,
     _codec: PhantomData<fn() -> C>,
 }
 
@@ -266,7 +254,6 @@ impl<C: Codec> KafkaFactory<C> {
             source_system: config.source_system.clone().into_boxed_str(),
             telemetry,
             timeout: transactions.timeout,
-            admin: OnceCell::new(),
             _codec: PhantomData,
         })
     }
@@ -292,19 +279,6 @@ impl<C: Codec> Factory for KafkaFactory<C> {
 
     fn source_system(&self) -> &str {
         &self.source_system
-    }
-
-    /// Creates the admin client on a blocking thread, once for the client.
-    async fn verify(&self, topic: Topic, window: Duration) -> Result<(), DestinationError> {
-        let create = || async {
-            let client = self.client.clone();
-            let created = spawn_blocking(move || client.create_with_context(LogContext)).await;
-            created.map_err(|_| KafkaError::Canceled)?.map(Arc::new)
-        };
-        let admin = self.admin.get_or_try_init(create).await?;
-        describe(Arc::clone(admin), topic)
-            .await?
-            .check(topic, window)
     }
 }
 

@@ -7,8 +7,7 @@
 //! commit. The task of each batch takes the steps that run once for all its
 //! members.
 
-use super::{Completes, Destinations, Plan, Publishable, SessionStage, Transactional, Undecided};
-use crate::Topic;
+use super::{Completes, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::decision::limits::Limits;
@@ -21,9 +20,7 @@ use crate::producer::transaction::{Factory, Ownership, Requester, TransactionErr
 use crate::state::fanout::CollectionBudget;
 use crate::state::retry::DURABILITY_RETRY_DELAY;
 use crate::state::session::sealed::{DecisionRun, MarkerIdentity, StateLifecycle};
-use crate::timers::duration::CompactDuration;
 use batch::{Link, Outcome};
-use futures::future::try_join_all;
 use join::{Open, Planned};
 use smallvec::SmallVec;
 use std::future::{Future, pending};
@@ -70,13 +67,8 @@ pub(crate) struct Coordinator<F: Factory, O, S> {
 /// The settings of a client that each coordinator of the client shares.
 #[derive(Clone)]
 pub(crate) struct Settings {
-    /// The destinations whose recovery window the client verified. A
-    /// prepare checks each other topic before it sends.
-    pub(crate) destinations: Destinations,
     /// The dedup version that derives the dedup ids of the sources.
     pub(crate) version: Arc<str>,
-    /// The time from the first send that recovery has to finish the batch.
-    pub(crate) window: CompactDuration,
     /// The limits of one call and of its decision.
     pub(crate) limits: Limits,
 }
@@ -299,19 +291,10 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
         self.stopped.load(Ordering::Acquire)
     }
 
-    /// Checks that `topic` keeps its records for the recovery window, and
-    /// records that it passed.
-    async fn destination(&self, topic: Topic) -> Result<(), PartitionError> {
-        let window = self.settings.window.into();
-        self.transactions.verify(topic, window).await?;
-        self.settings.destinations.insert(topic);
-        Ok(())
-    }
-
-    /// Checks the decision before any reservation. Returns the verified
+    /// Checks the decision before any reservation. Returns the distinct
     /// destinations in order of first use. The held work already checked
     /// the records and topics of each call.
-    async fn destinations(
+    fn destinations(
         &self,
         records: &[Record],
         run: Planned,
@@ -323,9 +306,7 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
                 destinations.push(destination);
             }
         }
-        let Settings {
-            version, limits, ..
-        } = &self.settings;
+        let Settings { version, limits } = &self.settings;
         let (needed, limit) = (records.len(), limits.call().records);
         let checked = if needed > limit {
             Err(InvalidDecision::from(OverLimit { needed, limit }))
@@ -357,13 +338,6 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
                 .map_err(InvalidDecision::from)?,
         }
 
-        // A verified topic costs no I/O, and the checks of the others run
-        // together.
-        let verified = &self.settings.destinations;
-        let checks = (destinations.iter())
-            .filter(|destination| !verified.verified(destination.name))
-            .map(|destination| self.destination(destination.name));
-        try_join_all(checks).await?;
         Ok(destinations)
     }
 }

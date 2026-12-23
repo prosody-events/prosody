@@ -686,7 +686,7 @@ The high-level client selects the timer store.
 - `MemoryHighLevelClient` stores timers in memory.
 - `CassandraHighLevelClient` stores timers in Cassandra.
 - **Slab Size**: Configure time-based partitioning with `PROSODY_SLAB_SIZE` (default: 1 hour)
-- **Retention**: Retention period for timer and failure data via `PROSODY_CASSANDRA_RETENTION` (default: 1 year)
+- **Retention**. Set `PROSODY_CASSANDRA_RETENTION` for timers, deferred messages and [pending sends](design/transactional-sends.md#retain-recovery-data). The default is one year.
 
 ### Usage in Handlers
 

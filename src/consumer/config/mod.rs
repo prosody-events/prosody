@@ -307,22 +307,6 @@ pub struct ConsumerConfiguration {
     )]
     pub max_transactional_bytes_per_call: ByteSize,
 
-    /// The time from the first send of a transactional batch that a later
-    /// owner has to finish the batch.
-    ///
-    /// Environment variable: `PROSODY_TRANSACTIONAL_RECOVERY_WINDOW`
-    /// Default: 24 hours
-    ///
-    /// It must be at least the transaction timeout. The dedup TTL must be more
-    /// than the window plus five minutes for clock error. Each destination
-    /// keeps records that long, and has no `retention.bytes` limit.
-    #[builder(
-        default = "from_duration_env_with_fallback(\"PROSODY_TRANSACTIONAL_RECOVERY_WINDOW\", \
-                   Duration::from_hours(24))?",
-        setter(into)
-    )]
-    pub transactional_recovery_window: Duration,
-
     /// Duration of inactivity allowed before considering a partition stalled.
     ///
     /// Environment variable: `PROSODY_STALL_THRESHOLD`

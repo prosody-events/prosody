@@ -82,7 +82,7 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
             };
             assert_eq!(
                 proof(reader.prove(&batch(&aborted)?, WAIT).await?),
-                Proof::Aborted(records(&aborted)),
+                replay(&aborted),
                 "an aborted tail proves aborted"
             );
             // The proof waited for the committed end, so the abort marker is
@@ -128,7 +128,7 @@ async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
             .map_err(|_| eyre!("the broker never aborted the transaction"))??;
             assert_eq!(
                 proof(resolved),
-                Proof::Aborted(records(&written)),
+                replay(&written),
                 "the broker aborts the transaction of a dead producer"
             );
             Ok(())
@@ -197,10 +197,8 @@ async fn a_dropped_proof_stops_its_reads() -> Result<()> {
     .await
 }
 
-/// Mixed evidence, another identity in either log, no identity in the full
-/// log, a missing record, a truncated log, and an expired deadline each stop
-/// the proof. Aborted records over the byte limit stop
-/// it too.
+/// Skip records that Kafka removed. Reject mixed evidence, incorrect
+/// identities and records over the byte limit.
 #[tokio::test]
 async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
     with_topic(
@@ -241,18 +239,12 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
                 (vec![at(b, b.offset, &a.id)], Reason::Mismatch),
                 // The aborted record at the saved offset has no identity.
                 (vec![at(&bare, bare.offset, &bare.id)], Reason::Mismatch),
-                // The offset after an aborted record holds its abort marker.
-                (vec![at(b, b.offset + 1, &b.id)], Reason::Missing),
             ];
             for (outputs, expected) in cases {
-                let targets = targets(outputs, CompactDateTime::MAX)?;
+                let targets = targets(outputs)?;
                 let result = reader.prove(&targets, WAIT).await;
                 assert_eq!(reason(&result), Some(expected), "{result:?}");
             }
-
-            let targets = targets(vec![at(a, a.offset, &a.id)], CompactDateTime::MIN)?;
-            let result = reader.prove(&targets, WAIT).await;
-            assert_eq!(reason(&result), Some(Reason::Expired), "{result:?}");
 
             let fourth = TestTransaction::begin(LONG_TIMEOUT).await?;
             let deleted = fourth
@@ -265,9 +257,20 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
             admin()?
                 .delete_records([(topic, 1_i32, c.offset + 1)])
                 .await?;
-            let result = reader.prove(&batch(&deleted)?, WAIT).await;
-            assert_eq!(reason(&result), Some(Reason::Truncated), "{result:?}");
 
+            // Retention has removed c. The raw log still contains b.
+            let lost = at(c, c.offset, &c.id);
+            for (outputs, expected) in [
+                (vec![lost], Proof::Replay(vec![], vec![])),
+                (vec![lost, at(a, a.offset, &a.id)], Proof::Committed),
+                (
+                    vec![lost, at(b, b.offset, &b.id)],
+                    Proof::Replay(vec![b.record.clone()], vec![1]),
+                ),
+            ] {
+                let result = reader.prove(&targets(outputs)?, WAIT).await?;
+                assert_eq!(proof(result), expected);
+            }
             // The aborted record fits a limit of its own size, and passes a
             // limit one byte lower.
             let size = b.record.bytes().ok_or_eyre("the record size overflows")?;
@@ -276,7 +279,7 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
                 ..reader.clone()
             };
             let fits = proof(tight.prove(&batch(&aborted)?, WAIT).await?);
-            assert_eq!(fits, Proof::Aborted(records(&aborted)), "at the limit");
+            assert_eq!(fits, replay(&aborted), "at the limit");
             tight.max_bytes = size - 1;
             let result = tight.prove(&batch(&aborted)?, WAIT).await;
             assert!(
@@ -293,7 +296,7 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
 fn proof(outcome: Outcome) -> Proof {
     match outcome {
         Outcome::Committed => Proof::Committed,
-        Outcome::Aborted(replay) => Proof::Aborted(replay.records().to_vec()),
+        Outcome::Replay(replay) => Proof::Replay(replay.records().to_vec(), replay.slots),
         Outcome::Unresolved => Proof::Unresolved,
     }
 }
@@ -323,7 +326,7 @@ fn proves_batch(case: Batch) -> Result<bool> {
             Proof::Committed
         } else {
             transaction.abort().await?;
-            Proof::Aborted(records(&written))
+            replay(&written)
         };
         Ok(proof(reader()?.prove(&batch(&written)?, WAIT).await?) == expected)
     })
@@ -362,15 +365,16 @@ fn batch(written: &[Written]) -> Result<Arc<Targets>> {
             )
         })
         .collect();
-    targets(outputs, CompactDateTime::MAX)
+    targets(outputs)
 }
 
-/// The records of `written`, in order.
-fn records(written: &[Written]) -> Vec<RawRecord> {
-    written
+/// The replay of all records of `written`, in order.
+fn replay(written: &[Written]) -> Proof {
+    let records = written
         .iter()
         .map(|written| written.record.clone())
-        .collect()
+        .collect();
+    Proof::Replay(records, (0..written.len()).collect())
 }
 
 /// A reader whose broker holds each fetch for 500 ms, because the fetch

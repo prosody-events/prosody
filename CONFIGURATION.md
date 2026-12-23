@@ -200,7 +200,7 @@ Persistent storage for timers, deferral, deduplication, and keyed state. It is n
 | `PROSODY_CASSANDRA_PASSWORD`   | Password                           | -       |
 | `PROSODY_CASSANDRA_DATACENTER` | Prefer this datacenter for queries | -       |
 | `PROSODY_CASSANDRA_RACK`       | Prefer this rack for queries; needs `PROSODY_CASSANDRA_DATACENTER` (see [Rack affinity](#rack-affinity)) | - |
-| `PROSODY_CASSANDRA_RETENTION`  | Delete data older than this. At least 1 minute. | 1y |
+| `PROSODY_CASSANDRA_RETENTION`  | Retain timers, deferred messages and [pending sends](design/transactional-sends.md#retain-recovery-data). Minimum 1 minute. | 1y |
 
 ## Rack affinity
 

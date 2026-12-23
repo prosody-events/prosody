@@ -4,6 +4,7 @@
 use super::*;
 use crate::decision::limits::Limits;
 use crate::timers::TimerType;
+use crate::timers::datetime::CompactDateTime;
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
 use malformed::{Damage, Malformed};
@@ -27,7 +28,6 @@ impl Arbitrary for Decision {
         Self {
             batch: BatchId(uuid(g)),
             version: String::arbitrary(g).into(),
-            deadline: CompactDateTime::from(u32::arbitrary(g)),
             runs: (0..=below(g, 3)).map(|_| run(g, &destinations)).collect(),
         }
     }
@@ -129,7 +129,6 @@ fn smallest_run_without_outputs_is_invalid() -> Result<()> {
     let decision = Decision {
         batch: BatchId(Uuid::nil()),
         version: "".into(),
-        deadline: CompactDateTime::from(0_u32),
         runs: smallvec![Run {
             key: "".into(),
             source: Source::Messages(SmallVec::new()),
@@ -153,7 +152,6 @@ fn rebuild(decision: &Decision, limits: Limits) -> Result<Result<Decision, Inval
     let built = Decision::new(
         decision.batch(),
         decision.version.clone(),
-        decision.deadline(),
         decision.runs().into(),
         limits,
     );

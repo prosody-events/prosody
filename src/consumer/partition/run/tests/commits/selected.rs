@@ -23,7 +23,7 @@ use super::super::{COUNT, IDENTITY, registry};
 use super::{KEY, SENDS};
 use crate::Topic;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::coordinator::{Destinations, Settings};
+use crate::coordinator::Settings;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::decision::{Decision, Run, SegmentKey, Source, Stage};
@@ -39,10 +39,6 @@ use crate::state::session::{EventSession, MessageMarker};
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::tests::support::CountingCellStore;
 use crate::tests::transactional::broker::{Broker, Owner};
-use crate::timers::duration::CompactDuration;
-
-/// The recovery window of the coordinator, in seconds.
-pub(super) const WINDOW: u32 = 600;
 
 /// The cell store of each owner of a selected partition: the shared cells,
 /// with a poison and a count of promotions.
@@ -213,9 +209,7 @@ pub(super) fn partition<D: DeduplicationStore>(
         capacity: limits.queue(),
     };
     let settings = Settings {
-        destinations: Destinations::new(),
         version: Arc::from("v1"),
-        window: CompactDuration::new(WINDOW),
         limits,
     };
     let registry = registry()?;

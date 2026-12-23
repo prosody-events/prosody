@@ -44,9 +44,6 @@ pub(super) enum Fault {
 /// One operation of an owner.
 #[derive(Clone, Debug)]
 pub(super) enum Op {
-    /// Opens the row of a segment that starts to send transactionally. It
-    /// writes an idle row only when the row is missing.
-    Initialize(usize),
     /// Reads the row as a new owner, with the same store.
     Open(usize),
     /// Writes `update` through the writer of the segment. Each attempt meets
@@ -95,12 +92,10 @@ enum FaultError<E> {
 }
 
 impl Arbitrary for Trace {
-    /// Writes only through a writer that exists, initializes a missing row
-    /// and sometimes an existing row, and after an interrupted write often
+    /// Writes only through a writer that exists. After an interruption the owner often
     /// repeats its update. A damaged row stays damaged, so each later
     /// operation on it opens it.
     fn arbitrary(g: &mut Gen) -> Self {
-        let mut exists = [false; KEYS];
         let mut damaged = [false; KEYS];
         let mut owned = [false; KEYS];
         let mut unresolved: [Option<Pending>; KEYS] = Default::default();
@@ -108,13 +103,10 @@ impl Arbitrary for Trace {
         for _ in 0..=below(g, 10) {
             let key = below(g, KEYS);
             let op = if !damaged[key] && below(g, 8) == 0 {
-                (exists[key], damaged[key], owned[key]) = (true, true, false);
+                (damaged[key], owned[key]) = (true, false);
                 Op::Damage(key, Box::new(Malformed::arbitrary(g)))
-            } else if (!exists[key] && bool::arbitrary(g)) || below(g, 8) == 0 {
-                (exists[key], owned[key]) = (true, !damaged[key]);
-                Op::Initialize(key)
             } else if !owned[key] || below(g, 4) == 0 {
-                owned[key] = exists[key] && !damaged[key];
+                owned[key] = !damaged[key];
                 Op::Open(key)
             } else {
                 let update = match unresolved[key].take() {
@@ -214,19 +206,6 @@ where
 
     for (index, op) in trace.0.into_iter().enumerate() {
         match op {
-            Op::Initialize(key) => {
-                let model = model[key].get_or_insert(Row::Valid(Pending::Idle));
-                let initialize = DecisionWriter::initialize(
-                    store.clone(),
-                    keys[key],
-                    Limits::DEFAULT,
-                    &alert,
-                    || false,
-                );
-                writers[key] = expect(initialize.await, &store, keys[key], Some(&*model))
-                    .await
-                    .map_err(|error| error.wrap_err(format!("op {index}")))?;
-            }
             Op::Open(key) => {
                 writers[key] = open(&store, keys[key], model[key].as_ref())
                     .await
@@ -294,19 +273,8 @@ async fn open<S: DecisionStore + Clone + Debug>(
     expected: Option<&Row>,
 ) -> Result<Option<DecisionWriter<S>>> {
     let result = DecisionWriter::open(store.clone(), key, Limits::DEFAULT).await;
-    expect(result, store, key, expected).await
-}
-
-/// Checks the `result` of an open of the row at `key` against `expected`.
-/// A damaged row must keep its bytes.
-async fn expect<S: DecisionStore + Clone + Debug>(
-    result: Result<(DecisionWriter<S>, Pending), OpenError<S::Error>>,
-    store: &S,
-    key: SegmentKey,
-    expected: Option<&Row>,
-) -> Result<Option<DecisionWriter<S>>> {
     match (result, expected) {
-        (Err(OpenError::Missing), None) => Ok(None),
+        (Ok((writer, Pending::Idle)), None) => Ok(Some(writer)),
         (Ok((writer, pending)), Some(Row::Valid(expected))) => {
             ensure!(
                 pending == *expected,

@@ -42,10 +42,8 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, Pending, pending};
 
-mod destinations;
 mod partition;
 mod publish;
-pub(crate) use destinations::{DestinationError, Destinations, describe};
 pub(crate) use partition::{Coordinator, Settings};
 pub(crate) use publish::{Publishable, Unpublished, decide_and_promote};
 
@@ -102,8 +100,8 @@ pub enum Plan {
 /// partition run one at a time, and a decision waits until the earlier
 /// batch retired.
 pub trait Transactional: Clone + Send + Sync + 'static {
-    /// An open transaction that delivered every record of one attempt, with
-    /// the recovery deadline of its batch. Only [`Self::decide`] and
+    /// An open transaction that delivered every record of one attempt.
+    /// Only [`Self::decide`] and
     /// [`Self::abort`] take it. Dropping it only schedules an abort, so each
     /// end of an attempt awaits [`Self::abort`] instead.
     type Prepared: Send + Sync + 'static;
@@ -138,8 +136,7 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// The transaction completes the calls of `plan`.
     ///
     /// The future first sizes the decision of the transaction. It then
-    /// reserves capacity for the records and leases a producer. It reads the
-    /// clock for the recovery deadline before the first enqueue, and then
+    /// reserves capacity for the records and leases a producer. It then
     /// waits for each delivery. Before the batch freezes, cancellation
     /// returns the reservation immediately. After the freeze, a cancelled
     /// prepare waits for the transaction to abort before it returns.

@@ -24,9 +24,6 @@ use quickcheck_macros::quickcheck;
 use std::array;
 use std::time::Duration;
 
-/// The clock margin of the model: five minutes.
-const MARGIN: Duration = Duration::from_mins(5);
-
 /// The names of the collections that a configuration registers.
 const COLLECTIONS: [&str; 3] = ["c0", "c1", "c2"];
 
@@ -42,8 +39,6 @@ struct Startup {
     concurrency: usize,
     /// `None` derives `max_uncommitted`.
     max_uncommitted: Option<usize>,
-    /// The transactional recovery window.
-    window: Duration,
     /// The dedup TTL.
     ttl: Duration,
     /// Whether the subscribed topic sends transactionally.
@@ -101,15 +96,6 @@ impl Arbitrary for Startup {
             1 => TRANSACTION_TIMEOUT,
             _ => Duration::from_secs(u64::from(u32::arbitrary(g))),
         };
-        let edge = ttl.saturating_sub(MARGIN);
-        let window = match u8::arbitrary(g) % 6 {
-            0 => Duration::from_hours(24),
-            1 => TRANSACTION_TIMEOUT.saturating_sub(near(g)),
-            2 => edge.saturating_sub(near(g)),
-            3 => edge.saturating_add(near(g)),
-            4 => ttl.saturating_sub(near(g)),
-            _ => any(g),
-        };
         let producer = match u8::arbitrary(g) % 4 {
             0 => Producer::Missing,
             1 => Producer::Present(Mode::LowLatency),
@@ -126,7 +112,6 @@ impl Arbitrary for Startup {
             run_length,
             concurrency,
             max_uncommitted,
-            window,
             ttl,
             selected: bool::arbitrary(g),
             producer,
@@ -139,9 +124,8 @@ impl Arbitrary for Startup {
 /// budget must be above zero. A passed limit is the largest duration whose
 /// four times fits in the timeout and in the stall threshold less the
 /// timeout. When the run length is above 1, the resolved `max_uncommitted`
-/// must be at least twice the run length. The recovery window must be at
-/// least the transaction timeout, and at least five minutes below the dedup
-/// TTL. A transactional selection needs a producer in the pipeline mode, and
+/// must be at least twice the run length.
+/// A transactional selection needs a producer in the pipeline mode, and
 /// collections that are read-committed without a TTL.
 ///
 /// The error lists each rule that fails, one line each, in rule order. Each
@@ -173,11 +157,6 @@ fn prop_startup_check(input: Startup) -> Result<()> {
             value: resolved,
             run_length,
         }),
-        (input.window < TRANSACTION_TIMEOUT || input.window.saturating_add(MARGIN) >= input.ttl)
-            .then_some(StartupRule::RecoveryWindow {
-                window: input.window,
-                ttl: input.ttl,
-            }),
         sends,
         collection,
     ]
@@ -241,7 +220,6 @@ fn configure(input: Startup) -> Result<(ConsumerConfiguration, CommonConfigurati
     let mut consumer = consumer_config("startup-check")?;
     consumer.stall_threshold = input.stall;
     consumer.max_uncommitted = input.max_uncommitted;
-    consumer.transactional_recovery_window = input.window;
     if input.selected {
         consumer.transactional_sends_from_topics = consumer.subscribed_topics.clone();
     }
@@ -362,17 +340,6 @@ fn named(rule: &StartupRule) -> [String; 3] {
                 format!("timeout {timeout} and the stall threshold {stall} "),
             ]
         }
-        StartupRule::RecoveryWindow { window, ttl } => [
-            "PROSODY_TRANSACTIONAL_RECOVERY_WINDOW".to_owned(),
-            "PROSODY_IDEMPOTENCE_TTL".to_owned(),
-            format!(
-                "WINDOW {} must be at least {} and at least {} below PROSODY_IDEMPOTENCE_TTL {},",
-                format_duration(window),
-                format_duration(TRANSACTION_TIMEOUT),
-                format_duration(MARGIN),
-                format_duration(ttl)
-            ),
-        ],
         StartupRule::NoProducer => selection("has no transactional producer,"),
         StartupRule::Mode(mode) => selection(&format!("the mode is {mode}, so")),
         StartupRule::Uncommitted(name) => {

@@ -9,7 +9,7 @@ use crate::error::RetryAlert;
 use crate::state::STATE_FANOUT_CONCURRENCY;
 use crate::state::fanout::CollectionBudget;
 use crate::state::registry::CollectionDefRegistry;
-use crate::state::resume::{DecidedStage, ResumeError};
+use crate::state::resume::{DecidedStage, Intent, ResumeError};
 use crate::state::retry::{Step, StepOutcome, retry_step, retry_until_done};
 use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::store::CellStore;
@@ -79,6 +79,7 @@ where
     pub(crate) fn finish<'r, E: Error + Send + 'static>(
         &'r self,
         runs: &'r [Run],
+        intent: Intent,
         alert: &'r RetryAlert,
         lost: impl Fn() -> bool + Copy + Send + Sync + 'r,
     ) -> impl Future<Output = Result<(), RecoveryError<E, C::Error>>> + Send + 'r {
@@ -100,6 +101,7 @@ where
                             self.registry,
                             self.segment,
                             run,
+                            intent,
                             budget.clone(),
                         )
                         .await?;

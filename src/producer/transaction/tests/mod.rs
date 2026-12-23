@@ -8,7 +8,6 @@ use super::{
     Transactions,
 };
 use crate::batch::{EnqueueError, Record};
-use crate::coordinator::DestinationError;
 use crate::decision::limits::{Budget, CLIENT};
 use crate::loader::RawRecord;
 use crate::record::RecordId;
@@ -20,7 +19,7 @@ use opentelemetry::{Context, KeyValue};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use std::collections::VecDeque;
-use std::future::{Future, Ready, ready};
+use std::future::{Future, Ready};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -170,14 +169,6 @@ impl Factory for Scripts {
             enqueued: AtomicUsize::new(0),
             offsets: Mutex::new([0; PARTITIONS]),
         })
-    }
-
-    fn verify(
-        &self,
-        _: Topic,
-        _: Duration,
-    ) -> impl Future<Output = Result<(), DestinationError>> + Send {
-        ready(Ok(()))
     }
 
     fn source_system(&self) -> &'static str {

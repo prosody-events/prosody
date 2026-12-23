@@ -4,7 +4,7 @@
 //! only message ids that expire. The store reads Cassandra directly, with no
 //! cache. Each statement uses the session consistency, `LOCAL_QUORUM`, and
 //! the driver stamps each write. A write binds a blob, never `NULL`, so it
-//! writes no tombstone.
+//! clears a decision without a delete. Each write renews the base TTL.
 //!
 //! The timestamp generator is per session, so the writes of two successive
 //! owners order by their wall clocks. Keyed state makes the same assumption
@@ -29,9 +29,9 @@ cassandra_queries! {
             "SELECT recovery_data FROM $keyspace.{} WHERE segment_id = ?",
             TABLE_PENDING_SENDS
         ),
-        /// Writes the recovery data of a row with no TTL.
+        /// Writes the recovery data of a row with the Cassandra retention period.
         write: (
-            "INSERT INTO $keyspace.{} (segment_id, recovery_data) VALUES (?, ?)",
+            "INSERT INTO $keyspace.{} (segment_id, recovery_data) VALUES (?, ?) USING TTL ?",
             TABLE_PENDING_SENDS
         ),
     }
@@ -81,7 +81,10 @@ impl DecisionStore for CassandraDecisionStore {
     async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Self::Error> {
         self.store
             .session()
-            .execute_unpaged(&self.queries.write, (key, pending.as_ref()))
+            .execute_unpaged(
+                &self.queries.write,
+                (key, pending.as_ref(), i32::from(self.store.base_ttl())),
+            )
             .await?;
         Ok(())
     }

@@ -2,7 +2,6 @@
 
 use super::{At, OutcomeError, Reason};
 use crate::decision::{BatchId, Decision, InvalidDecision, Output, RecordFingerprint, SegmentKey};
-use crate::timers::datetime::CompactDateTime;
 use crate::{Partition, Topic};
 
 /// One saved output at its slot: its index in the outputs of the decision,
@@ -41,9 +40,6 @@ pub(super) struct PartitionTargets {
 pub(crate) struct Targets {
     segment: SegmentKey,
     batch: BatchId,
-    deadline: CompactDateTime,
-    /// The coordinates of the first output.
-    first: At,
     partitions: Vec<PartitionTargets>,
     slots: usize,
 }
@@ -59,8 +55,6 @@ impl Targets {
             .enumerate()
             .collect();
         let slots = outputs.len();
-
-        let first = at(outputs.first().ok_or(InvalidDecision::Outputs)?.1);
 
         outputs.sort_by(|(_, a), (_, b)| {
             (a.destination.name.as_ref(), a.partition, a.offset).cmp(&(
@@ -102,8 +96,6 @@ impl Targets {
         Ok(Self {
             segment,
             batch: decision.batch(),
-            deadline: decision.deadline(),
-            first,
             partitions,
             slots,
         })
@@ -152,18 +144,6 @@ impl Targets {
             at,
             max_bytes,
         }
-    }
-
-    /// Checks that the recovery deadline has not passed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Reason::Expired`], or an error when the clock is invalid.
-    pub(super) fn check(&self) -> Result<(), OutcomeError> {
-        if CompactDateTime::now()? >= self.deadline {
-            return Err(self.stop(Reason::Expired, self.first));
-        }
-        Ok(())
     }
 }
 

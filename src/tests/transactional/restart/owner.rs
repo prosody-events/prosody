@@ -2,12 +2,12 @@
 //! producer and timer store, and the recovery it runs.
 
 use super::super::broker::{Broker, Owner};
-use super::super::dispatch::{Dispatch, WINDOW};
+use super::super::dispatch::Dispatch;
 use super::super::fixture::GUARD;
 use super::super::probes::{Decisions, Lost};
 use super::decided;
 use crate::consumer::partition::ShutdownPhase;
-use crate::coordinator::{Destinations, Settings, Transactional};
+use crate::coordinator::{Settings, Transactional};
 use crate::decision::SegmentKey;
 use crate::decision::limits::{Budget, Limits};
 use crate::decision::store::{DecisionStore, Stored};
@@ -15,7 +15,6 @@ use crate::producer::transaction::{TransactionConfiguration, Transactions};
 use crate::recovery::{Recovering, Sending};
 use crate::state::manager::Recover;
 use crate::telemetry::Telemetry;
-use crate::timers::duration::CompactDuration;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
 use crate::timers::store::{Segment, SegmentVersion};
@@ -153,9 +152,7 @@ pub(super) async fn recover<H>(
     .await?;
     let limits = store.limits;
     let settings = Settings {
-        destinations: Destinations::new(),
         version: Arc::from(version),
-        window: CompactDuration::new(WINDOW),
         limits,
     };
     let transactions = match &store.client {

@@ -11,10 +11,11 @@
 //!
 //! - **Committed.** Every promotion finished before the commit request, so
 //!   recovery only retires the sources of each run.
-//! - **Aborted.** Recovery finishes each decided stage, and sends the aborted
+//! - **Replay.** Recovery finishes each decided stage. It sends only surviving
 //!   records again, with their bytes, in a fresh transaction. It saves the new
 //!   offsets in one update before it requests the commit. The batch keeps its
-//!   identity and its original deadline. It then retires the sources.
+//!   identity. With no surviving records, recovery skips the transaction.
+//!   It retires all sources in both cases.
 //! - **Unresolved.** The transaction can still be open. Recovery proves again.
 //!   Elapsed time never proves an abort.
 //!
@@ -34,7 +35,7 @@ use crate::loader::{Outcome, OutcomeError, RawRecord, Targets};
 use crate::producer::transaction::{
     CapacityError, Coordinates, Factory, Lease, LeaseError, Ownership, SendError, Transactions,
 };
-use crate::state::resume::ResumeError;
+use crate::state::resume::{Intent, ResumeError};
 use crate::state::retry::{Step, StepOutcome, retry_step, retry_until_done};
 use crate::state::store::CellStore;
 use crate::timers::store::{SegmentVersion, TriggerStore};
@@ -55,15 +56,7 @@ pub(crate) use partition::{Recovering, Sending};
 /// returns, and recovery proves again.
 const WAIT: Duration = Duration::from_secs(5);
 
-/// The step that checks a destination of a decided batch again.
-const VERIFY: Step<'static> = Step {
-    action: "check a destination topic of a decided batch",
-    key: None,
-    collection: None,
-    on_rejection: "Prosody keeps the decision, sends nothing, and checks again.",
-};
-
-/// The step that raises the segment version after the row exists.
+/// The step that raises the segment version on assignment.
 const RAISE: Step<'static> = Step {
     action: "raise the timer segment version of a partition to version 6",
     key: None,
@@ -105,7 +98,7 @@ pub(crate) trait Prove: Send + Sync {
     /// decision without one is corrupt data. Recovery then stops before any
     /// proof and keeps the row. It never takes such a decision as aborted.
     ///
-    /// [`Outcome::Aborted`] holds one record for each output, in run order
+    /// [`Outcome::Replay`] holds each surviving record, in run order
     /// and then call order. Its replay keeps a proof permit until it drops.
     ///
     /// # Errors
@@ -155,14 +148,11 @@ where
     /// batch. Returns the writer of the idle row, so the partition can decide
     /// its next batch.
     ///
-    /// The read is also the upgrade to V6. Before V6, a missing row is new:
-    /// recovery writes it idle, and keeps any row that exists. It then raises
-    /// the segment to V6, and repeats until the write succeeds. On V6, a
-    /// missing row stops recovery.
+    /// Each assignment upgrades the segment to V6, even without a producer.
     ///
     /// # Errors
     ///
-    /// Returns a [`RecoveryError`] when the row is missing or unreadable, the
+    /// Returns a [`RecoveryError`] when the row is unreadable, the
     /// evidence contradicts the decision, a write stops with an unknown
     /// outcome, or the client loses the partition. The decision stays, and
     /// the partition must process no events.
@@ -174,18 +164,8 @@ where
         let alert = RetryAlert::default();
         let lost = || !self.owner.owned();
         let limits = self.settings.limits;
-        // A segment before V6 has never decided a batch. Its missing row is
-        // new, so recovery writes it idle. Any row that exists stays.
-        let upgrade = self.keyed.timers.acquired_version() < SegmentVersion::V6;
-        // Only a store failure retries. Missing or unreadable evidence stays
-        // so on a retry, so it stops recovery at once.
         let open = || async {
-            let opened = if upgrade {
-                DecisionWriter::initialize(store.clone(), segment, limits, &alert, lost).await
-            } else {
-                DecisionWriter::open(store.clone(), segment, limits).await
-            };
-            match opened {
+            match DecisionWriter::open(store.clone(), segment, limits).await {
                 Err(OpenError::Store(error)) => Err(error),
                 opened => Ok(opened),
             }
@@ -195,9 +175,7 @@ where
             StepOutcome::Skip(error) => return Err(RecoveryError::Open(OpenError::Store(error))),
             StepOutcome::Abandon => return Err(RecoveryError::Revoked),
         };
-        // The row exists now, so the segment can name V6. A V6 segment
-        // whose row is missing stopped above.
-        if upgrade {
+        if self.keyed.timers.acquired_version() < SegmentVersion::V6 {
             let raise = || self.keyed.timers.raise_version(SegmentVersion::V6);
             if !retry_until_done(&alert, lost, RAISE, raise).await {
                 return Err(RecoveryError::Revoked);
@@ -220,25 +198,25 @@ where
             {
                 Outcome::Committed => break,
                 Outcome::Unresolved => continue,
-                Outcome::Aborted(replay) => replay,
+                Outcome::Replay(replay) => replay,
             };
-            self.keyed.finish(decision.runs(), &alert, lost).await?;
-
-            // Each destination must keep the records of the resend for the
-            // recovery window. The check bypasses the cache of the client.
-            let window = self.settings.window.into();
-            for destination in decision.destinations() {
-                let check = || transactions.verify(destination.name, window);
-                if !retry_until_done(&alert, lost, VERIFY, check).await {
-                    return Err(RecoveryError::Revoked);
-                }
+            let records = replay.records();
+            let intent = if records.is_empty() {
+                Intent::Retire
+            } else {
+                Intent::Resend
+            };
+            self.keyed
+                .finish(decision.runs(), intent, &alert, lost)
+                .await?;
+            if records.is_empty() {
+                break;
             }
 
             // The replay keeps its proof permit until the resend commits or
             // fails, so the copies of its records stay within the bound.
-            let records = replay.records();
             let (lease, coordinates) = self.resend(transactions, records, &alert).await?;
-            let replacement = replaced(&decision, &coordinates, limits)?;
+            let replacement = replaced(&decision, &replay.slots, &coordinates, limits)?;
             writer = writer
                 .write(Update::decide(&replacement), &alert, lost)
                 .await?;
@@ -321,13 +299,24 @@ where
 }
 
 /// The decision of `decision` with the offsets of its resent records. It
-/// keeps the batch, the version and the deadline.
+/// keeps the batch and version.
 fn replaced(
     decision: &Decision,
+    slots: &[usize],
     coordinates: &[Coordinates],
     limits: Limits,
 ) -> Result<Decision, InvalidDecision> {
     let mut runs = decision.runs().to_vec();
+    // Keep the sources of runs whose outputs all expired.
+    let mut slots = slots.iter().copied().peekable();
+    let mut index = 0;
+    for run in &mut runs {
+        run.outputs.retain(|_| {
+            let keep = slots.next_if_eq(&index).is_some();
+            index += 1;
+            keep
+        });
+    }
     let outputs = runs.iter_mut().flat_map(|run| &mut run.outputs);
     for (output, placed) in outputs.zip(coordinates) {
         output.partition = placed.partition();
@@ -336,7 +325,6 @@ fn replaced(
     Decision::new(
         decision.batch(),
         decision.version().clone(),
-        decision.deadline(),
         runs.into(),
         limits,
     )
@@ -346,7 +334,7 @@ fn replaced(
 /// must process no events.
 #[derive(Debug, Error)]
 pub(crate) enum RecoveryError<E: Error + 'static, C: Error + 'static> {
-    /// The segment row is missing, unreadable, or in an unsupported format.
+    /// The segment row is unreadable or in an unsupported format.
     #[error(transparent)]
     Open(OpenError<E>),
 

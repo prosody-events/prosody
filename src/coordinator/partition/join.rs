@@ -108,7 +108,7 @@ where
             return Err(PartitionError::Stopped);
         }
         let records = sends.records();
-        let destinations = self.destinations(records, planned).await?;
+        let destinations = self.destinations(records, planned)?;
         let reservation = self.transactions.reserve(records).await;
         let reservation = reservation.inspect_err(|error| {
             if matches!(error, CapacityError::Exceeded) {

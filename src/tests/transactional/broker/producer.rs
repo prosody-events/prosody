@@ -5,7 +5,6 @@ use crate::batch::{EnqueueError, Record};
 use crate::loader::RawRecord;
 use crate::producer::transaction::{Failure, Member, SendError};
 use crate::record::RECORD_ID_HEADER;
-use crate::timers::datetime::CompactDateTime;
 use crate::{Offset, Partition, SOURCE_SYSTEM_HEADER};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
@@ -115,13 +114,6 @@ impl Member for Producer {
             return Err(EnqueueError::Failed(error.into()));
         }
         let broker = &self.broker;
-        let mut first = broker.log.first.lock();
-        if first.is_none()
-            && let Ok(now) = CompactDateTime::now()
-        {
-            *first = Some(now);
-        }
-        drop(first);
         let partition = broker.partition_of(&record.key);
         let raw = RawRecord {
             topic: record.topic,

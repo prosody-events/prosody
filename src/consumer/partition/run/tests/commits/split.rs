@@ -20,7 +20,7 @@ use uuid::Uuid;
 use super::super::leaf::{Script, Step};
 use super::super::{drain, events, registry, tracker};
 use super::full::outputs;
-use super::selected::{self, Decisions, WINDOW, check_log, row};
+use super::selected::{self, Decisions, check_log, row};
 use super::{Commit, GUARD, KEY, Plan, Publisher, SENDS, Tally, filter, identity};
 use crate::Topic;
 use crate::batch::{CallLimitError, Record};
@@ -364,7 +364,6 @@ async fn split_run(case: Case) -> Result<()> {
         Owner::default(),
         decisions,
         row(),
-        WINDOW,
         limits,
     );
     let coordinator = Watched::new(coordinator.await?);

@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::state::manager::Admission;
-use crate::state::resume::{DecidedStage, ResumeError, Stop};
+use crate::state::resume::{DecidedStage, Intent, ResumeError, Stop};
 use crate::state::tests::support::admit_registered;
 
 mod fixture;

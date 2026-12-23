@@ -32,14 +32,14 @@ pub(super) fn check_shape(
     if decision.runs.is_empty() {
         return Err(InvalidDecision::Empty);
     }
+    if destinations.is_empty() {
+        return Err(InvalidDecision::Outputs);
+    }
     for run in &decision.runs {
         if let Stage::Staged { collections, .. } = &run.stage
             && collections.is_empty()
         {
             return Err(InvalidDecision::Collections);
-        }
-        if run.outputs.is_empty() {
-            return Err(InvalidDecision::Outputs);
         }
         for output in &run.outputs {
             if output.partition.is_negative() || output.offset.is_negative() {
@@ -109,9 +109,8 @@ pub(crate) enum InvalidDecision {
     /// A staged run names no collection.
     #[error("a staged run of a batch decision names no collection")]
     Collections,
-    /// A run has no outputs, so recovery cannot prove the outcome of its
-    /// transaction.
-    #[error("a run of a batch decision has no outputs")]
+    /// A decision needs at least one surviving output across all runs.
+    #[error("the batch decision has no outputs")]
     Outputs,
     /// Two output slots name the same record in a Kafka partition.
     #[error("a batch decision repeats an output offset in one partition")]

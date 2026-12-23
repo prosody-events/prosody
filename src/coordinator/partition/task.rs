@@ -7,18 +7,19 @@ use super::error::PartitionError;
 use super::join::Open;
 use super::{Idle, Inner, Row, Settings, Slot, confirm};
 use crate::batch::{Record, Sends};
+use crate::consumer::startup::TRANSACTION_TIMEOUT;
 use crate::coordinator::Undecided;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint};
 use crate::error::RetryAlert;
 use crate::producer::transaction::{Coordinates, Factory, Lease, Ownership, Reservation};
-use crate::timers::datetime::CompactDateTime;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::{ptr, slice};
 use tokio::select;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::{error, warn};
 
 /// The members of a batch after its freeze, in member order.
@@ -88,20 +89,7 @@ where
             return confirm(lease.abort().await);
         }
 
-        // The clock read comes before the first enqueue, so the deadline
-        // never counts from a later time than the oldest record.
-        let now = CompactDateTime::now();
-        #[cfg(test)]
-        let now = self.probe.clock.lock().map_or(now, Ok);
-        let deadline = now.and_then(|now| now.add_duration(self.settings.window));
-        let deadline = match deadline {
-            Ok(deadline) => deadline,
-            Err(clock) => {
-                drop(sends);
-                confirm(lease.abort().await);
-                return fail(batch, progress, &members, None, clock.into());
-            }
-        };
+        let started = Instant::now();
         let Some((lease, outputs)) = self.send(batch, progress, &members, sends, lease).await
         else {
             return;
@@ -128,7 +116,7 @@ where
             guard,
             stopped: self.stopped.clone(),
         };
-        let update = match self.decision(batch, &members, &outputs, deadline) {
+        let update = match self.decision(batch, &members, &outputs, started) {
             Ok(update) => update,
             Err(end) => {
                 drop(slot);
@@ -260,7 +248,7 @@ where
         batch: &Batch,
         members: &Members,
         outputs: &[Output],
-        deadline: CompactDateTime,
+        started: Instant,
     ) -> Result<Update, End> {
         let aborted = || End::Undecided(Undecided::Aborted);
         if self.stopped() {
@@ -287,10 +275,8 @@ where
             }
             Ok(runs)
         })?;
-        let Settings {
-            version, limits, ..
-        } = &self.settings;
-        let decision = Decision::new(BatchId::new(), version.clone(), deadline, runs, *limits);
+        let Settings { version, limits } = &self.settings;
+        let decision = Decision::new(BatchId::new(), version.clone(), runs, *limits);
         let decision = decision
             .inspect_err(|invalid| {
                 error!(
@@ -305,21 +291,13 @@ where
         let update = Update::decide(&decision);
         drop(decision);
 
-        // Check the deadline only before the first write. The store can
-        // apply a write and lose its acknowledgment. Each retry must send
-        // the same bytes even after the deadline.
-        let now = CompactDateTime::now();
-        #[cfg(test)]
-        let now = self.probe.clock.lock().map_or(now, Ok);
-        if !matches!(now, Ok(time) if time < deadline) {
+        // A transaction can time out while another batch holds the writer.
+        // Once the first write starts, retry the same bytes unconditionally.
+        if started.elapsed() >= TRANSACTION_TIMEOUT {
             self.stopped.store(true, Ordering::Release);
             error!(
                 segment = ?self.segment,
-                %deadline,
-                ?now,
-                "Prosody cannot verify that the recovery deadline is in the future. It stops \
-                 the partition and aborts the batch. Check the clock and the delay before \
-                 the decision write."
+                "The transaction timed out before the decision write. Prosody aborts the batch."
             );
             return Err(aborted());
         }

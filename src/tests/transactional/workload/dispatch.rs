@@ -27,7 +27,7 @@ use crate::consumer::middleware::{FallibleHandler, LeafHandler};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
-use crate::coordinator::{Coordinator, Destinations, Settings};
+use crate::coordinator::{Coordinator, Settings};
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending};
@@ -39,7 +39,6 @@ use crate::state::descriptor::Registered;
 use crate::telemetry::Telemetry;
 use crate::test_util::kafka::{BOOTSTRAP, create_topic, delete_topic};
 use crate::timers::Trigger;
-use crate::timers::duration::CompactDuration;
 use crate::{Offset, Topic};
 use bytes::Bytes;
 use color_eyre::eyre::{Result, eyre};
@@ -67,9 +66,6 @@ const SOURCE: &str = "tx-workload";
 
 /// The index entry that the call sets.
 const ENTRY: &str = "call";
-
-/// The recovery window of the coordinator, in seconds.
-const WINDOW: u32 = 600;
 
 /// The transaction timeout of the producers.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(60);
@@ -423,9 +419,7 @@ pub(super) async fn coordinator<S: DecisionStore + Clone>(
 /// `limits`.
 pub(super) fn settings(limits: Limits) -> Settings {
     Settings {
-        destinations: Destinations::new(),
         version: Arc::from("v1"),
-        window: CompactDuration::new(WINDOW),
         limits,
     }
 }

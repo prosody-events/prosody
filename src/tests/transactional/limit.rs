@@ -1,7 +1,7 @@
 //! Limits on the work of one coordinator and on groups across coordinators.
 
 use super::broker::{Broker, Owner, client, coordinator};
-use super::dispatch::{Setup, TOPIC, WINDOW};
+use super::dispatch::{Setup, TOPIC};
 use super::fixture::{Fixture, GUARD};
 use super::probes::Decisions;
 use crate::batch::Weight;
@@ -18,6 +18,7 @@ use crate::error::RetryAlert;
 use crate::producer::transaction::Transactions;
 use crate::recovery::Keyed;
 use crate::state::STATE_FANOUT_CONCURRENCY;
+use crate::state::resume::Intent;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{StateLifecycle, restore};
 use crate::state::tests::support::{Hold, HoldingCellStore, promote_fully};
@@ -65,7 +66,7 @@ async fn build(
     let decisions = Decisions::new(owner.clone());
     let segment = SegmentKey::new(TOPIC.into(), partition, "test");
     decisions.write(segment, Bytes::new()).await?;
-    coordinator(pool, owner, decisions, segment, WINDOW, limits).await
+    coordinator(pool, owner, decisions, segment, limits).await
 }
 
 /// Two source partitions share one producer and one group definition.
@@ -254,7 +255,7 @@ async fn recovery_shares_one_collection_budget() -> Result<()> {
         timers: &timers,
     };
     let alert = RetryAlert::default();
-    let work = keyed.finish::<Infallible>(&runs, &alert, || false);
+    let work = keyed.finish::<Infallible>(&runs, Intent::Resend, &alert, || false);
     at_capacity(holds.commit_provisional(), work, async || Ok(())).await??;
     ensure!(holds.commit_provisional().landed() == 2 * calls);
     Ok(())

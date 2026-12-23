@@ -54,7 +54,7 @@ pub(super) struct Window<'a> {
 /// Proves the outcome of `targets` by the deadline, on a thread of its own.
 /// Returns [`Outcome::Unresolved`] only when the deadline passes first. The
 /// thread holds `permit` until it closes its consumers, and an
-/// [`Outcome::Aborted`] replay holds it after that. The proof copies at most
+/// [`Outcome::Replay`] replay holds it after that. The proof copies at most
 /// `max_bytes` of raw records.
 pub(super) async fn outcome(
     client: &ClientConfig,
@@ -81,8 +81,9 @@ pub(super) async fn outcome(
             // A replay keeps the permit. Any other result releases it here.
             let _ = answer.send(proof.map(|proof| match proof {
                 Proof::Committed => Outcome::Committed,
-                Proof::Aborted(records) => Outcome::Aborted(Replay {
+                Proof::Replay(records, slots) => Outcome::Replay(Replay {
                     records,
+                    slots,
                     _permit: permit,
                 }),
                 Proof::Unresolved => Outcome::Unresolved,
@@ -103,17 +104,14 @@ fn prove(
     let log = reader(client, "read_uncommitted")?;
     let visible = reader(client, "read_committed")?;
 
-    // The full log must still hold every saved offset.
+    // Retention can advance the start. A log end behind a saved offset contradicts the decision.
     let Some(starts) = offsets(&log, targets, KafkaOffset::Beginning, window)? else {
         return Ok(Proof::Unresolved);
     };
     let Some(ends) = offsets(&log, targets, KafkaOffset::End, window)? else {
         return Ok(Proof::Unresolved);
     };
-    for ((partition, start), end) in targets.partitions().iter().zip(starts).zip(ends) {
-        if start > partition.first.offset {
-            return Err(targets.stop(Reason::Truncated, partition.first));
-        }
+    for (partition, end) in targets.partitions().iter().zip(ends) {
         if end <= partition.last.offset {
             return Err(targets.stop(Reason::Truncated, partition.last));
         }
@@ -125,8 +123,8 @@ fn prove(
     conclude(
         targets,
         max_bytes,
-        |pass| read(&visible, targets, pass, window),
-        |pass| read(&log, targets, pass, window),
+        |pass| read(&visible, targets, &starts, pass, window),
+        |pass| read(&log, targets, &starts, pass, window),
     )
 }
 
@@ -243,20 +241,20 @@ fn answered(targets: &Targets, answer: &TopicPartitionList) -> Result<Vec<Offset
 }
 
 /// Reads each group of partitions of `targets` from their first saved
-/// offsets into `pass`. Returns the pass after each output has evidence, or
-/// `None` when the window ends first.
-fn read<P: Pass>(
+/// offsets into `pass`. Returns whether every output has evidence.
+fn read(
     reader: &Reader,
     targets: &Targets,
-    mut pass: P,
+    starts: &[Offset],
+    pass: &mut Pass,
     window: &Window,
-) -> Result<Option<P>, OutcomeError> {
+) -> Result<bool, OutcomeError> {
     for (group, partitions) in targets.partitions().chunks(PARTITIONS).enumerate() {
-        if !read_group(reader, partitions, group * PARTITIONS, &mut pass, window)? {
-            return Ok(None);
+        if !read_group(reader, partitions, group * PARTITIONS, starts, pass, window)? {
+            return Ok(false);
         }
     }
-    Ok(Some(pass))
+    Ok(true)
 }
 
 /// Reads `partitions` from their first saved offsets. `first` is the index
@@ -266,16 +264,14 @@ fn read_group(
     reader: &Reader,
     partitions: &[PartitionTargets],
     first: usize,
-    pass: &mut impl Pass,
+    starts: &[Offset],
+    pass: &mut Pass,
     window: &Window,
 ) -> Result<bool, OutcomeError> {
-    for partition in partitions {
-        assign_partition(
-            reader,
-            partition.topic,
-            partition.partition,
-            partition.first.offset,
-        )?;
+    for (index, partition) in (first..).zip(partitions) {
+        let start = starts[index].max(partition.first.offset);
+        pass.position(index, start);
+        assign_partition(reader, partition.topic, partition.partition, start)?;
     }
 
     let done = poll(reader, partitions, first, pass, window)?;
@@ -292,7 +288,7 @@ fn poll(
     reader: &Reader,
     partitions: &[PartitionTargets],
     first: usize,
-    pass: &mut impl Pass,
+    pass: &mut Pass,
     window: &Window,
 ) -> Result<bool, OutcomeError> {
     let indexes = first..first + partitions.len();
@@ -330,7 +326,7 @@ fn poll(
                 .find_partition(partition.topic.as_ref(), partition.partition)
                 .map(|element| element.offset());
             if let Some(KafkaOffset::Offset(position)) = position {
-                pass.position(index, position)?;
+                pass.position(index, position);
             }
         }
     }

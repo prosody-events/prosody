@@ -14,7 +14,6 @@ mod outgoing;
 mod tests;
 
 use crate::batch::Record;
-use crate::coordinator::DestinationError;
 use crate::decision::limits::Budget;
 use crate::loader::RawRecord;
 use crate::{Offset, Partition, Topic};
@@ -176,20 +175,6 @@ impl<F: Factory> Transactions<F> {
     pub(crate) async fn waited(&self, count: usize) -> bool {
         let mut waits = self.capacity.waits.subscribe();
         waits.wait_for(|waits| *waits >= count).await.is_ok()
-    }
-
-    /// Checks through the factory that `topic` keeps each record for at
-    /// least `window`. See [`Factory::verify`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`DestinationError`] of the check.
-    pub(crate) async fn verify(
-        &self,
-        topic: Topic,
-        window: Duration,
-    ) -> Result<(), DestinationError> {
-        self.pool.manager().factory.verify(topic, window).await
     }
 
     /// The requests of the source partition that `owner` tracks.

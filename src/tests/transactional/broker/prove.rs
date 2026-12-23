@@ -14,12 +14,13 @@ fn outcome(broker: &Broker, targets: &Targets) -> Result<Proof, OutcomeError> {
     let entries = broker.log.entries.lock();
     let outputs = targets.outputs();
     let (mut committed, mut aborted, mut open) = (0_usize, Vec::new(), false);
-    for &(at, record) in &outputs {
+    let mut slots = Vec::new();
+    for (slot, &(at, record)) in outputs.iter().enumerate() {
         let Some(entry) = entries.iter().find(|entry| {
             (entry.raw.topic, entry.raw.partition, entry.offset)
                 == (at.topic, at.partition, at.offset)
         }) else {
-            return Err(targets.stop(Reason::Missing, at));
+            continue;
         };
         if fingerprint(&entry.raw) != Some(record) {
             return Err(targets.stop(Reason::Mismatch, at));
@@ -27,13 +28,16 @@ fn outcome(broker: &Broker, targets: &Targets) -> Result<Proof, OutcomeError> {
         match entry.state {
             State::Open => open = true,
             State::Committed => committed += 1,
-            State::Aborted => aborted.push(entry.raw.clone()),
+            State::Aborted => {
+                slots.push(slot);
+                aborted.push(entry.raw.clone());
+            }
         }
     }
     match outputs.first() {
         _ if open => Ok(Proof::Unresolved),
-        _ if aborted.len() == outputs.len() => Ok(Proof::Aborted(aborted)),
-        _ if committed == outputs.len() => Ok(Proof::Committed),
+        _ if committed == 0 => Ok(Proof::Replay(aborted, slots)),
+        _ if aborted.is_empty() => Ok(Proof::Committed),
         Some(&(at, _)) => Err(targets.stop(Reason::Mixed, at)),
         None => Err(OutcomeError::Closed),
     }
@@ -42,7 +46,7 @@ fn outcome(broker: &Broker, targets: &Targets) -> Result<Proof, OutcomeError> {
 /// The result of one proof, before an abort takes its permit.
 enum Proof {
     Committed,
-    Aborted(Vec<RawRecord>),
+    Replay(Vec<RawRecord>, Vec<usize>),
     Unresolved,
 }
 
@@ -76,7 +80,7 @@ impl Prove for Broker {
         }
         Ok(match proof? {
             Proof::Committed => Outcome::Committed,
-            Proof::Aborted(records) => Outcome::Aborted(Replay::new(records, permit)),
+            Proof::Replay(records, slots) => Outcome::Replay(Replay::new(records, slots, permit)),
             Proof::Unresolved => Outcome::Unresolved,
         })
     }

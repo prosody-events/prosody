@@ -1,10 +1,10 @@
 //! The frozen wire format of a [`Decision`].
 //!
-//! The first byte selects the format. Format 2 uses big-endian fixed-width
+//! The first byte selects the format. Format 3 uses big-endian fixed-width
 //! fields and `u32` counts and lengths:
 //!
 //! ```text
-//! [format: u8 = 2][batch: 16][deadline: u32][version_len: u32][version]
+//! [format: u8 = 3][batch: 16][version_len: u32][version]
 //! [destination_count: u32]
 //!   destination_count × [name_len: u32][name]
 //! [run_count: u32]
@@ -31,13 +31,12 @@ use super::{BatchId, Decision, Destination, Run, Source, Stage, TransactionalSou
 use crate::Key;
 use crate::state::session::sealed::Reload;
 use crate::state::{StateName, TimerEventRef};
-use crate::timers::datetime::CompactDateTime;
 use bytes::{BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
 /// The format byte that this codec writes.
-pub(super) const FORMAT: u8 = 2;
+pub(super) const FORMAT: u8 = 3;
 /// The width of an id, a fingerprint, or a stage id.
 pub(super) const ID: usize = 16;
 /// The width of a count or a length.
@@ -47,17 +46,16 @@ const TIMER: usize = 1 + 4 + 4;
 /// The width of an output: a pointer to one record. Its offset has a fixed
 /// width, so a new offset never changes the size.
 pub(super) const OUTPUT: usize = LEN + 4 + 8 + ID;
-/// The width of the fixed fields of a decision: the format, batch, deadline,
+/// The width of the fixed fields of a decision: the format, batch,
 /// version length, destination count, and run count.
-const HEADER: usize = 1 + ID + 4 + LEN + LEN + LEN;
+const HEADER: usize = 1 + ID + LEN + LEN + LEN;
 
 /// The distinct destinations of a decision, in the order of first use.
 pub(crate) type Destinations = SmallVec<[Destination; 4]>;
 
 impl Decision {
     /// A decision of `runs`, which batch `batch` publishes. `version` is the
-    /// dedup version of the dedup ids of the runs, and `deadline` is the
-    /// recovery deadline of the first decision of the batch. `limits` are the
+    /// dedup version of the dedup ids of the runs. `limits` are the
     /// limits of the client.
     ///
     /// # Errors
@@ -67,14 +65,12 @@ impl Decision {
     pub(crate) fn new(
         batch: BatchId,
         version: Arc<str>,
-        deadline: CompactDateTime,
         runs: SmallVec<[Run; 1]>,
         limits: Limits,
     ) -> Result<Self, InvalidDecision> {
         let decision = Self {
             batch,
             version,
-            deadline,
             runs,
         };
         check(&decision, limits)?;
@@ -89,11 +85,6 @@ impl Decision {
     /// The dedup version that derived the dedup ids of the runs.
     pub(crate) fn version(&self) -> &Arc<str> {
         &self.version
-    }
-
-    /// The recovery deadline of the first decision of the batch.
-    pub(crate) fn deadline(&self) -> CompactDateTime {
-        self.deadline
     }
 
     /// The runs of the batch, in their saved order.
@@ -112,7 +103,6 @@ impl Decision {
         let mut buf = BytesMut::with_capacity(size);
         buf.put_u8(FORMAT);
         buf.put_u128(self.batch.0.as_u128());
-        buf.put_u32(self.deadline.epoch_seconds());
         put_text(&mut buf, &self.version);
 
         buf.put_u32(destinations.len() as u32);
@@ -168,7 +158,7 @@ impl Decision {
     }
 
     /// The size of the fixed fields of a decision with dedup version
-    /// `version`, in bytes: the format, batch, deadline, version, and the
+    /// `version`, in bytes: the format, batch, version, and the
     /// counts of destinations and runs. The size of a planned decision is
     /// this, plus [`Destination::encoded_len`] of each distinct destination,
     /// plus [`Run::encoded_len`] of each run.

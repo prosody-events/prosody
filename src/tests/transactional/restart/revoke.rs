@@ -115,8 +115,8 @@ async fn lose(loss: Loss) -> Result<()> {
     );
     let row = decided(&store, dispatch.segment).await?;
     ensure!(
-        (row.batch(), row.deadline()) == (saved.batch(), saved.deadline()),
-        "the lost recovery changed the batch or its deadline"
+        row.batch() == saved.batch(),
+        "the lost recovery changed the batch"
     );
 
     // The client still serves its other partitions.

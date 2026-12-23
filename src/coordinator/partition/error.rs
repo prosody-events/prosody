@@ -1,21 +1,15 @@
 //! The failure of a prepare.
 
 use crate::batch::CallLimitError;
-use crate::coordinator::DestinationError;
 use crate::decision::InvalidDecision;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::producer::transaction::{CapacityError, LeaseError, SendError};
-use crate::timers::datetime::CompactDateTimeError;
 use std::sync::Arc;
 use thiserror::Error;
 
 /// A failed prepare.
 #[derive(Debug, Error)]
 pub(crate) enum PartitionError {
-    /// A destination can remove a record before recovery reads it.
-    #[error(transparent)]
-    Destination(#[from] DestinationError),
-
     /// The records break a limit of one batch decision.
     #[error(transparent)]
     Invalid(#[from] InvalidDecision),
@@ -34,10 +28,6 @@ pub(crate) enum PartitionError {
     /// No producer began the transaction.
     #[error(transparent)]
     Lease(#[from] LeaseError),
-
-    /// The clock cannot give the recovery deadline.
-    #[error(transparent)]
-    Clock(#[from] CompactDateTimeError),
 
     /// A record failed.
     #[error(transparent)]
@@ -85,7 +75,6 @@ impl PartitionError {
 impl ClassifyError for PartitionError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Destination(error) => error.classify_error(),
             // A capacity excess is a defect, and a closed capacity means
             // that the client stopped.
             Self::Unchecked(_)
@@ -99,7 +88,6 @@ impl ClassifyError for PartitionError {
             Self::Invalid(_)
             | Self::Refused(_)
             | Self::Lease(LeaseError::Pool(_) | LeaseError::Begin(_))
-            | Self::Clock(_)
             | Self::Cancelled
             | Self::Send(SendError::Clock(_) | SendError::Invalid { .. }) => {
                 ErrorCategory::Transient

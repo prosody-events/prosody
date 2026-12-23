@@ -39,7 +39,6 @@ pub(super) fn decode(mut bytes: Bytes, limits: Limits) -> Result<Decision, Decod
     }
 
     let batch = BatchId(take_uuid(buf)?);
-    let deadline = CompactDateTime::from(buf.try_get_u32()?);
     let version = take_text(buf)?;
 
     let count = take_count(buf, LEN)?;
@@ -51,8 +50,8 @@ pub(super) fn decode(mut bytes: Bytes, limits: Limits) -> Result<Decision, Decod
     }
 
     // The smallest run has an empty key, an empty list of completed
-    // calls, a clean stage, and no outputs. The shape check then rejects a
-    // run with no outputs, as construction does.
+    // calls, a clean stage, and no outputs. A resend can retain the source of a
+    // run after Kafka removed all its outputs.
     let count = take_count(buf, LEN + 1 + LEN + 1 + LEN)?;
     check_runs(count)?;
     let mut runs = SmallVec::with_capacity(count);
@@ -88,7 +87,6 @@ pub(super) fn decode(mut bytes: Bytes, limits: Limits) -> Result<Decision, Decod
     let decision = Decision {
         batch,
         version,
-        deadline,
         runs,
     };
     if decision.destinations() != destinations {

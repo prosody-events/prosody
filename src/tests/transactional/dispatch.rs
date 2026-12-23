@@ -56,9 +56,6 @@ pub(super) const TAG: u8 = 9;
 /// The event of the dispatch.
 pub(super) const EVENT: u128 = 7;
 
-/// The recovery window of the coordinator, in seconds.
-pub(super) const WINDOW: u32 = 600;
-
 /// The coordinator of the dispatch.
 pub(super) type Tx = Watched<Coordinator<Broker, Owner, Decisions>>;
 
@@ -197,7 +194,6 @@ impl Dispatch {
                 owner.clone(),
                 decisions.clone(),
                 segment,
-                WINDOW,
                 setup.limits,
             )
             .await?,

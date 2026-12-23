@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::super::{Event, drain, registry, tracker};
-use super::selected::{self, Decisions, WINDOW, row};
+use super::selected::{self, Decisions, row};
 use super::split::RAISED;
 use super::{KEY, SENDS, Tally, terminal};
 use crate::batch::{CallLimitError, Record};
@@ -392,7 +392,6 @@ async fn dispatch(key: &str, shapes: &[Shape], commit: Option<usize>) -> Result<
         Owner::default(),
         decisions,
         row(),
-        WINDOW,
         limits,
     );
     let coordinator = Watched::new(coordinator.await?);

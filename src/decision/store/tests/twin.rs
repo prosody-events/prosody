@@ -9,7 +9,7 @@ use crate::decision::limits::Limits;
 use crate::decision::store::{
     CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, OpenError, Stored,
 };
-use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::test_util::{
     TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, test_cassandra_config,
     test_cassandra_store,
@@ -17,7 +17,7 @@ use crate::test_util::{
 use crate::tracing::init_test_logging;
 use bytes::Bytes;
 use color_eyre::Result;
-use color_eyre::eyre::ensure;
+use color_eyre::eyre::{bail, ensure};
 use quickcheck::{QuickCheck, TestResult};
 use thiserror::Error;
 use tokio::join;
@@ -72,7 +72,7 @@ impl ClassifyError for TwinError {
 /// The same generated traces run against both stores, and each read compares
 /// their rows. The final reads use a new Cassandra session, as a process
 /// restart does, and the same memory store. At the end, each `pending_sends`
-/// row holds the bytes of the memory row and has no TTL. Retry delays run in
+/// row holds the bytes of the memory row and uses the base TTL. Retry delays run in
 /// real time.
 #[test]
 fn prop_cassandra_matches_memory() {
@@ -114,20 +114,22 @@ async fn differential(trace: Trace) -> Result<()> {
             .await?
             .into_rows_result()?
             .maybe_first_row::<(Option<Vec<u8>>, Option<i32>)>()?;
-        let expected = match memory.read(key).await {
-            Ok(Stored::Value(bytes)) => Some((Some(bytes.to_vec()), None)),
-            Ok(Stored::Missing | Stored::Null) => None,
-        };
-        ensure!(
-            row == expected,
-            "segment {key:?} reads {row:?}, not {expected:?} with no TTL"
-        );
+        match (memory.read(key).await?, row) {
+            (Stored::Missing, None) => {}
+            (Stored::Value(bytes), Some((Some(data), Some(ttl)))) => {
+                ensure!(bytes == data, "the bytes differ for {key:?}");
+                ensure!(
+                    (1_i32..=i32::from(shared.base_ttl())).contains(&ttl),
+                    "unexpected TTL {ttl}"
+                );
+            }
+            rows => bail!("unexpected rows for {key:?}: {rows:?}"),
+        }
     }
     Ok(())
 }
 
-/// A row whose recovery data is null does not open or initialize, and both
-/// leave the row unchanged. Only Cassandra can hold a null value.
+/// A null value must stop recovery and leave the row unchanged.
 #[test]
 fn null_row_does_not_open() -> Result<()> {
     init_test_logging();
@@ -148,13 +150,6 @@ fn null_row_does_not_open() -> Result<()> {
         ensure!(
             matches!(opened, Err(OpenError::Null)),
             "a null row opened as {opened:?}"
-        );
-        let alert = RetryAlert::default();
-        let initialized =
-            DecisionWriter::initialize(store.clone(), key, Limits::DEFAULT, &alert, || false).await;
-        ensure!(
-            matches!(initialized, Err(OpenError::Null)),
-            "a null row initialized as {initialized:?}"
         );
         let row = shared
             .session()

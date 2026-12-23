@@ -1,8 +1,8 @@
 //! The segment rows of the `pending_sends` table.
 //!
-//! Each source partition that sends transactionally has one segment row. Its
+//! Each source partition has at most one segment row. Its
 //! `recovery_data` column holds the encoded [`Decision`] of the partition, or
-//! empty bytes when the partition is idle. The row has no TTL. Only the owner
+//! empty bytes when the partition is idle. A missing row is also idle. Only the owner
 //! of the partition reads or writes it, through one [`DecisionWriter`]. The
 //! memory store and the Cassandra store share this contract.
 
@@ -32,7 +32,7 @@ pub(crate) trait DecisionStore: Send + Sync + 'static {
     /// Reads the row at `key`.
     fn read(&self, key: SegmentKey) -> impl Future<Output = Result<Stored, Self::Error>> + Send;
 
-    /// Overwrites the recovery data of the row at `key`, with no TTL.
+    /// Overwrites the recovery data of the row at `key`.
     fn write(
         &self,
         key: SegmentKey,
@@ -97,7 +97,7 @@ impl<S: DecisionStore> DecisionWriter<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`OpenError`] when the read fails, or when the row is missing,
+    /// Returns [`OpenError`] when the read fails, or when the row is
     /// corrupt, in an unsupported format, or over `limits`.
     pub(crate) async fn open(
         store: S,
@@ -107,32 +107,6 @@ impl<S: DecisionStore> DecisionWriter<S> {
         let stored = store.read(key).await.map_err(OpenError::Store)?;
         let pending = pending(stored, limits)?;
         Ok((Self { store, key }, pending))
-    }
-
-    /// Opens the row of a segment that starts to send transactionally. It
-    /// writes an idle row only when the row is missing, and opens an existing
-    /// row like [`Self::open`], so it never resets a decision. One owner per
-    /// segment makes the read and the write safe without a condition.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OpenError`] when the read fails, when an existing row does
-    /// not open, or when shutdown stops the write.
-    pub(crate) async fn initialize(
-        store: S,
-        key: SegmentKey,
-        limits: Limits,
-        alert: &RetryAlert,
-        shutdown: impl Fn() -> bool,
-    ) -> Result<(Self, Pending), OpenError<S::Error>> {
-        match store.read(key).await.map_err(OpenError::Store)? {
-            Stored::Missing => {
-                let writer = Self { store, key };
-                let writer = writer.write(Update::CLEAR, alert, shutdown).await?;
-                Ok((writer, Pending::Idle))
-            }
-            stored => Ok((Self { store, key }, pending(stored, limits)?)),
-        }
     }
 
     /// Writes `update`, and repeats the same bytes every second after each
@@ -170,7 +144,7 @@ impl<S: DecisionStore> DecisionWriter<S> {
 /// The pending work that `stored` holds under `limits`.
 fn pending<E>(stored: Stored, limits: Limits) -> Result<Pending, OpenError<E>> {
     match stored {
-        Stored::Missing => Err(OpenError::Missing),
+        Stored::Missing => Ok(Pending::Idle),
         Stored::Null => Err(OpenError::Null),
         Stored::Value(bytes) if bytes.is_empty() => Ok(Pending::Idle),
         Stored::Value(bytes) => Ok(Pending::Decided(Box::new(Decision::decode(bytes, limits)?))),
@@ -180,15 +154,9 @@ fn pending<E>(stored: Stored, limits: Limits) -> Result<Pending, OpenError<E>> {
 /// A failed read of a segment row.
 #[derive(Debug, Error)]
 pub(crate) enum OpenError<E> {
-    /// The segment sends transactionally, but its row does not exist.
-    #[error("the segment row is missing")]
-    Missing,
     /// The row exists, and its recovery data is null.
     #[error("the segment row has no recovery data")]
     Null,
-    /// Shutdown stopped the write of an idle row.
-    #[error(transparent)]
-    Unresolved(#[from] Unresolved),
     /// The row does not hold a decision that this release can read.
     #[error(transparent)]
     Decode(#[from] DecodeError),
@@ -203,12 +171,9 @@ pub(crate) enum OpenError<E> {
 pub(crate) struct Unresolved(SegmentKey);
 
 impl<E: ClassifyError> ClassifyError for OpenError<E> {
-    /// A missing row or a null value is lost evidence, so it is permanent,
-    /// like corrupt bytes. A write that shutdown stopped is terminal.
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Missing | Self::Null => ErrorCategory::Permanent,
-            Self::Unresolved(_) => ErrorCategory::Terminal,
+            Self::Null => ErrorCategory::Permanent,
             Self::Decode(error) => error.classify_error(),
             Self::Store(error) => error.classify_error(),
         }

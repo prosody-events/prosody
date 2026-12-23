@@ -1,12 +1,11 @@
-//! The frozen bytes of format 2.
+//! The frozen bytes of format 3.
 
 use super::*;
 
 /// The frozen encoding of [`decision`], one field for each line.
 const FROZEN: &str = concat!(
-    "02",                               // format 2
+    "03",                               // format 3
     "0000000000000000000000000000ba7c", // batch
-    "6b49d200",                         // deadline
     "00000001",                         // version length
     "31",                               // version
     "00000002",                         // destination count
@@ -95,7 +94,7 @@ const FROZEN: &str = concat!(
 /// Durable segment rows store this encoding. Never change a literal to match
 /// new output: a new format needs a new format byte and its own fixture.
 #[test]
-fn decision_format_2_frozen() -> Result<()> {
+fn decision_format_3_frozen() -> Result<()> {
     let decision = decision()?;
     let bytes = decision.encode();
     assert_eq!(hex(&bytes), FROZEN, "the encoding changed");
@@ -186,7 +185,6 @@ fn decision() -> Result<Decision> {
     Ok(Decision::new(
         BatchId(Uuid::from_u128(0xBA7C)),
         "1".into(),
-        CompactDateTime::from(1_800_000_000),
         runs.into(),
         Limits::DEFAULT,
     )?)

@@ -12,7 +12,6 @@ use super::super::probes::Decisions;
 use super::{Crash, Gated, Mode, VERSION, recover, stop_at};
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Stored};
-use crate::error::RetryAlert;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure};
@@ -126,15 +125,6 @@ async fn idle_rows(dispatch: &Dispatch, owner: &Broker, name: &str) -> Result<()
         };
         let client = store.producers(owner, concurrency)?;
         store.client = Some(client.clone());
-        let alert = RetryAlert::default();
-        DecisionWriter::initialize(
-            store.inner.clone(),
-            dispatch.segment,
-            Limits::DEFAULT,
-            &alert,
-            || false,
-        )
-        .await?;
         let case = format!("{name}_idle_{mode:?}").to_lowercase();
         settles(dispatch, owner, &store, &case).await?;
         let reserved = client.reservations();

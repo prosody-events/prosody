@@ -237,7 +237,7 @@ pub(super) fn validate_transactional(
 /// Checks the rules that a transactional selection needs beside its topics.
 /// The consumer needs a transactional `producer` in the pipeline mode. Each
 /// state collection must be read-committed and have no TTL, because recovery
-/// reads the staged cells of a decided batch until its deadline. A consumer
+/// reads the staged cells of a decided batch after a restart. A consumer
 /// without a selection breaks no rule.
 ///
 /// Returns the broken producer rule and the first broken collection rule.

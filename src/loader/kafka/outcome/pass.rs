@@ -13,7 +13,6 @@ use crate::Offset;
 use crate::decision::RecordFingerprint;
 use crate::record::RecordId;
 use std::str::from_utf8;
-use std::sync::Arc;
 
 /// A record that a read received.
 pub(super) trait Received {
@@ -30,185 +29,83 @@ pub(super) trait Received {
     fn raw(&self) -> RawRecord;
 }
 
-/// The evidence that one read collects. `index` is the index of a partition
-/// in [`Targets::partitions`].
-pub(super) trait Pass {
-    /// Applies a record that the read received on partition `index`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OutcomeError::Stopped`] when the record contradicts the
-    /// evidence.
-    fn record(&mut self, index: usize, record: &impl Received) -> Result<(), OutcomeError>;
-
-    /// Applies the position of the read on partition `index`: the offset of
-    /// the next record that the read can receive.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OutcomeError::Stopped`] when the position contradicts the
-    /// evidence.
-    fn position(&mut self, index: usize, position: Offset) -> Result<(), OutcomeError>;
-
-    /// Whether each output on partition `index` has evidence.
-    fn done(&self, index: usize) -> bool;
-}
-
-/// What the `read_committed` evidence shows for every output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    /// The exact record of each output is visible at its offset.
-    Found,
-    /// The read passed each offset with no visible record there.
-    Skipped,
-}
-
 /// What the reads of one proof show, before the proof releases its permit.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Proof {
-    /// Every output is visible.
+    /// All surviving outputs are visible.
     Committed,
-    /// Every output aborted. It holds the record of each output, in slot
-    /// order.
-    Aborted(Vec<RawRecord>),
+    /// No output is visible. Keep the surviving records and their original slots.
+    Replay(Vec<RawRecord>, Vec<usize>),
     /// The evidence is not complete.
     Unresolved,
 }
 
-/// The `read_committed` pass. A record at a saved offset proves the output
-/// visible. A record or a position beyond a saved offset proves that the
-/// read passed it. Every output must get the same verdict.
-pub(super) struct Committed {
-    cursors: Cursors,
-    verdict: Option<Verdict>,
+/// A proof reads visible records first. Only a gap needs the full log.
+enum Scan<'a> {
+    Visible(&'a mut [bool]),
+    Verify(&'a [bool]),
+    Replay {
+        records: &'a mut [Option<RawRecord>],
+        remaining: usize,
+        limit: usize,
+    },
 }
 
-/// The `read_uncommitted` pass, which follows [`Verdict::Skipped`]. It
-/// requires the exact record at each saved offset, and keeps the record in
-/// the slot of its output.
-///
-/// The copies never exceed `max_bytes` in total. The pass counts each record
-/// before it copies the record, so a batch over the limit allocates no more
-/// than the limit.
-pub(super) struct Uncommitted {
-    cursors: Cursors,
-    records: Vec<Option<RawRecord>>,
-    copied: usize,
-    max_bytes: usize,
+pub(super) struct Pass<'a> {
+    targets: &'a Targets,
+    next: &'a mut [usize],
+    scan: Scan<'a>,
 }
 
-/// One cursor for each partition of a batch.
-struct Cursors {
-    targets: Arc<Targets>,
-    next: Vec<usize>,
-}
-
-impl Committed {
-    /// A pass with no evidence.
-    fn new(targets: Arc<Targets>) -> Self {
-        Self {
-            cursors: Cursors::new(targets),
-            verdict: None,
-        }
-    }
-
-    /// Records `verdict` for `target`.
-    fn judge(&mut self, target: &Target, verdict: Verdict) -> Result<(), OutcomeError> {
-        if self.verdict.is_some_and(|earlier| earlier != verdict) {
-            return Err(self.cursors.stop(Reason::Mixed, target));
-        }
-        self.verdict = Some(verdict);
-        Ok(())
-    }
-
-    /// Records [`Verdict::Skipped`] for each open output below `offset`.
-    fn skip_below(&mut self, index: usize, offset: Offset) -> Result<(), OutcomeError> {
-        while let Some(target) = self.cursors.take(index, |at| at < offset) {
-            self.judge(&target, Verdict::Skipped)?;
-        }
-        Ok(())
-    }
-}
-
-impl Pass for Committed {
-    fn record(&mut self, index: usize, record: &impl Received) -> Result<(), OutcomeError> {
+impl Pass<'_> {
+    /// A record at a saved offset must match the exact identity.
+    pub(super) fn record(
+        &mut self,
+        index: usize,
+        record: &impl Received,
+    ) -> Result<(), OutcomeError> {
         let offset = record.offset();
-        self.skip_below(index, offset)?;
-        while let Some(target) = self.cursors.take(index, |at| at == offset) {
-            if fingerprint(record.id()) != Some(target.record) {
-                return Err(self.cursors.stop(Reason::Mismatch, &target));
+        self.position(index, offset);
+        let Some(target) = self.take(index, |at| at == offset) else {
+            return Ok(());
+        };
+        if fingerprint(record.id()) != Some(target.record) {
+            return Err(self.targets.stop(Reason::Mismatch, target.at));
+        }
+        match &mut self.scan {
+            Scan::Visible(seen) => seen[target.slot] = true,
+            Scan::Verify(seen) => {
+                if !seen[target.slot] {
+                    return Err(self.targets.stop(Reason::Mixed, target.at));
+                }
             }
-            self.judge(&target, Verdict::Found)?;
-        }
-        Ok(())
-    }
-
-    fn position(&mut self, index: usize, position: Offset) -> Result<(), OutcomeError> {
-        self.skip_below(index, position)
-    }
-
-    fn done(&self, index: usize) -> bool {
-        self.cursors.done(index)
-    }
-}
-
-impl Uncommitted {
-    /// A pass with no records, which copies at most `max_bytes`.
-    fn new(targets: Arc<Targets>, max_bytes: usize) -> Self {
-        let records = vec![None; targets.slots()];
-        Self {
-            cursors: Cursors::new(targets),
-            records,
-            copied: 0,
-            max_bytes,
-        }
-    }
-
-    /// Fails at the first open output below `offset`. The read passed it, so
-    /// the log has no record there.
-    fn missing_below(&mut self, index: usize, offset: Offset) -> Result<(), OutcomeError> {
-        match self.cursors.take(index, |at| at < offset) {
-            Some(target) => Err(self.cursors.stop(Reason::Missing, &target)),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Pass for Uncommitted {
-    fn record(&mut self, index: usize, record: &impl Received) -> Result<(), OutcomeError> {
-        let offset = record.offset();
-        self.missing_below(index, offset)?;
-        while let Some(target) = self.cursors.take(index, |at| at == offset) {
-            if fingerprint(record.id()) != Some(target.record) {
-                return Err(self.cursors.stop(Reason::Mismatch, &target));
-            }
-            let copied = record
-                .bytes()
-                .and_then(|bytes| self.copied.checked_add(bytes));
-            self.copied = match copied {
-                Some(copied) if copied <= self.max_bytes => copied,
-                _ => return Err(self.cursors.oversized(&target, self.max_bytes)),
-            };
-            if let Some(slot) = self.records.get_mut(target.slot) {
-                *slot = Some(record.raw());
+            Scan::Replay {
+                records,
+                remaining,
+                limit,
+            } => {
+                *remaining = record
+                    .bytes()
+                    .and_then(|bytes| remaining.checked_sub(bytes))
+                    .ok_or_else(|| self.targets.oversized(target.at, *limit))?;
+                records[target.slot] = Some(record.raw());
             }
         }
         Ok(())
     }
 
-    fn position(&mut self, index: usize, position: Offset) -> Result<(), OutcomeError> {
-        self.missing_below(index, position)
-    }
-
-    fn done(&self, index: usize) -> bool {
-        self.cursors.done(index)
-    }
-}
-
-impl Cursors {
-    fn new(targets: Arc<Targets>) -> Self {
-        let next = vec![0; targets.partitions().len()];
-        Self { targets, next }
+    /// A gap in both reads proves loss. A gap in the first read alone
+    /// can also mean that Kafka aborted the transaction.
+    pub(super) fn position(&mut self, index: usize, position: Offset) {
+        while let Some(target) = self.take(index, |at| at < position) {
+            match &self.scan {
+                Scan::Visible(_) => {}
+                Scan::Verify(seen) if seen[target.slot] => {}
+                _ => {
+                    tracing::error!(at = %target.at, "Kafka removed this output. Prosody skips the send.");
+                }
+            }
+        }
     }
 
     /// Takes the next open output on partition `index` when `accept` holds
@@ -223,48 +120,71 @@ impl Cursors {
     }
 
     /// Whether partition `index` has no open output.
-    fn done(&self, index: usize) -> bool {
+    pub(super) fn done(&self, index: usize) -> bool {
         match (self.next.get(index), self.targets.partitions().get(index)) {
             (Some(&next), Some(partition)) => next >= partition.targets.len(),
             _ => true,
         }
     }
-
-    /// The error that stops the proof for `reason` at `target`.
-    fn stop(&self, reason: Reason, target: &Target) -> OutcomeError {
-        self.targets.stop(reason, target.at)
-    }
-
-    /// The error for records that pass `max_bytes` at `target`.
-    fn oversized(&self, target: &Target, max_bytes: usize) -> OutcomeError {
-        self.targets.oversized(target.at, max_bytes)
-    }
 }
 
-/// Concludes the outcome of `targets` from its reads. `committed` reads the
-/// `read_committed` log into a pass. `uncommitted` reads the
-/// `read_uncommitted` log, and runs only after every output was skipped. It
-/// copies at most `max_bytes` of raw records. Each read returns `None` when
-/// its deadline passes first.
+/// Read the full log only for a gap. If any output is visible, check
+/// the gaps for contradictory evidence without copying any records.
 ///
 /// # Errors
 ///
 /// Returns the error of a read, or [`OutcomeError::Stopped`] when the
 /// evidence contradicts itself.
 pub(super) fn conclude(
-    targets: &Arc<Targets>,
+    targets: &Targets,
     max_bytes: usize,
-    committed: impl FnOnce(Committed) -> Result<Option<Committed>, OutcomeError>,
-    uncommitted: impl FnOnce(Uncommitted) -> Result<Option<Uncommitted>, OutcomeError>,
+    committed: impl FnOnce(&mut Pass<'_>) -> Result<bool, OutcomeError>,
+    uncommitted: impl FnOnce(&mut Pass<'_>) -> Result<bool, OutcomeError>,
 ) -> Result<Proof, OutcomeError> {
-    let verdict = committed(Committed::new(Arc::clone(targets)))?.and_then(|pass| pass.verdict);
-    Ok(match verdict {
-        Some(Verdict::Found) => Proof::Committed,
-        Some(Verdict::Skipped) => uncommitted(Uncommitted::new(Arc::clone(targets), max_bytes))?
-            .and_then(|pass| pass.records.into_iter().collect())
-            .map_or(Proof::Unresolved, Proof::Aborted),
-        None => Proof::Unresolved,
-    })
+    let mut next = vec![0; targets.partitions().len()];
+    let mut seen = vec![false; targets.slots()];
+    if !committed(&mut Pass {
+        targets,
+        next: &mut next,
+        scan: Scan::Visible(&mut seen),
+    })? {
+        return Ok(Proof::Unresolved);
+    }
+    if seen.iter().all(|&visible| visible) {
+        return Ok(Proof::Committed);
+    }
+    next.fill(0);
+    let mut raw;
+    let scan = if seen.iter().any(|&visible| visible) {
+        raw = Vec::new();
+        Scan::Verify(&seen)
+    } else {
+        raw = vec![None; targets.slots()];
+        Scan::Replay {
+            records: &mut raw,
+            remaining: max_bytes,
+            limit: max_bytes,
+        }
+    };
+    if !uncommitted(&mut Pass {
+        targets,
+        next: &mut next,
+        scan,
+    })? {
+        return Ok(Proof::Unresolved);
+    }
+    if raw.is_empty() {
+        return Ok(Proof::Committed);
+    }
+    let mut slots = Vec::with_capacity(raw.len());
+    let mut records = Vec::with_capacity(raw.len());
+    for (slot, record) in raw.into_iter().enumerate() {
+        if let Some(record) = record {
+            slots.push(slot);
+            records.push(record);
+        }
+    }
+    Ok(Proof::Replay(records, slots))
 }
 
 /// The bytes of a record, as [`Budget`](crate::decision::limits::Budget)

@@ -48,7 +48,6 @@ fn padded(size: usize, runs: usize, records: usize, destinations: usize) -> Deci
     let mut decision = Decision {
         batch: BatchId(Uuid::from_u128(1)),
         version: "".into(),
-        deadline: CompactDateTime::from(0_u32),
         runs,
     };
     let padding = size.saturating_sub(decision.size(&decision.destinations()));

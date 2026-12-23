@@ -23,22 +23,19 @@
 mod coordinator;
 mod producer;
 mod prove;
-mod verify;
 
 pub(crate) use producer::Producer;
 
 pub(crate) use coordinator::{client, coordinator};
 
-use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
 use crate::producer::transaction::{Factory, Ownership};
 use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::state::tests::support::Hold;
-use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, Topic};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
-use std::future::{Future, ready};
+use std::future::Future;
 use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -88,8 +85,6 @@ struct Log {
     failing_delivery: Mutex<Option<KafkaError>>,
     /// Parks each delivery before it completes, while armed.
     deliveries: Hold,
-    /// The clock at the first enqueue.
-    first: Mutex<Option<CompactDateTime>>,
     /// The aborts that ended.
     aborts: AtomicUsize,
     /// Notified when an abort starts.
@@ -131,7 +126,6 @@ struct Log {
     proofs: watch::Sender<Proofs>,
     /// The permits of concurrent proofs. A replay keeps one until it drops.
     permits: Permits,
-    verify: verify::Verify,
 }
 
 /// The permits of concurrent proofs, as many as a real outcome reader has.
@@ -216,6 +210,14 @@ impl Broker {
         }
     }
 
+    /// Remove records from the first transaction without changing any offset.
+    pub(super) fn remove_outputs(&self, slots: &[usize]) {
+        let mut entries = self.log.entries.lock();
+        for &slot in slots.iter().rev() {
+            entries.remove(slot);
+        }
+    }
+
     /// Aborts each open transaction of a dead producer, as Kafka does after
     /// its transaction timeout.
     pub(crate) fn expire(&self) {
@@ -280,11 +282,6 @@ impl Broker {
     /// entered the log and before the producer confirms it.
     pub(crate) fn deliveries(&self) -> &Hold {
         &self.log.deliveries
-    }
-
-    /// The clock at the first enqueue, if any record arrived.
-    pub(super) fn first_enqueue(&self) -> Option<CompactDateTime> {
-        *self.log.first.lock()
     }
 
     /// The records that a `read_committed` reader sees.
@@ -423,11 +420,6 @@ impl Broker {
         let hash = usize::try_from(xxh3_64(key.as_bytes()) % PARTITIONS as u64).unwrap_or(0);
         Partition::try_from((hash + self.client) % PARTITIONS).unwrap_or(0)
     }
-
-    /// The destination checks that the broker answers.
-    pub(in crate::tests::transactional) fn checker(&self) -> &verify::Verify {
-        &self.log.verify
-    }
 }
 
 impl Factory for Broker {
@@ -442,14 +434,6 @@ impl Factory for Broker {
 
     fn source_system(&self) -> &str {
         &self.source
-    }
-
-    fn verify(
-        &self,
-        topic: Topic,
-        _: Duration,
-    ) -> impl Future<Output = Result<(), DestinationError>> + Send {
-        ready(self.log.verify.check(topic))
     }
 }
 

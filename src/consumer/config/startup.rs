@@ -15,17 +15,8 @@ use tracing::{info, warn};
 /// settings takes it.
 const MIN_DERIVED_UNCOMMITTED: usize = 64;
 
-/// The transaction timeout of each transactional producer. A recovery window
-/// is at least this long, so a batch never expires while its transaction can
-/// still commit.
+/// The transaction timeout of each transactional producer.
 pub(crate) const TRANSACTION_TIMEOUT: Duration = Duration::from_mins(1);
-
-/// The largest clock error between two hosts that a recovery window allows
-/// for. Kafka measures retention from record timestamps, and the stores
-/// measure expiry from their write times, but the deadline of a batch comes
-/// from the clock of its owner. Each limit that must outlive the deadline is
-/// at least this much longer than the window.
-pub(crate) const CLOCK_MARGIN: Duration = Duration::from_mins(5);
 
 /// The transactional producer of a consumer. Each caller of [`check`] names
 /// one of the two cases, which `Option<Mode>` would hide behind `None`.
@@ -134,10 +125,7 @@ impl MaxUncommitted {
 /// A consumer starts only with a flush budget above zero. When runs are on, it
 /// also needs a `max_uncommitted` of at least twice the run length.
 /// Otherwise one run can hold every message permit. Only a run length that
-/// the user set can break this rule. The transactional recovery window must
-/// be at least [`TRANSACTION_TIMEOUT`], and the window plus [`CLOCK_MARGIN`]
-/// must be below the dedup TTL. So the dedup ids and the commit evidence of a
-/// batch outlive its deadline. A transactional selection also needs the rules
+/// the user set can break this rule. Transactional sends also need the rules
 /// of [`check_sends`].
 ///
 /// # Errors
@@ -160,14 +148,9 @@ pub(crate) fn check(
         },
     );
 
-    let window = consumer.transactional_recovery_window;
-    let ttl = common.dedup.ttl;
-    let short = window < TRANSACTION_TIMEOUT;
-    let window = (short || window.saturating_add(CLOCK_MARGIN) >= ttl)
-        .then_some(StartupRule::RecoveryWindow { window, ttl });
     let [sends, collection] = check_sends(consumer, &common.keyed_state, producer);
 
-    let mut broken = [budget.err(), runs, window, sends, collection]
+    let mut broken = [budget.err(), runs, sends, collection]
         .into_iter()
         .flatten();
     match broken.next() {
@@ -257,24 +240,6 @@ pub(crate) enum StartupRule {
         value: usize,
         /// The run length.
         run_length: usize,
-    },
-
-    /// The recovery window is shorter than a transaction, or the dedup ids
-    /// can expire before its deadline plus [`CLOCK_MARGIN`].
-    #[error(
-        "PROSODY_TRANSACTIONAL_RECOVERY_WINDOW {} must be at least {} and at least {} below \
-         PROSODY_IDEMPOTENCE_TTL {}, so a decided batch keeps its dedup ids until its \
-         deadline. Change one of the two settings.",
-        format_duration(*window),
-        format_duration(TRANSACTION_TIMEOUT),
-        format_duration(CLOCK_MARGIN),
-        format_duration(*ttl)
-    )]
-    RecoveryWindow {
-        /// The recovery window.
-        window: Duration,
-        /// The dedup TTL.
-        ttl: Duration,
     },
 
     /// Transactional sends are selected, but the consumer has no

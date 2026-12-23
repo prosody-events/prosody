@@ -43,7 +43,7 @@ enum Invariant {
     Empty,
     /// The last run is staged with no collections.
     Collections,
-    /// The last run has no outputs.
+    /// No run has outputs.
     Outputs,
     /// The first output of the last run has this negative partition.
     Partition(Partition),
@@ -145,6 +145,9 @@ impl Malformed {
                 return Damage::Value(Box::new(decision), InvalidDecision::Empty);
             }
             Defect::Value(invariant) => {
+                if matches!(invariant, Invariant::Outputs) {
+                    decision.runs.clear();
+                }
                 let error = break_invariant(&mut last, invariant);
                 decision.runs.push(last);
                 return Damage::Value(Box::new(decision), error);

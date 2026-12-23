@@ -91,8 +91,7 @@ The list never adds a subscription. A destination never selects the mode.
 - Require `Mode::Pipeline`, a producer and one Kafka cluster. Reject
   unknown inputs, duplicates and patterns in the selection.
 - Require [`ReadCommitted` collections](../src/state/registry/definition.rs)
-  without a data TTL. Verify the [recovery window](#set-a-recovery-window)
-  for each destination before its first transactional send.
+  without a data TTL. [Retain recovery data](#retain-recovery-data) for the longest outage you must support.
 
 **Producer concurrency.** Set `max_concurrent_transactions` on the same
 builder to cap concurrent transactions per client. The default is **2**.
@@ -413,23 +412,23 @@ partition and consumer group. Use the existing UUIDv5 for that segment.
 Keep the batch ID inside the record. A segment has at most one batch
 that Prosody must finish.
 
-**How to read the row.** An idle segment keeps its row. Check
+**How to read the row.** Check
 `recovery_data` for the affected segment. A nonempty value can also
 mean that the owner still has work in progress. It does not prove a failure.
 
 | Value on a V6 segment | Meaning | Action |
 | --- | --- | --- |
-| Empty bytes (`0x`) | No saved batch needs recovery. | The owner can admit new work. |
+| Missing row or empty bytes (`0x`) | No saved batch needs recovery. | The owner can admit new work. |
 | Valid nonempty record | Kafka may already have committed the batch. | Let Prosody [recover the batch](#recovery-before-dispatch). Never resend it manually. |
-| Missing row, null value, damaged record or unknown format | Prosody cannot determine what remains. | Prosody stops dispatch for this segment and raises an alert. Preserve the evidence. |
+| Null value, damaged record or unknown format | Prosody cannot determine what remains. | Prosody stops dispatch for this segment and raises an alert. Preserve the evidence. |
 
 Never delete or reset a row to resume service. Apply the same
 [assignment rules](#one-version-for-every-segment) to both stores.
 
-Never set a TTL on these rows, even when idle. The
+Apply [Cassandra retention](#retain-recovery-data) to each write.
+Clearing a decision overwrites it with empty bytes. Keep the
 [deduplication table](../src/cassandra/migrations/20260424_deduplication_unified_compaction.cql)
-holds only message IDs that expire. A permanent row can prevent Cassandra
-from dropping a whole SSTable when all its message IDs expire. Leave that table unchanged.
+and its TTL unchanged.
 
 ### Decision format
 
@@ -441,7 +440,7 @@ when you create or decode a decision.
 
 | Scope | Store in the versioned blob |
 | --- | --- |
-| Batch | Batch ID, dedup version and original recovery deadline |
+| Batch | Batch ID and dedup version |
 | Each distinct destination | Topic name |
 | Each run | Source key, source identities to retire, stage ID and actual staged collections, or an explicit clean result |
 | Each output of that run | Topic index, partition, offset and fingerprint of the existing record ID, in call order |
@@ -479,22 +478,18 @@ and preserve the evidence.
 
 ## One version for every segment
 
-[Segment version](../src/timers/store/mod.rs) V6 means the segment has a
-`pending_sends` row. It says nothing about which inputs use transactions.
+[Segment version](../src/timers/store/mod.rs) V6 tells each owner to
+check for pending sends. The version survives an idle period of any length.
 Create or upgrade every segment to V6 on acquisition. Use the same path
 for memory and Cassandra, even when the selection is empty.
 
 1. Finish earlier migrations under exclusive ownership. Read the row
    directly once. Bypass the [deduplication cache](../src/consumer/middleware/deduplication/cassandra/mod.rs).
-2. For a new or older segment, write empty bytes only if the row is
-   missing. Validate any existing row and preserve its contents.
-   Confirm the row before recording V6. Never lower the version.
-3. For V6, stop admission if the row is missing. Never initialize it again.
-   A failed read or invalid row stops admission at any version.
+2. Validate the row. Treat absence as idle. Stop on a failed read or
+   invalid data. Never initialize an empty row.
+3. Raise the segment to V6 if necessary. Never lower the version.
 4. Pass the result to [recovery](#recovery-before-dispatch) without a
    second read. Admit new work only after the segment is idle.
-
-If an upgrade stops between writes, the next owner finds the existing
 row and completes the upgrade. A retry must never erase a decision.
 
 ## Recovery before dispatch
@@ -516,7 +511,7 @@ could fence that client during a transaction for another partition.
    Apply fixed format ceilings before allocation. A smaller grouping
    target must never invalidate a stored decision. Keep the original
    membership. Never apply the grouping rule during recovery.
-   Validate the decision version, deadline, destination names and partitions.
+   Validate the decision version, destination names and partitions.
    Preserve the decision until all sources retire.
 2. [Prove the outcome](#prove-the-kafka-outcome) without a lease.
    After a crash, recovery may have to wait for Kafka to abort the
@@ -524,13 +519,12 @@ could fence that client during a transaction for another partition.
    prove an abort.
 3. If Kafka committed, skip directly to retirement. A commit proves
    the owner finished all promotions before the commit request.
-4. If Kafka aborted, finish every staged collection concurrently within
-   the same limits as normal promotion. Include clean runs in the resend.
-5. Obtain a producer and resend the entire batch in a fresh transaction.
-   Reuse the normal enqueue order and concurrency limits. Preserve
-   destination partitions, raw keys, nullable payloads, headers and
-   record IDs. Save all new offsets in one update before requesting
-   commit. Keep the original deadline.
+4. Otherwise, finish the matching stages. If no record survives, skip
+   the transaction and retire the sources.
+5. Resend surviving records in their original order. Keep their destination
+   partitions, keys, nullable payloads, headers and record IDs. Save the
+   replacement offsets before requesting commit. Keep every source even
+   if a run lost all its records.
 6. Repeat retirement idempotently across independent keys. Complete
    missing dedup IDs and retire only matching timer attempts. Preserve
    the order of attempts at the same timer coordinate. Leave offsets to the
@@ -539,32 +533,20 @@ could fence that client during a transaction for another partition.
 
 ### Finish a decided stage
 
-Inspect the listed collections concurrently across runs. Match the exact
-[stage ID](../src/state/marker/mod.rs). Never use another attempt's
-commit marker, even for the same input. An older commit can coexist with
-the new stage. Ignore it when classifying the new stage.
+The decision proves that all [stage writes](../src/state/session/stage.rs)
+succeeded. Transactional collections have no data TTL. [Promotion](../src/state/cassandra/cell/cell_store.rs)
+writes commit evidence first and removes the staged marker last.
+Commit evidence can expire before the decision.
 
-| Matching markers in a collection | Required action |
-| --- | --- |
-| `Staged` only | Verify the complete provisional data. Promote it even if no sibling has committed. |
-| `Staged` and `Committed` | Finish the remaining promotion chunks and section clears. |
-| `Committed` only | The collection finished. Leave it alone. |
-| Neither, conflicting stage or missing required data | Stop and alert. Never restore or rerun the handler. |
+For each matching stage, finish the remaining provisional cells and
+section clears. Reject a provisional cell from another event. If an
+older commit marker remains, promotion cannot have started. Require
+the complete stage in that case.
 
-[Staging](../src/state/session/stage.rs) stores a [frozen marker](../src/state/marker/stage.rs)
-with coordinates and clear survivors. A marker alone cannot prove that
-every [stage chunk](../src/state/cassandra/cell/batch.rs) arrived. The
-decision requires success from every chunk. A clear can have zero cells.
-
-Reuse [marker resolution](../src/state/resolve.rs) with the commit decision.
-When recovery finds only `Staged`, check every listed provisional cell
-against the expected event. The resolver currently skips missing or
-unrelated cells. That behavior alone cannot validate a fresh stage.
-Use the same reads for validation and resolution. Normal promotion
-already holds the staged values and needs no reload.
-[Cassandra](../src/state/cassandra/cell/cell_store.rs) writes commit
-evidence before split promotion chunks and removes `Staged` last.
-A matching commit marker lets recovery resume partial work.
+If both markers are absent, promotion finished and its evidence expired.
+This rule requires intact keyed state. Never restore a subset of the
+tables. If all outputs disappeared, a later event can already own the
+key. Leave unrelated stages alone.
 
 ### Prove the Kafka outcome
 
@@ -579,44 +561,32 @@ Bypass shared caches. Create recovery readers only for a nonempty batch.
 - At the end of an idle partition,
   check `position()` after polling. Require a valid position beyond
   the target before treating it as skipped. Never infer progress from EOF.
-- If the reader advances past the target, check the exact offset with
-  `read_uncommitted`. A matching raw record proves a skip due to abort
-  only within the [recovery window](#set-a-recovery-window).
-- Require one consistent result across the whole batch. An exact match
-  everywhere means committed. Verified skips everywhere mean aborted.
-  A timeout, bare EOF or cached watermark proves neither.
-- Stop on missing bytes, mixed results, identity changes or expired
-  evidence. Report the segment, batch and coordinates.
+- If the committed reader passes a target, read the full log. Only
+  records that survive there can be sent again.
+- Log an error for each record absent from both reads. Skip that record.
+  A timeout, bare EOF or cached watermark cannot establish loss.
+- Stop on conflicting identities, a log end behind a saved offset, or a
+  mix of committed and aborted records.
 
-Group coordinates by destination partition. Fetch different partitions
-concurrently. Read adjacent offsets in one pass and restore call order
-from their slots. Inspect stage markers alongside Kafka reads, but make
-no changes until the outcome is certain. A retired batch can still
+Group offsets by destination partition. Read adjacent offsets in one
+pass and restore call order from the saved slots. A retired batch can still
 occupy the row while another key stages new work.
 
 Complete the reads before opening a replacement transaction.
 
-## Set a recovery window
+## Retain recovery data
 
-Measure the recovery window from the oldest original output timestamp.
-Include preparation, promotion, outages and retries. Choose a deadline
-that leaves a safety margin before any required record can expire.
-Verify the effective settings on every destination.
+Set `PROSODY_CASSANDRA_RETENTION` longer than the longest expected
+interruption, including recovery time. The default is one year. Each
+write to `pending_sends` uses that TTL. An expired decision looks like
+an idle partition. After expiry, recovery can lose sends or leave only
+some state changes in place.
 
-| Policy | Required protection |
-| --- | --- |
-| Kafka record retention | Check both `retention.ms` and `retention.bytes`. Allow for peak traffic on each partition. |
-| Kafka compaction | Set `min.compaction.lag.ms` above the recovery window. Compaction can remove aborted records even with unlimited time retention. |
-| Store expiry | Keep [dedup and commit evidence](../src/consumer/middleware/deduplication/config.rs) beyond the deadline. |
+Keep [destination records][topic-configs] for the same period. Account
+for size limits and [compaction][manager]. Prosody reads the records
+directly. It needs no permission to inspect topic settings.
 
-Check both [Kafka policies][topic-configs] when both apply. Kafka uses
-[segment timestamps][manager]. Bound clock error and record age.
-Neither the maximum lag nor the cleaner schedule guarantees a minimum.
-
-Cache verified metadata for a bounded destination set. Check destination
-names and partitions before use, on changes and during recovery.
-Do not shorten retention while work remains pending.
-Stop after known log truncation. Keep one ordered writer per compacted
+Keep each destination topic and partition intact. Keep one ordered writer per compacted
 destination key. A late tombstone could erase a newer writer's value.
 
 ## Feature composition
@@ -651,10 +621,12 @@ checks after a change to either limit.
 
 Deploy committed readers first. Apply the [pending sends migration](../src/cassandra/migrations/20261220_create_pending_sends.cql).
 Drain incompatible owners before any owner can write V6.
+For a test deployment of the earlier draft, finish all format 2 decisions
+before switching to format 3.
 Verify retention and key order before enabling transactional sends.
 
 The upgrade preserves the existing application timers and their indexes.
-It requires no timer conversion. V6 certifies only the decision row.
+It requires no timer conversion. V6 requires each owner to check for pending sends.
 An incompatible timer layout needs a separate migration and a way to
 exclude readers that cannot interpret that layout.
 

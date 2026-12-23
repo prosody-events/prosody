@@ -2,7 +2,6 @@
 
 use crate::decision::{BatchId, SegmentKey};
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::timers::datetime::CompactDateTimeError;
 use crate::{Offset, Partition, Topic};
 use rdkafka::error::KafkaError;
 use std::fmt::{self, Display, Formatter};
@@ -29,13 +28,8 @@ pub(crate) enum Reason {
     Mixed,
     /// The record at a saved offset has another identity.
     Mismatch,
-    /// No record exists at a saved offset in the uncommitted log.
-    Missing,
-    /// The log no longer holds a saved offset. Kafka deleted it, or the log
-    /// ends before it.
+    /// The full log ends before a saved offset.
     Truncated,
-    /// The recovery deadline of the decision passed.
-    Expired,
 }
 
 /// The error of an outcome proof.
@@ -80,10 +74,6 @@ pub(crate) enum OutcomeError {
     #[error("Kafka error: {0:#}")]
     Kafka(#[from] KafkaError),
 
-    /// The system clock is outside the range of the deadline.
-    #[error("cannot read the clock for the recovery deadline: {0:#}")]
-    Clock(#[from] CompactDateTimeError),
-
     /// The thread for the reads did not start.
     #[error("failed to start the thread that reads the Kafka outcome: {0:#}")]
     Thread(Arc<io::Error>),
@@ -108,9 +98,7 @@ impl Display for Reason {
         f.write_str(match self {
             Self::Mixed => "some outputs committed and others did not",
             Self::Mismatch => "the record at the saved offset has another identity",
-            Self::Missing => "no record exists at the saved offset",
             Self::Truncated => "the log no longer holds the saved offset",
-            Self::Expired => "the recovery deadline passed",
         })
     }
 }
@@ -120,7 +108,6 @@ impl ClassifyError for OutcomeError {
         match self {
             Self::Stopped { .. } => ErrorCategory::Permanent,
             Self::Kafka(error) => error.classify_error(),
-            Self::Clock(error) => error.classify_error(),
             Self::Oversized { .. } | Self::Thread(_) | Self::Closed => ErrorCategory::Transient,
             Self::Hostname(_) => ErrorCategory::Terminal,
         }

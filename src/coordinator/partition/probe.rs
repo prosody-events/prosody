@@ -4,7 +4,6 @@ use super::Coordinator;
 use crate::batch::Sends;
 use crate::producer::transaction::{Factory, Transactions};
 use crate::state::tests::support::Hold;
-use crate::timers::datetime::CompactDateTime;
 use parking_lot::Mutex;
 use std::sync::{Arc, Weak};
 use tokio::sync::watch;
@@ -20,8 +19,6 @@ pub(super) struct Probe {
     parked: Hold,
     /// Signals that all runs are ready for the decision writer.
     pub(super) ready: watch::Sender<usize>,
-    /// The time for the recovery window. Use the system clock by default.
-    pub(super) clock: Mutex<Option<CompactDateTime>>,
     /// The sends of the last member to join, without ownership.
     sends: Mutex<Weak<Sends>>,
 }
@@ -48,11 +45,6 @@ impl<F: Factory, O, S> Coordinator<F, O, S> {
     pub(crate) async fn ready(&self, batches: usize) -> bool {
         let mut ready = self.inner.probe.ready.subscribe();
         ready.wait_for(|ready| *ready >= batches).await.is_ok()
-    }
-
-    /// Set the clock for the recovery window of this partition.
-    pub(crate) fn set_time(&self, now: CompactDateTime) {
-        *self.inner.probe.clock.lock() = Some(now);
     }
 
     /// The transactional producers of the client.

@@ -15,7 +15,6 @@ use crate::segment::partition_segment_id;
 use crate::state::marker::StageId;
 use crate::state::session::sealed::{MessageMarker, Reload};
 use crate::state::{StateName, StateType, TimerEventRef};
-use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Offset, Partition, Topic};
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -154,9 +153,6 @@ pub(crate) struct Decision {
     batch: BatchId,
     /// The dedup version that derived the dedup ids of the runs.
     version: Arc<str>,
-    /// The recovery deadline of the first decision of the batch. A
-    /// replacement after a resend keeps it.
-    deadline: CompactDateTime,
     /// The runs of the batch. A batch of one run stays inline.
     runs: SmallVec<[Run; 1]>,
 }

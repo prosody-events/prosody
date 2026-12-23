@@ -5,23 +5,15 @@
 //! settle boundary over the transactional coordinator.
 
 use super::broker::{Broker, Seen};
-use super::dispatch::{Dispatch, KEY, Setup, TOPIC, WINDOW, sent};
+use super::dispatch::{Dispatch, KEY, Setup, TOPIC, sent};
 use super::fixture::{GUARD, INDEX, LEDGER};
 use super::handler::Input;
 use super::oracle::{Call, Op, State, expect};
-use crate::decision::store::Pending;
 use crate::test_util::TEST_RUNTIME;
-use crate::timers::duration::CompactDuration;
 use crate::tracing::init_test_logging;
-use color_eyre::eyre::{OptionExt, Result, bail, ensure, eyre};
+use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::json;
-use std::time::Duration;
 use tokio::time::timeout;
-
-/// The delivery delay of the broker. It is longer than the one-second
-/// resolution of the deadline, so a clock read after the delivery gives a
-/// later deadline.
-const DELAY: Duration = Duration::from_secs(2);
 
 /// Which collection promotes last, and the change of the index.
 #[derive(Clone, Copy, Debug)]
@@ -39,9 +31,6 @@ enum Last {
 /// broker has no commit request and no visible record, and the source stays
 /// uncommitted. The broker counts a commit request before the last release
 /// as early. After the release, the broker shows exactly the one record.
-///
-/// The broker delivers each record late. The saved recovery deadline still
-/// counts from before the first enqueue.
 #[test]
 fn each_collection_promotes_last_in_turn() -> Result<()> {
     init_test_logging();
@@ -146,7 +135,7 @@ async fn gated(last: Last) -> Result<()> {
         ],
     };
     let name = format!("tx_publish_{last:?}");
-    let broker = Broker::delayed(DELAY);
+    let broker = Broker::default();
     broker.forbid_commits();
     let mut setup = Setup::new(&name, broker);
     setup.gated = &[LEDGER, INDEX];
@@ -167,7 +156,6 @@ async fn gated(last: Last) -> Result<()> {
         .map(|field| (field.clone(), seeded.get(field).cloned().flatten()))
         .collect();
     dispatch.hidden(&before, "while both gates hold").await?;
-    deadline(&dispatch).await?;
 
     let landed = dispatch.fixture.holds.commit_provisional();
     landed.arm(1);
@@ -182,20 +170,4 @@ async fn gated(last: Last) -> Result<()> {
     dispatch.broker.allow_commits();
     last_gate.release();
     dispatch.published(&[sent()], &after).await
-}
-
-/// Checks the saved recovery deadline: it counts from at most the first
-/// enqueue, not from the late delivery.
-async fn deadline(dispatch: &Dispatch) -> Result<()> {
-    let Pending::Decided(decision) = dispatch.pending().await? else {
-        bail!("no decision is saved while the promotions wait");
-    };
-    let first = (dispatch.broker.first_enqueue()).ok_or_eyre("no record reached the broker")?;
-    let latest = first.add_duration(CompactDuration::new(WINDOW))?;
-    ensure!(
-        decision.deadline() <= latest,
-        "the deadline {} is later than {latest}: the clock read followed the enqueue",
-        decision.deadline()
-    );
-    Ok(())
 }

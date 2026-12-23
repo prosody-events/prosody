@@ -13,7 +13,7 @@ use super::cell::ProvisionalWrite;
 use super::cell_key::CellKey;
 use super::fanout::CollectionBudget;
 use super::identity::{CollectionId, CollectionRef, StateKey, StateName};
-use super::marker::{EventMarker, MarkerState, StageId};
+use super::marker::{EventMarker, StageId};
 use super::registry::CollectionDefRegistry;
 use super::resolve::marker_cells;
 use super::store::CellStore;
@@ -44,32 +44,21 @@ struct Pending {
     writes: Vec<(CellKey, ProvisionalWrite)>,
 }
 
-/// What the marker rows of one collection show about the decided stage.
-enum Progress {
-    /// Only the Staged row names the stage, so no promote started. Every
-    /// listed cell must still hold its provisional value.
-    Staged(EventMarker),
-    /// Both rows name the stage, so a promote started. The promote resolved
-    /// some listed cells already.
-    Promoting(EventMarker),
-    /// Only the Committed row names the stage, so the promote finished.
-    Finished,
+/// Only a batch with no surviving records can have retired before a
+/// later update replaced its markers.
+#[derive(Clone, Copy)]
+pub(crate) enum Intent {
+    Resend,
+    Retire,
 }
 
 impl DecidedStage {
     /// Reads the markers of each collection of the stage of `run` and
-    /// classifies them by the exact stage id. A collection with only a
-    /// Staged row must still hold every listed cell as a provisional value of
-    /// the event that the row names. One read of each cell serves this check
-    /// and the promote. A clean run has nothing to finish and reads nothing.
+    /// classifies them by the exact stage id. A clean run reads nothing.
     ///
     /// The stage id is unique for each attempt, so it alone identifies the
     /// stage. A checkpoint stage names its own stage id as its event, not the
     /// message of the run.
-    ///
-    /// Inspect before any later event of the key runs. A later event can
-    /// replace the Committed row of the decided stage, and inspection then
-    /// reports [`Stop::Missing`] for a stage that finished.
     ///
     /// # Errors
     ///
@@ -81,6 +70,7 @@ impl DecidedStage {
         registry: &CollectionDefRegistry,
         segment_id: SegmentId,
         run: &Run,
+        intent: Intent,
         budget: CollectionBudget,
     ) -> Result<Self, ResumeError<S::Error>> {
         let Stage::Staged { id, collections } = &run.stage else {
@@ -99,7 +89,7 @@ impl DecidedStage {
                     CollectionId::new(key.clone(), *kind, name.clone()),
                     registry.ttl_for(*kind, name),
                 );
-                budget.run(inspect_collection(store, collection, *id))
+                budget.run(inspect_collection(store, collection, *id, intent))
             })
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
             .try_filter_map(|pending| ready(Ok(pending)))
@@ -140,6 +130,7 @@ async fn inspect_collection<S: CellStore>(
     store: &S,
     collection: CollectionRef,
     stage: StageId,
+    intent: Intent,
 ) -> Result<Option<Pending>, ResumeError<S::Error>> {
     let stopped = |stop| ResumeError::Stopped {
         collection: collection.id().name().clone(),
@@ -149,22 +140,34 @@ async fn inspect_collection<S: CellStore>(
         .marker_state(collection.id())
         .await
         .map_err(ResumeError::Store)?;
-    let (marker, promoting) = match progress(rows, stage).map_err(stopped)? {
-        Progress::Staged(marker) => (marker, false),
-        Progress::Promoting(marker) => (marker, true),
-        Progress::Finished => return Ok(None),
-    };
 
-    let writes = marker_cells(store, collection.id(), &marker)
+    // The decision proves that staging finished. Staged has no TTL and
+    // promotion removes it last. Committed can expire during an outage.
+    let other = rows
+        .committed
+        .as_ref()
+        .is_some_and(|marker| marker.stage != stage);
+    let marker = match rows.staged {
+        Some(marker) if marker.stage() == stage => marker,
+        _ if matches!(intent, Intent::Retire) => return Ok(None),
+        _ if !other && rows.committed.is_some() => return Ok(None),
+        Some(marker) => return Err(stopped(Stop::Conflict(marker.stage()))),
+        None if other => return Err(stopped(Stop::Missing)),
+        None => return Ok(None),
+    };
+    let (writes, foreign) = marker_cells(store, collection.id(), &marker)
         .await
         .map_err(ResumeError::Store)?;
-    // The reads keep the ascending marker order, so a binary search finds
-    // each listed cell that still holds a provisional value of the event.
-    if !promoting
+    if let Some(cell) = foreign {
+        return Err(stopped(Stop::Cell(cell)));
+    }
+    // An older commit proves that promotion has not started yet.
+    if other
+        && writes.len() != marker.staged().len()
         && let Some(missing) = marker
             .staged()
             .iter()
-            .find(|cell| writes.binary_search_by(|(read, _)| read.cmp(cell)).is_err())
+            .find(|cell| writes.binary_search_by(|(key, _)| key.cmp(cell)).is_err())
     {
         return Err(stopped(Stop::Cell(missing.clone())));
     }
@@ -173,20 +176,6 @@ async fn inspect_collection<S: CellStore>(
         marker,
         writes,
     }))
-}
-
-/// Classifies the marker rows of one collection by the exact `stage` id. A
-/// Staged row of another stage beside a Committed row of the decided stage
-/// is later residue, which admission owns.
-fn progress(rows: MarkerState, stage: StageId) -> Result<Progress, Stop> {
-    let committed = rows.committed.filter(|marker| marker.stage == stage);
-    match (rows.staged, committed) {
-        (Some(staged), Some(_)) if staged.stage() == stage => Ok(Progress::Promoting(staged)),
-        (Some(staged), None) if staged.stage() == stage => Ok(Progress::Staged(staged)),
-        (_, Some(_)) => Ok(Progress::Finished),
-        (Some(other), None) => Err(Stop::Conflict(other.stage())),
-        (None, None) => Err(Stop::Missing),
-    }
 }
 
 /// Why recovery cannot finish a decided stage in a collection. Recovery

@@ -19,8 +19,8 @@ use smallvec::smallvec;
 use std::future::pending;
 use std::sync::atomic::Ordering;
 
-/// A row that no batch can explain stops recovery before any change: a
-/// missing row, damaged bytes, an unsupported format, a decision of another
+/// A row that no batch can explain stops recovery before any change.
+/// Examples include damaged bytes, an unsupported format, a decision of another
 /// dedup version, or a decision over the limits of the client. The row keeps
 /// its bytes, and the next owner with the expected row finishes the batch.
 #[test]
@@ -79,48 +79,44 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
     if let Some(format) = unsupported.first_mut() {
         *format = 99;
     }
-    let rows: [(&str, Option<Bytes>, &str, &str); 6] = [
-        ("missing", None, VERSION, "the segment row is missing"),
+    let rows: [(&str, Bytes, &str, &str); 5] = [
         (
             "truncated",
-            Some(saved.slice(..saved.len() / 2)),
+            saved.slice(..saved.len() / 2),
             VERSION,
             "the batch decision ends inside a field",
         ),
         (
             "unsupported",
-            Some(unsupported.into()),
+            unsupported.into(),
             VERSION,
             "the batch decision has format 99",
         ),
         (
             "trailing",
-            Some([&saved[..], &[0]].concat().into()),
+            [&saved[..], &[0]].concat().into(),
             VERSION,
             "the batch decision has 1 bytes after its last field",
         ),
         (
             "version",
-            Some(saved.clone()),
+            saved.clone(),
             "v2",
             "the decided batch uses dedup version v1",
         ),
         (
             "limits",
-            Some(wider(saved)?),
+            wider(saved)?,
             VERSION,
             "Raise max_transactional_sends_per_call to at least 2100",
         ),
     ];
     for (case, row, version, reason) in rows {
-        // On V6 a missing row is lost evidence, never a new segment.
         let store = Gated {
             triggers: triggers(SegmentVersion::V6),
             ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
         };
-        if let Some(row) = &row {
-            store.inner.write(segment, row.clone()).await?;
-        }
+        store.inner.write(segment, row.clone()).await?;
         let never = pending::<Result<()>>();
         let name = format!("tx_restart_stops_{case}");
         let Err(error) = recover(dispatch, owner, &store, &name, version, never).await else {
@@ -136,8 +132,10 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
             "{case}: the stopped recovery wrote the row {writes} times"
         );
         let kept = store.inner.read(segment).await?;
-        let row = row.map_or(Stored::Missing, Stored::Value);
-        ensure!(kept == row, "{case}: the stopped recovery changed the row");
+        ensure!(
+            kept == Stored::Value(row),
+            "{case}: the stopped recovery changed the row"
+        );
     }
     Ok(())
 }
@@ -162,7 +160,6 @@ fn wider(saved: &Bytes) -> Result<Bytes> {
     let wide = Decision::new(
         decision.batch(),
         decision.version().clone(),
-        decision.deadline(),
         runs.into(),
         large,
     )?;

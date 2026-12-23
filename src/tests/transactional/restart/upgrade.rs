@@ -1,7 +1,4 @@
-//! The upgrade of a segment to version 6 in the read of its row. Before V6,
-//! a missing row is new: recovery writes it idle, keeps any row that
-//! exists, and then raises the segment to V6. On V6, a missing row is lost
-//! evidence, so recovery stops and writes nothing.
+//! Every owner reads its row once and upgrades its segment to V6.
 
 use super::super::broker::{Broker, Owner};
 use super::super::dispatch::{Dispatch, Setup};
@@ -10,7 +7,6 @@ use super::super::probes::Decisions;
 use super::{Crash, Gated, Mode, VERSION, recover, stop_at};
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Stored};
-use crate::error::RetryAlert;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::tracing::init_test_logging;
@@ -28,12 +24,7 @@ enum Row {
 }
 
 /// Each assignment reads its row once, even for a new segment.
-/// A missing row on V6 stops recovery without a write.
 /// Every case ends with the segment on V6.
-/// A missing row before V6 becomes idle with one write. An idle row stays
-/// with no write. A decided row stays for a client without a producer, and
-/// any other client finishes it. A row that an interrupted upgrade wrote is
-/// an idle row before V6.
 #[test]
 fn recovery_upgrades_the_segment_in_its_read() -> Result<()> {
     init_test_logging();
@@ -98,15 +89,7 @@ async fn upgrade(
     match row {
         Row::Missing => {}
         Row::Idle => {
-            let alert = RetryAlert::default();
-            DecisionWriter::initialize(
-                store.inner.clone(),
-                segment,
-                Limits::DEFAULT,
-                &alert,
-                || false,
-            )
-            .await?;
+            store.inner.write(segment, Bytes::new()).await?;
         }
         Row::Decided => store.inner.write(segment, saved.clone()).await?,
     }
@@ -114,9 +97,8 @@ async fn upgrade(
 
     let never = pending::<Result<()>>();
     let recovered = recover(dispatch, owner, &store, case, VERSION, never).await;
-    let stops = match (version, row, mode) {
-        (Some(SegmentVersion::V6), Row::Missing, _) => Some("the segment row is missing"),
-        (_, Row::Decided, Mode::NoProducer) => Some("Run a client with a producer"),
+    let stops = match (row, mode) {
+        (Row::Decided, Mode::NoProducer) => Some("Run a client with a producer"),
         _ => None,
     };
     let reads = store.reads.load(Ordering::SeqCst);
@@ -144,11 +126,10 @@ async fn upgrade(
                 pending == Pending::Idle,
                 "the row after recovery is not idle"
             );
-            let expected = usize::from(matches!(row, Row::Missing));
             if !matches!(row, Row::Decided) {
                 ensure!(
-                    writes == expected,
-                    "the recovery wrote {writes} times, not {expected}"
+                    writes == 0 && after == before,
+                    "idle recovery changed the row or wrote {writes} times"
                 );
             }
         }

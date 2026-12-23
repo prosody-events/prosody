@@ -10,7 +10,6 @@ use crate::decision::{
 };
 use crate::record::RecordId;
 use crate::state::session::sealed::MessageMarker;
-use crate::timers::datetime::CompactDateTime;
 use color_eyre::Result;
 use smallvec::smallvec;
 use uuid::Uuid;
@@ -30,17 +29,15 @@ fn output(topic: Topic, partition: Partition, offset: Offset, id: &RecordId) -> 
     }
 }
 
-/// The targets of a decision with one run that sent `outputs` in this order,
-/// with the recovery deadline `deadline`.
+/// The targets of a decision with one run that sent `outputs` in this order.
 ///
 /// # Errors
 ///
 /// Returns an error when the decision is invalid or has no output.
-fn targets(outputs: Vec<Output>, deadline: CompactDateTime) -> Result<Arc<Targets>> {
+fn targets(outputs: Vec<Output>) -> Result<Arc<Targets>> {
     let decision = Decision::new(
         BatchId::new(),
         "1".into(),
-        deadline,
         smallvec![Run {
             key: "key".into(),
             source: Source::Messages(smallvec![MessageMarker::new(Uuid::from_u128(0xa1))]),
@@ -59,11 +56,10 @@ fn a_kafka_record_cannot_fill_two_replay_slots() -> Result<()> {
     let first = output("a".into(), 0, 8, &id);
     let other = output("b".into(), 0, 8, &id);
     let partition = output("a".into(), 1, 8, &id);
-    let deadline = CompactDateTime::from(1000_u32);
-    let distinct = targets(vec![first, other, partition], deadline)?;
+    let distinct = targets(vec![first, other, partition])?;
     assert_eq!(distinct.slots(), 3);
 
-    let repeated = targets(vec![first, other, partition, first], deadline);
+    let repeated = targets(vec![first, other, partition, first]);
     assert!(
         matches!(repeated, Err(error) if error.downcast_ref::<InvalidDecision>() == Some(&InvalidDecision::RepeatedOffset)),
         "recovery accepted a repeated offset"

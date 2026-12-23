@@ -135,6 +135,7 @@ impl DecidedFixture {
     pub(crate) async fn inspect<S: CellStore>(
         &self,
         store: &S,
+        intent: Intent,
     ) -> Result<DecidedStage, ResumeError<S::Error>> {
         let segment_id = self.refs[0].id().state_key().segment_id;
         DecidedStage::inspect(
@@ -142,6 +143,7 @@ impl DecidedFixture {
             &self.registry,
             segment_id,
             &self.run,
+            intent,
             CollectionBudget::shared(),
         )
         .await
@@ -162,6 +164,7 @@ impl DecidedFixture {
             &self.registry,
             segment_id,
             &clean,
+            Intent::Resend,
             CollectionBudget::shared(),
         )
         .await

@@ -11,6 +11,7 @@ use std::num::NonZeroUsize;
 #[derive(Clone)]
 pub(crate) struct CountingCellStore<S> {
     inner: S,
+    pub(crate) expired: bool,
     counts: Arc<OpCounts>,
     marker_counts: Arc<[(CollectionId, AtomicUsize)]>,
 }
@@ -73,6 +74,7 @@ impl<S> CountingCellStore<S> {
     pub(crate) fn new(inner: S) -> Self {
         Self {
             inner,
+            expired: false,
             counts: Arc::new(OpCounts::default()),
             marker_counts: Arc::default(),
         }
@@ -319,7 +321,11 @@ impl<S: CellStore> CellStore for CountingCellStore<S> {
         if let Some((_, count)) = self.marker_counts.iter().find(|(id, _)| id == collection) {
             count.fetch_add(1, Ordering::Relaxed);
         }
-        self.inner.marker_state(collection).await
+        let mut rows = self.inner.marker_state(collection).await?;
+        if self.expired {
+            rows.committed = None;
+        }
+        Ok(rows)
     }
 
     async fn commit_provisional<'a>(

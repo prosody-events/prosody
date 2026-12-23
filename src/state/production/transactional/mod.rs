@@ -5,7 +5,7 @@ use crate::consumer::startup::{MaxUncommitted, TRANSACTION_TIMEOUT};
 use crate::consumer::{
     ConsumerConfiguration, TransactionalLimitError, TransactionalProducer, decision_limits,
 };
-use crate::coordinator::{Destinations, Settings};
+use crate::coordinator::Settings;
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
 use crate::decision::store::DecisionStore;
@@ -18,7 +18,6 @@ use crate::producer::transaction::{
 use crate::recovery::{Recovering, Sending};
 use crate::state::registry::CollectionDefRegistry;
 use crate::telemetry::sender::TelemetrySender;
-use crate::timers::duration::{CompactDuration, CompactDurationError};
 use crate::{Codec, ConsumerGroup, Partition, Topic};
 use deadpool::managed::BuildError;
 use std::num::NonZeroU16;
@@ -93,9 +92,7 @@ where
             }
         };
         let settings = Settings {
-            destinations: Destinations::new(),
             version,
-            window: inputs.window,
             limits: inputs.limits,
         };
         Ok(Self {
@@ -153,7 +150,6 @@ pub(crate) struct SendInputs {
     max_concurrent_transactions: NonZeroU16,
     selected: Arc<[Topic]>,
     loader: LoaderConfiguration,
-    window: CompactDuration,
     limits: Limits,
 }
 
@@ -162,7 +158,7 @@ impl SendInputs {
     ///
     /// # Errors
     ///
-    /// Returns [`SendsInitError`] for limits or a window that the consumer
+    /// Returns [`SendsInitError`] for limits that the consumer
     /// validation rejects.
     pub(crate) fn new(consumer: &ConsumerConfiguration) -> Result<Self, SendsInitError> {
         let max_uncommitted = MaxUncommitted::without_scheduler(consumer);
@@ -174,7 +170,6 @@ impl SendInputs {
             max_concurrent_transactions: consumer.max_concurrent_transactions,
             selected,
             loader: LoaderConfiguration::for_consumer(consumer, max_uncommitted, None),
-            window: CompactDuration::try_from(consumer.transactional_recovery_window)?,
             limits: decision_limits(consumer)?,
         })
     }
@@ -203,10 +198,6 @@ pub(crate) enum SendsInitError {
     /// The per-call settings are not supported.
     #[error(transparent)]
     Limits(#[from] TransactionalLimitError),
-
-    /// `PROSODY_TRANSACTIONAL_RECOVERY_WINDOW` does not fit a timer duration.
-    #[error("PROSODY_TRANSACTIONAL_RECOVERY_WINDOW is out of range: {0:#}")]
-    Window(#[from] CompactDurationError),
 }
 
 /// Each failure comes from the settings or the host, so a restart with the

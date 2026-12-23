@@ -10,10 +10,9 @@
 
 use super::super::fixture::GUARD;
 use crate::batch::{EnqueueError, Record};
-use crate::coordinator::DestinationError;
 use crate::loader::RawRecord;
 use crate::producer::transaction::{Factory, Failure, Member, SendError};
-use crate::{Offset, Partition, Topic};
+use crate::{Offset, Partition};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
 use std::future::Future;
@@ -160,14 +159,6 @@ impl<F: Factory> Factory for Timed<F> {
 
     fn source_system(&self) -> &str {
         self.factory.source_system()
-    }
-
-    fn verify(
-        &self,
-        topic: Topic,
-        window: Duration,
-    ) -> impl Future<Output = Result<(), DestinationError>> + Send {
-        self.factory.verify(topic, window)
     }
 }
 

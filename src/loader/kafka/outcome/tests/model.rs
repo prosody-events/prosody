@@ -95,8 +95,6 @@ struct Logs {
     committed_cut: Option<u8>,
     /// Where a timeout cuts the `read_uncommitted` read.
     uncommitted_cut: Option<u8>,
-    /// The size of the records of every output.
-    size: usize,
     /// The byte limit of the proof.
     max_bytes: usize,
 }
@@ -114,7 +112,7 @@ fn matches_model(case: Case) -> Result<bool> {
         .iter()
         .map(|&(partition, offset)| output(topic(), partition, offset, &ours(partition, offset)))
         .collect();
-    let targets = targets(outputs, CompactDateTime::MAX)?;
+    let targets = targets(outputs)?;
 
     let cut = Cell::new(false);
     COPIED.set(0);
@@ -151,31 +149,31 @@ fn prove(targets: &Arc<Targets>, logs: &Logs, cut: &Cell<bool>) -> Result<Proof,
 }
 
 /// Applies `events` to `pass` until every output has evidence. A cut stops
-/// the read before event `at`, sets `cut`, and returns `None` as a timeout
-/// does. A read that ends with no cut and no evidence also returns `None`,
+/// the read before event `at`, sets `cut`, and returns `false` as a timeout
+/// does. A read that ends with no cut and no evidence also returns `false`,
 /// which the property rejects.
-fn drive<P: Pass>(
-    mut pass: P,
+fn drive(
+    pass: &mut Pass,
     events: Vec<Event>,
     at: Option<u8>,
     cut: &Cell<bool>,
-) -> Result<Option<P>, OutcomeError> {
+) -> Result<bool, OutcomeError> {
     let partitions = PARTITIONS;
-    let done = |pass: &P| (0..partitions).all(|index| pass.done(index));
+    let done = |pass: &Pass| (0..partitions).all(|index| pass.done(index));
     for (count, event) in events.into_iter().enumerate() {
-        if done(&pass) {
-            return Ok(Some(pass));
+        if done(pass) {
+            return Ok(true);
         }
         if at.is_some_and(|at| count >= usize::from(at)) {
             cut.set(true);
-            return Ok(None);
+            return Ok(false);
         }
         match event {
             Event::Record(index, seen) => pass.record(index, &seen)?,
-            Event::Position(index, offset) => pass.position(index, offset)?,
+            Event::Position(index, offset) => pass.position(index, offset),
         }
     }
-    Ok(done(&pass).then_some(pass))
+    Ok(done(pass))
 }
 
 impl Logs {
@@ -253,7 +251,6 @@ impl Logs {
             picks: case.picks,
             committed_cut: case.committed_cut,
             uncommitted_cut: case.uncommitted_cut,
-            size,
             max_bytes,
         }
     }
@@ -266,46 +263,33 @@ impl Logs {
 
     /// The outcome that the full reads prove.
     fn expected(&self) -> Result<Proof, Stop> {
-        let entries: Vec<_> = self
-            .slots
-            .iter()
-            .filter_map(|&(partition, offset)| self.entry(partition, offset))
-            .collect();
-        let visible = |entry: &Entry| {
-            matches!(
-                entry,
-                Entry::Ours {
-                    committed: true,
-                    compacted: false
+        let mut records = Vec::new();
+        let mut slots = Vec::new();
+        let mut visible = false;
+        for (slot, &(partition, offset)) in self.slots.iter().enumerate() {
+            if let Some(Entry::Ours {
+                committed,
+                compacted: false,
+            }) = self.entry(partition, offset)
+            {
+                if committed {
+                    visible = true;
+                } else {
+                    records.push(seen(partition, offset, ours(partition, offset)).raw);
+                    slots.push(slot);
                 }
-            )
-        };
-        if entries.iter().all(visible) {
-            return Ok(Proof::Committed);
+            }
         }
-        if entries.iter().any(visible) {
+        if visible {
+            if records.is_empty() {
+                return Ok(Proof::Committed);
+            }
             return Err(Stop::Stopped(Reason::Mixed));
         }
-        if entries.iter().any(|entry| {
-            matches!(
-                entry,
-                Entry::Ours {
-                    compacted: true,
-                    ..
-                }
-            )
-        }) {
-            return Err(Stop::Stopped(Reason::Missing));
-        }
-        if self.size > self.max_bytes {
+        if records.iter().map(size).sum::<usize>() > self.max_bytes {
             return Err(Stop::Oversized);
         }
-        Ok(Proof::Aborted(
-            self.slots
-                .iter()
-                .map(|&(partition, offset)| seen(partition, offset, ours(partition, offset)).raw)
-                .collect(),
-        ))
+        Ok(Proof::Replay(records, slots))
     }
 
     /// The observations of one read from the first output of each
