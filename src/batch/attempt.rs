@@ -175,6 +175,11 @@ where
     // The group can form before checkout fixes the members of a transaction.
     // A group across transactions could hold one lease and wait for another.
     let transactional = unflushed.transactional(context);
+    // A state-only commit can still remove collections from the decision.
+    if transactional && let Ok(session) = context.state(Registered::new(LifecycleAccess)) {
+        session.wait_for_checkpoint().await;
+    }
+
     let facts = facts.only_if(join && !transactional);
     // A transaction keeps its records only with its stage, so a rejected
     // stage fails an attempt that sends transactionally.

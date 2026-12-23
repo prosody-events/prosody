@@ -88,6 +88,8 @@ pub(super) struct Setup<'a> {
     pub(super) timer: Option<ErrorCategory>,
     /// Whether the call gives its event to recovery and fails `Transient`.
     pub(super) gives_up: bool,
+    /// Stop waiting for the commit when it reaches this collection.
+    pub(super) detach_commit: Option<StateName>,
     /// A collection whose stage the store rejects as `Permanent`.
     pub(super) rejects: Option<&'a str>,
     /// Whether the store loses the acknowledgment of each decision, and
@@ -148,6 +150,7 @@ impl<'a> Setup<'a> {
             input: Input::Message,
             timer: None,
             gives_up: false,
+            detach_commit: None,
             rejects: None,
             loses: false,
             limits: Limits::DEFAULT,
@@ -216,6 +219,9 @@ impl Dispatch {
             input: setup.input,
             schedules: setup.timer.is_some(),
             gives_up: setup.gives_up,
+            detach_commit: setup
+                .detach_commit
+                .map(|name| fixture.holds.promotion(&name)),
             hooks: Arc::default(),
         };
         let tracker = OffsetTracker::new(

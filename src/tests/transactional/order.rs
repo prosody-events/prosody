@@ -7,10 +7,21 @@ use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, Setup, sent};
 use super::fixture::{GUARD, LEDGER};
 use super::oracle::{State, expect};
+use crate::state::StateName;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, ensure, eyre};
 use tokio::time::timeout;
+
+/// On one thread, the commit can resume only after the handler sends and returns.
+#[tokio::test]
+async fn a_send_waits_for_a_detached_state_commit() -> Result<()> {
+    let mut setup = Setup::new("tx_order_detached", Broker::default());
+    setup.detach_commit = Some(StateName::try_new(LEDGER)?);
+    let after = expect([&setup.call()]);
+    let dispatch = Dispatch::start(setup).await?;
+    dispatch.published(&[sent()], &after).await
+}
 
 /// The prepare of a call sends its record while the stage of the call
 /// waits. So staging overlaps the checkout and the delivery of the send.

@@ -13,6 +13,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
 use crate::state::session::sealed::StateLifecycle;
+use crate::state::tests::support::Hold;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use parking_lot::Mutex;
@@ -54,6 +55,7 @@ pub(super) struct Writer {
     pub(super) input: Input,
     pub(super) schedules: bool,
     pub(super) gives_up: bool,
+    pub(super) detach_commit: Option<Arc<Hold>>,
     /// The apply hook of each call: `true` for `after_commit` with `Ok`.
     pub(super) hooks: Arc<Mutex<Vec<bool>>>,
 }
@@ -147,6 +149,13 @@ impl Writer {
                         .map_err(failed)?;
                 }
                 Op::ClearIndex => index.clear().await.map_err(failed)?,
+            }
+        }
+        if let Some(promotion) = &self.detach_commit {
+            promotion.arm(1);
+            tokio::select! {
+                () = promotion.entered() => promotion.release(),
+                _ = context.commit() => return Err(TestError(ErrorCategory::Permanent)),
             }
         }
         for index in 0..self.sends {
