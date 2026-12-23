@@ -107,7 +107,7 @@ If the handler sends one record per order, set the limit to 5,000.
 ```rust
 builders.consumer
     .transactional_sends_from_topics(vec!["orders".to_owned()])
-    .max_transactional_sends_per_call(5_000);
+    .max_transactional_sends_per_call(5_000_usize);
 ```
 
 Set the same limit on every owner. Choose a value from 1,024 to 16,384.
