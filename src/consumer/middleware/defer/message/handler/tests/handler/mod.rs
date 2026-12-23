@@ -53,6 +53,8 @@ pub struct OutcomeHandler {
     outcome: OutcomeSlot,
     /// Record of all messages processed by this handler (in order).
     processed: Arc<scc::Queue<ProcessedMessage>>,
+    /// Keep the message past the call to check the lifetime of its permit.
+    pub(super) retained: Arc<Mutex<Option<ConsumerMessage<serde_json::Value>>>>,
     /// When set, triggers partition shutdown before returning the outcome.
     ///
     /// Used to simulate shutdown occurring mid-handler-execution, exercising
@@ -97,6 +99,7 @@ impl OutcomeHandler {
         Self {
             outcome: OutcomeSlot::default(),
             processed: Arc::new(scc::Queue::default()),
+            retained: Arc::default(),
             shutdown_trigger: Arc::new(Mutex::new(None)),
             ambient_pairs: Arc::new(Mutex::new(Vec::new())),
         }
@@ -191,7 +194,11 @@ impl FallibleHandler for OutcomeHandler {
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        ready(()).map(move |()| self.handle_message(&message, demand))
+        ready(()).map(move |()| {
+            let result = self.handle_message(&message, demand);
+            *self.retained.lock() = Some(message);
+            result
+        })
     }
 
     fn on_timer<C>(

@@ -76,7 +76,8 @@ fn prop_fifo_order(trace: Trace) -> TestResult {
 
 /// A reload reports the stored retry count, plus one for the failure that
 /// deferred the event, plus the outer demand's retry ordinal. A transient
-/// failure increments the stored retry count by one.
+/// failure increments the stored retry count by one. Each retry releases
+/// its loader permit even when the handler keeps the message.
 #[quickcheck]
 fn prop_retry_increment(trace: Trace, demand: DemandType) -> color_eyre::Result<()> {
     init_test_logging();
@@ -101,6 +102,14 @@ fn prop_retry_increment(trace: Trace, demand: DemandType) -> color_eyre::Result<
                     }
                     _ => {
                         assert_eq!(calls.len(), 1);
+                        let retained = harness
+                            .inner_handler
+                            .retained
+                            .lock()
+                            .take()
+                            .ok_or_else(|| eyre!("the handler did not retain the message"))?;
+                        assert!(retained.is_released(), "the retry held its loader permit");
+                        assert_eq!(retained.payload()["offset"], timer.offset);
                         assert_eq!(
                             calls[0].demand.retry(),
                             before.saturating_add(1).saturating_add(demand.retry())
