@@ -128,9 +128,6 @@ fn poll_loop<C: Codec>(
         let both = !active.is_empty() && !checks.is_empty();
         let timeout = if both { Duration::ZERO } else { POLL_TIMEOUT };
         let check_start = checked.elapsed() >= Duration::from_secs(1);
-        if check_start {
-            checked = Instant::now();
-        }
         let mut read = |requests: &mut ActiveRequests<_>, client: &BaseConsumer<_>| {
             poll(
                 requests,
@@ -145,6 +142,9 @@ fn poll_loop<C: Codec>(
         let mut busy = read(&mut active, consumer);
         if let Some(view) = &committed {
             busy |= read(&mut checks, view);
+        }
+        if check_start {
+            checked = Instant::now();
         }
         idle = !busy && (both || (active.is_empty() && checks.is_empty()));
     }
