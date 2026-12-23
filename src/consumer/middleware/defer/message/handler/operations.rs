@@ -441,8 +441,7 @@ where
         self.sender
             .message_dispatched(message_key.clone(), offset, demand, self.source.clone());
 
-        // Instrument with the reload span so the retried handler runs inside
-        // it ambiently, mirroring the partition dispatch arms.
+        let _guard = message.process_scope();
         let load_span = message.span();
         match H::call(&self.handler, context.clone(), message, demand)
             .instrument(load_span)
