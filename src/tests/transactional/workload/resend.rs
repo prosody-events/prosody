@@ -28,16 +28,14 @@ use super::reader::{EXPIRED, ORDINARY, Ordinary, Reader, Seen, WARM, delay, join
 use super::tests::outputs;
 use super::{Case, REQUIRED, TRANSACTION, emit};
 use crate::Topic;
-use crate::decision::limits::Limits;
 use crate::decision::store::{
     CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, Pending,
 };
 use crate::decision::{Decision, RecordFingerprint, SegmentKey};
-use crate::loader::{KafkaFetcher, KafkaProof, LoaderConfiguration};
-use crate::otel::SpanRelation;
+use crate::loader::KafkaProof;
 use crate::recovery::{Prove, Recovering, Sending};
 use crate::state::manager::Recover;
-use crate::test_util::kafka::{BOOTSTRAP, create_topic, delete_topic};
+use crate::test_util::kafka::{create_topic, delete_topic};
 use crate::test_util::{TEST_KEYSPACE, TEST_RUNTIME, test_cassandra_store};
 use crate::timers::test_support::setup_timer_manager;
 use crate::tracing::init_test_logging;
@@ -139,7 +137,7 @@ async fn check_resend(store: impl DecisionStore + Clone) -> Result<()> {
         let resent = Box::pin(resend(
             case,
             store.clone(),
-            prover(case.limits()?)?,
+            KafkaProof::test(case.limits()?)?,
             Fault::Abort,
         ))
         .await?;
@@ -158,7 +156,13 @@ fn a_call_at_its_byte_limit_resends_once_after_a_broker_abort() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let store = MemoryDecisionStore::default();
-        let resent = Box::pin(resend(EXACT, store, prover(EXACT.limits()?)?, Fault::Abort)).await?;
+        let resent = Box::pin(resend(
+            EXACT,
+            store,
+            KafkaProof::test(EXACT.limits()?)?,
+            Fault::Abort,
+        ))
+        .await?;
         let reserved = resent.aborted.first().map_or(0, |aborted| aborted.bytes);
         ensure!(
             reserved == EXACT.call.bytes,
@@ -440,22 +444,4 @@ fn report(case: Case, resent: &Resent) -> Result<()> {
         ("rss_open_kib", resent.rss[2].to_string()),
         ("rss_after_kib", resent.rss[3].to_string()),
     ])
-}
-
-/// The outcome reader of a client under `limits` on the local broker.
-pub(super) fn prover(limits: Limits) -> Result<KafkaProof> {
-    let config = LoaderConfiguration {
-        kafka: crate::KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?,
-        group_id: "prosody-test".to_owned(),
-        rack: None,
-        connections_max_idle: None,
-        max_permits: 1,
-        cache_size: 1,
-        cassandra_ttl: Duration::from_hours(1),
-        seek_timeout: Duration::from_secs(5),
-        discard_threshold: 0,
-        message_spans: SpanRelation::default(),
-        responder: None,
-    };
-    Ok(KafkaProof::new(KafkaFetcher::standalone(config)?, limits))
 }

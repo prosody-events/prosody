@@ -2,6 +2,7 @@ use super::*;
 use crate::codec::JsonCodec;
 use crate::consumer::Keyed;
 use crate::consumer::message::ConsumerRecord;
+use crate::decision::limits::Limits;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::heartbeat::{Heartbeat, HeartbeatRegistry};
 use crate::loader::MessageLoader;
@@ -59,6 +60,17 @@ fn loader_config() -> color_eyre::Result<LoaderConfiguration> {
         responder: None,
         cassandra_ttl: Duration::from_hours(1),
     })
+}
+
+impl KafkaProof {
+    pub(crate) fn test(limits: Limits) -> color_eyre::Result<Self> {
+        let config = LoaderConfiguration {
+            max_permits: 1,
+            discard_threshold: 0,
+            ..loader_config()?
+        };
+        Ok(Self::new(KafkaFetcher::standalone(config)?, limits))
+    }
 }
 
 #[test]
@@ -165,10 +177,11 @@ async fn delete_records_multi(
     Ok(())
 }
 
-fn watermark_consumer() -> color_eyre::Result<Arc<BaseConsumer>> {
+pub(super) fn watermark_consumer() -> color_eyre::Result<Arc<BaseConsumer>> {
     Ok(Arc::new(
         base_config(BOOTSTRAP, None)
             .set("group.id", "prosody-test-setup")
+            .set("isolation.level", "read_uncommitted")
             .create()?,
     ))
 }

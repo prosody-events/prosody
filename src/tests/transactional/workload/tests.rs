@@ -9,10 +9,11 @@
 use super::dispatch::{Fault, Observed, output_key, run};
 use super::member::End;
 use super::reader::Seen;
-use super::resend::{exactly_once, prover, resend};
+use super::resend::{exactly_once, resend};
 use super::{Case, emit};
 use crate::decision::store::{MemoryDecisionStore, Pending};
 use crate::decision::{Decision, RecordFingerprint};
+use crate::loader::KafkaProof;
 use crate::record::RecordId;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
@@ -78,7 +79,7 @@ fn a_transaction_timeout_after_the_decision_keeps_the_decision() -> Result<()> {
         kept(case, &observed, End::Failed)?;
 
         let store = MemoryDecisionStore::default();
-        let prover = prover(case.limits()?)?;
+        let prover = KafkaProof::test(case.limits()?)?;
         let resent = Box::pin(resend(case, store, prover, Fault::Timeout)).await?;
         exactly_once(case, &resent, End::Failed)
     })

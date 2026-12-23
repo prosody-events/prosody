@@ -8,9 +8,11 @@ use super::{
 use crate::heartbeat::Heartbeat;
 use crate::kafka::{is_connection_failure, log_error};
 use rdkafka::types::RDKafkaErrorCode;
+use rdkafka::{Offset as KafkaOffset, TopicPartitionList};
 use std::iter::once;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread;
+use std::time::Instant;
 
 /// How long one poll waits for a message. A new request waits at most this
 /// long for the poll thread, which wakes this often only while loads wait.
@@ -88,6 +90,7 @@ fn poll_loop<C: Codec>(
     let mut codec = C::default();
     let mut first = Some(first);
     let mut idle = false;
+    let mut checked = Instant::now();
 
     loop {
         heartbeat.beat();
@@ -124,16 +127,24 @@ fn poll_loop<C: Codec>(
         // not add a poll timeout to each ordinary load.
         let both = !active.is_empty() && !checks.is_empty();
         let timeout = if both { Duration::ZERO } else { POLL_TIMEOUT };
-        let mut busy = poll(
-            &mut active,
-            consumer,
-            config,
-            &propagator,
-            &mut codec,
-            timeout,
-        );
+        let check_start = checked.elapsed() >= Duration::from_secs(1);
+        if check_start {
+            checked = Instant::now();
+        }
+        let mut read = |requests: &mut ActiveRequests<_>, client: &BaseConsumer<_>| {
+            poll(
+                requests,
+                client,
+                config,
+                &propagator,
+                &mut codec,
+                timeout,
+                check_start,
+            )
+        };
+        let mut busy = read(&mut active, consumer);
         if let Some(view) = &committed {
-            busy |= poll(&mut checks, view, config, &propagator, &mut codec, timeout);
+            busy |= read(&mut checks, view);
         }
         idle = !busy && (both || (active.is_empty() && checks.is_empty()));
     }
@@ -146,6 +157,7 @@ fn poll<C: Codec>(
     propagator: &TextMapCompositePropagator,
     codec: &mut C,
     timeout: Duration,
+    check_start: bool,
 ) -> bool {
     let inspecting = prune(active, consumer);
     if active.is_empty() {
@@ -184,12 +196,37 @@ fn poll<C: Codec>(
         None => false,
     };
 
-    // An abort marker can advance the position without another data record.
-    // Only a recovery check uses this evidence. A normal load needs the next record.
-    if inspecting && let Ok(positions) = consumer.position() {
+    if !inspecting {
+        return received;
+    }
+    // A marker advances the position. If retention also removed the marker,
+    // only the log start can prove loss on an idle partition.
+    let positions = if check_start {
+        let mut query = TopicPartitionList::with_capacity(active.len());
+        for (&(topic, partition), state) in active.iter() {
+            if state
+                .offsets
+                .values()
+                .flatten()
+                .any(|w| matches!(w, Waiter::Inspect(_)))
+            {
+                query.add_partition(topic.as_ref(), partition);
+            }
+        }
+        if query.count() == 0 {
+            return received;
+        }
+        query
+            .set_all_offsets(KafkaOffset::Beginning)
+            .and_then(|()| consumer.offsets_for_times(query, config.seek_timeout))
+    } else {
+        consumer.position()
+    };
+    if let Ok(positions) = positions.inspect_err(|e| log_error(e, "loader position check failed")) {
         for (&key, state) in active {
-            if let Some(rdkafka::Offset::Offset(position)) = positions
+            if let Some(KafkaOffset::Offset(position)) = positions
                 .find_partition(key.0.as_ref(), key.1)
+                .filter(|p| p.error().is_ok())
                 .map(|p| p.offset())
             {
                 deliver::<C>(state, key, position, None, propagator, codec);

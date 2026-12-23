@@ -559,6 +559,8 @@ One poll thread serves all requests.
   pending. A slow read keeps its progress.
 - Verify each exact offset and record ID. A later record or a valid
   position past the offset proves a gap. An empty poll proves nothing.
+  If retention removed even the last marker, the log start proves which
+  offsets Kafka removed.
 - For a gap, use the loader's `read_uncommitted` handle to check the
   full log. Resend only records that survived an abort.
 - Log an error for each record absent from both views. Skip that record.

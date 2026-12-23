@@ -4,16 +4,14 @@
 use super::super::pass::Proof;
 use super::fixture::{LONG_TIMEOUT, SHORT_TIMEOUT, TestTransaction, Written, raw};
 use super::*;
-use crate::kafka::base_config;
-use crate::loader::LoaderConfiguration;
+use crate::loader::kafka::tests::watermark_consumer;
 use crate::loader::tiered::Backstop;
-use crate::otel::SpanRelation;
-use crate::test_util::kafka::{BOOTSTRAP, admin, create_topic, delete_topic, with_topic};
+use crate::test_util::kafka::{admin, create_topic, delete_topic, with_topic};
 use crate::test_util::{ModelProperty, TEST_RUNTIME, integration_test_count};
 use color_eyre::Result;
 use color_eyre::eyre::{OptionExt, bail, eyre};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
-use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::consumer::Consumer;
 use std::pin::pin;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -251,9 +249,9 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
             let Some(c) = deleted.first() else {
                 bail!("the fixture returned no record");
             };
-            admin()?
-                .delete_records([(topic, 1_i32, c.offset + 1)])
-                .await?;
+            let (_, end) = log_end(topic, 1).await?;
+            admin()?.delete_records([(topic, 1_i32, end)]).await?;
+            assert_eq!(log_end(topic, 1).await?, (end, end));
 
             // Retention has removed c. The raw log still contains b.
             let lost = at(c, c.offset, &c.id);
@@ -265,7 +263,7 @@ async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
                     Proof::Replay(vec![b.record.clone()], vec![1]),
                 ),
             ] {
-                let result = reader.prove(&targets(outputs)?).await?;
+                let result = timeout(WAIT, reader.prove(&targets(outputs)?)).await??;
                 assert_eq!(proof(result), expected);
             }
             // The aborted record fits a limit of its own size, and passes a
@@ -389,34 +387,18 @@ fn held_reader() -> Result<KafkaProof> {
 
 /// A reader for the local broker.
 fn reader() -> Result<KafkaProof> {
-    Ok(KafkaProof::new(
-        KafkaFetcher::standalone(LoaderConfiguration {
-            kafka: crate::KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?,
-            group_id: "prosody-test".to_owned(),
-            rack: None,
-            connections_max_idle: None,
-            max_permits: 1,
-            cache_size: 1,
-            cassandra_ttl: Duration::from_hours(1),
-            seek_timeout: Duration::from_secs(5),
-            discard_threshold: 0,
-            message_spans: SpanRelation::default(),
-            responder: None,
-        })?,
-        Limits::DEFAULT,
-    ))
+    KafkaProof::test(Limits::DEFAULT)
 }
 
 /// The fresh low and high watermarks of the full log of `partition`. A
 /// blocking thread creates, queries, and closes the consumer.
 async fn log_end(topic: Topic, partition: Partition) -> Result<(Offset, Offset)> {
-    let watermarks = spawn_blocking(move || {
-        let consumer: BaseConsumer = base_config(BOOTSTRAP, None)
-            .set("group.id", "prosody-test-outcome")
-            .set("isolation.level", "read_uncommitted")
-            .create()?;
-        consumer.fetch_watermarks(topic.as_ref(), partition, Duration::from_secs(10))
+    spawn_blocking(move || {
+        Ok(watermark_consumer()?.fetch_watermarks(
+            topic.as_ref(),
+            partition,
+            Duration::from_secs(10),
+        )?)
     })
-    .await??;
-    Ok(watermarks)
+    .await?
 }
