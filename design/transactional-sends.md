@@ -490,7 +490,6 @@ for memory and Cassandra, even when the selection is empty.
 3. Raise the segment to V6 if necessary. Never lower the version.
 4. Pass the result to [recovery](#recovery-before-dispatch) without a
    second read. Admit new work only after the segment is idle.
-row and completes the upgrade. A retry must never erase a decision.
 
 ## Recovery before dispatch
 
@@ -534,8 +533,10 @@ could fence that client during a transaction for another partition.
 ### Finish a decided stage
 
 The decision proves that all [stage writes](../src/state/session/stage.rs)
-succeeded. Transactional collections have no data TTL. [Promotion](../src/state/cassandra/cell/cell_store.rs)
-writes commit evidence first and removes the staged marker last.
+succeeded. Transactional collections have no data TTL. Cassandra normally writes
+commit evidence, applies the changes and removes the staged marker in
+[one batch](../src/state/cassandra/cell/batch.rs). If the changes exceed
+the batch limits, these steps run separately.
 Commit evidence can expire before the decision.
 
 For each matching stage, finish the remaining provisional cells and

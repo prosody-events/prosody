@@ -33,6 +33,7 @@ enum Selection {
 /// Only orders add a marker when the client selects orders.
 /// With the default selection, neither input adds a marker.
 /// Assignment upgrades stored segments to V6 and keeps the live V5 timer.
+/// Only a transactional send creates a decision row. Its final clear leaves empty bytes.
 #[test]
 fn only_selected_inputs_send_in_transactions() -> Result<()> {
     init_test_logging();
@@ -148,10 +149,11 @@ async fn check(
             )
             .await?
             .into_rows_result()?
-            .maybe_first_row::<(Option<Vec<u8>>,)>()?;
+            .maybe_first_row::<(Vec<u8>,)>()?;
+        let expected = (selected == Some(topic)).then_some((Vec::new(),));
         ensure!(
-            matches!(row, Some((Some(data),)) if data.is_empty()),
-            "{selection:?} left {topic} without an idle row"
+            row == expected,
+            "{selection:?} left an unexpected decision row for {topic}"
         );
     }
     if let Some((provider, segment, trigger)) = live_timer {
