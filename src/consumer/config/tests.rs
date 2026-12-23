@@ -250,7 +250,7 @@ fn prop_transactional_limits_match_their_model(
         .max_uncommitted(uncommitted)
         .build(&KafkaCluster::mock())?;
 
-    let supported = (1_024..=10_000).contains(&records) && bytes == 8 << 20_u32;
+    let supported = (1_024..=16_384).contains(&records) && bytes == 8 << 20_u32;
     ensure!(
         config.validate().is_ok() == supported,
         "expected valid {supported} for {records} records and {bytes} bytes"
@@ -292,7 +292,7 @@ fn prop_call_check_reports_the_first_exceeded_limit(
     extra_records: u16,
     deltas: (i8, i8, i8),
 ) -> Result<()> {
-    let records = 1_024 + usize::from(extra_records) % (10_000 - 1_024 + 1);
+    let records = 1_024 + usize::from(extra_records) % (16_384 - 1_024 + 1);
     let limits = consumer()
         .max_transactional_sends_per_call(records)
         .build(&KafkaCluster::mock())?
@@ -330,20 +330,20 @@ fn prop_call_check_reports_the_first_exceeded_limit(
     Ok(())
 }
 
-/// One call with 10,000 sends needs a decision budget of 352,768 bytes.
+/// One call with 16,384 sends needs a decision budget of 557,056 bytes.
 /// A larger setting must identify the limit that it exceeds.
 ///
 /// To falsify this test, raise the record limit or the byte limit.
 #[test]
 fn large_calls_resolve_the_design_figures() -> Result<()> {
     let mut config = consumer()
-        .max_transactional_sends_per_call(10_000_usize)
+        .max_transactional_sends_per_call(16_384_usize)
         .build(&KafkaCluster::mock())?;
     let limits = config.transactional_send_limits()?;
-    assert_eq!(limits.call_decision_bytes, 352_768, "10,000 sends");
+    assert_eq!(limits.call_decision_bytes, 557_056, "16,384 sends");
     assert_eq!(
         (limits.queue_records, limits.queue_bytes),
-        (10_000, 64 << 20_u32),
+        (16_384, 64 << 20_u32),
         "queue"
     );
 
@@ -360,9 +360,9 @@ fn large_calls_resolve_the_design_figures() -> Result<()> {
     );
 
     for (records, size, setting, maximum) in [
-        (10_001, bytes, sends, 10_000),
+        (16_385, bytes, sends, 16_384),
         (
-            10_000,
+            16_384,
             bytes + 1,
             "PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL",
             bytes,
@@ -388,7 +388,7 @@ fn large_calls_resolve_the_design_figures() -> Result<()> {
 #[test]
 fn the_call_ceilings_agree_with_admission() -> Result<()> {
     let config = consumer()
-        .max_transactional_sends_per_call(10_000_usize)
+        .max_transactional_sends_per_call(16_384_usize)
         .max_transactional_bytes_per_call("8 MiB".parse::<ByteSize>()?)
         .build(&KafkaCluster::mock())?;
     config.validate()?;

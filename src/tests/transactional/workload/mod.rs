@@ -39,7 +39,7 @@ mod tests;
 /// the eight-byte offset and the record fingerprint.
 const POINTER: usize = 32;
 
-/// The candidate maximum: 16,384 records and 16 MiB together.
+/// Only the stress test allows 16 MiB at the maximum record count.
 const CANDIDATE: Budget = Budget {
     records: 16_384,
     bytes: 16 * 1024 * 1024,
@@ -61,7 +61,7 @@ pub(super) struct Case {
 }
 
 impl Case {
-    /// A call between the required count and the candidate maximum.
+    /// A smaller call under the experimental byte limit.
     pub(super) const BETWEEN: Self = Self::small(12_000, CANDIDATE);
     /// The candidate corner: 16,384 records whose measured bytes come close to
     /// 16 MiB. Each record also carries its key and the framework headers.
@@ -74,7 +74,7 @@ impl Case {
     /// One record over the default call limit. Admission rejects it before
     /// any decision.
     pub(super) const OVER: Self = Self::small(TRANSACTION.records + 1, TRANSACTION);
-    /// The release requirement: 10,000 small outputs in one call.
+    /// One call with the maximum number of small outputs.
     pub(super) const REQUIRED: Self = Self::small(REQUIRED.records, REQUIRED);
     /// The full grouping target under the default call limit.
     pub(super) const TARGET: Self = Self::small(TRANSACTION.records, TRANSACTION);
@@ -105,7 +105,7 @@ impl Case {
 
 /// The largest decision of a call limit, by the design: the grouping target,
 /// and one pointer for each record above the record target. A limit of
-/// 10,000 records gives 352,768 bytes.
+/// 16,384 records gives 557,056 bytes.
 fn decision_bytes(call: Budget) -> usize {
     DECISION_BYTES + POINTER * call.records.saturating_sub(TRANSACTION.records)
 }

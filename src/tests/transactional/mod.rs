@@ -27,8 +27,8 @@ mod retire;
 mod visibility;
 mod workload;
 
-/// The call limit of the release requirement: 10,000 records and 8 MiB.
+/// The largest supported call has 16,384 records and 8 MiB.
 const REQUIRED: Budget = Budget {
-    records: 10_000,
+    records: 16_384,
     bytes: TRANSACTION.bytes,
 };

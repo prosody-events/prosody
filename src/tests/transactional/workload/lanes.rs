@@ -32,7 +32,7 @@ fn many_partitions_share_one_two_and_four_leases() -> Result<()> {
     })
 }
 
-/// Two partitions fill the queue. A third waits for all 10,000 slots
+/// Two partitions fill the queue. A third waits for all 16,384 slots
 /// and then publishes its complete call in one transaction.
 #[test]
 fn a_large_call_admits_after_other_partitions_fill_the_queue() -> Result<()> {

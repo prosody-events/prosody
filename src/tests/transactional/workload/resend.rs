@@ -55,12 +55,11 @@ use tokio::time::timeout;
 use tokio::{pin, select};
 use uuid::Uuid;
 
-/// The bytes of 10,000 workload outputs without padding, as CI measured them
-/// with the client factory. The exact case checks that its call reserves
-/// exactly the call limit, so a change of this value fails that check.
-const BASE: usize = 1_748_890;
+/// The client reserves this many bytes for 16,384 unpadded outputs.
+/// The test checks the actual reservation after it adds the padding.
+const BASE: usize = 2_872_474;
 
-/// 10,000 outputs whose bytes fill the 8 MiB call limit exactly.
+/// 16,384 outputs whose bytes fill the 8 MiB call limit exactly.
 const EXACT: Case = Case {
     records: REQUIRED.records,
     pad: (TRANSACTION.bytes - BASE) / REQUIRED.records,
@@ -108,7 +107,7 @@ pub(super) struct Resent {
     rss: [u64; 4],
 }
 
-/// A broker abort after the decision of 10,000 outputs, then a new owner.
+/// A broker abort after the decision of 16,384 outputs, then a new owner.
 /// The new owner resends the batch in one transaction, so a committed
 /// reader sees each output key exactly once, in call order. Both
 /// collections hold the state of the call.
@@ -116,7 +115,7 @@ pub(super) struct Resent {
 /// Falsify: treat a proven abort as a commit, keep the aborted offsets in
 /// the replacement decision, or let the dedup filter miss the source message.
 #[test]
-fn ten_thousand_outputs_resend_once_after_a_broker_abort() -> Result<()> {
+fn a_full_call_resends_once_after_a_broker_abort() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let case = Case::REQUIRED;
@@ -131,7 +130,7 @@ fn ten_thousand_outputs_resend_once_after_a_broker_abort() -> Result<()> {
 ///
 /// Falsify: treat a proven abort as a commit.
 #[test]
-fn ten_thousand_outputs_resend_once_through_cassandra() -> Result<()> {
+fn a_full_call_resends_once_through_cassandra() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let case = Case::REQUIRED;
@@ -142,7 +141,7 @@ fn ten_thousand_outputs_resend_once_through_cassandra() -> Result<()> {
     })
 }
 
-/// The same resend for 10,000 outputs whose bytes fill the call limit
+/// The same resend for 16,384 outputs whose bytes fill the call limit
 /// exactly. The call reserves exactly the limit, and the new owner resends
 /// it whole.
 ///

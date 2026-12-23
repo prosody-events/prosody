@@ -113,10 +113,11 @@ impl Lanes {
 impl Workload {
     /// The report name, call limit and number of records per lane.
     pub(super) fn settings(self) -> (&'static str, Budget, &'static [usize]) {
+        const HALF: usize = REQUIRED.records / 2;
         match self {
             // All 100 lanes fit in the queue. Only the lease count limits them.
             Self::Contention => ("contention", TRANSACTION, &[64; 100]),
-            Self::Saturated => ("saturated", REQUIRED, &[5_000, 5_000, REQUIRED.records]),
+            Self::Saturated => ("saturated", REQUIRED, &[HALF, HALF, REQUIRED.records]),
         }
     }
 }

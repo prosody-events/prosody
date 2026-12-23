@@ -107,10 +107,10 @@ Include every record, even if two records have the same key.
 ```rust
 builders.consumer
     .transactional_sends_from_topics(vec!["orders".to_owned()])
-    .max_transactional_sends_per_call(10_000);
+    .max_transactional_sends_per_call(16_384);
 ```
 
-Set `max_transactional_sends_per_call` to a value from 1,024 to 10,000.
+Set `max_transactional_sends_per_call` to a value from 1,024 to 16,384.
 The default is 1,024. The only supported value for
 `max_transactional_bytes_per_call` is the default of 8 MiB (`ByteSize`).
 Neither setting selects inputs or changes the targets for small calls.
@@ -222,7 +222,7 @@ send. Keep one entry per key and preserve send order within each run.
 ### Batch limits
 
 **Required outcome.** With the larger limit, one handler call can update
-state and send 10,000 small records with distinct keys. One decision
+state and send 16,384 small records with distinct keys. One decision
 covers all outputs. One Kafka transaction publishes them. A broker
 abort requires a new transaction for the whole batch.
 
@@ -243,9 +243,8 @@ unsupported settings before activation. Never round a request down.
 | Distinct destination topics per transaction | 32 |
 | One decision | 64 KiB plus 32 bytes per record allowed above 1,024 |
 
-Keep the 16,384-record and 16 MiB case in the
-[integrated measurements](#verify-large-calls) only.
-Reject it in the consumer configuration.
+The 8 MiB limit applies even at 16,384 records. Only the
+[integrated measurements](#verify-large-calls) use a 16 MiB byte limit.
 
 Count the key, nullable value and all header names and values before
 compression. Include tombstones and framework headers. Measure each
@@ -254,7 +253,7 @@ The header allowance must cover what the producer writes.
 Enforce individual producer and broker limits independently.
 
 Each pointer uses 32 bytes, including an eight-byte offset. With a limit
-of 10,000 sends the decision can use 352,768 bytes. The pointers leave
+of 16,384 sends the decision can use 557,056 bytes. The pointers leave
 32 KiB for source identities, destination names, stages and other metadata.
 Derive the pointer width from the codec. Count the entire
 [encoded decision](#decision-format) before allocation.
@@ -635,7 +634,7 @@ When both features coexist, include the [deferred trace](deferred-key-runs.md#ve
 
 Use the existing handler with two collections in [verification][verification].
 Compare uninterrupted publication with a broker abort after the decision.
-Verify all 10,000 keys, values, headers and replacement offsets. Check
+Verify all 16,384 keys, values, headers and replacement offsets. Check
 one visible copy per key, one handler call and ordered source progress.
 Measure decision bytes, peak memory, transaction duration and the delay
 to ordinary records on the same partition. Use a second partition as a
@@ -643,9 +642,8 @@ control. Separate the wait for abort from the time to resend.
 
 Check each limit at equality and one unit over. Saturate the client
 with other partitions. Verify progress and permit return on cancellation.
-Require the 10,000-record case and the proposed maximum to pass before
-release. Reduce an unsupported maximum and repeat the affected checks.
-Never lower the required count to pass verification.
+Check both 10,000 and 16,384 records before release. Repeat the affected
+checks after a change to either limit.
 
 ## Rollout and rollback
 

@@ -276,7 +276,7 @@ pub struct ConsumerConfiguration {
     /// Count every record of the call, also two records with the same key. A
     /// call above the batch target runs alone in its batch. This setting never
     /// enables transactional sends, and never enlarges a batch of small calls.
-    /// Set a value from 1,024 through 10,000. See
+    /// Set a value from 1,024 through 16,384. See
     /// [`transactional_send_limits`](ConsumerConfiguration::transactional_send_limits).
     ///
     /// Upgrade every owner to a release that reads larger decisions before

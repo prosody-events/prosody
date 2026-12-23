@@ -26,7 +26,7 @@ const BYTES_VAR: &str = "PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL";
 pub(super) const MIN_SENDS_PER_CALL: usize = TRANSACTION.records;
 
 /// The largest supported count of transactional sends in one call.
-const MAX_SENDS_PER_CALL: usize = 10_000;
+const MAX_SENDS_PER_CALL: usize = 16_384;
 
 /// The only supported byte limit is the batch target.
 pub(super) const BYTES_PER_CALL: ByteSize = ByteSize::bytes(TRANSACTION.bytes as u64);

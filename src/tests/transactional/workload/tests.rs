@@ -100,12 +100,12 @@ fn a_call_over_the_limit_is_rejected_before_the_decision() -> Result<()> {
     })
 }
 
-/// The release requirement: one call with 10,000 small outputs publishes in
+/// The release requirement: one call with 16,384 small outputs publishes in
 /// one transaction under one decision, and a broker abort after the decision
 /// keeps that decision. One record over the call limit fails before the
 /// decision.
 #[test]
-fn ten_thousand_outputs_publish_in_one_transaction() -> Result<()> {
+fn a_full_call_publishes_in_one_transaction() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let case = Case::REQUIRED;

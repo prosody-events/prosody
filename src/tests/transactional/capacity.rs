@@ -123,7 +123,7 @@ impl Display for Point {
 }
 
 /// Two partitions fill the client queue. A third partition needs all
-/// 10,000 slots. It must wait without a lease and publish in one transaction
+/// 16,384 slots. It must wait without a lease and publish in one transaction
 /// when both earlier transactions release their reservations.
 #[test]
 fn the_partitions_of_a_client_share_its_capacity() -> Result<()> {
