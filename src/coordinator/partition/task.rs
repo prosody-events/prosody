@@ -294,7 +294,7 @@ where
         // A transaction can time out while another batch holds the writer.
         // Once the first write starts, retry the same bytes unconditionally.
         if started.elapsed() >= TRANSACTION_TIMEOUT {
-            self.stopped.store(true, Ordering::Release);
+            self.stopped.signal();
             error!(
                 segment = ?self.segment,
                 "The transaction timed out before the decision write. Prosody aborts the batch."

@@ -14,8 +14,8 @@ use educe::Educe;
 use humantime::format_duration;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc::{OwnedPermit, Receiver, Sender, channel};
@@ -42,6 +42,9 @@ pub struct OffsetTracker {
     /// Channel for sending offset management actions
     #[educe(Debug(ignore))]
     action_tx: Sender<Action>,
+
+    /// First record read from Kafka, for replay before the first commit.
+    pub(super) first: Arc<OnceLock<Offset>>,
 
     /// Highest contiguous committed offset
     #[educe(Debug(ignore))]
@@ -84,6 +87,7 @@ impl OffsetTracker {
 
         Self {
             action_tx,
+            first: Arc::default(),
             watermark,
             stalled,
             handle,

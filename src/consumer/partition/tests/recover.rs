@@ -364,7 +364,7 @@ async fn a_recovery_error_before_an_admission_stops_the_partition() -> Result<()
 async fn reports_stall(partition: &PartitionManager) -> Result<()> {
     let mut ticks = interval(Duration::from_millis(50));
     let stalled = async {
-        while !partition.heartbeats.any_stalled() {
+        while !partition.handle.is_finished() || !partition.is_stalled() {
             ticks.tick().await;
         }
     };

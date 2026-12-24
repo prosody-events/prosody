@@ -188,6 +188,11 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     where
         T: TriggerStore;
 
+    /// Wakes the event stream if a transaction fails between admissions.
+    fn failed(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
     /// The error that stops the partition at [`Self::recover`].
     type RecoverError: Error + Send + Sync + 'static;
 
@@ -354,6 +359,10 @@ where
             Ok(_) => Admission::Fresh,
             Err(admission) => admission,
         }
+    }
+
+    fn failed(&self) -> impl Future<Output = ()> + Send {
+        self.inner.transactional.failed()
     }
 
     fn recover<'a, T>(

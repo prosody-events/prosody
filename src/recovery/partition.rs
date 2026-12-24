@@ -123,6 +123,13 @@ where
 {
     type Error = RecoveryError<S::Error, C::Error>;
 
+    async fn failed(&self) {
+        match self.coordinator() {
+            Some(coordinator) => coordinator.failed().await,
+            None => std::future::pending().await,
+        }
+    }
+
     async fn recover<T: TriggerStore>(
         &self,
         cell: &C,

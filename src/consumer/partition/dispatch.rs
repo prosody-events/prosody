@@ -253,6 +253,9 @@ where
     stream! {
         pin_mut!(records);
         while let Some(record) = records.next().await {
+            if *highest_offset_seen < 0 {
+                offsets.first.get_or_init(|| record.offset());
+            }
             // Apply filter_rewind - skip messages with offsets we've already processed
             if !filter_rewind(highest_offset_seen, &record).await {
                 continue;

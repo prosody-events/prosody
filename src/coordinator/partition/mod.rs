@@ -26,7 +26,7 @@ use smallvec::SmallVec;
 use std::future::{Future, pending};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
@@ -91,7 +91,7 @@ struct Inner<F: Factory, O, S> {
     #[cfg(test)]
     probe: probe::Probe,
     /// Whether the partition stopped. Nothing clears it. See [`Coordinator`].
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<Failure>,
     segment: SegmentKey,
     settings: Settings,
 }
@@ -134,11 +134,26 @@ pub(crate) struct Retiring {
     link: Link,
 }
 
+/// Wake the partition even when no other event arrives. Only the event
+/// stream waits for this signal. Admission reads the flag without a lock.
+#[derive(Default)]
+struct Failure {
+    set: AtomicBool,
+    wake: Notify,
+}
+
+impl Failure {
+    fn signal(&self) {
+        self.set.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+}
+
 /// The slot lock that a batch holds while it takes the writer. Its release
 /// with an empty slot stops the partition.
 struct Slot<S> {
     guard: OwnedMutexGuard<Option<Idle<S>>>,
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<Failure>,
 }
 
 impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
@@ -175,7 +190,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 }))),
                 #[cfg(test)]
                 probe: probe::Probe::default(),
-                stopped: Arc::new(AtomicBool::new(false)),
+                stopped: Arc::default(),
                 segment,
                 settings,
             }),
@@ -185,6 +200,10 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
     /// Whether the partition stopped. See [`Coordinator`].
     pub(crate) fn stopped(&self) -> bool {
         self.inner.stopped()
+    }
+
+    pub(crate) async fn failed(&self) {
+        self.inner.stopped.wake.notified().await;
     }
 
     /// Joins a later batch after another member's failure released this
@@ -288,7 +307,7 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
 
     /// Whether the partition stopped. See [`Coordinator`].
     fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        self.stopped.set.load(Ordering::Acquire)
     }
 
     /// Checks the decision before any reservation. Returns the distinct
@@ -376,7 +395,7 @@ where
                 .await
                 .inspect_err(|error| {
                     if error.classify_error() == ErrorCategory::Terminal {
-                        self.inner.stopped.store(true, Ordering::Release);
+                        self.inner.stopped.signal();
                     }
                 })?;
             if cancel.should_cancel() {
@@ -407,7 +426,7 @@ where
             .decide_in_batches(prepared, session, stage, completes)
             .await;
         if matches!(decided, Err(Undecided::Aborted)) {
-            self.inner.stopped.store(true, Ordering::Release);
+            self.inner.stopped.signal();
         }
         decided
     }
@@ -425,7 +444,7 @@ where
 impl<S> Drop for Slot<S> {
     fn drop(&mut self) {
         if self.guard.is_none() {
-            self.stopped.store(true, Ordering::Release);
+            self.stopped.signal();
         }
     }
 }

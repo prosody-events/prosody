@@ -12,9 +12,8 @@ use crate::{Partition, Topic};
 /// The stop of one partition assignment. A recovery that fails sets it. It
 /// fails when it cannot finish the pending transactional batch of an earlier
 /// owner, and when the coordinator stopped the partition after a batch of
-/// this assignment gave up. The partition then processes no events until its
-/// next assignment, and the batch stays for the next owner. Its heartbeat
-/// never beats again, so the stall detection reports it.
+/// this assignment gave up. The poll loop replaces the manager and the
+/// new manager recovers the pending batch before admission.
 ///
 /// **Invariant:** a set stop stays set. Each dispatch reads it before its
 /// admission, so no event admits after the stop. The partition loop takes no
@@ -49,9 +48,7 @@ impl Stop {
             error!(
                 topic = %self.topic,
                 partition = self.partition,
-                "Prosody stops the partition: {error:#}. The partition processes no more events \
-                 in this assignment. The stall detection reports it, and the next owner finishes \
-                 a pending transactional batch. If the next owner stops too, inspect the batch."
+                "Prosody will restart the partition and recover its pending batch. {error:#}"
             );
         }
         self.notify.notify_waiters();

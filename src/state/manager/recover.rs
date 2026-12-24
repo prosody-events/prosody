@@ -18,6 +18,11 @@ use std::future::{Future, ready};
 /// again before each later admission. A later run takes no I/O. It fails when
 /// a batch of this assignment gave up and stopped the partition.
 pub trait Recover<C: CellStore, D: DeduplicationStore>: Send + Sync {
+    /// Wakes the event stream if a transaction fails between admissions.
+    fn failed(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
     /// The error that stops the partition.
     type Error: Error + Send + Sync + 'static;
 

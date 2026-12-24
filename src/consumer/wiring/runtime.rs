@@ -5,7 +5,9 @@ use crate::consumer::config::ConsumerConfiguration;
 use crate::consumer::config::startup::{self, MaxUncommitted};
 use crate::consumer::error::ConsumerError;
 use crate::consumer::handler::{EventHandler, HandlerProvider};
-use crate::consumer::kafka_context::{ContextHandles, PartitionProviders, new_context};
+use crate::consumer::kafka_context::{
+    Context, ContextHandles, MakeManager, PartitionProviders, new_context,
+};
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
 use crate::consumer::partition::Strategy;
 use crate::consumer::poll::poll;
@@ -25,7 +27,7 @@ use crate::timers::store::TriggerStoreProvider;
 use crate::{Codec, EventIdentity, EventType};
 use parking_lot::Mutex;
 use rdkafka::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
+use rdkafka::consumer::{BaseConsumer, Consumer};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -198,7 +200,7 @@ async fn start_client<T, P, SP, C, D>(
     watermark_version: Arc<WatermarkVersion>,
     handles: ContextHandles,
     version: Arc<str>,
-) -> Result<Arc<BaseConsumer<impl ConsumerContext + use<T, P, SP, C, D>>>, ConsumerError>
+) -> Result<Arc<BaseConsumer<Context<impl MakeManager + use<T, P, SP, C, D>>>>, ConsumerError>
 where
     T: HandlerProvider,
     T::Handler: EventHandler<Payload = C::Payload>,

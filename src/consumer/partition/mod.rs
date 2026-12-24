@@ -294,7 +294,19 @@ impl PartitionManager {
     /// This method is used by health monitoring systems to detect processing
     /// issues.
     pub fn is_stalled(&self) -> bool {
-        self.offsets.is_stalled() || self.heartbeats.any_stalled()
+        self.finished() || self.offsets.is_stalled() || self.heartbeats.any_stalled()
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    /// Never seek past a gap. A failure before the first record leaves the
+    /// Kafka queue untouched.
+    pub(super) fn resume_offset(&self) -> Option<Offset> {
+        self.watermark()
+            .map(|offset| offset + 1)
+            .or_else(|| self.offsets.first.get().copied())
     }
 
     /// Initiates an orderly partition shutdown.
