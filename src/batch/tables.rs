@@ -349,7 +349,7 @@ pub(super) async fn phases<T, S, F, X>(
     facts: JoinFacts,
     cancel: CancelSignal<'_>,
     stage: Stage<S>,
-    held_flush: Pin<&mut X>,
+    held_flush: Pin<Box<X>>,
 ) -> Option<PhaseFailure<T::Error>>
 where
     T: Tables,

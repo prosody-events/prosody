@@ -334,13 +334,7 @@ where
     let cancel = canceller.signal();
     // The held flush is most of the size of an attempt's future. Every
     // middleware layer above holds that future, so the heap keeps the flush.
-    let mut flush = Box::pin(unflushed.flush(context, outbox, cancel, stage.publish));
-    let phases = pin!(phases::<T, _, _, _>(
-        held,
-        facts,
-        cancel,
-        stage,
-        flush.as_mut()
-    ));
+    let flush = Box::pin(unflushed.flush(context, outbox, cancel, stage.publish));
+    let phases = pin!(phases::<T, _, _, _>(held, facts, cancel, stage, flush));
     canceller.watch(context, floor, phases).await
 }
