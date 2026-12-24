@@ -296,9 +296,18 @@ impl<F: MakeManager> Context<F> {
             .read()
             .iter()
             .filter(|(_, manager)| manager.finished())
-            .map(|(&key, manager)| (key, manager.resume_offset()))
+            .map(|(&key, manager)| (key, manager.watermark(), manager.resume_offset()))
             .collect::<Vec<_>>();
-        for ((topic, partition), offset) in finished {
+        for ((topic, partition), watermark, offset) in finished {
+            // A finished worker can have a commit that the last poll missed.
+            // store_offset takes the last processed offset. seek takes the
+            // next.
+            if let Some(last) = watermark
+                && let Err(error) = consumer.store_offset(&topic, partition, last)
+            {
+                warn!(%topic, partition, last, "cannot store final offset, will retry. {error:#}");
+                continue;
+            }
             if let Some(offset) = offset
                 && let Err(error) = consumer.seek(
                     &topic,

@@ -14,7 +14,7 @@
 
 use crate::consumer::EventHandler;
 use crate::consumer::message::ConsumerRecord;
-use crate::consumer::partition::offsets::OffsetTracker;
+use crate::consumer::partition::offsets::{OffsetTracker, Progress};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
@@ -198,7 +198,7 @@ pub struct PartitionManager {
 
     /// Tracks offset commits and processing progress
     #[educe(Debug(ignore))]
-    offsets: OffsetTracker,
+    offsets: Progress,
 
     /// Heartbeat registry
     #[educe(Debug(ignore))]
@@ -221,14 +221,15 @@ impl PartitionManager {
     ///
     /// `records` must yield the partition's records in offset order. The
     /// manager reads it until shutdown, and its task drops it then.
-    pub fn new<T, D, S, SP, P, Q>(
+    pub fn new<T, D, S, SP, P, Q, R>(
         config: PartitionConfiguration<S, SP, P, D>,
         handler: T,
         topic: Topic,
         partition: Partition,
-        records: impl FnOnce(Arc<OnceLock<Offset>>) -> Q,
+        records: R,
     ) -> Self
     where
+        R: FnOnce(Arc<OnceLock<Offset>>) -> Q,
         Q: Stream<Item = ConsumerRecord<P>> + Send + 'static,
         T: EventHandler<Payload = P> + Send + Sync + 'static,
         D: Strategy<T>,
@@ -262,13 +263,18 @@ impl PartitionManager {
             heartbeats: heartbeats.clone(),
             shutdown_rx,
         };
-        let handle = spawn(handle_messages(config, partition_info, handler, context));
+        // A finished task must expose its final contiguous watermark.
+        let progress = offsets.progress.clone();
+        let handle = spawn(async move {
+            handle_messages(config, partition_info, handler, context).await;
+            offsets.shutdown().await;
+        });
 
         Self {
             topic,
             partition,
-            offsets,
             first,
+            offsets: progress,
             heartbeats,
             shutdown_tx,
             shutdown_timeout,
@@ -365,7 +371,6 @@ impl PartitionManager {
             return None;
         }
 
-        // Perform final offset commit and return the watermark
-        self.offsets.shutdown().await
+        self.watermark()
     }
 }

@@ -43,76 +43,21 @@ pub struct OffsetTracker {
     #[educe(Debug(ignore))]
     action_tx: Sender<Action>,
 
-    /// Highest contiguous committed offset
-    #[educe(Debug(ignore))]
-    watermark: Arc<CachePadded<AtomicI64>>,
-
-    /// Latest stall state, published by the background watermark task at each
-    /// transition. Read synchronously via [`OffsetTracker::is_stalled`]; tests
-    /// await transitions on a clone of this receiver.
-    #[educe(Debug(ignore))]
-    stalled: watch::Receiver<bool>,
+    pub(super) progress: Progress,
 
     /// Background task handle for watermark updates
     #[educe(Debug(ignore))]
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
-impl OffsetTracker {
-    /// Creates a new offset tracker.
-    pub fn new(
-        topic: Topic,
-        partition: Partition,
-        max_uncommitted: usize,
-        stall_threshold: Duration,
-        watermark_version: Arc<CachePadded<AtomicUsize>>,
-    ) -> Self {
-        // Create channel with space for all uncommitted offsets plus one
-        let (action_tx, action_rx) = channel(max_uncommitted + 1);
-        let watermark = Arc::new(CachePadded::new(AtomicI64::new(-1)));
-        let (stalled_tx, stalled) = watch::channel(false);
+/// The poll loop reads progress without holding the action channel open.
+#[derive(Clone, Debug)]
+pub(super) struct Progress {
+    watermark: Arc<CachePadded<AtomicI64>>,
+    stalled: watch::Receiver<bool>,
+}
 
-        let handle = Arc::new(Mutex::new(Some(spawn(track_watermark(
-            topic,
-            partition,
-            action_rx,
-            watermark.clone(),
-            watermark_version,
-            stall_threshold,
-            stalled_tx,
-        )))));
-
-        Self {
-            action_tx,
-            watermark,
-            stalled,
-            handle,
-        }
-    }
-
-    /// Reserves an offset for future commitment.
-    ///
-    /// # Errors
-    ///
-    /// Returns `OffsetTrackerError::Shutdown` if the tracker is shutting down
-    #[instrument(level = "debug")]
-    pub async fn take(&self, offset: Offset) -> Result<UncommittedOffset, OffsetTrackerError> {
-        let permit = Some(
-            self.action_tx
-                .clone()
-                .reserve_owned()
-                .await
-                .map_err(|_| OffsetTrackerError::Shutdown)?,
-        );
-
-        self.action_tx
-            .send(Action::take(offset))
-            .await
-            .map_err(|_| OffsetTrackerError::Shutdown)?;
-
-        Ok(UncommittedOffset { offset, permit })
-    }
-
+impl Progress {
     /// Returns the current highest contiguous committed offset, or `None` if
     /// no offsets have been committed.
     pub fn watermark(&self) -> Option<Offset> {
@@ -145,6 +90,71 @@ impl OffsetTracker {
             .map(drop)
             .map_err(|_| OffsetTrackerError::Shutdown)
     }
+}
+
+impl OffsetTracker {
+    /// Creates a new offset tracker.
+    pub fn new(
+        topic: Topic,
+        partition: Partition,
+        max_uncommitted: usize,
+        stall_threshold: Duration,
+        watermark_version: Arc<CachePadded<AtomicUsize>>,
+    ) -> Self {
+        // Create channel with space for all uncommitted offsets plus one
+        let (action_tx, action_rx) = channel(max_uncommitted + 1);
+        let watermark = Arc::new(CachePadded::new(AtomicI64::new(-1)));
+        let (stalled_tx, stalled) = watch::channel(false);
+
+        let handle = Arc::new(Mutex::new(Some(spawn(track_watermark(
+            topic,
+            partition,
+            action_rx,
+            watermark.clone(),
+            watermark_version,
+            stall_threshold,
+            stalled_tx,
+        )))));
+
+        Self {
+            action_tx,
+            progress: Progress { watermark, stalled },
+            handle,
+        }
+    }
+
+    /// Reserves an offset for future commitment.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OffsetTrackerError::Shutdown` if the tracker is shutting down
+    #[instrument(level = "debug")]
+    pub async fn take(&self, offset: Offset) -> Result<UncommittedOffset, OffsetTrackerError> {
+        let permit = Some(
+            self.action_tx
+                .clone()
+                .reserve_owned()
+                .await
+                .map_err(|_| OffsetTrackerError::Shutdown)?,
+        );
+
+        self.action_tx
+            .send(Action::take(offset))
+            .await
+            .map_err(|_| OffsetTrackerError::Shutdown)?;
+
+        Ok(UncommittedOffset { offset, permit })
+    }
+
+    #[cfg(test)]
+    pub fn watermark(&self) -> Option<Offset> {
+        self.progress.watermark()
+    }
+
+    #[cfg(test)]
+    pub fn is_stalled(&self) -> bool {
+        self.progress.is_stalled()
+    }
 
     /// Shuts down the offset tracker.
     ///
@@ -156,11 +166,11 @@ impl OffsetTracker {
         drop(self.action_tx);
         let Some(handle) = self.handle.lock().take() else {
             warn!("offset tracker already shutdown");
-            return fetch_watermark(&self.watermark);
+            return self.progress.watermark();
         };
 
         let _ = handle.await;
-        fetch_watermark(&self.watermark)
+        self.progress.watermark()
     }
 }
 
