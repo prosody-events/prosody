@@ -17,7 +17,7 @@ use crate::{Partition, Topic};
 /// **Invariant:** a set stop stays set. Each dispatch reads it before its
 /// admission, so no event admits after the stop. The partition loop takes no
 /// event after it.
-pub(crate) struct Stop {
+pub struct Stop {
     topic: Topic,
     partition: Partition,
     set: AtomicBool,

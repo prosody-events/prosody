@@ -8,6 +8,7 @@ use crate::consumer::middleware::CloneProvider;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::kafka::base_config;
 use crate::state::EventRef;
+use crate::state::fjall::OwnedPartitions;
 use crate::state::manager::{
     Admission, EventStateScope, PartitionStateManager, PartitionStateProvider,
 };
@@ -380,7 +381,7 @@ fn a_failed_partition_resumes_without_another_record() -> Result<()> {
             let name = format!("resume_{}", Uuid::new_v4());
             with_topic(&name, 1, async |topic| {
                 let producer: FutureProducer = base_config(BOOTSTRAP, None).create()?;
-                for _ in 0..2 {
+                for _ in 0..2_usize {
                     let record = FutureRecord::to(topic).key("key").payload("{}");
                     producer
                         .send(record, GUARD)
@@ -412,7 +413,7 @@ fn a_failed_partition_resumes_without_another_record() -> Result<()> {
                         telemetry: &Telemetry::new(),
                         heartbeats: HeartbeatRegistry::new(topic.to_owned(), GUARD),
                         managers: Arc::default(),
-                        owned: Default::default(),
+                        owned: OwnedPartitions::default(),
                         scheduler: None,
                         max_uncommitted: MaxUncommitted::without_scheduler(&config),
                     },

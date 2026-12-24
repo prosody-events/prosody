@@ -26,7 +26,7 @@ use join::{Open, Planned};
 use smallvec::SmallVec;
 use std::future::{Future, pending};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -189,7 +189,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         self.inner.stopped()
     }
 
-    pub(crate) fn stop(&self) -> &Stop {
+    pub(crate) fn failure_signal(&self) -> &Stop {
         &self.inner.stopped
     }
 

@@ -125,7 +125,7 @@ where
     type Error = RecoveryError<S::Error, C::Error>;
 
     fn stop(&self) -> Option<&Stop> {
-        self.coordinator().map(Coordinator::stop)
+        self.coordinator().map(Coordinator::failure_signal)
     }
 
     async fn recover<T: TriggerStore>(
