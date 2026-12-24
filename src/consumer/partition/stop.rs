@@ -1,7 +1,6 @@
 //! The stop of a partition whose transactional batch cannot finish.
 
 use std::fmt::Display;
-use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Notify;
@@ -37,29 +36,34 @@ impl Stop {
     }
 
     /// Whether the partition stopped.
-    pub(super) fn is_set(&self) -> bool {
+    pub(crate) fn is_set(&self) -> bool {
         self.set.load(Ordering::Acquire)
     }
 
     /// Stops the partition after the recovery failure `error`. Only the first
     /// stop logs.
     pub(super) fn set(&self, error: &impl Display) {
-        if !self.set.swap(true, Ordering::AcqRel) {
+        if self.signal() {
             error!(
                 topic = %self.topic,
                 partition = self.partition,
                 "Prosody will restart the partition and recover its pending batch. {error:#}"
             );
         }
-        self.notify.notify_waiters();
     }
 
-    /// Waits until the partition stops.
-    pub(super) async fn wait(&self) {
-        let mut notified = pin!(self.notify.notified());
-        notified.as_mut().enable();
-        if !self.is_set() {
-            notified.await;
+    /// Only the first failure needs to wake the stream.
+    pub(crate) fn signal(&self) -> bool {
+        if self.set.swap(true, Ordering::AcqRel) {
+            return false;
         }
+        self.notify.notify_one();
+        true
+    }
+
+    /// Only the event stream waits. A failure before its first poll leaves
+    /// a permit for it.
+    pub(crate) async fn wait(&self) {
+        self.notify.notified().await;
     }
 }

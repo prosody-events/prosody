@@ -270,19 +270,17 @@ where
         topic: partition_info.topic.as_ref(),
         partition: partition_info.partition,
     };
-    let failed = async {
-        tokio::select! {
-            () = stop.wait() => {}
-            () = state_manager.failed() => stop.set(&"transactional batch failed"),
-        }
-    };
+    // The first recovery creates the coordinator. Share its stop so a
+    // failed commit wakes an idle stream as well as blocking admission.
+    let stop = state_manager.stop().unwrap_or(&stop);
+    let services = Services { stop, ..services };
     strategy
         .process(
             handler,
             services,
             identity,
             timer_spans,
-            select(message_events, timer_events).take_until(failed),
+            select(message_events, timer_events).take_until(stop.wait()),
             heartbeat,
         )
         .await;

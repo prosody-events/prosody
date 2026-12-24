@@ -21,7 +21,7 @@ mod tests;
 
 #[cfg(test)]
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::{ShutdownPhase, Stop};
 #[cfg(test)]
 use crate::coordinator::Transactional;
 use crate::error::ClassifyError;
@@ -45,7 +45,7 @@ use crate::timers::store::TriggerStore;
 use crate::{Key, Partition, SegmentId, Topic};
 use futures::FutureExt;
 use std::error::Error;
-use std::future::{Future, pending};
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -188,9 +188,9 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     where
         T: TriggerStore;
 
-    /// Wakes the event stream if a transaction fails between admissions.
-    fn failed(&self) -> impl Future<Output = ()> + Send {
-        pending()
+    /// The coordinator signals the event stream even if no new input arrives.
+    fn stop(&self) -> Option<&Stop> {
+        None
     }
 
     /// The error that stops the partition at [`Self::recover`].
@@ -361,8 +361,8 @@ where
         }
     }
 
-    fn failed(&self) -> impl Future<Output = ()> + Send {
-        self.inner.transactional.failed()
+    fn stop(&self) -> Option<&Stop> {
+        self.inner.transactional.stop()
     }
 
     fn recover<'a, T>(

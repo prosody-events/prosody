@@ -5,6 +5,7 @@ use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::partition::Stop;
 use crate::coordinator::{
     Completes, Coordinator, Plan, Publishable, SessionStage, Settings, Transactional, Undecided,
 };
@@ -20,7 +21,7 @@ use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
 use std::error::Error;
-use std::future::{Future, pending};
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
@@ -123,11 +124,8 @@ where
 {
     type Error = RecoveryError<S::Error, C::Error>;
 
-    async fn failed(&self) {
-        match self.coordinator() {
-            Some(coordinator) => coordinator.failed().await,
-            None => pending().await,
-        }
+    fn stop(&self) -> Option<&Stop> {
+        self.coordinator().map(Coordinator::stop)
     }
 
     async fn recover<T: TriggerStore>(
@@ -165,6 +163,7 @@ where
             },
         };
         let writer = recovery.recover(parts.store.clone(), parts.segment).await?;
+        let (topic, partition) = timers.partition();
         let coordinator = match &parts.sending {
             Sending::Selected(transactions) => Some(Coordinator::new(
                 transactions.clone(),
@@ -172,6 +171,7 @@ where
                 writer,
                 parts.segment,
                 parts.settings.clone(),
+                Stop::new(topic, partition),
             )),
             Sending::NoProducer | Sending::Unselected(_) => None,
         };

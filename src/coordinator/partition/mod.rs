@@ -10,6 +10,7 @@
 use super::{Completes, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::consumer::middleware::Recorded;
+use crate::consumer::partition::Stop;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter};
 use crate::decision::{
@@ -25,8 +26,8 @@ use join::{Open, Planned};
 use smallvec::SmallVec;
 use std::future::{Future, pending};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
@@ -91,7 +92,7 @@ struct Inner<F: Factory, O, S> {
     #[cfg(test)]
     probe: probe::Probe,
     /// Whether the partition stopped. Nothing clears it. See [`Coordinator`].
-    stopped: Arc<Failure>,
+    stopped: Arc<Stop>,
     segment: SegmentKey,
     settings: Settings,
 }
@@ -134,26 +135,11 @@ pub(crate) struct Retiring {
     link: Link,
 }
 
-/// Wake the partition even when no other event arrives. Only the event
-/// stream waits for this signal. Admission reads the flag without a lock.
-#[derive(Default)]
-struct Failure {
-    set: AtomicBool,
-    wake: Notify,
-}
-
-impl Failure {
-    fn signal(&self) {
-        self.set.store(true, Ordering::Release);
-        self.wake.notify_one();
-    }
-}
-
 /// The slot lock that a batch holds while it takes the writer. Its release
 /// with an empty slot stops the partition.
 struct Slot<S> {
     guard: OwnedMutexGuard<Option<Idle<S>>>,
-    stopped: Arc<Failure>,
+    stopped: Arc<Stop>,
 }
 
 impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
@@ -174,6 +160,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         writer: DecisionWriter<S>,
         segment: SegmentKey,
         settings: Settings,
+        stop: Stop,
     ) -> Self {
         let requester = transactions.requester(owner.clone());
         Self {
@@ -190,7 +177,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 }))),
                 #[cfg(test)]
                 probe: probe::Probe::default(),
-                stopped: Arc::default(),
+                stopped: Arc::new(stop),
                 segment,
                 settings,
             }),
@@ -202,8 +189,8 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         self.inner.stopped()
     }
 
-    pub(crate) async fn failed(&self) {
-        self.inner.stopped.wake.notified().await;
+    pub(crate) fn stop(&self) -> &Stop {
+        &self.inner.stopped
     }
 
     /// Joins a later batch after another member's failure released this
@@ -307,7 +294,7 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
 
     /// Whether the partition stopped. See [`Coordinator`].
     fn stopped(&self) -> bool {
-        self.stopped.set.load(Ordering::Acquire)
+        self.stopped.is_set()
     }
 
     /// Checks the decision before any reservation. Returns the distinct

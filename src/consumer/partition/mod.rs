@@ -371,6 +371,6 @@ impl PartitionManager {
             return None;
         }
 
-        self.watermark()
+        self.offsets.watermark()
     }
 }

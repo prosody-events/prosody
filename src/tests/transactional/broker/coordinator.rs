@@ -3,6 +3,7 @@
 use super::{Broker, Owner};
 use crate::SegmentId;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::partition::Stop;
 use crate::coordinator::{Coordinator, Settings};
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
@@ -52,6 +53,7 @@ pub(crate) async fn coordinator<S: DecisionStore>(
         writer,
         segment,
         settings,
+        Stop::new("test-topic".into(), 0),
     ))
 }
 
