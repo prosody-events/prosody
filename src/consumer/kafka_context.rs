@@ -133,8 +133,9 @@ where
         let handler = self
             .handler_provider
             .handler_for_partition(topic, partition);
-        let records = self.reader.read(queue);
-        PartitionManager::new(self.config.clone(), handler, topic, partition, records)
+        PartitionManager::new(self.config.clone(), handler, topic, partition, |first| {
+            self.reader.read(queue, first)
+        })
     }
 }
 
@@ -286,9 +287,7 @@ impl<F: MakeManager> Context<F> {
             .get_or_init(|| Arc::downgrade(&consumer));
         Ok(consumer)
     }
-}
 
-impl<F: MakeManager> Context<F> {
     /// Only the poll thread changes assignments. A revoke therefore cannot
     /// race a restart. The old task must drop its queue before a new split.
     pub(super) fn restart(&self, consumer: &Arc<BaseConsumer<Self>>) {

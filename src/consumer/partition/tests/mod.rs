@@ -120,13 +120,9 @@ where
     T: EventHandler<Payload = serde_json::Value> + Send + Sync + 'static,
 {
     let (records, receiver) = channel(RECORD_CAPACITY);
-    let manager = PartitionManager::new(
-        config,
-        handler,
-        "test-topic".into(),
-        0,
-        ReceiverStream::new(receiver),
-    );
+    let manager = PartitionManager::new(config, handler, "test-topic".into(), 0, |_| {
+        ReceiverStream::new(receiver)
+    });
     (manager, records)
 }
 

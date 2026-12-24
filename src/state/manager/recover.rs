@@ -7,7 +7,7 @@ use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
 use std::convert::Infallible;
 use std::error::Error;
-use std::future::{Future, ready};
+use std::future::{Future, pending, ready};
 
 /// Finishes the transactional batch that an earlier owner of a source
 /// partition decided and did not finish. `C` is the cell store and `D` the
@@ -20,7 +20,7 @@ use std::future::{Future, ready};
 pub trait Recover<C: CellStore, D: DeduplicationStore>: Send + Sync {
     /// Wakes the event stream if a transaction fails between admissions.
     fn failed(&self) -> impl Future<Output = ()> + Send {
-        std::future::pending()
+        pending()
     }
 
     /// The error that stops the partition.

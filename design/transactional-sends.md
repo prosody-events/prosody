@@ -365,13 +365,17 @@ After the decision, never return a failure to handler retry.
 | --- | --- |
 | Retriable commit or abort | Retry the same operation on the same producer. Keep the lease. |
 | Abort required | Abort the whole transaction. After a decision, preserve the decision and recover the batch. |
-| Fatal error or unresolved outcome | Discard the producer. Stop the affected partition. Preserve evidence for recovery. |
+| Fatal error or unresolved outcome | Discard the producer. Recover the affected partition from the saved decision. |
 
 Bound each blocking call and keep it off Tokio workers. A caller timeout
 cannot release a lease while a blocking call still uses the producer.
-If a step fails after the decision, stop the partition. The next owner
-recovers before its first dispatch. A member that gives up before the
-decision stops the partition too, so its key keeps offset order.
+If a transaction expires before the decision write, abort it. Each
+member joins a fresh transaction with its staged work.
+
+If a step fails after the decision, keep later events behind it. Prosody
+replaces the partition worker and recovers the decision before dispatch.
+The consumer keeps its Kafka assignment. Resume after the last contiguous
+commit, or at the first record read if no offset committed.
 
 ### Context commits
 

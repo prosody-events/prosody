@@ -20,7 +20,7 @@ use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
 use std::error::Error;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
@@ -126,7 +126,7 @@ where
     async fn failed(&self) {
         match self.coordinator() {
             Some(coordinator) => coordinator.failed().await,
-            None => std::future::pending().await,
+            None => pending().await,
         }
     }
 

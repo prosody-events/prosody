@@ -165,6 +165,7 @@ fn a_failed_kafka_commit_stops_the_partition() -> Result<()> {
         let after = expect([&setup.call()]);
         let mut dispatch = Dispatch::start(setup).await?;
         dispatch.abandoned().await?;
+        timeout(GUARD, dispatch.coordinator.inner().failed()).await?;
         let committed = dispatch.fixture.committed(after.keys()).await?;
         ensure!(
             committed == after,

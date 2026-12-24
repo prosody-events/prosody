@@ -54,7 +54,7 @@ use error::PartitionError;
 /// interrupts dedup or timer retirement, the batch task stops the partition
 /// at the end of the batch.
 ///
-/// The stop lasts until reassignment. Each new prepare fails before it
+/// The stop applies only to this coordinator. Each new prepare fails before it
 /// sends. The next call of `Recovering::recover` fails before admission.
 /// The next owner recovers any decision before it admits events.
 ///
@@ -234,7 +234,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                         %error,
                         "A transactional send cannot join a new batch after another send of \
                          its batch failed, because the partition stopped. Prosody restores its \
-                         keyed state. The event runs again after the partition is assigned again."
+                         keyed state. The event runs again when the partition resumes."
                     );
                     return Err(Undecided::Aborted);
                 }
@@ -245,7 +245,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                         "A transactional send failed when it joined a new batch after another \
                          send of its batch failed. Prosody restores its keyed state and abandons \
                          the event. The partition processes no more events in this assignment. \
-                         The event runs again after the next assignment. Check the error, the \
+                         The event runs again when the partition resumes. Check the error, the \
                          destination topics and their access rights."
                     );
                     return Err(Undecided::Aborted);

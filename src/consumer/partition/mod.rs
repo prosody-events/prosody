@@ -30,8 +30,8 @@ use crossbeam_utils::CachePadded;
 use educe::Educe;
 use futures::Stream;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::spawn;
 use tokio::sync::watch;
@@ -193,6 +193,9 @@ pub struct PartitionManager {
     /// The partition number this manager handles
     partition: Partition,
 
+    /// First offset taken from the Kafka queue, before any permit wait.
+    first: Arc<OnceLock<Offset>>,
+
     /// Tracks offset commits and processing progress
     #[educe(Debug(ignore))]
     offsets: OffsetTracker,
@@ -223,7 +226,7 @@ impl PartitionManager {
         handler: T,
         topic: Topic,
         partition: Partition,
-        records: Q,
+        records: impl FnOnce(Arc<OnceLock<Offset>>) -> Q,
     ) -> Self
     where
         Q: Stream<Item = ConsumerRecord<P>> + Send + 'static,
@@ -252,9 +255,10 @@ impl PartitionManager {
 
         // Spawn the background task for message handling
         let partition_info = PartitionInfo { topic, partition };
+        let first = Arc::default();
         let context = PartitionContext {
             offsets: offsets.clone(),
-            records,
+            records: records(Arc::clone(&first)),
             heartbeats: heartbeats.clone(),
             shutdown_rx,
         };
@@ -264,6 +268,7 @@ impl PartitionManager {
             topic,
             partition,
             offsets,
+            first,
             heartbeats,
             shutdown_tx,
             shutdown_timeout,
@@ -306,7 +311,7 @@ impl PartitionManager {
     pub(super) fn resume_offset(&self) -> Option<Offset> {
         self.watermark()
             .map(|offset| offset + 1)
-            .or_else(|| self.offsets.first.get().copied())
+            .or_else(|| self.first.get().copied())
     }
 
     /// Initiates an orderly partition shutdown.

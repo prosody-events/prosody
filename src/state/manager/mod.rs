@@ -45,7 +45,7 @@ use crate::timers::store::TriggerStore;
 use crate::{Key, Partition, SegmentId, Topic};
 use futures::FutureExt;
 use std::error::Error;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -190,7 +190,7 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
 
     /// Wakes the event stream if a transaction fails between admissions.
     fn failed(&self) -> impl Future<Output = ()> + Send {
-        std::future::pending()
+        pending()
     }
 
     /// The error that stops the partition at [`Self::recover`].

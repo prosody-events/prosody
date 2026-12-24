@@ -73,7 +73,7 @@ fn reader_wakes_for_each_arrival() -> Result<()> {
 
         let reader = Reader::<JsonCodec>::new(1, None, SpanRelation::default());
         let offsets = reader
-            .read(queue)
+            .read(queue, Arc::default())
             .map(|record| record.offset())
             .take(usize::try_from(RECORDS)?)
             .collect::<Vec<_>>();
