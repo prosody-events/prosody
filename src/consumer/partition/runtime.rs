@@ -21,7 +21,6 @@ use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::error::{ClassifyError, RetryAlert, log_at};
-use crate::heartbeat::Heartbeat;
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
@@ -86,8 +85,7 @@ struct PartitionParams<D> {
 /// explosion with the deeply nested middleware handler type `T`.
 ///
 /// Shuts the handler down when the partition ends, also when a revoke ends
-/// it during startup. A stopped partition then keeps its heartbeat without a
-/// beat until it drains, so the stall detection reports it.
+/// it during startup. The poll loop replaces a task that ends before revoke.
 pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
     config: PartitionConfiguration<S, SP, P, D>,
     partition_info: PartitionInfo,
@@ -124,7 +122,6 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
         timer_slab_size,
     );
     let trigger_store = trigger_provider.create_store(segment);
-    let mut drain = context.shutdown_rx.clone();
 
     // Acquisition validates descriptor identities before event dispatch.
     let state_manager = retry_init(
@@ -142,7 +139,7 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
     )
     .await;
 
-    let stopped = if let Some(state_manager) = state_manager {
+    if let Some(state_manager) = state_manager {
         let params = PartitionParams {
             group_id,
             version,
@@ -160,24 +157,12 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
             context,
             params,
         )
-        .await
-    } else {
-        None
-    };
-
-    handler.shutdown().await;
-    if let Some(heartbeat) = stopped {
-        drop(
-            drain
-                .wait_for(|phase| *phase >= ShutdownPhase::Draining)
-                .await,
-        );
-        drop(heartbeat);
+        .await;
     }
+    handler.shutdown().await;
 }
 
-/// Core partition loop. Returns the heartbeat of a partition that a recovery
-/// failure stopped.
+/// Runs until shutdown or a failure that requires fresh partition state.
 async fn run_partition<T, D, S, M, P, Q>(
     trigger_store: S,
     state_manager: M,
@@ -185,7 +170,7 @@ async fn run_partition<T, D, S, M, P, Q>(
     handler: &T,
     context: PartitionContext<Q>,
     params: PartitionParams<D>,
-) -> Option<Heartbeat>
+) -> Option<()>
 where
     Q: Stream<Item = ConsumerRecord<P>> + Send,
     T: EventHandler<Payload = P> + Sync,
@@ -258,7 +243,7 @@ where
     tokio::select! {
         recovered = services.recover() => {
             if !recovered {
-                return Some(heartbeat);
+                return None;
             }
         }
         _ = drain.wait_for(|phase| *phase >= ShutdownPhase::Draining) => return None,
@@ -285,6 +270,10 @@ where
         topic: partition_info.topic.as_ref(),
         partition: partition_info.partition,
     };
+    // The first recovery creates the coordinator. Share its stop so a
+    // failed commit wakes an idle stream as well as blocking admission.
+    let stop = state_manager.stop().unwrap_or(&stop);
+    let services = Services { stop, ..services };
     strategy
         .process(
             handler,
@@ -292,8 +281,8 @@ where
             identity,
             timer_spans,
             select(message_events, timer_events).take_until(stop.wait()),
-            heartbeat.clone(),
+            heartbeat,
         )
         .await;
-    stop.is_set().then_some(heartbeat)
+    Some(())
 }

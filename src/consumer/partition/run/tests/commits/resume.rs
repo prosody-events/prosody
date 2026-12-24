@@ -116,7 +116,7 @@ async fn stopped(failure: Failure) -> Result<()> {
         first.watermark().is_none(),
         "the stopped partition committed an offset"
     );
-    timeout(GUARD, first.wait_for_stall_state(true)).await??;
+    timeout(GUARD, first.progress.wait_for_stall_state(true)).await??;
 
     let expected: &[usize] = match failure {
         Failure::Delivery => {

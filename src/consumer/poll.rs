@@ -8,12 +8,13 @@
 //!
 //! The main entry point is the [`poll`] function.
 
+use crate::consumer::kafka_context::{Context, MakeManager};
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
 use rdkafka::util::Timeout;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tracing::{debug, error, warn};
 
@@ -28,17 +29,22 @@ use crate::kafka::log_error;
 /// Each pass beats `heartbeat`, stores the watermarks that advanced, and
 /// serves the events that arrive within `poll_interval`. The loop holds the
 /// only reference to `consumer` that no partition queue holds.
-pub(super) fn poll<Ctx: ConsumerContext>(
+pub(super) fn poll<F: MakeManager>(
     poll_interval: Duration,
-    consumer: Arc<BaseConsumer<Ctx>>,
+    consumer: Arc<BaseConsumer<Context<F>>>,
     watermark_version: &WatermarkVersion,
     managers: &Managers,
     heartbeat: &Heartbeat,
     shutdown: &AtomicBool,
 ) {
     let mut last_version = watermark_version.load(Ordering::Acquire);
+    let mut checked = Instant::now();
     while !shutdown.load(Ordering::Relaxed) {
         heartbeat.beat();
+        if checked.elapsed() >= Duration::from_secs(1) {
+            consumer.context().restart(&consumer);
+            checked = Instant::now();
+        }
         store_watermarks(&consumer, watermark_version, managers, &mut last_version);
 
         match consumer.poll(Timeout::After(poll_interval)) {

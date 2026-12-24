@@ -11,8 +11,9 @@
 //! [`partition_prefetch`](crate::consumer::ConsumerConfiguration::partition_prefetch).
 //! A pause would discard those records and fetch them again.
 
+use rdkafka::Message;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_stream::stream;
@@ -22,13 +23,13 @@ use rdkafka::consumer::ConsumerContext;
 use rdkafka::consumer::base_consumer::PartitionQueue;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use crate::Codec;
 use crate::consumer::decode::decode_record;
 use crate::consumer::message::ConsumerRecord;
 use crate::kafka::log_error;
 use crate::otel::SpanRelation;
 use crate::propagator::new_propagator;
 use crate::subsystem::SubsystemName;
+use crate::{Codec, Offset};
 
 #[cfg(test)]
 mod tests;
@@ -79,6 +80,7 @@ impl<C: Codec> Reader<C> {
     pub(crate) fn read<Ctx: ConsumerContext>(
         &self,
         mut queue: PartitionQueue<Ctx>,
+        first: Arc<OnceLock<Offset>>,
     ) -> impl Stream<Item = ConsumerRecord<C::Payload>> + Send + use<Ctx, C> {
         let ready = Arc::new(Notify::new());
         let notify = Arc::clone(&ready);
@@ -93,7 +95,15 @@ impl<C: Codec> Reader<C> {
 
         stream! {
             let propagator = new_propagator();
-            let admitted = admit(|| queue.poll(Duration::ZERO), &ready, &permits);
+            // A failure can drop a polled record while it waits for a permit.
+            let poll = || {
+                let record = queue.poll(Duration::ZERO);
+                if let Some(Ok(message)) = &record {
+                    first.get_or_init(|| message.offset());
+                }
+                record
+            };
+            let admitted = admit(poll, &ready, &permits);
             pin_mut!(admitted);
 
             while let Some((polled, permit)) = admitted.next().await {

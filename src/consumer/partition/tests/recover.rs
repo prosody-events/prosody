@@ -2,23 +2,37 @@
 //! failed recovery stops the partition.
 
 use super::*;
+use crate::consumer::config::startup::MaxUncommitted;
+use crate::consumer::kafka_context::PartitionProviders;
+use crate::consumer::middleware::CloneProvider;
+use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
+use crate::kafka::base_config;
 use crate::state::EventRef;
+use crate::state::fjall::OwnedPartitions;
 use crate::state::manager::{
     Admission, EventStateScope, PartitionStateManager, PartitionStateProvider,
 };
 use crate::state::session::TerminationWatch;
+use crate::test_util::{
+    TEST_RUNTIME,
+    kafka::{BOOTSTRAP, consumer, with_topic},
+};
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
+use crate::{JsonCodec, KafkaCluster};
 use color_eyre::eyre::{Result, ensure};
+use rdkafka::producer::{FutureProducer, FutureRecord};
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
 use tokio::time::{interval, timeout};
+use uuid::Uuid;
 
 /// The hang guard of each wait.
 const GUARD: Duration = Duration::from_secs(10);
 
 /// What the test lets a recovery return, and what the partition did.
+#[derive(Default)]
 struct Gate {
     /// `None` holds each recovery. `Some` ends it with that result.
     outcome: watch::Sender<Option<Result<(), Stopped>>>,
@@ -194,15 +208,7 @@ fn start_gated(
     Sender<ConsumerRecord<serde_json::Value>>,
     Arc<Gate>,
 ) {
-    let gate = Arc::new(Gate {
-        outcome: watch::Sender::new(None),
-        calls: AtomicUsize::new(0),
-        failing: AtomicUsize::new(0),
-        fail: Notify::new(),
-        recovered: AtomicBool::new(false),
-        admits: AtomicUsize::new(0),
-        early: AtomicUsize::new(0),
-    });
+    let gate = Arc::new(Gate::default());
     let PartitionConfiguration {
         group_id,
         max_uncommitted,
@@ -241,13 +247,9 @@ fn start_gated(
         _payload: payload,
     };
     let (records, receiver) = channel(RECORD_CAPACITY);
-    let manager = PartitionManager::new(
-        config,
-        handler,
-        "test-topic".into(),
-        0,
-        ReceiverStream::new(receiver),
-    );
+    let manager = PartitionManager::new(config, handler, "test-topic".into(), 0, |_| {
+        ReceiverStream::new(receiver)
+    });
     (manager, records, gate)
 }
 
@@ -357,18 +359,76 @@ async fn a_recovery_error_before_an_admission_stops_the_partition() -> Result<()
     Ok(())
 }
 
-/// Waits until the heartbeats of `partition` report a stall. A stopped
-/// partition keeps its heartbeat until it drains, and never beats it again.
-/// The heartbeat reads the wall clock, so the wait checks it once for each
-/// interval.
+/// The poll loop must be able to replace a stopped task.
 async fn reports_stall(partition: &PartitionManager) -> Result<()> {
     let mut ticks = interval(Duration::from_millis(50));
     let stalled = async {
-        while !partition.heartbeats.any_stalled() {
+        while !partition.handle.is_finished() || !partition.is_stalled() {
             ticks.tick().await;
         }
     };
     timeout(GUARD, stalled)
         .await
         .map_err(|_| eyre!("the stall detection does not report the stopped partition"))
+}
+
+/// Fail the first or last admission. Kafka already holds both inputs.
+/// The replacement must replay the gap without repeating the committed prefix.
+#[test]
+fn a_failed_partition_resumes_without_another_record() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        for call in [2, 3] {
+            let name = format!("resume_{}", Uuid::new_v4());
+            with_topic(&name, 1, async |topic| {
+                let producer: FutureProducer = base_config(BOOTSTRAP, None).create()?;
+                for _ in 0..2_usize {
+                    let record = FutureRecord::to(topic).key("key").payload("{}");
+                    producer
+                        .send(record, GUARD)
+                        .await
+                        .map_err(|(error, _)| error)?;
+                }
+                let gate = Arc::new(Gate::default());
+                gate.outcome.send_replace(Some(Ok(())));
+                gate.failing.store(call, Ordering::Release);
+                gate.fail.notify_one();
+                let handler = TestHandler::new();
+                let config = consumer()
+                    .group_id(topic)
+                    .subscribed_topics(&[topic.to_owned()])
+                    .build(&KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?)?;
+                let client = initialize_consumer::<_, _, _, JsonCodec, _>(
+                    &config,
+                    CloneProvider::new(handler.clone()),
+                    PartitionProviders {
+                        triggers: InMemoryTriggerStoreProvider::new(),
+                        state: GatedProvider {
+                            inner: memory_state_provider(CollectionDefRegistry::default()),
+                            gate: gate.clone(),
+                        },
+                        strategy: Singles,
+                    },
+                    StartupServices {
+                        version: "1".into(),
+                        telemetry: &Telemetry::new(),
+                        heartbeats: HeartbeatRegistry::new(topic.to_owned(), GUARD),
+                        managers: Arc::default(),
+                        owned: OwnedPartitions::default(),
+                        scheduler: None,
+                        max_uncommitted: MaxUncommitted::without_scheduler(&config),
+                    },
+                    None,
+                )
+                .await?;
+                let result = wait_for_processed_offsets(&handler, 2, Duration::from_secs(30)).await;
+                client.shutdown().await;
+                result?;
+                ensure!(*handler.processed_offsets.lock().await == [0, 1]);
+                ensure!(gate.calls.load(Ordering::Acquire) == 5);
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    })
 }

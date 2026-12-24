@@ -20,6 +20,7 @@ use aho_corasick::{AhoCorasick, BuildError, StartKind};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use opentelemetry::global::meter;
+use rdkafka::Offset;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::base_consumer::PartitionQueue;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, Rebalance};
@@ -30,6 +31,7 @@ use std::collections::hash_map::Entry;
 use std::future::ready;
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, watch};
@@ -131,8 +133,9 @@ where
         let handler = self
             .handler_provider
             .handler_for_partition(topic, partition);
-        let records = self.reader.read(queue);
-        PartitionManager::new(self.config.clone(), handler, topic, partition, records)
+        PartitionManager::new(self.config.clone(), handler, topic, partition, |first| {
+            self.reader.read(queue, first)
+        })
     }
 }
 
@@ -283,6 +286,51 @@ impl<F: MakeManager> Context<F> {
             .consumer
             .get_or_init(|| Arc::downgrade(&consumer));
         Ok(consumer)
+    }
+
+    /// Only the poll thread changes assignments. A revoke therefore cannot
+    /// race a restart. The old task must drop its queue before a new split.
+    pub(super) fn restart(&self, consumer: &Arc<BaseConsumer<Self>>) {
+        let finished = self
+            .managers
+            .read()
+            .iter()
+            .filter(|(_, manager)| manager.finished())
+            .map(|(&key, manager)| (key, manager.watermark(), manager.resume_offset()))
+            .collect::<Vec<_>>();
+        for ((topic, partition), watermark, offset) in finished {
+            // A finished worker can have a commit that the last poll missed.
+            // store_offset takes the last processed offset. seek takes the
+            // next.
+            if let Some(last) = watermark
+                && let Err(error) = consumer.store_offset(&topic, partition, last)
+            {
+                warn!(%topic, partition, last, "cannot store final offset, will retry. {error:#}");
+                continue;
+            }
+            if let Some(offset) = offset
+                && let Err(error) = consumer.seek(
+                    &topic,
+                    partition,
+                    Offset::Offset(offset),
+                    Duration::from_secs(1),
+                )
+            {
+                warn!(%topic, partition, offset, "cannot rewind partition, will retry. {error:#}");
+                continue;
+            }
+            let Some(queue) = consumer.split_partition_queue(&topic, partition) else {
+                error!(%topic, partition, "cannot split partition queue, will retry");
+                continue;
+            };
+            let old = self.managers.write().remove(&(topic, partition));
+            if let Some(old) = old {
+                Handle::current().block_on(old.shutdown());
+                info!(%topic, partition, ?offset, "restarting partition");
+                let manager = self.factory.make(topic, partition, queue);
+                self.managers.write().insert((topic, partition), manager);
+            }
+        }
     }
 }
 

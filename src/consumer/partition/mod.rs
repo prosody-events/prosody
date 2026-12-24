@@ -14,7 +14,7 @@
 
 use crate::consumer::EventHandler;
 use crate::consumer::message::ConsumerRecord;
-use crate::consumer::partition::offsets::OffsetTracker;
+use crate::consumer::partition::offsets::{OffsetTracker, Progress};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
@@ -30,8 +30,8 @@ use crossbeam_utils::CachePadded;
 use educe::Educe;
 use futures::Stream;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::spawn;
 use tokio::sync::watch;
@@ -193,9 +193,12 @@ pub struct PartitionManager {
     /// The partition number this manager handles
     partition: Partition,
 
+    /// First offset taken from the Kafka queue, before any permit wait.
+    first: Arc<OnceLock<Offset>>,
+
     /// Tracks offset commits and processing progress
     #[educe(Debug(ignore))]
-    offsets: OffsetTracker,
+    offsets: Progress,
 
     /// Heartbeat registry
     #[educe(Debug(ignore))]
@@ -218,14 +221,15 @@ impl PartitionManager {
     ///
     /// `records` must yield the partition's records in offset order. The
     /// manager reads it until shutdown, and its task drops it then.
-    pub fn new<T, D, S, SP, P, Q>(
+    pub fn new<T, D, S, SP, P, Q, R>(
         config: PartitionConfiguration<S, SP, P, D>,
         handler: T,
         topic: Topic,
         partition: Partition,
-        records: Q,
+        records: R,
     ) -> Self
     where
+        R: FnOnce(Arc<OnceLock<Offset>>) -> Q,
         Q: Stream<Item = ConsumerRecord<P>> + Send + 'static,
         T: EventHandler<Payload = P> + Send + Sync + 'static,
         D: Strategy<T>,
@@ -252,18 +256,25 @@ impl PartitionManager {
 
         // Spawn the background task for message handling
         let partition_info = PartitionInfo { topic, partition };
+        let first = Arc::default();
         let context = PartitionContext {
             offsets: offsets.clone(),
-            records,
+            records: records(Arc::clone(&first)),
             heartbeats: heartbeats.clone(),
             shutdown_rx,
         };
-        let handle = spawn(handle_messages(config, partition_info, handler, context));
+        // A finished task must expose its final contiguous watermark.
+        let progress = offsets.progress.clone();
+        let handle = spawn(async move {
+            handle_messages(config, partition_info, handler, context).await;
+            offsets.shutdown().await;
+        });
 
         Self {
             topic,
             partition,
-            offsets,
+            first,
+            offsets: progress,
             heartbeats,
             shutdown_tx,
             shutdown_timeout,
@@ -294,7 +305,19 @@ impl PartitionManager {
     /// This method is used by health monitoring systems to detect processing
     /// issues.
     pub fn is_stalled(&self) -> bool {
-        self.offsets.is_stalled() || self.heartbeats.any_stalled()
+        self.finished() || self.offsets.is_stalled() || self.heartbeats.any_stalled()
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    /// Never seek past a gap. A failure before the first record leaves the
+    /// Kafka queue untouched.
+    pub(super) fn resume_offset(&self) -> Option<Offset> {
+        self.watermark()
+            .map(|offset| offset + 1)
+            .or_else(|| self.first.get().copied())
     }
 
     /// Initiates an orderly partition shutdown.
@@ -348,7 +371,6 @@ impl PartitionManager {
             return None;
         }
 
-        // Perform final offset commit and return the watermark
-        self.offsets.shutdown().await
+        self.offsets.watermark()
     }
 }

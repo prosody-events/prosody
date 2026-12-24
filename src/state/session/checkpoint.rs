@@ -288,8 +288,7 @@ where
     error!(
         key = %session.inner.state_key.key,
         "A context commit stopped after its decision. Prosody abandons the event and publishes no \
-         other transactional batch on the partition. Recovery finishes the batch when the \
-         partition is reassigned."
+         other transactional batch until recovery finishes the batch."
     );
     session.give_to_recovery();
     let _ = session.inner.prepared.lock().end();

@@ -10,6 +10,7 @@
 use super::{Completes, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::consumer::middleware::Recorded;
+use crate::consumer::partition::Stop;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter};
 use crate::decision::{
@@ -25,7 +26,7 @@ use join::{Open, Planned};
 use smallvec::SmallVec;
 use std::future::{Future, pending};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -54,7 +55,7 @@ use error::PartitionError;
 /// interrupts dedup or timer retirement, the batch task stops the partition
 /// at the end of the batch.
 ///
-/// The stop lasts until reassignment. Each new prepare fails before it
+/// The stop applies only to this coordinator. Each new prepare fails before it
 /// sends. The next call of `Recovering::recover` fails before admission.
 /// The next owner recovers any decision before it admits events.
 ///
@@ -91,7 +92,7 @@ struct Inner<F: Factory, O, S> {
     #[cfg(test)]
     probe: probe::Probe,
     /// Whether the partition stopped. Nothing clears it. See [`Coordinator`].
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<Stop>,
     segment: SegmentKey,
     settings: Settings,
 }
@@ -138,7 +139,7 @@ pub(crate) struct Retiring {
 /// with an empty slot stops the partition.
 struct Slot<S> {
     guard: OwnedMutexGuard<Option<Idle<S>>>,
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<Stop>,
 }
 
 impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
@@ -159,6 +160,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         writer: DecisionWriter<S>,
         segment: SegmentKey,
         settings: Settings,
+        stop: Stop,
     ) -> Self {
         let requester = transactions.requester(owner.clone());
         Self {
@@ -175,7 +177,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 }))),
                 #[cfg(test)]
                 probe: probe::Probe::default(),
-                stopped: Arc::new(AtomicBool::new(false)),
+                stopped: Arc::new(stop),
                 segment,
                 settings,
             }),
@@ -185,6 +187,10 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
     /// Whether the partition stopped. See [`Coordinator`].
     pub(crate) fn stopped(&self) -> bool {
         self.inner.stopped()
+    }
+
+    pub(crate) fn failure_signal(&self) -> &Stop {
+        &self.inner.stopped
     }
 
     /// Joins a later batch after another member's failure released this
@@ -215,7 +221,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                         %error,
                         "A transactional send cannot join a new batch after another send of \
                          its batch failed, because the partition stopped. Prosody restores its \
-                         keyed state. The event runs again after the partition is assigned again."
+                         keyed state. The event runs again when the partition resumes."
                     );
                     return Err(Undecided::Aborted);
                 }
@@ -226,7 +232,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                         "A transactional send failed when it joined a new batch after another \
                          send of its batch failed. Prosody restores its keyed state and abandons \
                          the event. The partition processes no more events in this assignment. \
-                         The event runs again after the next assignment. Check the error, the \
+                         The event runs again when the partition resumes. Check the error, the \
                          destination topics and their access rights."
                     );
                     return Err(Undecided::Aborted);
@@ -288,7 +294,7 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
 
     /// Whether the partition stopped. See [`Coordinator`].
     fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        self.stopped.is_set()
     }
 
     /// Checks the decision before any reservation. Returns the distinct
@@ -376,7 +382,7 @@ where
                 .await
                 .inspect_err(|error| {
                     if error.classify_error() == ErrorCategory::Terminal {
-                        self.inner.stopped.store(true, Ordering::Release);
+                        self.inner.stopped.signal();
                     }
                 })?;
             if cancel.should_cancel() {
@@ -407,7 +413,7 @@ where
             .decide_in_batches(prepared, session, stage, completes)
             .await;
         if matches!(decided, Err(Undecided::Aborted)) {
-            self.inner.stopped.store(true, Ordering::Release);
+            self.inner.stopped.signal();
         }
         decided
     }
@@ -425,7 +431,7 @@ where
 impl<S> Drop for Slot<S> {
     fn drop(&mut self) {
         if self.guard.is_none() {
-            self.stopped.store(true, Ordering::Release);
+            self.stopped.signal();
         }
     }
 }

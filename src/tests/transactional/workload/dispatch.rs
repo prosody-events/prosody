@@ -24,6 +24,7 @@ use crate::consumer::middleware::tests::test_support::{
     MockEventContext, TestError, create_test_message_from,
 };
 use crate::consumer::middleware::{FallibleHandler, LeafHandler};
+use crate::consumer::partition::Stop;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
@@ -412,6 +413,7 @@ pub(super) async fn coordinator<S: DecisionStore + Clone>(
         writer,
         segment,
         settings(limits),
+        Stop::new("test-topic".into(), 0),
     ))
 }
 

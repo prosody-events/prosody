@@ -5,6 +5,7 @@ use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::partition::Stop;
 use crate::coordinator::{
     Completes, Coordinator, Plan, Publishable, SessionStage, Settings, Transactional, Undecided,
 };
@@ -123,6 +124,10 @@ where
 {
     type Error = RecoveryError<S::Error, C::Error>;
 
+    fn stop(&self) -> Option<&Stop> {
+        self.coordinator().map(Coordinator::failure_signal)
+    }
+
     async fn recover<T: TriggerStore>(
         &self,
         cell: &C,
@@ -158,6 +163,7 @@ where
             },
         };
         let writer = recovery.recover(parts.store.clone(), parts.segment).await?;
+        let (topic, partition) = timers.partition();
         let coordinator = match &parts.sending {
             Sending::Selected(transactions) => Some(Coordinator::new(
                 transactions.clone(),
@@ -165,6 +171,7 @@ where
                 writer,
                 parts.segment,
                 parts.settings.clone(),
+                Stop::new(topic, partition),
             )),
             Sending::NoProducer | Sending::Unselected(_) => None,
         };

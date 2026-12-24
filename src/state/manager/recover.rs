@@ -2,6 +2,7 @@
 
 use crate::SegmentId;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::partition::Stop;
 use crate::state::store::CellStore;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
@@ -18,6 +19,11 @@ use std::future::{Future, ready};
 /// again before each later admission. A later run takes no I/O. It fails when
 /// a batch of this assignment gave up and stopped the partition.
 pub trait Recover<C: CellStore, D: DeduplicationStore>: Send + Sync {
+    /// The coordinator signals the event stream even if no new input arrives.
+    fn stop(&self) -> Option<&Stop> {
+        None
+    }
+
     /// The error that stops the partition.
     type Error: Error + Send + Sync + 'static;
 

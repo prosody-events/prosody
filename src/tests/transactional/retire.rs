@@ -86,8 +86,8 @@ fn a_stop_during_retirement_keeps_the_decision() -> Result<()> {
     })
 }
 
-/// B times out while A holds the writer. The partition
-/// must stop before B aborts. Only A can publish and commit its source.
+/// B expires while A holds the writer. B aborts before it decides, then
+/// publishes once in a fresh transaction without another handler call.
 #[tokio::test(start_paused = true)]
 async fn a_batch_that_expires_while_it_waits_for_the_writer_aborts() -> Result<()> {
     init_test_logging();
@@ -110,7 +110,7 @@ async fn a_batch_that_expires_while_it_waits_for_the_writer_aborts() -> Result<(
         started = timeout(GUARD, aborting) => started?,
         ended = &mut later => bail!("B finished without an abort: {ended:?}"),
     }
-    ensure!(coordinator.stopped(), "B started its abort before the stop");
+    ensure!(!coordinator.stopped(), "the timeout stopped the partition");
     ensure!(dispatch.decisions.writes() == 2, "B wrote a decision");
     let clearing = dispatch.decisions.clearing();
     clearing.arm(1);
@@ -120,13 +120,13 @@ async fn a_batch_that_expires_while_it_waits_for_the_writer_aborts() -> Result<(
     clearing.release();
     timeout(GUARD, later).await??;
     dispatch.finished().await?;
-    ensure!(broker.aborts() == 1 && broker.commits() == 1);
+    ensure!(broker.aborts() == 1 && broker.commits() == 2);
     ensure!(*calls.borrow() == 1, "B ran its handler again");
-    ensure!(!dispatch.fixture.recorded(EVENT + 1).await?);
+    ensure!(dispatch.fixture.recorded(EVENT + 1).await?);
     for name in [LEDGER, INDEX] {
         ensure!(dispatch.fixture.provisional(key, name).await? == 0);
     }
-    ensure!(dispatch.source().await == Some(0));
+    ensure!(dispatch.source().await == Some(1));
     Ok(())
 }
 

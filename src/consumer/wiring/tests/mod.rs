@@ -370,7 +370,7 @@ async fn retain_manager(
         SweptHandler { log },
         topic,
         RETAINED_PARTITION,
-        pending::<ConsumerRecord<Value>>(),
+        |_| pending::<ConsumerRecord<Value>>(),
     );
     managers
         .write()
