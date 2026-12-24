@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.11.0](https://github.com/prosody-events/prosody/compare/prosody-v0.10.0...prosody-v0.11.0) (2026-12-24)
+
+
+### Features
+
+* publish Kafka records after keyed state commits ([#250](https://github.com/prosody-events/prosody/issues/250)) ([4614acb](https://github.com/prosody-events/prosody/commit/4614acb27c801f3422b283d0c7270a9ea986e197))
+
+
+### Bug Fixes
+
+* **consumer:** release loader permits after deferred retries ([#251](https://github.com/prosody-events/prosody/issues/251)) ([df4a8a1](https://github.com/prosody-events/prosody/commit/df4a8a1d06f4221247a82ab6bf473b81aa51d70d))
+* keep a deferred timer that reschedules itself ([#248](https://github.com/prosody-events/prosody/issues/248)) ([12a3441](https://github.com/prosody-events/prosody/commit/12a34411e531fa7af99ab8dad8634f137be39b37))
+* pass Clippy 1.101 without moving the batch flush onto the stack ([#252](https://github.com/prosody-events/prosody/issues/252)) ([cfdff02](https://github.com/prosody-events/prosody/commit/cfdff0223d4a276a234a88bb57ba8a80c98a8853))
+* resume partition processing after a transactional send failure ([#253](https://github.com/prosody-events/prosody/issues/253)) ([bb40659](https://github.com/prosody-events/prosody/commit/bb406595e38b1f29e37b0562c048b47766f5f5ce))
+
+
+### Performance Improvements
+
+* **consumer:** choose the partition assignor from the topic count ([#160](https://github.com/prosody-events/prosody/issues/160)) ([e9fafb9](https://github.com/prosody-events/prosody/commit/e9fafb966cd5f475b7493ba90e7a5a172fff0857))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.10.0 to 0.11.0
+
 ## [0.10.0](https://github.com/prosody-events/prosody/compare/prosody-v0.9.0...prosody-v0.10.0) (2026-12-15)
 
 

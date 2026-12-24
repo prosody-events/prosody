@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/prosody-events/prosody/compare/prosody-macros-v0.10.0...prosody-macros-v0.11.0) (2026-12-24)
+
+
+### Miscellaneous Chores
+
+* **prosody-macros:** Synchronize prosody versions
+
 ## [0.10.0](https://github.com/prosody-events/prosody/compare/prosody-macros-v0.9.0...prosody-macros-v0.10.0) (2026-12-15)
 
 
