@@ -369,10 +369,9 @@ fn topic_metadata_ready(metadata: &Metadata, name: &str, expected_partitions: Op
 }
 
 fn partitions_ready(partitions: &[MetadataPartition], expected_partitions: Option<u16>) -> bool {
-    let partition_count_matches = expected_partitions.map_or_else(
-        || !partitions.is_empty(),
-        |expected| partitions.len() == usize::from(expected),
-    );
+    let partition_count_matches = expected_partitions.map_or(!partitions.is_empty(), |expected| {
+        partitions.len() == usize::from(expected)
+    });
 
     partition_count_matches
         && partitions
