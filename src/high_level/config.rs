@@ -5,6 +5,8 @@
 //! methods for building and accessing configuration details. It also includes a
 //! custom error type for handling configuration-related errors.
 
+use crate::KafkaCluster;
+use crate::KafkaClusterError;
 use crate::PeerConfiguration;
 use crate::Topic;
 use crate::batch::{BatchSettings, MAX_GROUP_CAPACITY};
@@ -30,6 +32,7 @@ use crate::consumer::middleware::topic::FailureTopicConfigurationBuilder;
 use crate::consumer::middleware::topic::{
     FailureTopicConfiguration, FailureTopicConfigurationBuilderError,
 };
+use crate::consumer::startup::Producer;
 use crate::consumer::{
     CommonConfiguration, ConsumerConfiguration, ConsumerConfigurationBuilder,
     ConsumerConfigurationBuilderError, KeyedStateConfiguration, startup,
@@ -104,6 +107,7 @@ impl ConsumerBuilders {
 
 /// Parameters for building a mode configuration.
 pub(crate) struct ModeConfigurationBuildParams<'a> {
+    pub kafka: &'a KafkaCluster,
     /// The operational mode.
     pub mode: Mode,
     /// Bundled consumer and middleware configuration builders.
@@ -117,6 +121,22 @@ pub enum TriggerStoreConfiguration {
     InMemory,
     /// Cassandra-based persistent storage.
     Cassandra(CassandraConfiguration),
+}
+
+impl TriggerStoreConfiguration {
+    /// Reject a live store with mock Kafka before a consumer opens the store.
+    pub(crate) fn cassandra(
+        &self,
+        kafka: &KafkaCluster,
+    ) -> Result<Option<&CassandraConfiguration>, KafkaClusterError> {
+        match self {
+            Self::InMemory => Ok(None),
+            Self::Cassandra(config) => {
+                kafka.require_live()?;
+                Ok(Some(config))
+            }
+        }
+    }
 }
 
 /// Configuration for different operational modes of the Prosody client.
@@ -161,7 +181,7 @@ impl ModeConfiguration {
         params: &ModeConfigurationBuildParams,
     ) -> Result<Self, ModeConfigurationError> {
         let builders = params.consumer_builders;
-        let consumer = builders.consumer.build()?;
+        let consumer = builders.consumer.build(params.kafka)?;
         let retry = builders.retry.build()?;
         let scheduler = builders.scheduler.build()?;
         let timeout = builders.timeout.build()?;
@@ -283,7 +303,9 @@ impl ModeConfiguration {
         | Self::LowLatency { common, .. }
         | Self::BestEffort { common, .. }) = self;
         common.scheduler.validate()?;
-        let (flush_budget, max_uncommitted) = startup::check(consumer, common)?;
+        // A high-level client always has a transactional producer.
+        let producer = Producer::Present(self.mode());
+        let (flush_budget, max_uncommitted) = startup::check(consumer, common, producer)?;
         let max_uncommitted = max_uncommitted.get();
         Ok(BatchSettings {
             rows: max_uncommitted.saturating_mul(1 + TimerType::COUNT),
@@ -291,7 +313,7 @@ impl ModeConfiguration {
             capacity: (max_uncommitted / 2)
                 .min(common.scheduler.max_concurrency / 2)
                 .min(MAX_GROUP_CAPACITY),
-            mock: consumer.mock,
+            mock: consumer.kafka.is_mock(),
         })
     }
 }

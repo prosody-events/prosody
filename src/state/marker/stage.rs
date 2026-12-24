@@ -78,6 +78,15 @@ impl<'a> ProvisionalStage<'a> {
             .then_some(Self { marker, writes })
     }
 
+    /// A request that writes only the Staged row of `marker`.
+    #[cfg(test)]
+    pub(crate) fn marker_only(marker: &'a EventMarker) -> Self {
+        Self {
+            marker,
+            writes: &[],
+        }
+    }
+
     /// The event marker. It lists every write.
     pub(crate) fn marker(self) -> &'a EventMarker {
         self.marker

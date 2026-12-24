@@ -24,7 +24,7 @@ fn a_prune_drops_exactly_the_cancelled_loads(
     failing: u8,
 ) -> Result<bool> {
     let consumer: BaseConsumer<LogContext> =
-        client_config(&loader_config(), "prune").create_with_context(LogContext)?;
+        client_config(&loader_config()?, "prune").create_with_context(LogContext)?;
     let topic = Topic::from("prune");
     let partitions = |active: &ActiveRequests<()>| -> BTreeSet<Partition> {
         active.keys().map(|&(_, partition)| partition).collect()
@@ -59,7 +59,7 @@ fn a_prune_drops_exactly_the_cancelled_loads(
             topic,
             partition,
             offset: i64::from(offset % 4),
-            waiter: Waiter {
+            waiter: Waiter::Load {
                 tx,
                 permit: semaphore.clone().try_acquire_owned()?,
             },

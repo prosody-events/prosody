@@ -50,7 +50,7 @@ mod ttl;
 mod unavailable;
 
 pub(crate) use counting::{CountProjection, CountingCellStore, CountingResolver, ResolveCounter};
-pub(crate) use holding::{HoldingCellStore, Holds};
+pub(crate) use holding::{Hold, HoldingCellStore, Holds};
 pub(crate) use publication::{ParkedRead, ScriptedPublicationStore};
 pub(crate) use session::{SessionOver, session_over};
 pub(crate) use ttl::TtlStub;
@@ -153,7 +153,7 @@ pub(crate) async fn promote_fully<S: CellStore, K: AdmissionChecks>(
 
 mod admission;
 pub(crate) use admission::{
-    admit_collection, admit_registered, run_admit_soundness, seed_commit_evidence,
+    admit_collection, admit_registered, run_admit_soundness, seed_commit_evidence, write_evidence,
 };
 
 mod inspection;

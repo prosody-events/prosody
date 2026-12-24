@@ -82,9 +82,10 @@ pub struct CassandraConfiguration {
 
     /// Retention period for data in Cassandra.
     ///
-    /// This defines how long data remains available after its intended
-    /// processing time. The retention period is added to target times
-    /// to calculate Cassandra TTLs.
+    /// Prosody adds retention to the target time of scheduled work.
+    /// For pending sends, retention starts at each write. Allow enough time
+    /// for recovery. After expiry, an incomplete batch can lose outputs or
+    /// leave some state changes incomplete.
     ///
     /// Environment variable: `PROSODY_CASSANDRA_RETENTION`
     /// Default: 1 year
@@ -97,6 +98,12 @@ pub struct CassandraConfiguration {
     )]
     #[validate(custom(function = "validate_ttl"))]
     pub retention: Duration,
+}
+
+impl CassandraConfigurationBuilder {
+    pub(crate) fn has_nodes(&self) -> bool {
+        self.nodes.is_some()
+    }
 }
 
 impl CassandraConfiguration {

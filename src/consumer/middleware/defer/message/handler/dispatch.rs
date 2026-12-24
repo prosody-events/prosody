@@ -3,13 +3,13 @@ use tracing::debug;
 use super::{MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
-use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
+use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
@@ -54,7 +54,7 @@ where
             Err(error) => error,
         };
 
-        if !matches!(error.classify_error(), ErrorCategory::Transient) {
+        if error.classify_error() != ErrorCategory::Transient || recovery_owns(&context) {
             return Err(DeferError::Handler(error));
         }
 
@@ -249,6 +249,7 @@ where
     {
         // Apply-hook routing (see module docs):
         // - Inner(o):    inner ran and succeeded           -> after_commit(Ok)
+        // - Reloaded(o): a reload succeeded                -> dequeue, after_commit(Ok)
         // - NoInner:     no inner dispatch happened        -> suppress
         // - Deferred(e): inner ran, transient err deferred -> after_abort(Err(e))
         //   (retry coming)
@@ -261,6 +262,12 @@ where
         //   `FallibleHandler::after_commit` docs.
         match result {
             Ok(MessageDeferOutput::Inner(output)) => {
+                self.handler.after_commit(context, Ok(output)).await;
+            }
+            Ok(MessageDeferOutput::Reloaded(output, completion)) => {
+                // A reload is rare, so the removal runs before the inner hook,
+                // not beside it.
+                completion.finish(self, &context).await;
                 self.handler.after_commit(context, Ok(output)).await;
             }
             Ok(MessageDeferOutput::Deferred(error)) => {
@@ -277,13 +284,14 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Symmetric to after_commit. Two notes:
+        // Symmetric to after_commit. Three notes:
         //   - Deferred(e) still routes to after_abort(Err(e)) regardless of the outer
         //     commit/abort decision (a retry is coming via the deferred timer).
         //   - Store/Timer/Loader rescue-failure paths suppress the inner hook on
         //     purpose; the outer retry redrives the stack. See after_commit.
+        //   - Reloaded drops its completion, so the entry runs again.
         match result {
-            Ok(MessageDeferOutput::Inner(output)) => {
+            Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, _)) => {
                 self.handler.after_abort(context, Ok(output)).await;
             }
             Ok(MessageDeferOutput::Deferred(error)) | Err(DeferError::Handler(error)) => {

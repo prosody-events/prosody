@@ -1,15 +1,18 @@
 use super::request::{handle_request, seek_to_first_active_offset, unassign_partition};
 use super::{
-    ActiveRequests, Arc, BTreeMap, BaseConsumer, BorrowedMessage, ClientConfig, Codec, Duration,
-    HashMap, HeartbeatRegistry, KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext,
-    Message, Offset, Partition, Request, Responses, TextMapCompositePropagator, Timeout, Topic,
-    debug, decode_record, error, new_propagator, warn,
+    ActiveRequests, Arc, BaseConsumer, BorrowedMessage, ClientConfig, Codec, Consumer, Duration,
+    HeartbeatRegistry, KafkaError, KafkaLoaderError, LoaderConfiguration, LogContext, Message,
+    Offset, Partition, PartitionState, Request, Responses, TextMapCompositePropagator, Timeout,
+    Topic, Waiter, decode_record, new_propagator, outcome, warn,
 };
 use crate::heartbeat::Heartbeat;
-use crate::kafka::log_error;
+use crate::kafka::{is_connection_failure, log_error};
+use rdkafka::types::RDKafkaErrorCode;
+use rdkafka::{Offset as KafkaOffset, TopicPartitionList};
 use std::iter::once;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread;
+use std::time::Instant;
 
 /// How long one poll waits for a message. A new request waits at most this
 /// long for the poll thread, which wakes this often only while loads wait.
@@ -26,8 +29,8 @@ pub(super) struct Lifecycle<C: Codec> {
     pub(super) client: ClientConfig,
     pub(super) config: LoaderConfiguration,
     pub(super) heartbeats: HeartbeatRegistry,
-    /// Each queued request holds a permit, and the queue has a slot for each
-    /// permit. So the queue is never full.
+    /// The queue reserves one slot per ordinary permit and one for each
+    /// partition that a recovery proof can read concurrently.
     pub(super) requests: Option<SyncSender<Request<C::Payload>>>,
 }
 
@@ -43,7 +46,7 @@ impl<C: Codec> Lifecycle<C> {
             None => request,
         };
 
-        let (requests, queue) = sync_channel(self.config.max_permits);
+        let (requests, queue) = sync_channel(self.config.max_permits + outcome::REQUESTS);
         let (client, config) = (self.client.clone(), self.config.clone());
         let heartbeats = self.heartbeats.clone();
         // Do not use `spawn_blocking`: a runtime drop waits for each blocking task.
@@ -52,7 +55,7 @@ impl<C: Codec> Lifecycle<C> {
             .spawn(move || match client.create_with_context(LogContext) {
                 Ok(consumer) => {
                     let heartbeat = heartbeats.register("kafka loader");
-                    poll_loop::<C>(request, &queue, &consumer, &config, &heartbeat);
+                    poll_loop::<C>(request, &queue, &consumer, client, &config, &heartbeat);
                     // A live heartbeat shows each thread that holds a consumer.
                     drop(consumer);
                 }
@@ -69,87 +72,197 @@ impl<C: Codec> Lifecycle<C> {
     }
 }
 
-/// Serves `first` and then each queued request until every sender of
-/// `requests` drops. The loop uses no Tokio resource, so a Tokio runtime can
-/// drop while it runs.
-pub(super) fn poll_loop<C: Codec>(
+/// All offset requests use the same assignment, seek and poll code.
+/// Kafka fixes isolation at client creation. Only a recovery check needs
+/// the committed view. It never supplies a payload to the application.
+fn poll_loop<C: Codec>(
     first: Request<C::Payload>,
     requests: &Receiver<Request<C::Payload>>,
     consumer: &BaseConsumer<LogContext>,
+    mut client: ClientConfig,
     config: &LoaderConfiguration,
     heartbeat: &Heartbeat,
 ) {
-    let mut active: ActiveRequests<C::Payload> = HashMap::default();
+    let mut active = ActiveRequests::default();
+    let mut checks = ActiveRequests::default();
+    let mut committed = None;
     let propagator = new_propagator();
     let mut codec = C::default();
-
-    debug!("Message loader poll loop started");
-    handle_request(first, &mut active, consumer);
+    let mut first = Some(first);
+    let mut idle = false;
+    let mut checked = Instant::now();
 
     loop {
         heartbeat.beat();
-
-        // Drain all pending requests. Wait only for the first.
-        let mut wait = request_wait(&active, heartbeat);
+        let mut wait = request_wait(idle, !active.is_empty() || !checks.is_empty(), heartbeat);
         loop {
-            match requests.recv_timeout(wait) {
-                Ok(request) => handle_request(request, &mut active, consumer),
+            let request = match first.take().map_or_else(|| requests.recv_timeout(wait), Ok) {
+                Ok(request) => request,
                 Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => {
-                    debug!("Message loader poll loop shutting down");
-                    return;
-                }
-            }
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
             wait = Duration::ZERO;
-        }
-        prune(&mut active, consumer);
-
-        if active.is_empty() {
-            continue;
-        }
-
-        debug!(
-            active_partitions = active.len(),
-            total_pending_offsets = active.values().map(|s| s.offsets.len()).sum::<usize>(),
-            "Poll loop iteration with active requests"
-        );
-
-        // Seek partitions that need it. Per-partition pending_seek flags prevent
-        // re-seeking a partition before the broker's auto-reset delivers the LSO
-        // message. Partitions with pending_seek are skipped inside the function.
-        if let Err(error) = seek_to_first_active_offset(
-            &mut active,
-            consumer,
-            config.discard_threshold,
-            config.seek_timeout,
-        ) {
-            warn!("Seek failed, retrying next iteration: {error:#}");
-            // Do NOT fall through to poll(). If the seek failed, the
-            // consumer's position is unknown — polling and running
-            // split_off with an untrustworthy position would
-            // misclassify pending offsets as deleted, which is data
-            // corruption. Skip this iteration and retry the seek next
-            // time around. The seek timeout is the backoff, so this does
-            // not spin.
-            continue;
+            if matches!(&request.waiter, Waiter::Inspect(check) if check.visible()) {
+                if committed.is_none() {
+                    client.set("isolation.level", "read_committed");
+                    match client.create_with_context(LogContext) {
+                        Ok(view) => committed = Some(view),
+                        Err(error) => {
+                            request
+                                .waiter
+                                .fail(KafkaLoaderError::ConsumerCreation(error));
+                            continue;
+                        }
+                    }
+                }
+                if let Some(view) = &committed {
+                    handle_request(request, &mut checks, view);
+                }
+            } else {
+                handle_request(request, &mut active, consumer);
+            }
         }
 
-        let Some(result) = consumer.poll(Timeout::After(POLL_TIMEOUT)) else {
-            debug!("Poll returned no message");
-            continue;
+        // Wait only when neither view has data. An open transaction must
+        // not add a poll timeout to each ordinary load.
+        let both = !active.is_empty() && !checks.is_empty();
+        let timeout = if both { Duration::ZERO } else { POLL_TIMEOUT };
+        let check_start = checked.elapsed() >= Duration::from_secs(1);
+        let mut read = |requests: &mut ActiveRequests<_>, client: &BaseConsumer<_>| {
+            poll(
+                requests,
+                client,
+                config,
+                &propagator,
+                &mut codec,
+                timeout,
+                check_start,
+            )
         };
-
-        process_poll_result::<C>(result, &propagator, &mut codec, &mut active);
+        let mut busy = read(&mut active, consumer);
+        if let Some(view) = &committed {
+            busy |= read(&mut checks, view);
+        }
+        if check_start {
+            checked = Instant::now();
+        }
+        idle = !busy && (both || (active.is_empty() && checks.is_empty()));
     }
 }
 
-/// Returns how long the poll loop waits for a request. An idle loop waits one
-/// heartbeat interval, so it beats before a stall. A busy loop polls Kafka.
-pub(super) fn request_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat) -> Duration {
+fn poll<C: Codec>(
+    active: &mut ActiveRequests<C::Payload>,
+    consumer: &BaseConsumer<LogContext>,
+    config: &LoaderConfiguration,
+    propagator: &TextMapCompositePropagator,
+    codec: &mut C,
+    timeout: Duration,
+    check_start: bool,
+) -> bool {
+    let inspecting = prune(active, consumer);
     if active.is_empty() {
-        heartbeat.interval()
+        return false;
+    }
+    // Never infer a gap after a failed seek.
+    if let Err(error) = seek_to_first_active_offset(
+        active,
+        consumer,
+        config.discard_threshold,
+        config.seek_timeout,
+    ) {
+        warn!(%error, "The loader will retry the seek");
+        return false;
+    }
+
+    let received = match consumer.poll(Timeout::After(timeout)) {
+        Some(Ok(mut message)) => {
+            let key = (Topic::from(message.topic()), message.partition());
+            if let Some(state) = active.get_mut(&key) {
+                deliver::<C>(
+                    state,
+                    key,
+                    message.offset(),
+                    Some(&mut message),
+                    propagator,
+                    codec,
+                );
+            }
+            true
+        }
+        Some(Err(error)) => {
+            poll_failed(active, &error);
+            return false;
+        }
+        None => false,
+    };
+
+    if !inspecting {
+        return received;
+    }
+    // A marker advances the position. If retention also removed the marker,
+    // only the log start can prove loss on an idle partition.
+    let positions = if check_start {
+        let mut query = TopicPartitionList::with_capacity(active.len());
+        for (&(topic, partition), state) in active.iter() {
+            if state
+                .offsets
+                .values()
+                .flatten()
+                .any(|w| matches!(w, Waiter::Inspect(_)))
+            {
+                query.add_partition(topic.as_ref(), partition);
+            }
+        }
+        if query.count() == 0 {
+            return received;
+        }
+        query
+            .set_all_offsets(KafkaOffset::Beginning)
+            .and_then(|()| consumer.offsets_for_times(query, config.seek_timeout))
     } else {
+        consumer.position()
+    };
+    if let Ok(positions) = positions.inspect_err(|e| log_error(e, "loader position check failed")) {
+        for (&key, state) in active {
+            if let Some(KafkaOffset::Offset(position)) = positions
+                .find_partition(key.0.as_ref(), key.1)
+                .filter(|p| p.error().is_ok())
+                .map(|p| p.offset())
+            {
+                deliver::<C>(state, key, position, None, propagator, codec);
+            }
+        }
+    }
+    received
+}
+
+/// A poll error has no record coordinates. It cannot reject an ordinary load.
+/// Discard incomplete evidence so recovery checks visibility again.
+pub(super) fn poll_failed<P>(active: &mut ActiveRequests<P>, error: &KafkaError) {
+    log_error(error, "message loader poll failed");
+    if !retried(error) {
+        for state in active.values_mut() {
+            for waiters in state.offsets.values_mut() {
+                waiters.retain(|waiter| matches!(waiter, Waiter::Load { .. }));
+            }
+        }
+    }
+}
+
+pub(super) fn retried(error: &KafkaError) -> bool {
+    is_connection_failure(error)
+        || error.rdkafka_error_code() == Some(RDKafkaErrorCode::AllBrokersDown)
+}
+
+/// Drain ready records without delay. An empty poll waits at most one
+/// poll interval. A loader with no requests wakes only for its heartbeat.
+pub(super) fn request_wait(idle: bool, pending: bool, heartbeat: &Heartbeat) -> Duration {
+    if !idle {
         Duration::ZERO
+    } else if pending {
+        POLL_TIMEOUT.min(heartbeat.interval())
+    } else {
+        heartbeat.interval()
     }
 }
 
@@ -158,10 +271,17 @@ pub(super) fn request_wait<P>(active: &ActiveRequests<P>, heartbeat: &Heartbeat)
 ///
 /// Invariant: `active` holds each partition that the consumer holds. So a
 /// partition whose unassign fails stays, and the next pass tries again.
-pub(super) fn prune<P>(active: &mut ActiveRequests<P>, consumer: &BaseConsumer<LogContext>) {
+pub(super) fn prune<P>(
+    active: &mut ActiveRequests<P>,
+    consumer: &BaseConsumer<LogContext>,
+) -> bool {
+    let mut inspecting = false;
     active.retain(|&(topic, partition), state| {
         state.offsets.retain(|_, waiters| {
-            waiters.retain(|waiter| !waiter.is_cancelled());
+            waiters.retain(|waiter| {
+                inspecting |= matches!(waiter, Waiter::Inspect(_));
+                !waiter.is_cancelled()
+            });
             !waiters.is_empty()
         });
         !state.offsets.is_empty()
@@ -172,139 +292,76 @@ pub(super) fn prune<P>(active: &mut ActiveRequests<P>, consumer: &BaseConsumer<L
                 })
                 .is_err()
     });
+    inspecting
 }
 
-/// Processes a poll result and fulfills any matching active requests.
-///
-/// Performs lazy validation to detect deleted offsets by comparing requested
-/// offsets against the received offset. Decodes the message once and answers
-/// each waiting load.
-fn process_poll_result<C: Codec>(
-    result: Result<BorrowedMessage, KafkaError>,
+/// A seek proves nothing about lower offsets that arrived after it.
+/// Give recovery the original bytes before the codec can change them.
+fn deliver<C: Codec>(
+    state: &mut PartitionState<C::Payload>,
+    (topic, partition): (Topic, Partition),
+    position: Offset,
+    mut message: Option<&mut BorrowedMessage<'_>>,
     propagator: &TextMapCompositePropagator,
     codec: &mut C,
-    active: &mut ActiveRequests<C::Payload>,
 ) {
-    let mut message = match result {
-        Ok(message) => message,
-        Err(error) => {
-            log_error(&error, "message loader poll failed");
-            return;
-        }
-    };
-
-    let msg_topic = Topic::from(message.topic());
-    let msg_partition = message.partition();
-    let msg_offset = message.offset();
-
-    debug!(topic = %msg_topic, partition = msg_partition, offset = msg_offset, "Polled message");
-
-    let Some(state) = active.get_mut(&(msg_topic, msg_partition)) else {
-        debug!(topic = %msg_topic, partition = msg_partition, offset = msg_offset,
-            "Received message for partition with no active requests");
+    let start = state.pending_seek.unwrap_or_default();
+    if position < start {
         return;
-    };
-
-    // LAZY VALIDATION: Detect deleted offsets (LSO moved forward).
-    //
-    // `pending_seek` records the offset we sought to when the seek was
-    // dispatched. Requests that arrived in the channel AFTER the seek was
-    // issued have offsets below `pending_seek` and are NOT deleted — they
-    // just arrived late and need a fresh seek. Only offsets in the range
-    // `[pending_seek, msg_offset)` were genuinely skipped by the broker
-    // (i.e., deleted via retention/compaction).
-    //
-    // When `pending_seek` is None (sequential read, no seek was issued), fall
-    // back to the current minimum offset as the split boundary — the original
-    // behaviour before this fix was introduced.
-    let split_start = state
-        .pending_seek
-        .take()
-        .unwrap_or_else(|| state.offsets.keys().next().copied().unwrap_or(msg_offset));
-
-    // Split out entries that were present at seek time: [split_start..)
-    // Entries in [0..split_start) are late arrivals; they stay in state.offsets.
-    let working_set = state.offsets.split_off(&split_start);
-
-    // Within the seek-time entries, partition into deleted and future:
-    //   deleted  = [split_start..msg_offset)
-    //   remaining = [msg_offset..)
-    let mut deleted_offsets = working_set;
-    let remaining = deleted_offsets.split_off(&msg_offset);
-
-    // Merge future entries back so they aren't lost.
-    state.offsets.extend(remaining);
-
-    notify_deleted_offsets(deleted_offsets, msg_topic, msg_partition, msg_offset);
-
-    let Some(senders) = state.offsets.remove(&msg_offset) else {
-        debug!(topic = %msg_topic, partition = msg_partition, offset = msg_offset,
-            "Discarding intermediate message (not requested)");
-        return;
-    };
-
-    fulfill_requests::<C>(senders, &mut message, propagator, codec, msg_topic);
-}
-
-/// Fails the loads of deleted offsets and logs warnings.
-fn notify_deleted_offsets<P>(
-    deleted_offsets: BTreeMap<Offset, Responses<P>>,
-    topic: Topic,
-    partition: Partition,
-    next_offset: Offset,
-) {
-    for (requested_offset, senders) in deleted_offsets {
-        warn!(
-            topic = %topic,
-            partition = partition,
-            requested_offset = requested_offset,
-            next_offset = next_offset,
-            affected_requests = senders.len(),
-            "Message offset no longer exists (deleted by retention or compaction)"
-        );
-        let error = KafkaLoaderError::OffsetDeleted {
-            topic,
-            partition,
-            requested_offset,
-            next_offset,
-        };
-        for waiter in senders {
-            waiter.fail(error.clone());
-        }
     }
-}
-
-/// Decodes and fulfills requests for a specific offset.
-fn fulfill_requests<C: Codec>(
-    senders: Responses<C::Payload>,
-    message: &mut BorrowedMessage<'_>,
-    propagator: &TextMapCompositePropagator,
-    codec: &mut C,
-    topic: Topic,
-) {
-    // Read before the `&mut` borrow the decode takes; the caller already
-    // matched this message to these loads by both coordinates.
-    let partition = message.partition();
-    let offset = message.offset();
-
-    let request_count = senders.len();
-    debug!(topic = %topic, partition = partition, offset = offset, request_count = request_count,
-        "Fulfilling active requests for message");
-
-    let decoded_message = decode_record(message, propagator, codec, None);
-
-    if let Some(decoded) = decoded_message {
-        debug!(topic = %topic, partition = partition, offset = offset, request_count = request_count,
-            "Message loaded successfully");
-        for waiter in senders {
-            let _ = waiter.tx.send(Ok((decoded.clone(), waiter.permit)));
+    if message.is_some() {
+        state.pending_seek = None;
+    }
+    let mut loads = Responses::new();
+    let mut cursor = start;
+    while let Some((&offset, _)) = state.offsets.range(cursor..=position).next() {
+        if message.is_none() && offset == position {
+            break;
         }
-    } else {
-        error!(topic = %topic, partition = partition, offset = offset,
-            "Failed to decode message");
-        let error = KafkaLoaderError::DecodeError(topic, partition, offset);
-        for waiter in senders {
-            waiter.fail(error.clone());
+        let Some(waiters) = state.offsets.remove(&offset) else {
+            break;
+        };
+        for waiter in waiters {
+            match waiter {
+                Waiter::Inspect(check) => {
+                    if let Some((next, check)) = check.advance(position, message.as_deref()) {
+                        state
+                            .offsets
+                            .entry(next)
+                            .or_default()
+                            .push(Waiter::Inspect(check));
+                    }
+                }
+                Waiter::Load { .. } if message.is_none() => {
+                    state.offsets.entry(offset).or_default().push(waiter);
+                }
+                Waiter::Load { .. } if offset == position => loads.push(waiter),
+                Waiter::Load { .. } => waiter.fail(KafkaLoaderError::OffsetDeleted {
+                    topic,
+                    partition,
+                    requested_offset: offset,
+                    next_offset: position,
+                }),
+            }
+        }
+        if offset == position {
+            break;
+        }
+        cursor = offset + 1;
+    }
+
+    if !loads.is_empty()
+        && let Some(message) = message.as_mut()
+    {
+        let decoded = decode_record(message, propagator, codec, None);
+        for waiter in loads {
+            if let Waiter::Load { tx, permit } = waiter {
+                let answer = decoded
+                    .clone()
+                    .map(|record| (record, permit))
+                    .ok_or(KafkaLoaderError::DecodeError(topic, partition, position));
+                let _ = tx.send(answer);
+            }
         }
     }
 }

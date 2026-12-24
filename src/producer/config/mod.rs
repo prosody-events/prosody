@@ -1,5 +1,7 @@
 //! The producer configuration and the librdkafka settings derived from it.
 
+use super::header::allowance;
+use crate::KafkaCluster;
 use derive_builder::Builder;
 use rdkafka::ClientConfig;
 use std::env::var;
@@ -8,10 +10,8 @@ use validator::Validate;
 use whoami::hostname;
 
 use crate::kafka::{base_config, validate_connections_max_idle};
-use crate::mock_cluster_bootstrap;
 use crate::util::{
-    from_env, from_env_with_fallback, from_option_duration_env,
-    from_option_duration_env_with_fallback, from_vec_env, validate_non_zero,
+    from_env, from_option_duration_env, from_option_duration_env_with_fallback, validate_non_zero,
 };
 
 #[cfg(test)]
@@ -27,14 +27,11 @@ const PROSODY_SOURCE_SYSTEM: &str = "PROSODY_SOURCE_SYSTEM";
 /// supports loading values from environment variables.
 #[derive(Builder, Clone, Debug, Validate)]
 #[builder(field(vis = "pub(crate)"))]
+#[builder(build_fn(private, name = "finish"))]
 pub struct ProducerConfiguration {
-    /// List of Kafka bootstrap servers.
-    ///
-    /// Environment variable: `PROSODY_BOOTSTRAP_SERVERS`
-    /// Default: None (must be specified)
-    #[builder(default = "from_vec_env(\"PROSODY_BOOTSTRAP_SERVERS\")?", setter(into))]
-    #[validate(length(min = 1_u64))]
-    pub bootstrap_servers: Vec<String>,
+    /// The client supplies the same cluster to every component.
+    #[builder(setter(custom))]
+    pub kafka: KafkaCluster,
 
     /// Close a broker connection after this long without traffic.
     ///
@@ -78,19 +75,25 @@ pub struct ProducerConfiguration {
     #[builder(default = "from_env(PROSODY_SOURCE_SYSTEM)?", setter(into))]
     #[validate(length(min = 1_u64))]
     pub source_system: String,
-
-    /// Use a mock producer for testing purposes.
-    ///
-    /// Environment variable: `PROSODY_MOCK`
-    /// Default: false
-    #[builder(
-        default = "from_env_with_fallback(\"PROSODY_MOCK\", false)?",
-        setter(into)
-    )]
-    pub mock: bool,
 }
 
 impl ProducerConfigurationBuilder {
+    /// Apply this producer's settings to the client's Kafka cluster.
+    ///
+    /// # Errors
+    ///
+    /// A required setting is missing or an environment value is invalid.
+    pub fn build(
+        &self,
+        kafka: &KafkaCluster,
+    ) -> Result<ProducerConfiguration, ProducerConfigurationBuilderError> {
+        Self {
+            kafka: Some(kafka.clone()),
+            ..self.clone()
+        }
+        .finish()
+    }
+
     /// Currently configured source system, if any.
     #[must_use]
     pub(crate) fn configured_source_system(&self) -> Option<String> {
@@ -106,10 +109,27 @@ impl ProducerConfiguration {
     pub fn builder() -> ProducerConfigurationBuilder {
         ProducerConfigurationBuilder::default()
     }
+
+    /// Returns the header bytes to include for one output in
+    /// [`check_call`](crate::consumer::TransactionalSendLimits::check_call).
+    /// Pass the event ID, or `None` for a derived ID or an excise.
+    ///
+    /// Supply the encoded W3C `tracestate` and `baggage` values.
+    /// Use empty strings for absent headers. Use the longest possible values
+    /// for a worst case. Prosody always reserves space for `traceparent`.
+    #[must_use]
+    pub fn transactional_header_bytes(
+        &self,
+        event_id: Option<&str>,
+        tracestate: &str,
+        baggage: &str,
+    ) -> usize {
+        allowance(&self.source_system, event_id, tracestate, baggage)
+    }
 }
 
-/// The producer's librdkafka configuration: the base settings, the hostname
-/// as `client.id`, LZ4 compression, and idempotent delivery.
+/// The ordinary producer's librdkafka configuration: the [`common`]
+/// settings and the record expiry of the send timeout.
 ///
 /// With no send timeout, `message.timeout.ms` is 0, so a queued record never
 /// expires. An expiry during a broker stall can drop an earlier record of a
@@ -121,12 +141,37 @@ impl ProducerConfiguration {
 ///
 /// Returns an error if the hostname cannot be retrieved.
 pub(super) fn client_config(config: &ProducerConfiguration) -> Result<ClientConfig, whoami::Error> {
-    let bootstrap = if config.mock {
-        mock_cluster_bootstrap()
-    } else {
-        config.bootstrap_servers.join(",")
-    };
+    let mut client_config = common(config)?;
+    if config.send_timeout.is_none() {
+        client_config.set("message.timeout.ms", "0");
+    }
+    Ok(client_config)
+}
 
+/// The librdkafka configuration of a transactional producer: the [`common`]
+/// settings, `acks=all`, and a transaction timeout of `timeout`.
+///
+/// librdkafka derives the record expiry from the transaction timeout. So a
+/// transactional producer never takes the unlimited expiry of the pipeline.
+///
+/// # Errors
+///
+/// Returns an error if the hostname cannot be retrieved.
+pub(super) fn transactional_config(
+    config: &ProducerConfiguration,
+    timeout: Duration,
+) -> Result<ClientConfig, whoami::Error> {
+    let mut client_config = common(config)?;
+    client_config
+        .set("acks", "all")
+        .set("transaction.timeout.ms", timeout.as_millis().to_string());
+    Ok(client_config)
+}
+
+/// The settings of every producer: the base settings, the hostname as
+/// `client.id`, LZ4 compression, and idempotent delivery.
+fn common(config: &ProducerConfiguration) -> Result<ClientConfig, whoami::Error> {
+    let bootstrap = config.kafka.bootstrap_servers().join(",");
     let mut client_config = base_config(bootstrap, config.connections_max_idle);
     client_config
         .set("client.id", hostname()?)
@@ -137,8 +182,5 @@ pub(super) fn client_config(config: &ProducerConfiguration) -> Result<ClientConf
         // Setting it here keeps produced messages on the same partition even if a
         // future librdkafka release changes its default partitioner.
         .set("partitioner", "consistent_random");
-    if config.send_timeout.is_none() {
-        client_config.set("message.timeout.ms", "0");
-    }
     Ok(client_config)
 }

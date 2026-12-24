@@ -9,7 +9,7 @@
 use crate::cassandra::Ttl;
 use crate::cassandra::config::CassandraConfiguration;
 use crate::consumer::config::TypedConsumerSetup;
-use crate::consumer::config::startup::{self, MaxUncommitted};
+use crate::consumer::config::startup::{self, MaxUncommitted, Producer};
 use crate::consumer::config::{CommonConfiguration, ConsumerConfiguration, ConsumerSetup};
 use crate::consumer::error::ConsumerError;
 use crate::consumer::middleware::cancellation::CancellationMiddleware;
@@ -25,6 +25,7 @@ use crate::consumer::storage::{
 };
 use crate::consumer::wiring::state::KeyedStateInputs;
 use crate::heartbeat::HeartbeatRegistry;
+use crate::high_level::mode::Mode;
 use crate::loader::LoaderConfiguration;
 use crate::loader::MemoryLoader;
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
@@ -62,9 +63,10 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
 >;
 
 /// Validates the consumer and scheduler configurations, checks the startup
-/// rules, and builds one already-selected backend.
+/// rules of a consumer in `mode`, and builds one already-selected backend.
 pub(in crate::consumer) async fn build_typed_state<C, B>(
     setup: &TypedConsumerSetup<'_, C, B>,
+    mode: Mode,
 ) -> Result<
     (
         ComponentsOf<C, B>,
@@ -81,18 +83,25 @@ where
 {
     setup.consumer.validate()?;
     setup.common.scheduler.validate()?;
-    let (_, max_uncommitted) = startup::check(setup.consumer, setup.common)?;
+    let producer = match setup.producer {
+        Some(_) => Producer::Present(mode),
+        None => Producer::Missing,
+    };
+    let (_, max_uncommitted) = startup::check(setup.consumer, setup.common, producer)?;
     let keyed_state_config = setup.common.keyed_state.clone();
     keyed_state_config.validate()?;
     let dedup = setup.common.dedup.clone();
     let heartbeats = setup.deps.heartbeats().clone();
     let dedup_ttl = Ttl::try_from(dedup.ttl).map_err(StoreCreationError::DeduplicationTtl)?;
-    let keyed_state = KeyedStateInputs::new(
+    let mut keyed_state = KeyedStateInputs::new(
         keyed_state_config,
         setup.consumer,
         &dedup.version,
         dedup_ttl,
     )?;
+    if let Some(producer) = setup.producer.clone() {
+        keyed_state.with_producer(producer);
+    }
     let components = setup
         .deps
         .build_consumer_components(

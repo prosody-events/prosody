@@ -2,95 +2,68 @@
 //! settings.
 
 use crate::ByteSize;
-use crate::kafka::{validate_connections_max_idle, validate_millis};
+use crate::KafkaCluster;
+use crate::kafka::validate_connections_max_idle;
 use crate::loader::KafkaLoaderConfiguration;
 use crate::otel::SpanRelation;
 use crate::util::{
     from_duration_env_with_fallback, from_env, from_env_with_fallback, from_option_duration_env,
     from_option_env, from_option_env_or_file, from_option_env_with_fallback, from_optional_vec_env,
-    from_vec_env, validate_at_least, validate_non_zero,
+    validate_non_zero,
+};
+use bounds::{
+    DEFAULT_CONCURRENT_TRANSACTIONS, DEFAULT_FETCH_MAX_BYTES, DEFAULT_PARTITION_PREFETCH,
+    MAX_FETCH_MAX_BYTES, MAX_PARTITION_PREFETCH, MIN_FETCH_MAX_BYTES, MIN_PARTITION_PREFETCH,
+    validate_fetch_wait, validate_interval, validate_slab_size,
 };
 use derive_builder::Builder;
+use std::num::NonZeroU16;
 use std::time::Duration;
-use validator::{Validate, ValidationError};
+use transactional::{BYTES_PER_CALL, MIN_SENDS_PER_CALL, validate_transactional};
+use validator::Validate;
 
 mod assignor;
+mod bounds;
 mod builder;
 mod modes;
 pub(crate) mod startup;
+mod transactional;
 
+pub use crate::batch::CallLimitError;
 pub use assignor::{Assignor, ParseAssignorError};
-pub use builder::MockConfigurationError;
-pub(crate) use modes::TypedConsumerSetup;
+pub(crate) use bounds::MAX_UNCOMMITTED;
 pub use modes::{
     CommonConfiguration, ConsumerSetup, LowLatencyMiddlewareConfiguration,
     PipelineMiddlewareConfiguration,
 };
+pub(crate) use modes::{TransactionalProducer, TypedConsumerSetup};
 pub use startup::StartupError;
+pub use transactional::{TransactionalLimitError, TransactionalSendLimits};
+pub(crate) use transactional::{check_sends, decision_limits};
 
 /// Environment variable name for the Kafka consumer group ID.
 const PROSODY_GROUP_ID: &str = "PROSODY_GROUP_ID";
 
-/// Longest commit or statistics interval that librdkafka accepts. It also
-/// limits the stall threshold, which the consumer adds to an instant.
-const MAX_INTERVAL: Duration = Duration::from_hours(24);
+#[cfg(test)]
+mod tests;
 
-/// Default prefetch of each partition. See
-/// [`ConsumerConfiguration::partition_prefetch`].
-const DEFAULT_PARTITION_PREFETCH: ByteSize = ByteSize::bytes(128 << 10_u32);
-
-/// Smallest prefetch librdkafka accepts: its queue limit counts whole KiB.
-const MIN_PARTITION_PREFETCH: u64 = 1 << 10_u32;
-
-/// Largest prefetch librdkafka accepts as a partition fetch size.
-const MAX_PARTITION_PREFETCH: u64 = 1_000_000_000;
-
-/// Default size limit of one fetch response. See
-/// [`ConsumerConfiguration::fetch_max_bytes`].
-const DEFAULT_FETCH_MAX_BYTES: ByteSize = ByteSize::bytes(50 << 20_u32);
-
-/// Smallest fetch response limit librdkafka accepts: the largest record it
-/// accepts (`message.max.bytes`, 1 MB by default).
-const MIN_FETCH_MAX_BYTES: u64 = 1_000_000;
-
-/// Largest fetch response limit librdkafka accepts: the response also needs
-/// 512 bytes of framing inside a 32-bit size.
-const MAX_FETCH_MAX_BYTES: u64 = (1 << 31_u32) - 1 - 512;
-
-/// Largest `max_uncommitted`, set or derived. The Kafka loader holds one
-/// resolve batch of permits for each uncommitted message, so it holds at most
-/// `MAX_UNCOMMITTED * RESOLVE_FANOUT` permits.
-pub(crate) const MAX_UNCOMMITTED: usize = 1024;
-
-/// Longest fetch wait. librdkafka warns unless the wait is at least one second
-/// below its socket timeout, which keeps the 60-second default.
-const MAX_FETCH_WAIT: Duration = Duration::from_secs(59);
-
-/// Configuration for the Kafka consumer.
-///
-/// This struct holds all the necessary configuration options for creating a
-/// Kafka consumer. It uses the Builder pattern for flexible initialization and
-/// supports loading values from environment variables.
+/// Configuration for the Kafka consumer. The builder reads the environment
+/// variable of each field that the caller does not set.
 #[derive(Builder, Clone, Debug, Validate)]
+#[validate(schema(function = "validate_transactional"))]
+#[builder(build_fn(private, name = "finish"))]
 pub struct ConsumerConfiguration {
-    /// List of Kafka bootstrap servers.
-    ///
-    /// Environment variable: `PROSODY_BOOTSTRAP_SERVERS`
-    /// Default: None (must be specified)
-    ///
-    /// At least one server must be specified.
-    #[builder(default = "from_vec_env(\"PROSODY_BOOTSTRAP_SERVERS\")?", setter(into))]
-    #[validate(length(min = 1_u64))]
-    pub bootstrap_servers: Vec<String>,
+    /// The client supplies the same cluster to every component.
+    #[builder(setter(custom))]
+    pub kafka: KafkaCluster,
 
     /// Consumer group ID.
     ///
     /// Environment variable: `PROSODY_GROUP_ID`
     /// Default: None (must be specified)
     ///
-    /// The group ID must be a non-empty string and should be unique for each
-    /// logically separate consumer application. Consumers with the same group
-    /// ID will form a consumer group and share the load of consuming topics.
+    /// Consumers with the same group ID share the partitions of their topics.
+    /// Give each separate application its own group ID.
     #[builder(default = "from_env(PROSODY_GROUP_ID)?", setter(into))]
     #[validate(length(min = 1_u64))]
     pub group_id: String,
@@ -102,12 +75,10 @@ pub struct ConsumerConfiguration {
     /// to name a file that holds the value
     /// Default: None
     ///
-    /// When the value matches a broker's `broker.rack`, the consumer fetches
-    /// from a replica in its own rack (KIP-392). The brokers must set
-    /// `replica.selector.class` to
-    /// `org.apache.kafka.common.replica.RackAwareReplicaSelector`. Otherwise,
-    /// or when no replica is in the rack, the consumer fetches from the
-    /// leader. The message loader uses the same rack.
+    /// The consumer and the message loader fetch from a replica whose
+    /// `broker.rack` matches (KIP-392), if the brokers set
+    /// `replica.selector.class` to `RackAwareReplicaSelector`. Otherwise they
+    /// fetch from the leader.
     #[builder(
         default = "from_option_env_or_file(\"PROSODY_KAFKA_RACK\")?",
         setter(into)
@@ -237,9 +208,8 @@ pub struct ConsumerConfiguration {
     /// Each partition gets at most
     /// [`partition_prefetch`](Self::partition_prefetch) of a response.
     ///
-    /// Accepts a human-readable byte size such as `16 MiB`. A bare number is
-    /// interpreted as bytes. The accepted range is 1 MB to 2 GiB less 512
-    /// bytes.
+    /// Accepts a byte size such as `16 MiB`, or a number of bytes. The
+    /// accepted range is 1 MB to 2 GiB less 512 bytes.
     #[builder(
         default = "from_env_with_fallback(\"PROSODY_FETCH_MAX_BYTES\", DEFAULT_FETCH_MAX_BYTES)?",
         setter(into)
@@ -253,13 +223,10 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_FETCH_WAIT`
     /// Default: 500 milliseconds
     ///
-    /// librdkafka sends one fetch request at a time to each broker. It leaves a
-    /// partition out of the next request when the partition's queue holds its
-    /// [`partition_prefetch`](Self::partition_prefetch). If no other partition
-    /// in that request gets new records, the broker holds the request for this
-    /// wait. Only then can the full partition fetch again. So a partition that
-    /// is behind fetches at least once per wait. A shorter wait shortens this
-    /// delay, but an idle consumer then sends more requests to each broker.
+    /// A partition whose queue holds its
+    /// [`partition_prefetch`](Self::partition_prefetch) leaves the next fetch
+    /// request, so it fetches again at most one wait later. A shorter wait
+    /// shortens this delay, but an idle consumer sends more requests.
     ///
     /// The accepted range is 1 millisecond to 59 seconds.
     #[builder(
@@ -270,15 +237,83 @@ pub struct ConsumerConfiguration {
     #[validate(custom(function = "validate_fetch_wait"))]
     pub fetch_wait: Duration,
 
+    /// The subscribed topics whose handlers send transactionally.
+    ///
+    /// Environment variable: `PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS`
+    /// Default: no topics
+    ///
+    /// Only this list enables transactional sends. The source partition of
+    /// an event selects the mode, never a destination. The list never adds a
+    /// subscription. Each topic must be subscribed, once, and not a pattern.
+    /// A selection needs the pipeline mode of the high-level client, and state
+    /// collections that are read-committed without a TTL. Otherwise the
+    /// consumer does not start. Drain pending work before you delete or
+    /// recreate a destination topic.
+    #[builder(
+        default = "from_optional_vec_env(\"PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS\")?.\
+                   unwrap_or_default()",
+        setter(into)
+    )]
+    pub transactional_sends_from_topics: Vec<String>,
+
+    /// The most transactions that the consumer runs at once. Use 1 to run
+    /// them one at a time. This limit never enables transactions.
+    ///
+    /// Environment variable: `PROSODY_MAX_CONCURRENT_TRANSACTIONS`
+    /// Default: 2
+    #[builder(
+        default = "from_env_with_fallback(\"PROSODY_MAX_CONCURRENT_TRANSACTIONS\", \
+                   DEFAULT_CONCURRENT_TRANSACTIONS)?",
+        setter(into)
+    )]
+    pub max_concurrent_transactions: NonZeroU16,
+
+    /// The most records that one handler call can send transactionally.
+    ///
+    /// Environment variable: `PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL`
+    /// Default: 1,024
+    ///
+    /// Keep 1,024 unless one handler call needs more records. For example,
+    /// set 5,000 if one import can produce up to 5,000 records. The maximum
+    /// is 16,384. Count every send and excise, including repeated keys and
+    /// records before a context commit. An excess fails the attempt.
+    ///
+    /// A call above 1,024 runs alone. The batch target stays at 1,024.
+    /// Check the 8 MiB output limit and the decision size with
+    /// [`transactional_send_limits`](ConsumerConfiguration::transactional_send_limits).
+    ///
+    /// Upgrade every owner to a release that reads larger decisions before
+    /// you raise this limit. Drain pending work before you lower it. A
+    /// decision above the configured limit is incompatible. Prosody keeps it,
+    /// retries the partition, and logs that you must restore the larger limit.
+    #[builder(
+        default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_SENDS_PER_CALL\", \
+                   MIN_SENDS_PER_CALL)?",
+        setter(into)
+    )]
+    pub max_transactional_sends_per_call: usize,
+
+    /// The most output bytes that one handler call can send transactionally.
+    ///
+    /// Environment variable: `PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL`
+    /// Default: 8 MiB
+    ///
+    /// This release accepts only 8 MiB. See
+    /// [`max_transactional_sends_per_call`](ConsumerConfiguration::max_transactional_sends_per_call).
+    #[builder(
+        default = "from_env_with_fallback(\"PROSODY_MAX_TRANSACTIONAL_BYTES_PER_CALL\", \
+                   BYTES_PER_CALL)?",
+        setter(into)
+    )]
+    pub max_transactional_bytes_per_call: ByteSize,
+
     /// Duration of inactivity allowed before considering a partition stalled.
     ///
     /// Environment variable: `PROSODY_STALL_THRESHOLD`
     /// Default: 5 minutes
     ///
-    /// Used by the liveness probe to determine if a partition's processing has
-    /// stalled. If message processing takes longer than this duration, the
-    /// partition is considered stalled, and the liveness probe will report an
-    /// unhealthy status.
+    /// When a partition makes no progress for this long, the liveness probe
+    /// reports an unhealthy status.
     ///
     /// The accepted range is 1 millisecond to 24 hours.
     #[builder(
@@ -294,10 +329,8 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_SHUTDOWN_TIMEOUT`
     /// Default: 30 seconds
     ///
-    /// Determines how long to wait for in-flight tasks to complete during
-    /// partition shutdown. After this threshold is reached, any remaining
-    /// tasks will be aborted. Each partition has its own budget. The value
-    /// must be above zero.
+    /// A stopping partition waits this long for its running tasks, and then
+    /// aborts them. Each partition has its own budget. It must be above zero.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_SHUTDOWN_TIMEOUT\", \
                    Duration::from_secs(30))?",
@@ -350,13 +383,9 @@ pub struct ConsumerConfiguration {
     /// Environment variable: `PROSODY_STATISTICS_INTERVAL`
     /// Default: 5 seconds
     ///
-    /// Each report arrives as JSON that rdkafka parses on the poll thread, and
-    /// it grows with the client's brokers, topics, and partitions. A shorter
-    /// interval spends more poll-thread time on that parse.
-    ///
-    /// Reporting cannot be turned off. Reports drive the fetch-queue and
-    /// metadata-age gauges. Raise the interval to make them cheaper. The
-    /// accepted range is 1 millisecond to 24 hours.
+    /// The poll thread parses each JSON report, which grows with the brokers,
+    /// topics, and partitions. Reports drive the fetch-queue and metadata-age
+    /// gauges, so they cannot stop. The range is 1 millisecond to 24 hours.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_STATISTICS_INTERVAL\", \
                    Duration::from_secs(5))?",
@@ -364,19 +393,6 @@ pub struct ConsumerConfiguration {
     )]
     #[validate(custom(function = "validate_interval"))]
     pub statistics_interval: Duration,
-
-    /// Use a mock consumer for testing purposes.
-    ///
-    /// Environment variable: `PROSODY_MOCK`
-    /// Default: false
-    ///
-    /// When true, uses a mock Kafka cluster for testing instead of the
-    /// configured bootstrap servers.
-    #[builder(
-        default = "from_env_with_fallback(\"PROSODY_MOCK\", false)?",
-        setter(into)
-    )]
-    pub mock: bool,
 
     /// Port for the probe server.
     ///
@@ -391,28 +407,20 @@ pub struct ConsumerConfiguration {
     )]
     pub probe_port: Option<u16>,
 
+    /// The time range of one timer slab.
+    ///
+    /// Environment variable: `PROSODY_SLAB_SIZE`
+    /// Default: 1 hour
+    ///
+    /// A smaller slab adds metadata. A larger slab loads more timers at once.
+    /// Use 5 to 15 minutes for frequent timers and 1 to 4 hours for rare
+    /// timers. The value is at least 1 second, because a slab counts whole
+    /// seconds.
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_SLAB_SIZE\", \
                    Duration::from_hours(1))?",
         setter(into)
     )]
-    /// Duration for timer slab partitioning.
-    ///
-    /// This setting controls how timers are partitioned into time-based slabs
-    /// for efficient storage and retrieval. Smaller slabs provide more precise
-    /// time ranges but increase metadata overhead, while larger slabs reduce
-    /// overhead but may be less efficient for sparse timer patterns.
-    ///
-    /// # Recommended Values
-    ///
-    /// - **High-frequency timers**: 5-15 minutes
-    /// - **Medium-frequency timers**: 15-60 minutes
-    /// - **Low-frequency timers**: 1-4 hours
-    ///
-    /// # Default
-    ///
-    /// Defaults to 1 hour. The value must be at least 1 second, because a slab
-    /// counts whole seconds.
     #[validate(custom(function = "validate_slab_size"))]
     pub slab_size: Duration,
 
@@ -438,22 +446,15 @@ pub struct ConsumerConfiguration {
     )]
     pub timer_spans: SpanRelation,
 
-    /// Tuning for the Kafka message loader (deferred-retry reload and
-    /// keyed-state message resolution).
-    ///
-    /// The loader is consumer-wide and shares this struct's connection and
-    /// concurrency settings; only its own knobs live here. Env-loaded like the
-    /// rest of the configuration (`PROSODY_LOADER_*`).
+    /// The settings of the Kafka message loader (`PROSODY_LOADER_*`). It
+    /// shares the connection and concurrency settings of this struct.
     #[builder(default = "KafkaLoaderConfiguration::builder().build().map_err(|e| e.to_string())?")]
     #[validate(nested)]
     pub loader: KafkaLoaderConfiguration,
 }
 
 impl ConsumerConfiguration {
-    /// Creates a new `ConsumerConfigurationBuilder`.
-    ///
-    /// This method provides a convenient way to start building a
-    /// `ConsumerConfiguration` using the builder pattern.
+    /// Creates a builder of a consumer configuration.
     #[must_use]
     pub fn builder() -> ConsumerConfigurationBuilder {
         ConsumerConfigurationBuilder::default()
@@ -465,25 +466,17 @@ impl ConsumerConfiguration {
         self.assignor
             .unwrap_or_else(|| Assignor::for_topics(&self.subscribed_topics))
     }
-}
 
-/// Validates a commit or statistics interval, or the stall threshold. A zero
-/// interval stops commits or reports, and makes the heartbeat loops spin.
-fn validate_interval(interval: &Duration) -> Result<(), ValidationError> {
-    validate_millis(*interval, MAX_INTERVAL)
+    /// Returns the effective limits of transactional sends, before any
+    /// producer exists. Validation runs the same check.
+    ///
+    /// # Errors
+    ///
+    /// [`TransactionalLimitError`] for a per-call setting that Prosody does
+    /// not support.
+    pub fn transactional_send_limits(
+        &self,
+    ) -> Result<TransactionalSendLimits, TransactionalLimitError> {
+        decision_limits(self).map(TransactionalSendLimits::new)
+    }
 }
-
-/// Validates the fetch wait. With a zero wait, an idle consumer sends fetch
-/// requests without a pause.
-fn validate_fetch_wait(wait: &Duration) -> Result<(), ValidationError> {
-    validate_millis(*wait, MAX_FETCH_WAIT)
-}
-
-/// Rejects a slab size below one second.
-fn validate_slab_size(size: &Duration) -> Result<(), ValidationError> {
-    let reason = "Timer storage counts whole seconds";
-    validate_at_least("PROSODY_SLAB_SIZE", *size, Duration::from_secs(1), reason)
-}
-
-#[cfg(test)]
-mod tests;

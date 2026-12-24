@@ -513,7 +513,7 @@ deferred-reload's last-wins identity override), never deposited by middleware.
 The leaf stages cells at the end of each successful attempt. The boundary promotes them, records the message dedup id, and commits the source.
 
 After the commit, the leaf's `after_commit` calls `post_flush` of each batch object. A failed attempt aborts each object that did not flush.
-A rejected stage fails the attempt as `Permanent` when a batch object ran its pre-flush, or when the attempt is a run of two or more calls. A stage that shutdown stops fails it as `Terminal`.
+A rejected stage fails the attempt as `Permanent` when a batch object ran its pre-flush, when the attempt is a run of two or more calls, or when it sends transactionally. A stage that shutdown stops fails it as `Terminal`.
 Settle records the session's dedup id and the later ids that the stage names, so it records the same ids as admission.
 Read `StateLifecycle::stage_attempt`, `batch::attempt`, `settle`, `Staged::promote`, and `PartitionStateManager::admit` before changes to this sequence.
 
@@ -524,6 +524,9 @@ The leaf moves the held work out, flushes it, and runs both batch phases on the 
 Then the checkpoint stages and promotes under a new stage id. Its Committed row never names the current event.
 Its steps run on their own task, so a dropped checkpoint cancels only its wait. The end of the event stops the steps at their next await.
 A failed flush fails the checkpoint and the attempt. A checkpoint waits for each running batch access, and the flushed objects retire.
+On a transactional input, the serve of a whole commit sends the held sends in an open Kafka transaction. The checkpoint takes it, saves its decision, promotes, and commits it. The decision names only the earlier calls of the run.
+A call that returns before that decision fails its attempt. A whole commit that aborts its transaction before the decision also fails the attempt, even when the handler ignores its error. So no call settles without its sends.
+A collection commit with held sends on a transactional input fails as `Transient`. A failure after the decision gives the event to recovery, and each later commit of the call fails as `Terminated`.
 Every path takes locks in one order: the access lock of a batch object first, then the session gate. A checkpoint takes the access locks before the session gate. Its serve releases them after it takes the objects.
 
 **Answers.** The respond layer sits inside the leaf. An `Ok` call of a requesting message holds its answer beside the sends of the call. The flush that applies the work of the call delivers it.

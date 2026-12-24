@@ -6,7 +6,11 @@ use super::super::held::HeldWork;
 use super::super::table::{BatchRegistration, Row};
 use super::run::RunState;
 use super::scope::Lifecycle;
-use super::{Access, Accesses, AttemptGate, AttemptStatus, Emptied, HandleScope, RunView};
+use super::serve::unpublished;
+use super::{
+    Access, Accesses, AttemptGate, AttemptStatus, CommitKind, Emptied, HandleScope, RunView,
+};
+use crate::error::ErrorCategory;
 use crate::state::access::StateAccessError;
 use crate::state::session::OpPermit;
 use std::marker::PhantomData;
@@ -129,6 +133,20 @@ impl<'a> AttemptView<'a> {
         locks.lock().await
     }
 
+    /// Keep the first failure of the attempt. A stage rejection is permanent
+    /// only if it precedes the end of the call under this lock. Otherwise the
+    /// handler left an unpublished message that needs a retry.
+    pub(crate) fn abort_commit(&self, category: ErrorCategory) {
+        let mut state = self.gate.state.lock();
+        let category = match (&state.lifecycle, category) {
+            (Lifecycle::Idle, ErrorCategory::Permanent) => ErrorCategory::Transient,
+            _ => category,
+        };
+        if let AttemptStatus::Open(open) = &mut state.status {
+            open.failed.get_or_insert_with(|| unpublished(category));
+        }
+    }
+
     /// Flushes the held work and each object that the open attempt used so
     /// far, and waits until the flush ends. When the attempt used no object
     /// and holds no work, it waits only for the serve that is due. When no
@@ -139,18 +157,21 @@ impl<'a> AttemptView<'a> {
     /// serve of its ticket, which releases them once it has taken the
     /// objects. The permit proves that the flush runs under the exclusive
     /// session-gate permit. Any permit serves, because write admission
-    /// belongs to the write.
+    /// belongs to the write. `kind` tells the serve whether a transaction
+    /// can publish the held sends.
     ///
     /// # Errors
     ///
     /// `Terminated` for a commit outside the running call. It also fails this
     /// way when the call returns before the commit sees the serve of its
-    /// ticket. [`StateAccessError::Flush`] when that serve or an earlier one
-    /// failed.
+    /// ticket. [`StateAccessError::Flush`] when that serve, an earlier one,
+    /// or an earlier commit failed. A collection commit with transactional
+    /// sends returns the same error and leaves all work in the attempt.
     pub(crate) async fn flush<'p>(
         &self,
         access: Accesses,
         _permit: &'p OpPermit<'_>,
+        kind: CommitKind,
     ) -> Result<Emptied<'p>, StateAccessError> {
         let gate = self.gate;
         let mut ticket = None;
@@ -178,12 +199,16 @@ impl<'a> AttemptView<'a> {
                     return Err(error.clone().into());
                 }
                 let ticket = *ticket.get_or_insert_with(|| {
+                    tickets.kind = Some(kind);
                     if open.used != 0 || !state.held.is_empty() {
                         tickets.asked += 1;
                     }
                     tickets.asked
                 });
                 if tickets.done >= ticket {
+                    if tickets.kind.is_none() {
+                        return Err(unpublished(ErrorCategory::Transient).into());
+                    }
                     return Ok(emptied());
                 }
                 let locks = access.take().map(|access| (ticket, access));

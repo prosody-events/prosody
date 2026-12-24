@@ -8,7 +8,7 @@ use crate::common::handler::ChannelHandler;
 use color_eyre::eyre::{Result, ensure, eyre};
 use prosody::tracing::init_test_logging;
 use prosody::{
-    JsonCodec,
+    JsonCodec, KafkaCluster,
     consumer::middleware::CloneProvider,
     consumer::{ConsumerConfiguration, KeyedStateConfiguration, ProsodyConsumer},
     producer::{ProducerConfiguration, ProsodyProducer},
@@ -36,22 +36,20 @@ async fn test_allowed_events_filtering() -> Result<()> {
 
     // Create a unique single-partition topic to isolate the test environment
     let (topic, admin_client) = common::kafka::create_topic_with_partitions(1).await?;
-    let bootstrap = vec!["localhost:9094".to_owned()];
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
 
     // Configure the consumer to filter allowed events only
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .group_id("test-allowed-events-consumer")
         .probe_port(None)
         .subscribed_topics(&[topic.to_string()])
         .allowed_events(vec!["allowed".to_owned()])
-        .build()?;
+        .build(&kafka)?;
 
     // Configure the producer for sending test messages
     let producer_config = ProducerConfiguration::builder()
-        .bootstrap_servers(bootstrap.clone())
         .source_system("test-producer")
-        .build()?;
+        .build(&kafka)?;
 
     // Set up a channel for consumer messages
     let (messages_tx, mut messages_rx) = channel(10);

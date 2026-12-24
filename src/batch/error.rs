@@ -1,6 +1,7 @@
 //! The errors of a batch definition, of batch access, of a mid-handler
 //! commit, and of the end of an attempt.
 
+use super::CallLimitError;
 use super::set::{MAX_DEFINITIONS, MAX_GROUP_CAPACITY};
 use crate::error::{ClassifyError, ErrorCategory};
 use humantime::format_duration;
@@ -121,6 +122,13 @@ pub enum BatchAccessError {
          access of the same batch."
     )]
     Reentered,
+
+    /// The sends of the handler call exceed the limit of one call of an
+    /// input that sends transactionally. The call holds no more records, and
+    /// its attempt fails even when the handler ignores the error. The event
+    /// retries until an operator raises the limit.
+    #[error(transparent)]
+    CallLimit(#[from] CallLimitError),
 }
 
 /// A failed [`send`](crate::consumer::event_context::EventContext::send).

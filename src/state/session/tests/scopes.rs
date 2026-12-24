@@ -367,6 +367,15 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
         _ => bail!("the last attempt did not stage"),
     }
     session.terminate();
+    // A detached commit can reach the slot after its flush and the end of the
+    // event.
+    ensure!(
+        matches!(
+            session.inner.prepared.lock().take(),
+            Err(StateAccessError::Terminated)
+        ),
+        "a detached commit could promote state after the event ended"
+    );
     model.at(Point::AfterEnd).await?;
     model.check_settled(&cells, &key).await
 }

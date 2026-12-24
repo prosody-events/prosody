@@ -114,34 +114,47 @@ pub(crate) async fn resolve_event_marker<S: CellStore>(
     marker: &EventMarker,
     decision: CommitDecision,
 ) -> Result<(), S::Error> {
-    // Read each section in bounded batches.
-    let reads = stream::iter(section_batches(marker.staged()))
-        .map(|(section, batch)| async move {
-            let survivors = store
-                .provisional_many(collection.id(), section, &batch)
-                .await?;
-            Ok::<CellBuffer<(CellKey, ProvisionalCell)>, S::Error>(
-                survivors
-                    .into_iter()
-                    .map(|(coordinate, provisional)| {
-                        (
-                            CellKey {
-                                section,
-                                coordinate,
-                            },
-                            provisional,
-                        )
-                    })
-                    .collect(),
-            )
+    let (writes, _) = marker_cells(store, collection.id(), marker).await?;
+    match decision {
+        CommitDecision::Committed => store.commit_provisional(collection, marker, &writes).await,
+        CommitDecision::NotCommitted => store.abort_provisional(collection, &writes).await,
+    }
+}
+
+/// Reads the provisional cells that `marker` lists and that still belong to
+/// its event, in marker order. Each section reads its cells in bounded
+/// batches. Report the first provisional cell of a different event separately.
+pub(crate) async fn marker_cells<S: CellStore>(
+    store: &S,
+    collection: &CollectionId,
+    marker: &EventMarker,
+) -> Result<(Vec<(CellKey, ProvisionalWrite)>, Option<CellKey>), S::Error> {
+    let rebuilt = stream::iter(section_batches(marker.staged()))
+        .map(|(section, batch)| {
+            cooperative(async move {
+                let survivors = store.provisional_many(collection, section, &batch).await?;
+                Ok::<CellBuffer<(CellKey, ProvisionalCell)>, S::Error>(
+                    survivors
+                        .into_iter()
+                        .map(|(coordinate, provisional)| {
+                            (
+                                CellKey {
+                                    section,
+                                    coordinate,
+                                },
+                                provisional,
+                            )
+                        })
+                        .collect(),
+                )
+            })
         })
         .buffered(SHARD_FANOUT_CONCURRENCY)
-        .try_collect::<Vec<_>>();
+        .try_collect::<Vec<_>>()
+        .await?;
 
-    let rebuilt = reads.await?;
-
-    // Keep only cells that still belong to this event.
     let mut writes: Vec<(CellKey, ProvisionalWrite)> = Vec::with_capacity(marker.staged().len());
+    let mut foreign = None;
     for (cell, provisional) in rebuilt.into_iter().flatten() {
         if provisional.event() == marker.event() {
             // A resolved decision site: `Committed::new` is legal here.
@@ -153,12 +166,11 @@ pub(crate) async fn resolve_event_marker<S: CellStore>(
                     provisional.event(),
                 ),
             ));
+        } else if foreign.is_none() {
+            foreign = Some(cell);
         }
     }
-    match decision {
-        CommitDecision::Committed => store.commit_provisional(collection, marker, &writes).await,
-        CommitDecision::NotCommitted => store.abort_provisional(collection, &writes).await,
-    }
+    Ok((writes, foreign))
 }
 
 /// An owner read failed in the store.

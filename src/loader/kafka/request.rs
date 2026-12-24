@@ -53,27 +53,12 @@ pub(super) fn handle_request<P>(
     );
 }
 
-/// Seeks partitions to their first active offset when beneficial.
+/// Seek when a sequential read costs more than a seek or cannot reach the
+/// target. Let a pending seek finish unless an earlier request arrives.
+/// A repeated seek can prevent Kafka from reaching the new log start.
 ///
-/// Seeks are a performance optimization: reading 100 messages (~1-10ms) is
-/// faster than seeking (~10-100ms) when within the discard threshold.
-///
-/// **Strategy:** Seeks to deleted offsets succeed and auto-position at LSO
-/// (same as assign behavior). Lazy validation in [`process_poll_result`]
-/// detects deletions when messages arrive. Seek failures (network errors,
-/// Kafka down) trigger retry via the caller's continue loop.
-///
-/// Partitions whose `pending_seek` flag is already set are skipped: a seek is
-/// only materialised (position advances out of Invalid) after the consumer
-/// receives a message from the broker. Re-seeking before that point resets the
-/// consumer back to the (possibly deleted) target offset on every iteration,
-/// preventing the broker's auto-reset from delivering the LSO message.
-/// `pending_seek` is set here for each partition whose seek succeeds and is
-/// cleared in [`process_poll_result`] when a message is received.
-///
-/// On a seek failure, the caller must NOT poll — the consumer's position is
-/// unknown and polling would risk misclassifying pending offsets as deleted.
-/// The caller should retry the seek on the next iteration.
+/// After a failed seek, retry before the next poll. A poll at an unknown
+/// position can report a false gap.
 pub(super) fn seek_to_first_active_offset<P>(
     active: &mut ActiveRequests<P>,
     consumer: &BaseConsumer<LogContext>,
@@ -111,7 +96,8 @@ pub(super) fn seek_to_first_active_offset<P>(
 
         // Avoid expensive seeks when close enough to read sequentially.
         // Seek (~10-100ms) vs sequential read of N messages (~1-10ms):
-        // - Don't seek: within threshold and before target (sequential read cheaper)
+        // - Don't seek: within threshold and before target (sequential read
+        //   cheaper)
         // - Seek: past target (backward), too far behind
         // - Seek: unknown position (Invalid). position() returns Invalid after
         //   incremental_assign() until the first message arrives.
@@ -191,15 +177,9 @@ pub(super) fn seek_to_first_active_offset<P>(
     Ok(())
 }
 
-/// Assigns a partition at the requested offset.
-///
-/// If the offset has been deleted, rdkafka positions the consumer at the Log
-/// Start Offset (LSO). Lazy validation in [`process_poll_result`] detects this
-/// case by comparing requested and received offsets.
-///
-/// `incremental_assign` adds to the existing assignments. It pairs with the
-/// `incremental_unassign` in [`unassign_partition`].
-fn assign_partition(
+/// Assign the partition at the requested offset. Kafka resets to the log
+/// start if retention has removed that offset.
+pub(super) fn assign_partition(
     consumer: &BaseConsumer<LogContext>,
     topic: Topic,
     partition: Partition,
@@ -213,7 +193,7 @@ fn assign_partition(
         topic = %topic,
         partition = partition,
         offset = offset,
-        "Assigned partition for message loading"
+        "Assigned partition"
     );
 
     Ok(())
@@ -221,9 +201,8 @@ fn assign_partition(
 
 /// Unassigns a partition from the consumer.
 ///
-/// Removes the partition assignment since all requested offsets have been
-/// fulfilled. This keeps resource usage minimal by only holding assignments
-/// for partitions with active requests.
+/// The caller removes a partition when it needs no more records from it. This
+/// keeps assignments only for partitions with active reads.
 pub(super) fn unassign_partition(
     consumer: &BaseConsumer<LogContext>,
     topic: Topic,
@@ -235,7 +214,7 @@ pub(super) fn unassign_partition(
     debug!(
         topic = %topic,
         partition = partition,
-        "Unassigned partition after fulfilling all deferred load requests"
+        "Unassigned partition"
     );
     Ok(())
 }

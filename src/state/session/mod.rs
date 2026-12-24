@@ -21,6 +21,7 @@
 
 use crate::batch::AttemptGate;
 use crate::consumer::partition::ShutdownPhase;
+use crate::coordinator::Transactional;
 use crate::state::collection::WritableStateSession;
 use crate::state::dirty::DirtyStore;
 use crate::state::overlay::Overlay;
@@ -28,11 +29,13 @@ use crate::state::publisher::TopicRoutes;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::{EventRef, StateBackend, StateKey};
 use crate::timers::duration::CompactDuration;
+use checkpoint::Publish;
 use parking_lot::Mutex as SyncMutex;
 pub(in crate::state) use sealed::MutatePermit;
 use sealed::{MarkerIdentity, StateLifecycle};
 pub(crate) use sealed::{MessageMarker, OpPermit, Reload, SessionGate, StageResult, StageStatus};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::watch;
 
 mod access;
@@ -139,6 +142,9 @@ where
     /// The routes of the partition assignment.
     pub(crate) routes: TopicRoutes<B::Publications>,
 
+    /// The transactional sends of the partition.
+    pub(crate) transactional: B::Transactional,
+
     /// Termination signals captured at mint.
     pub termination: TerminationWatch,
 }
@@ -157,6 +163,14 @@ where
     /// apart from the attempt gate's lifecycle, because the result is generic
     /// and the gate is not.
     stage: SyncMutex<Option<StageResult<B::Cell, B::Checks>>>,
+    /// The transactional sends of the partition.
+    transactional: B::Transactional,
+    /// The open transaction of the current attempt's held sends, beside its
+    /// stage result. See [`Publish`].
+    prepared: SyncMutex<Publish<<B::Transactional as Transactional>::Prepared>>,
+    /// Whether recovery owns the event. See
+    /// [`StateLifecycle::give_to_recovery`].
+    recovery: AtomicBool,
     dedup_ttl: CompactDuration,
     checks: B::Checks,
     routes: TopicRoutes<B::Publications>,

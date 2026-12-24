@@ -3,10 +3,11 @@
 
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::UncommittedMessage;
+use crate::consumer::middleware::Recorded;
 use crate::timers::UncommittedTimer;
 use crate::{Partition, Topic};
 use serde::{Serialize, Serializer};
-use std::future::Future;
+use std::future::{Future, ready};
 
 /// The demand a dispatch serves: the first attempt at an event, or a retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +94,13 @@ pub trait Keyed {
 /// - **Fault tolerance**: Uncommitted events survive application crashes
 /// - **Graceful shutdown**: Uncommitted events are handled during shutdown
 pub trait Uncommitted {
+    /// Retire the fired tag before the coordinator can clear its decision.
+    /// Only a timer needs this step. Return false if shutdown prevents it.
+    #[doc(hidden)]
+    fn retire_timer(&mut self, _: &Recorded) -> impl Future<Output = bool> + Send {
+        ready(true)
+    }
+
     /// Acknowledges successful processing of the event.
     ///
     /// This method should be called when the event has been successfully

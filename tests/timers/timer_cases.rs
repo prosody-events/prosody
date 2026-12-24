@@ -1,4 +1,5 @@
 use super::*;
+use prosody::KafkaCluster;
 
 async fn run_test<F, Fut>(test_name: &str, test_fn: F) -> Result<()>
 where
@@ -24,14 +25,12 @@ async fn build_inline_replacement_client(
     source_topic: &str,
     telemetry_topic: &str,
 ) -> Result<CassandraHighLevelClient<InlineReplacementHandler>> {
+    let kafka = KafkaCluster::new(vec!["localhost:9094".to_owned()])?;
     let mut producer_builder = ProducerConfigurationBuilder::default();
-    producer_builder
-        .bootstrap_servers(vec!["localhost:9094".to_owned()])
-        .source_system("timer-inline-replacement-test");
+    producer_builder.source_system("timer-inline-replacement-test");
 
     let mut consumer_builder = ConsumerConfigurationBuilder::default();
     consumer_builder
-        .bootstrap_servers(vec!["localhost:9094".to_owned()])
         .group_id(Uuid::new_v4().to_string())
         .subscribed_topics(vec![source_topic.to_owned()])
         .probe_port(None);
@@ -51,6 +50,7 @@ async fn build_inline_replacement_client(
 
     let client = Box::pin(CassandraHighLevelClient::new(
         cassandra_builder.build()?,
+        &kafka,
         Mode::Pipeline,
         &mut producer_builder,
         &consumer_builders,
@@ -199,8 +199,8 @@ async fn test_timer_scheduled_time_accuracy() -> Result<()> {
             timer_event.time
         );
 
-        // Additional verification: timer should have triggered at the right wall-clock
-        // time
+        // Additional verification: timer should have triggered at the right
+        // wall-clock time
         let actual_trigger_time = CompactDateTime::now()?;
         let time_diff = actual_trigger_time
             .epoch_seconds()

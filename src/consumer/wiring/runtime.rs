@@ -112,7 +112,7 @@ where
     // the client's network round trips, and no consumer exists yet to release.
     let probe_server = consumer_config
         .probe_port
-        .filter(|_| !consumer_config.mock)
+        .filter(|_| !consumer_config.kafka.is_mock())
         .map(|port| ProbeServer::new(port, managers.clone(), heartbeats.clone()))
         .transpose()?;
 
@@ -248,6 +248,9 @@ async fn release_probe(probe_server: Option<ProbeServer>, error: ConsumerError) 
 /// configured interval, and each partition fetches ahead at most
 /// [`partition_prefetch`](ConsumerConfiguration::partition_prefetch).
 ///
+/// The consumer reads ordinary records and committed transactional records
+/// only. An open transaction holds back the later records of its partition.
+///
 /// The group uses the broker-side consumer protocol (KIP-848). The broker
 /// assigns partitions and sends each member only its own changes, so a
 /// rebalance never pauses the whole group. The group asks for the
@@ -260,21 +263,20 @@ async fn release_probe(probe_server: Option<ProbeServer>, error: ConsumerError) 
 pub(super) fn client_config(
     consumer_config: &ConsumerConfiguration,
 ) -> Result<ClientConfig, ConsumerError> {
-    let bootstrap = if consumer_config.mock {
+    if consumer_config.kafka.is_mock() {
         for topic in &consumer_config.subscribed_topics {
             crate::create_mock_topic(topic)
                 .map_err(|message| ConsumerError::MockCluster { message })?;
         }
-        crate::mock_cluster_bootstrap()
-    } else {
-        consumer_config.bootstrap_servers.join(",")
-    };
+    }
+    let bootstrap = consumer_config.kafka.bootstrap_servers().join(",");
 
     let prefetch = consumer_config.partition_prefetch.get();
     let mut config = base_config(bootstrap, consumer_config.connections_max_idle);
     config
         .set("client.id", hostname()?)
         .set("group.id", &consumer_config.group_id)
+        .set("isolation.level", "read_committed")
         .set("enable.auto.commit", "true")
         .set(
             "auto.commit.interval.ms",

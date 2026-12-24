@@ -9,6 +9,7 @@
 
 use color_eyre::eyre::{self, ensure};
 use eyre::Result;
+use prosody::KafkaCluster;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use prosody::consumer::middleware::deduplication::DeduplicationConfigurationBuilder;
 use prosody::consumer::middleware::defer::DeferConfigurationBuilder;
@@ -261,6 +262,7 @@ async fn test_producer_deduplication() -> Result<()> {
     let brokers = vec!["localhost:9094".to_owned()];
     let topic: Topic = Uuid::new_v4().to_string().as_str().into();
     let admin = ProsodyAdminClient::cached(&AdminConfiguration::new(brokers.clone())?)?;
+    let kafka = KafkaCluster::new(brokers)?;
     admin
         .create_topic(
             &TopicConfiguration::builder()
@@ -274,22 +276,20 @@ async fn test_producer_deduplication() -> Result<()> {
     let telemetry = Telemetry::new();
     let producer = ProsodyProducer::<JsonCodec>::new(
         &ProducerConfiguration::builder()
-            .bootstrap_servers(brokers.clone())
             .source_system("test-producer")
-            .build()?,
+            .build(&kafka)?,
         telemetry.sender(),
     )?;
 
     // The direct consumer has no dedup filter, so this test needs the
     // pipeline consumer.
     let consumer_config = ConsumerConfiguration::builder()
-        .bootstrap_servers(brokers.clone())
         .group_id(Uuid::new_v4().to_string())
         .subscribed_topics(&[topic.to_string()])
         .commit_interval(Duration::from_secs(1))
         .stall_threshold(Duration::from_mins(1))
         .probe_port(None)
-        .build()?;
+        .build(&kafka)?;
     let (messages_tx, mut rx) = channel(16);
     let consumer_client = ProsodyConsumer::<JsonCodec>::pipeline_consumer(
         ConsumerSetup {
@@ -313,7 +313,8 @@ async fn test_producer_deduplication() -> Result<()> {
     .await?;
 
     // Per-receive hang-guard: each case awaits a message that will arrive; the
-    // bound only catches a genuine hang, so it is generous and load-insensitive.
+    // bound only catches a genuine hang, so it is generous and
+    // load-insensitive.
     let receive_timeout = Duration::from_secs(30);
 
     // Capture result so consumer is always shut down, even on failure.

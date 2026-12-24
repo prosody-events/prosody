@@ -10,6 +10,10 @@ see a transactional send only after Prosody finishes every state
 promotion in its batch. State can become visible before Kafka publishes.
 Readers can see later changes. Kafka and Cassandra share no snapshot.
 
+**Topic deletion and recreation are out of scope.** Operators must keep
+each topic and its partitions intact until all pending work drains.
+Prosody cannot detect a replacement topic with the same name.
+
 **One decision controls recovery.** Before the decision write starts,
 a failed attempt can abort and retry. Once the store saves the decision, the owner
 must finish the entire batch. It cannot restore a member or rerun its
@@ -29,8 +33,10 @@ logical operations in addition to normal state and deduplication work.
 | One isolated transactional batch | 1 | 2 |
 | B consecutive batches on one source partition, then idle | B | B + 1 |
 
-The last write sets `recovery_data` to empty bytes. The owner reads the
-row once per enabled assignment. Each producer initializes once.
+The last write sets `recovery_data` to empty bytes. Every partition
+assignment adds one direct read of the row, including ordinary inputs.
+Count [one-time migration writes](#one-version-for-every-segment)
+separately. Each producer initializes once.
 Kafka also writes transaction markers.
 The counts exclude protocol requests, replication and retries.
 
@@ -59,7 +65,7 @@ by offset or transactional ID.
 Record the output addresses while every change is still provisional.
 The decision tells the owner **what it must finish**. Only the existing
 [collection markers](../src/state/marker/mod.rs) tell readers which
-state has committed. Readers never consult `pending_sends`.
+state has committed. Consumers of the output never consult the writer’s `pending_sends` row.
 
 ## Choose which handlers send transactionally
 
@@ -73,7 +79,8 @@ builders.consumer
     .transactional_sends_from_topics(vec!["orders".to_owned()]);
 ```
 
-An empty list is the default. All sends then stay ordinary.
+An empty list is the default. All new sends then stay ordinary.
+Selection never changes [migration or recovery](#one-version-for-every-segment).
 The list never adds a subscription. A destination never selects the mode.
 
 - Include held sends and excises for each selected input. Deferred
@@ -84,8 +91,7 @@ The list never adds a subscription. A destination never selects the mode.
 - Require `Mode::Pipeline`, a producer and one Kafka cluster. Reject
   unknown inputs, duplicates and patterns in the selection.
 - Require [`ReadCommitted` collections](../src/state/registry/definition.rs)
-  without a data TTL. Verify the [recovery window](#set-a-recovery-window)
-  for each destination before its first transactional send.
+  without a data TTL. [Retain recovery data](#retain-recovery-data) for the longest outage you must support.
 
 **Producer concurrency.** Set `max_concurrent_transactions` on the same
 builder to cap concurrent transactions per client. The default is **2**.
@@ -93,28 +99,31 @@ Use **1** to serialize them. Accept a positive `u16`. Use
 `PROSODY_MAX_CONCURRENT_TRANSACTIONS` as the environment default.
 This limit never enables transactions.
 
-**Large calls.** One input can produce thousands of records with
-different keys. Set the largest number of sends that one call can make.
-Include every record, even if two records have the same key.
+**Choose the call limit.** Keep the default of 1,024 unless one handler
+call needs more records. For example, an import can contain 5,000 orders.
+If the handler sends one record per order, set the limit to 5,000.
 
 ```rust
 builders.consumer
     .transactional_sends_from_topics(vec!["orders".to_owned()])
-    .max_transactional_sends_per_call(10_000);
+    .max_transactional_sends_per_call(5_000_usize);
 ```
 
-The default byte limit stays at 8 MiB. Set `max_transactional_bytes_per_call`
-only if the records need more space. Use the existing `ByteSize` type.
-Neither setting selects inputs or changes the targets for small calls.
-For one transaction, hold all sends until settlement. An explicit
-[context commit](#context-commits) publishes its own flush.
+Set the same limit on every owner. Choose a value from 1,024 to 16,384.
+Count each `context.send()` and `context.excise()`, even for the same key.
+A [context commit](#context-commits) publishes its own records and leaves
+the count intact. In this example, record 5,001 fails the attempt.
+Prosody retries the input. Earlier successful commits still stand.
 
-Before activation, read `transactional_send_limits()` on the resolved
-consumer configuration. Expose the target, call, queue, destination
-and decision limits. Let the caller check a worst case without creating
-a producer. Include header allowances and the metadata budget for
-the requested record count. Use the same calculation at admission. Report the limiting field, required amount and available
-amount. A count alone cannot guarantee that a call fits.
+A higher limit does not reserve space for the records at startup.
+Calls above 1,024 records run alone and can delay other partitions
+that share the queue. The target for small calls stays at 1,024.
+
+Before activation, call `transactional_send_limits()` on the consumer
+configuration. Use `check_call()` for the largest expected record count,
+output size and number of destination topics. The 8 MiB limit includes
+keys, values and headers before compression. Use `check_decision()` to
+verify that the source key and other metadata fit the recovery record.
 
 **Use the same rules with every store.** Memory and Cassandra run the
 same validation, decision, promotion, recovery and error paths. Never
@@ -124,15 +133,14 @@ memory stores. A process exit loses those stores.
 
 ## Read mixed traffic
 
-**Always use `isolation.level=read_committed` for normal reads.**
-The topic selection controls outgoing sends only.
-Set isolation explicitly on the [consumer](../src/consumer/wiring/runtime.rs)
-and [Kafka loader](../src/loader/kafka/mod.rs). This matches the
-[librdkafka default][librdkafka-config]. No receive option or
-producer lease is necessary.
+Use `read_committed` on the [consumer](../src/consumer/wiring/runtime.rs)
+and on external readers that process new events. Topic selection controls
+only new sends.
 
-Require the same isolation on external readers and bootstrap tools.
-Only the private recovery reader may inspect aborted data.
+The [Kafka loader](../src/loader/kafka/mod.rs) uses `read_uncommitted`
+for exact offsets. Deferral and keyed state use offsets from records the
+consumer already delivered. Recovery can also request the original bytes
+of a record that Kafka aborted.
 
 [Kafka][isolation] delivers ordinary records and committed transactional
 records in partition order. It skips aborted records. An open transaction
@@ -141,7 +149,9 @@ Keep the existing source offset commits separate from output transactions.
 
 ## Create transactional producers on demand
 
-For a nonempty selection, create one [Deadpool][pool] pool per client.
+Share one [Deadpool][pool] pool per client for new transactional sends
+and recovery resends. Keep a producer configured for each pending decision.
+With an empty selection, only a recovery resend checks out a producer.
 Use `max_concurrent_transactions` as `PoolBuilder::max_size`.
 Reuse the [client's producer configuration](../src/high_level/construction.rs)
 for its members. Ordinary sends always use the existing producer.
@@ -177,7 +187,7 @@ locally. Never reuse an unresolved producer.
 ### Release idle producers
 
 Record a monotonic timestamp when a producer returns to its slot.
-Every minute, run [`Pool::retain`][retain] once per enabled client.
+Every minute, run [`Pool::retain`][retain] once per client with a pool.
 Remove empty slots and producers idle for at least five minutes.
 The pool can shrink to zero. Keep the configured maximum unchanged.
 
@@ -212,7 +222,7 @@ send. Keep one entry per key and preserve send order within each run.
 ### Batch limits
 
 **Required outcome.** With the larger limit, one handler call can update
-state and send 10,000 small records with distinct keys. One decision
+state and send 16,384 small records with distinct keys. One decision
 covers all outputs. One Kafka transaction publishes them. A broker
 abort requires a new transaction for the whole batch.
 
@@ -233,9 +243,8 @@ unsupported settings before activation. Never round a request down.
 | Distinct destination topics per transaction | 32 |
 | One decision | 64 KiB plus 32 bytes per record allowed above 1,024 |
 
-Use the defaults as the minimum settings. Test a candidate maximum of
-16,384 records and 16 MiB together. Set the supported maximum from
-[integrated measurements](#verify-large-calls).
+The 8 MiB limit applies even at 16,384 records. Only the
+[integrated measurements](#verify-large-calls) use a 16 MiB byte limit.
 
 Count the key, nullable value and all header names and values before
 compression. Include tombstones and framework headers. Measure each
@@ -244,7 +253,7 @@ The header allowance must cover what the producer writes.
 Enforce individual producer and broker limits independently.
 
 Each pointer uses 32 bytes, including an eight-byte offset. With a limit
-of 10,000 sends the decision can use 352,768 bytes. The pointers leave
+of 16,384 sends the decision can use 557,056 bytes. The pointers leave
 32 KiB for source identities, destination names, stages and other metadata.
 Derive the pointer width from the codec. Count the entire
 [encoded decision](#decision-format) before allocation.
@@ -259,7 +268,7 @@ A context commit can have no completed message IDs.
 
 | Result | Action before the first send |
 | --- | --- |
-| The call cannot fit alone | Reject it. Do not retry the same size. |
+| The call cannot fit alone | Reject the attempt before the decision. Retry the whole call with backoff. |
 | The call fits alone but exceeds a target | Finish the earlier prefix first. Run this call alone. Close the batch to further joins. |
 | Only the combination exceeds a target | Finish the current batch. Leave the next run queued. |
 | The combination fits | Add the complete run. |
@@ -360,7 +369,9 @@ After the decision, never return a failure to handler retry.
 
 Bound each blocking call and keep it off Tokio workers. A caller timeout
 cannot release a lease while a blocking call still uses the producer.
-If a promotion fails after the decision, recover before new dispatch.
+If a step fails after the decision, stop the partition. The next owner
+recovers before its first dispatch. A member that gives up before the
+decision stops the partition too, so its key keeps offset order.
 
 ### Context commits
 
@@ -400,25 +411,23 @@ partition and consumer group. Use the existing UUIDv5 for that segment.
 Keep the batch ID inside the record. A segment has at most one batch
 that Prosody must finish.
 
-**How to read the row.** An idle segment keeps its row. Check
+**How to read the row.** Check
 `recovery_data` for the affected segment. A nonempty value can also
 mean that the owner still has work in progress. It does not prove a failure.
 
-| Value on an enabled segment | Meaning | Action |
+| Value on a V6 segment | Meaning | Action |
 | --- | --- | --- |
-| Empty bytes (`0x`) | No saved batch needs recovery. | The owner can admit new work. |
+| Missing row or empty bytes (`0x`) | No saved batch needs recovery. | The owner can admit new work. |
 | Valid nonempty record | Kafka may already have committed the batch. | Let Prosody [recover the batch](#recovery-before-dispatch). Never resend it manually. |
-| Missing row, null value, damaged record or unknown format | Prosody cannot determine what remains. | Prosody stops dispatch for this segment and raises an alert. Preserve the evidence. |
+| Null value, damaged record or unknown format | Prosody cannot determine what remains. | Prosody stops dispatch for this segment and raises an alert. Preserve the evidence. |
 
-Never delete or reset a row to resume service. Initialize it once before
-activation. On assignment, read the store directly. Bypass the
-[deduplication cache](../src/consumer/middleware/deduplication/cassandra/mod.rs).
-Use the same rules for the memory store.
+Never delete or reset a row to resume service. Apply the same
+[assignment rules](#one-version-for-every-segment) to both stores.
 
-Never set a TTL on these rows, even when idle. The
+Apply [Cassandra retention](#retain-recovery-data) to each write.
+Clearing a decision overwrites it with empty bytes. Keep the
 [deduplication table](../src/cassandra/migrations/20260424_deduplication_unified_compaction.cql)
-holds only message IDs that expire. A permanent row can prevent Cassandra
-from dropping a whole SSTable when all its message IDs expire. Leave that table unchanged.
+and its TTL unchanged.
 
 ### Decision format
 
@@ -430,8 +439,8 @@ when you create or decode a decision.
 
 | Scope | Store in the versioned blob |
 | --- | --- |
-| Batch | Batch ID, dedup version and original recovery deadline |
-| Each distinct destination | Topic name and Kafka topic ID |
+| Batch | Batch ID and dedup version |
+| Each distinct destination | Topic name |
 | Each run | Source key, source identities to retire, stage ID and actual staged collections, or an explicit clean result |
 | Each output of that run | Topic index, partition, offset and fingerprint of the existing record ID, in call order |
 
@@ -466,6 +475,21 @@ No promotion or Kafka commit can start on that attempt. If the owner
 cannot establish the decision under the existing handoff rules, stop
 and preserve the evidence.
 
+## One version for every segment
+
+[Segment version](../src/timers/store/mod.rs) V6 tells each owner to
+check for pending sends. The version survives an idle period of any length.
+Create or upgrade every segment to V6 on acquisition. Use the same path
+for memory and Cassandra, even when the selection is empty.
+
+1. Finish earlier migrations under exclusive ownership. Read the row
+   directly once. Bypass the [deduplication cache](../src/consumer/middleware/deduplication/cassandra/mod.rs).
+2. Validate the row. Treat absence as idle. Stop on a failed read or
+   invalid data. Never initialize an empty row.
+3. Raise the segment to V6 if necessary. Never lower the version.
+4. Pass the result to [recovery](#recovery-before-dispatch) without a
+   second read. Admit new work only after the segment is idle.
+
 ## Recovery before dispatch
 
 Recover in [`run_partition`](../src/consumer/partition/runtime.rs) after
@@ -478,11 +502,14 @@ work under the ownership contract before handoff. Never reuse another
 client's `transactional.id` to recover a partition. [librdkafka][producer]
 could fence that client during a transaction for another partition.
 
-1. Read the [pending sends row](#pending-sends). Resume admission if idle.
+1. Use the [assignment result](#one-version-for-every-segment).
+   An idle segment needs no transactional producer. Finish a saved batch
+   even if its input leaves the selection. If the owner lacks a required
+   capability, preserve the decision and stop admission.
    Apply fixed format ceilings before allocation. A smaller grouping
    target must never invalidate a stored decision. Keep the original
    membership. Never apply the grouping rule during recovery.
-   For a decision, validate the deadline, version and topic IDs.
+   Validate the decision version, destination names and partitions.
    Preserve the decision until all sources retire.
 2. [Prove the outcome](#prove-the-kafka-outcome) without a lease.
    After a crash, recovery may have to wait for Kafka to abort the
@@ -490,13 +517,12 @@ could fence that client during a transaction for another partition.
    prove an abort.
 3. If Kafka committed, skip directly to retirement. A commit proves
    the owner finished all promotions before the commit request.
-4. If Kafka aborted, finish every staged collection concurrently within
-   the same limits as normal promotion. Include clean runs in the resend.
-5. Obtain a producer and resend the entire batch in a fresh transaction.
-   Reuse the normal enqueue order and concurrency limits. Preserve
-   destination partitions, raw keys, nullable payloads, headers and
-   record IDs. Save all new offsets in one update before requesting
-   commit. Keep the original deadline.
+4. Otherwise, finish the matching stages. If no record survives, skip
+   the transaction and retire the sources.
+5. Resend surviving records in their original order. Keep their destination
+   partitions, keys, nullable payloads, headers and record IDs. Save the
+   replacement offsets before requesting commit. Keep every source even
+   if a run lost all its records.
 6. Repeat retirement idempotently across independent keys. Complete
    missing dedup IDs and retire only matching timer attempts. Preserve
    the order of attempts at the same timer coordinate. Leave offsets to the
@@ -505,85 +531,60 @@ could fence that client during a transaction for another partition.
 
 ### Finish a decided stage
 
-Inspect the listed collections concurrently across runs. Match the exact
-[stage ID](../src/state/marker/mod.rs). Never use another attempt's
-commit marker, even for the same input. An older commit can coexist with
-the new stage. Ignore it when classifying the new stage.
+The decision proves that all [stage writes](../src/state/session/stage.rs)
+succeeded. Transactional collections have no data TTL. Cassandra normally writes
+commit evidence, applies the changes and removes the staged marker in
+[one batch](../src/state/cassandra/cell/batch.rs). If the changes exceed
+the batch limits, these steps run separately.
+Commit evidence can expire before the decision.
 
-| Matching markers in a collection | Required action |
-| --- | --- |
-| `Staged` only | Verify the complete provisional data. Promote it even if no sibling has committed. |
-| `Staged` and `Committed` | Finish the remaining promotion chunks and section clears. |
-| `Committed` only | The collection finished. Leave it alone. |
-| Neither, conflicting stage or missing required data | Stop and alert. Never restore or rerun the handler. |
+For each matching stage, finish the remaining provisional cells and
+section clears. Reject a provisional cell from another event. If an
+older commit marker remains, promotion cannot have started. Require
+the complete stage in that case.
 
-[Staging](../src/state/session/stage.rs) stores a [frozen marker](../src/state/marker/stage.rs)
-with coordinates and clear survivors. A marker alone cannot prove that
-every [stage chunk](../src/state/cassandra/cell/batch.rs) arrived. The
-decision requires success from every chunk. A clear can have zero cells.
-
-Reuse [marker resolution](../src/state/resolve.rs) with the commit decision.
-When recovery finds only `Staged`, check every listed provisional cell
-against the expected event. The resolver currently skips missing or
-unrelated cells. That behavior alone cannot validate a fresh stage.
-Use the same reads for validation and resolution. Normal promotion
-already holds the staged values and needs no reload.
-[Cassandra](../src/state/cassandra/cell/cell_store.rs) writes commit
-evidence before split promotion chunks and removes `Staged` last.
-A matching commit marker lets recovery resume partial work.
+If both markers are absent, promotion finished and its evidence expired.
+This rule requires intact keyed state. Never restore a subset of the
+tables. If all outputs disappeared, a later event can already own the
+key. Leave unrelated stages alone.
 
 ### Prove the Kafka outcome
 
-Keep this logic private to [`loader::kafka`](../src/loader/kafka/mod.rs).
-Reuse [assignment and seek](../src/loader/kafka/request.rs) with no offset
-reset. Read bytes before [decoding](../src/loader/kafka/worker.rs).
-Bypass shared caches. Create recovery readers only for a nonempty batch.
+Recovery uses the existing [loader](../src/loader/kafka/worker.rs).
+It bypasses the caches and inspects the bytes before decoding.
+One poll thread serves all requests.
 
-- Use `read_committed`. Wait until the fresh committed end exceeds the
-  target offset. Start a fresh assignment at the first saved offset.
-  Verify each exact coordinate and record ID fingerprint.
-- At the end of an idle partition,
-  check `position()` after polling. Require a valid position beyond
-  the target before treating it as skipped. Never infer progress from EOF.
-- If the reader advances past the target, check the exact offset with
-  `read_uncommitted`. A matching raw record proves a skip due to abort
-  only while retention and topic identity remain valid.
-- Require one consistent result across the whole batch. An exact match
-  everywhere means committed. Verified skips everywhere mean aborted.
-  A timeout, bare EOF or cached watermark proves neither.
-- Stop on missing bytes, mixed results, identity changes or expired
-  evidence. Report the segment, batch and coordinates.
+- Check visibility with a private `read_committed` Kafka handle.
+  Kafka sets isolation per handle. An open transaction keeps the check
+  pending. A slow read keeps its progress.
+- Verify each exact offset and record ID. A later record or a valid
+  position past the offset proves a gap. An empty poll proves nothing.
+  If retention removed even the last marker, the log start proves which
+  offsets Kafka removed.
+- For a gap, use the loader's `read_uncommitted` handle to check the
+  full log. Resend only records that survived an abort.
+- Log an error for each record absent from both views. Skip that record.
+- Stop on conflicting identities or a mix of committed and aborted records.
 
-Group coordinates by destination partition. Fetch different partitions
-concurrently. Read adjacent offsets in one pass and restore call order
-from their slots. Inspect stage markers alongside Kafka reads, but make
-no changes until the outcome is certain. A retired batch can still
+Group offsets by destination partition. Read adjacent offsets in one
+pass and restore call order from the saved slots. A retired batch can still
 occupy the row while another key stages new work.
 
 Complete the reads before opening a replacement transaction.
 
-## Set a recovery window
+## Retain recovery data
 
-Measure the recovery window from the oldest original output timestamp.
-Include preparation, promotion, outages and retries. Choose a deadline
-that leaves a safety margin before any required record can expire.
-Verify the effective settings on every destination.
+Set `PROSODY_CASSANDRA_RETENTION` longer than the longest expected
+interruption, including recovery time. The default is one year. Each
+write to `pending_sends` uses that TTL. An expired decision looks like
+an idle partition. After expiry, recovery can lose sends or leave only
+some state changes in place.
 
-| Policy | Required protection |
-| --- | --- |
-| Kafka deletion | Check both `retention.ms` and `retention.bytes`. Allow for peak traffic on each partition. |
-| Kafka compaction | Set `min.compaction.lag.ms` above the recovery window. Compaction can remove aborted records even with unlimited time retention. |
-| Store expiry | Keep [dedup and commit evidence](../src/consumer/middleware/deduplication/config.rs) beyond the deadline. |
+Keep [destination records][topic-configs] for the same period. Account
+for size limits and [compaction][manager]. Prosody reads the records
+directly. It needs no permission to inspect topic settings.
 
-Check both [Kafka policies][topic-configs] when both apply. Kafka uses
-[segment timestamps][manager]. Bound clock error and record age.
-Neither the maximum lag nor the cleaner schedule guarantees a minimum.
-
-Cache verified metadata for a bounded destination set. Validate names
-and [Kafka topic IDs][producer] at startup, on changes and during
-recovery. A name hash survives topic recreation. Block shorter retention,
-partition changes and destructive operations while work remains pending.
-Stop after known log truncation. Keep one ordered writer per compacted
+Keep each destination topic and partition intact. Keep one ordered writer per compacted
 destination key. A late tombstone could erase a newer writer's value.
 
 ## Feature composition
@@ -594,13 +595,16 @@ publish before the last promotion or retire a source before Kafka success
 and its required IDs? Trace both sides of the decision on both stores.
 Include one large call between small calls. Verify the original order,
 one decision for that call and full recovery after a broker abort.
+Trace an upgrade with an empty selection. Interrupt it before and after
+the V6 write. Reassign a pending batch to an owner with no selected inputs.
+Verify recovery precedes admission and subsequent sends stay ordinary.
 When both features coexist, include the [deferred trace](deferred-key-runs.md#verification-boundaries).
 
 ### Verify large calls
 
 Use the existing handler with two collections in [verification][verification].
 Compare uninterrupted publication with a broker abort after the decision.
-Verify all 10,000 keys, values, headers and replacement offsets. Check
+Verify all 16,384 keys, values, headers and replacement offsets. Check
 one visible copy per key, one handler call and ordered source progress.
 Measure decision bytes, peak memory, transaction duration and the delay
 to ordinary records on the same partition. Use a second partition as a
@@ -608,26 +612,36 @@ control. Separate the wait for abort from the time to resend.
 
 Check each limit at equality and one unit over. Saturate the client
 with other partitions. Verify progress and permit return on cancellation.
-Require the 10,000-record case and the proposed maximum to pass before
-release. Reduce an unsupported maximum and repeat the affected checks.
-Never lower the required count to pass verification.
+Check both 10,000 and 16,384 records before release. Repeat the affected
+checks after a change to either limit.
 
 ## Rollout and rollback
 
-Deploy committed readers first. Verify retention and key order on
-each destination before enabling transactional sends.
-Apply the migration. Drain old writers. Initialize each new segment
-with empty bytes before enabling the new [segment version](../src/timers/store/mod.rs).
-Preserve existing rows on restart or upgrade. Refuse incompatible owners.
+Deploy committed readers first. Apply the [pending sends migration](../src/cassandra/migrations/20261220_create_pending_sends.cql).
+Drain incompatible owners before any owner can write V6.
+For a test deployment of the earlier draft, finish all format 2 decisions
+before switching to format 3.
+Verify retention and key order before enabling transactional sends.
+
+The upgrade preserves the existing application timers and their indexes.
+It requires no timer conversion. V6 requires each owner to check for pending sends.
+An incompatible timer layout needs a separate migration and a way to
+exclude readers that cannot interpret that layout.
+
+**Activation limit.** Keep transactional sends off inputs that can reload
+deferred application timers. A retry can remove the last queued timer
+before the owner records a decision. This includes existing queues and
+calls that schedule no replacement. See [the verification issue][verification].
+
+**Rollback boundary.** A binary that cannot read V6 cannot acquire a V6
+segment, even if the application never selects an input. The last safe
+rollback to that binary is before the first V6 write. Disabling new
+transactional sends does not reverse the upgrade.
+
 Upgrade all owners to read larger decisions before raising the limits.
 Drain pending work before lowering a limit, removing an input or
-changing the dedup version. Refuse an incompatible handoff. Preserve
-the decision if the new owner cannot safely finish it.
-
-Before the first decision, an operator can cancel activation and
-keep the compatible readers. After a decision, keep a compatible
-writer available until recovery and retirement finish. A binary that
-ignores `pending_sends` can destroy the evidence for a decided batch.
+changing the dedup version. Keep a compatible owner available until
+recovery and retirement finish.
 
 Use the [verification issue][verification]
 to record crash tests, compatibility checks and costs for one revision.

@@ -53,6 +53,16 @@ impl StageId {
         Self(Uuid::new_v4())
     }
 
+    /// The id that a durable payload stores.
+    pub(crate) fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    /// The id as a durable payload stores it.
+    pub(crate) fn as_uuid(self) -> Uuid {
+        self.0
+    }
+
     /// The event of a checkpoint's stage. Its id is this fresh stage id, so it
     /// names no message, and admission never retires the current event for
     /// it.

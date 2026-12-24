@@ -1,0 +1,404 @@
+//! The whole proof against a real broker, with the transactions of a test
+//! producer.
+
+use super::super::pass::Proof;
+use super::fixture::{LONG_TIMEOUT, SHORT_TIMEOUT, TestTransaction, Written, raw};
+use super::*;
+use crate::loader::kafka::tests::watermark_consumer;
+use crate::loader::tiered::Backstop;
+use crate::test_util::kafka::{admin, create_topic, delete_topic, with_topic};
+use crate::test_util::{ModelProperty, TEST_RUNTIME, integration_test_count};
+use color_eyre::Result;
+use color_eyre::eyre::{OptionExt, bail, eyre};
+use quickcheck::{Arbitrary, Gen, QuickCheck};
+use rdkafka::consumer::Consumer;
+use std::pin::pin;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::task::spawn_blocking;
+use tokio::time::timeout;
+
+/// How long one proof that must finish waits for its reads.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// How long one proof of an open transaction waits.
+const SHORT_WAIT: Duration = Duration::from_secs(1);
+
+/// The partitions of each test topic.
+const PARTITIONS: u16 = 4;
+
+/// The topic of [`proves_the_outcome_of_each_transaction`].
+static OUTCOME_TOPIC: OnceLock<Topic> = OnceLock::new();
+
+/// One record of a generated transaction: a partition choice, a key, and a
+/// payload. `None` is a null key or a tombstone.
+type Spec = (u8, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// The records of one transaction, and whether it commits.
+#[derive(Clone, Debug)]
+struct Batch {
+    records: Vec<Spec>,
+    commit: bool,
+}
+
+/// Every transaction that commits proves committed, and every transaction
+/// that aborts proves aborted with its records in their original slots.
+/// Batches write to several partitions in any order, with null keys and
+/// tombstones.
+#[test]
+fn proves_the_outcome_of_each_transaction() -> Result<()> {
+    let topic = Topic::from(&*format!("outcome_{}", Uuid::new_v4()));
+    TEST_RUNTIME.block_on(create_topic(&topic, PARTITIONS))?;
+    if OUTCOME_TOPIC.set(topic).is_err() {
+        bail!("the outcome topic was already set");
+    }
+
+    let result = QuickCheck::new()
+        .tests(integration_test_count(10))
+        .quicktest(ModelProperty(proves_batch as fn(Batch) -> Result<bool>));
+    TEST_RUNTIME.block_on(delete_topic(&topic))?;
+    result.map(drop).map_err(|failure| eyre!("{failure:?}"))
+}
+
+/// An aborted record at the tail of an idle partition proves aborted. A
+/// producer that dies after its commit proves committed. A producer that dies
+/// with its transaction open proves nothing until the broker aborts it, and
+/// then proves aborted. The broker holds each fetch of the reader, so a poll
+/// returns nothing before the records arrive. Such a poll proves nothing.
+#[tokio::test]
+async fn proves_the_outcome_after_a_producer_dies() -> Result<()> {
+    with_topic(
+        &format!("outcome_{}", Uuid::new_v4()),
+        PARTITIONS,
+        async |name| {
+            let topic = Topic::from(name);
+            let reader = held_reader()?;
+
+            // An aborted record at the tail of a partition with no later
+            // traffic.
+            let tail = TestTransaction::begin(LONG_TIMEOUT).await?;
+            let aborted = tail.send(vec![raw(topic, 0, Some(b"k"), None)]).await?;
+            tail.abort().await?;
+            let Some(&Written { offset, .. }) = aborted.first() else {
+                bail!("the fixture returned no record");
+            };
+            assert_eq!(
+                proof(reader.prove(&batch(&aborted)?).await?),
+                replay(&aborted),
+                "an aborted tail proves aborted"
+            );
+            // The proof waited for the committed end, so the abort marker is
+            // in the log.
+            let (_, end) = log_end(topic, 0).await?;
+            assert_eq!(
+                end,
+                offset + 2,
+                "the record and its marker end the partition"
+            );
+
+            // The producer dies after its commit.
+            let committed = TestTransaction::begin(SHORT_TIMEOUT).await?;
+            let written = committed
+                .send(vec![raw(topic, 1, None, Some(b"v"))])
+                .await?;
+            committed.commit().await?;
+            assert_eq!(
+                proof(reader.prove(&batch(&written)?).await?),
+                Proof::Committed,
+                "a commit before the producer dies proves committed"
+            );
+
+            // The producer dies with its transaction open. Only the broker's
+            // abort resolves it.
+            let killed = TestTransaction::begin(SHORT_TIMEOUT).await?;
+            let written = killed
+                .send(vec![raw(topic, 2, Some(b"k"), Some(b"v"))])
+                .await?;
+            killed.kill().await?;
+            let targets = batch(&written)?;
+            let resolved = timeout(Duration::from_mins(2), reader.prove(&targets))
+                .await
+                .map_err(|_| eyre!("the broker never aborted the transaction"))??;
+            assert_eq!(
+                proof(resolved),
+                replay(&written),
+                "the broker aborts the transaction of a dead producer"
+            );
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// The same proof waits for the commit of an open transaction.
+#[tokio::test]
+async fn an_open_transaction_is_unresolved() -> Result<()> {
+    with_topic(&format!("outcome_{}", Uuid::new_v4()), 1, async |name| {
+        let topic = Topic::from(name);
+        let reader = reader()?;
+        let open = TestTransaction::begin(LONG_TIMEOUT).await?;
+        let written = open
+            .send(vec![
+                raw(topic, 0, Some(b"a"), Some(b"1")),
+                raw(topic, 0, None, None),
+            ])
+            .await?;
+        let targets = batch(&written)?;
+
+        let mut pending = pin!(reader.prove(&targets));
+        // The same loader can still fetch the bytes of the open transaction.
+        let offset = written.first().ok_or_eyre("no output")?.offset;
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+        let load = reader.loader.fetch((topic, 0_i32, offset), permit);
+        tokio::select! {
+            biased;
+            outcome = &mut pending => bail!("the open transaction returned {outcome:?}"),
+            result = timeout(WAIT, load) => assert_eq!(result??.0.meta().offset, offset),
+        }
+        assert!(timeout(SHORT_WAIT, &mut pending).await.is_err());
+        open.commit().await?;
+        assert_eq!(
+            proof(timeout(WAIT, pending).await??),
+            Proof::Committed,
+            "the commit proves committed"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A dropped proof returns its permit while the transaction stays open.
+#[tokio::test]
+async fn a_dropped_proof_stops_its_reads() -> Result<()> {
+    with_topic(&format!("outcome_{}", Uuid::new_v4()), 1, async |name| {
+        let topic = Topic::from(name);
+        let reader = reader()?;
+        let open = TestTransaction::begin(LONG_TIMEOUT).await?;
+        let written = open
+            .send(vec![raw(topic, 0, Some(b"a"), Some(b"1"))])
+            .await?;
+        let targets = batch(&written)?;
+
+        let proof = reader.prove(&targets);
+        if timeout(SHORT_WAIT, proof).await.is_ok() {
+            bail!("an open transaction ended its proof");
+        }
+        let permits = timeout(WAIT, reader.proofs.acquire_many(u32::try_from(PROOFS)?))
+            .await
+            .map_err(|_| eyre!("the dropped proof kept its permit"))??;
+        drop(permits);
+        open.abort().await
+    })
+    .await
+}
+
+/// Skip records that Kafka removed. Reject mixed evidence, incorrect
+/// identities and records over the byte limit.
+#[tokio::test]
+async fn stops_on_evidence_that_no_transaction_gives() -> Result<()> {
+    with_topic(
+        &format!("outcome_{}", Uuid::new_v4()),
+        PARTITIONS,
+        async |name| {
+            let topic = Topic::from(name);
+            let reader = reader()?;
+
+            let first = TestTransaction::begin(LONG_TIMEOUT).await?;
+            let committed = first
+                .send(vec![raw(topic, 0, Some(b"a"), Some(b"1"))])
+                .await?;
+            first.commit().await?;
+            let second = TestTransaction::begin(LONG_TIMEOUT).await?;
+            let aborted = second
+                .send(vec![raw(topic, 0, Some(b"b"), Some(b"2"))])
+                .await?;
+            second.abort().await?;
+            let third = TestTransaction::begin(LONG_TIMEOUT).await?;
+            let bare = third
+                .send_without_id(raw(topic, 0, Some(b"c"), Some(b"3")))
+                .await?;
+            third.abort().await?;
+            let (Some(a), Some(b)) = (committed.first(), aborted.first()) else {
+                bail!("the fixture returned no record");
+            };
+            let at =
+                |written: &Written, offset, id| output(topic, written.record.partition, offset, id);
+
+            let cases = [
+                (
+                    vec![at(a, a.offset, &a.id), at(b, b.offset, &b.id)],
+                    Reason::Mixed,
+                ),
+                (vec![at(a, a.offset, &b.id)], Reason::Mismatch),
+                // The aborted record at the saved offset has another identity.
+                (vec![at(b, b.offset, &a.id)], Reason::Mismatch),
+                // The aborted record at the saved offset has no identity.
+                (vec![at(&bare, bare.offset, &bare.id)], Reason::Mismatch),
+            ];
+            for (outputs, expected) in cases {
+                let targets = targets(outputs)?;
+                let result = reader.prove(&targets).await;
+                assert_eq!(reason(&result), Some(expected), "{result:?}");
+            }
+
+            let fourth = TestTransaction::begin(LONG_TIMEOUT).await?;
+            let deleted = fourth
+                .send(vec![raw(topic, 1, Some(b"d"), Some(b"4"))])
+                .await?;
+            fourth.commit().await?;
+            let Some(c) = deleted.first() else {
+                bail!("the fixture returned no record");
+            };
+            let (_, end) = log_end(topic, 1).await?;
+            admin()?.delete_records([(topic, 1_i32, end)]).await?;
+            assert_eq!(log_end(topic, 1).await?, (end, end));
+
+            // Retention has removed c. The raw log still contains b.
+            let lost = at(c, c.offset, &c.id);
+            for (outputs, expected) in [
+                (vec![lost], Proof::Replay(vec![], vec![])),
+                (vec![lost, at(a, a.offset, &a.id)], Proof::Committed),
+                (
+                    vec![lost, at(b, b.offset, &b.id)],
+                    Proof::Replay(vec![b.record.clone()], vec![1]),
+                ),
+            ] {
+                let result = timeout(WAIT, reader.prove(&targets(outputs)?)).await??;
+                assert_eq!(proof(result), expected);
+            }
+            // The aborted record fits a limit of its own size, and passes a
+            // limit one byte lower.
+            let size = b.record.bytes().ok_or_eyre("the record size overflows")?;
+            let mut tight = KafkaProof {
+                max_bytes: size,
+                ..reader.clone()
+            };
+            let fits = proof(tight.prove(&batch(&aborted)?).await?);
+            assert_eq!(fits, replay(&aborted), "at the limit");
+            tight.max_bytes = size - 1;
+            let result = tight.prove(&batch(&aborted)?).await;
+            assert!(
+                matches!(result, Err(OutcomeError::Oversized { .. })),
+                "one byte over the limit: {result:?}"
+            );
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// The proof that `outcome` shows, with the records of a replay.
+fn proof(outcome: Outcome) -> Proof {
+    match outcome {
+        Outcome::Committed => Proof::Committed,
+        Outcome::Replay(replay) => Proof::Replay(replay.records().to_vec(), replay.slots),
+    }
+}
+
+/// Writes `batch` in one transaction, ends it, and checks the proof.
+fn proves_batch(case: Batch) -> Result<bool> {
+    let Some(&topic) = OUTCOME_TOPIC.get() else {
+        bail!("the outcome topic is not set");
+    };
+    TEST_RUNTIME.block_on(async {
+        let sent = case
+            .records
+            .into_iter()
+            .map(|(partition, key, payload)| {
+                raw(
+                    topic,
+                    Partition::from(partition) % Partition::from(PARTITIONS),
+                    key.as_deref(),
+                    payload.as_deref(),
+                )
+            })
+            .collect();
+        let transaction = TestTransaction::begin(LONG_TIMEOUT).await?;
+        let written = transaction.send(sent).await?;
+        let expected = if case.commit {
+            transaction.commit().await?;
+            Proof::Committed
+        } else {
+            transaction.abort().await?;
+            replay(&written)
+        };
+        Ok(proof(reader()?.prove(&batch(&written)?).await?) == expected)
+    })
+}
+
+impl Arbitrary for Batch {
+    fn arbitrary(g: &mut Gen) -> Self {
+        let count = usize::arbitrary(g) % 6 + 1;
+        Self {
+            records: (0..count).map(|_| Arbitrary::arbitrary(g)).collect(),
+            commit: bool::arbitrary(g),
+        }
+    }
+
+    fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
+        let commit = self.commit;
+        Box::new(
+            self.records
+                .shrink()
+                .filter(|records| !records.is_empty())
+                .map(move |records| Self { records, commit }),
+        )
+    }
+}
+
+/// The targets of a decision whose outputs are `written`, in order.
+fn batch(written: &[Written]) -> Result<Arc<Targets>> {
+    let outputs = written
+        .iter()
+        .map(|written| {
+            output(
+                written.record.topic,
+                written.record.partition,
+                written.offset,
+                &written.id,
+            )
+        })
+        .collect();
+    targets(outputs)
+}
+
+/// The replay of all records of `written`, in order.
+fn replay(written: &[Written]) -> Proof {
+    let records = written
+        .iter()
+        .map(|written| written.record.clone())
+        .collect();
+    Proof::Replay(records, (0..written.len()).collect())
+}
+
+/// A reader whose broker holds each fetch for 500 ms, because the fetch
+/// asks for more bytes than the partition has.
+fn held_reader() -> Result<KafkaProof> {
+    let reader = reader()?;
+    reader
+        .loader
+        .lifecycle
+        .lock()
+        .client
+        .set("fetch.min.bytes", "100000000")
+        .set("fetch.wait.max.ms", "500");
+    Ok(reader)
+}
+
+/// A reader for the local broker.
+fn reader() -> Result<KafkaProof> {
+    KafkaProof::test(Limits::DEFAULT)
+}
+
+/// The fresh low and high watermarks of the full log of `partition`. A
+/// blocking thread creates, queries, and closes the consumer.
+async fn log_end(topic: Topic, partition: Partition) -> Result<(Offset, Offset)> {
+    spawn_blocking(move || {
+        Ok(watermark_consumer()?.fetch_watermarks(
+            topic.as_ref(),
+            partition,
+            Duration::from_secs(10),
+        )?)
+    })
+    .await?
+}

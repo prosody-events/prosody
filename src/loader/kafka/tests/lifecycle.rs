@@ -82,7 +82,7 @@ impl Harness {
             max_permits,
             // A short seek, so each pass of a busy poll thread ends soon.
             seek_timeout: Duration::from_millis(1),
-            ..loader_config()
+            ..loader_config()?
         };
         // A prune that waits for a heartbeat interval misses the deadline.
         let heartbeats = HeartbeatRegistry::new("test".to_owned(), Duration::from_hours(1));
@@ -271,7 +271,7 @@ fn a_failed_start_lets_the_next_load_start_again() -> Result<()> {
     let heartbeats = HeartbeatRegistry::test();
     let config = LoaderConfiguration {
         max_permits: 1,
-        ..loader_config()
+        ..loader_config()?
     };
     let loader = test_loader(config, &heartbeats)?;
     // A consumer requires `fetch.max.bytes` >= `message.max.bytes`.
@@ -299,16 +299,8 @@ fn a_failed_start_lets_the_next_load_start_again() -> Result<()> {
 #[quickcheck]
 fn an_idle_poll_loop_beats_before_a_stall(threshold_millis: u32, busy: bool) -> bool {
     let threshold = Duration::from_millis(u64::from(threshold_millis) + 1);
-    let mut active = ActiveRequests::<()>::default();
-    if busy {
-        active.insert(
-            (*TOPIC, 0_i32),
-            PartitionState {
-                offsets: BTreeMap::new(),
-                pending_seek: None,
-            },
-        );
-    }
-    let wait = request_wait(&active, &Heartbeat::new("kafka loader", threshold));
-    wait.is_zero() == busy && wait < threshold
+    let heartbeat = Heartbeat::new("kafka loader", threshold);
+    let wait = request_wait(!busy, false, &heartbeat);
+    let poll = request_wait(!busy, true, &heartbeat);
+    wait.is_zero() == busy && poll.is_zero() == busy && poll <= wait && wait < threshold
 }

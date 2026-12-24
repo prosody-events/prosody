@@ -22,6 +22,16 @@ the setting for services in that mode.
 
 ## Core
 
+A client uses one Kafka cluster and one Cassandra cluster. Supply one list of Kafka bootstrap servers.
+Use `KafkaCluster::new` for explicit addresses or `KafkaCluster::from_env` to read the environment once.
+The producer, consumer, readers and telemetry use that cluster. Configure producer and consumer tuning separately.
+Prosody does not compare cluster IDs. All addresses must belong to the same Kafka cluster.
+
+For tests, use `MemoryHighLevelClient` or `KafkaCluster::mock()`.
+When you use `KafkaCluster::from_env`, omit `PROSODY_BOOTSTRAP_SERVERS` if `PROSODY_MOCK=true`.
+Do not specify Cassandra nodes for mock Kafka.
+The client rejects conflicting settings before it connects.
+
 | Environment Variable        | Description                                        | Default      | Consumer | Producer |
 |-----------------------------|----------------------------------------------------|--------------|----------|----------|
 | `PROSODY_BOOTSTRAP_SERVERS` | Kafka servers to connect to                        | -            | ✓        | ✓        |
@@ -190,7 +200,7 @@ Persistent storage for timers, deferral, deduplication, and keyed state. It is n
 | `PROSODY_CASSANDRA_PASSWORD`   | Password                           | -       |
 | `PROSODY_CASSANDRA_DATACENTER` | Prefer this datacenter for queries | -       |
 | `PROSODY_CASSANDRA_RACK`       | Prefer this rack for queries; needs `PROSODY_CASSANDRA_DATACENTER` (see [Rack affinity](#rack-affinity)) | - |
-| `PROSODY_CASSANDRA_RETENTION`  | Delete data older than this. At least 1 minute. | 1y |
+| `PROSODY_CASSANDRA_RETENTION`  | Retain timers, deferred messages and [pending sends](design/transactional-sends.md#retain-recovery-data). Minimum 1 minute. | 1y |
 
 ## Rack affinity
 

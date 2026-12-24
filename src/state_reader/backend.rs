@@ -15,6 +15,7 @@ use crate::consumer::storage::{ComponentsOf, ConsumerStorageBackend, ConsumerSto
 use crate::consumer::{
     CassandraStateProvider, ConsumerError, KeyedStateInputs, MemoryStateProvider,
 };
+use crate::decision::store::MemoryDecisionStore;
 use crate::error::ClassifyError;
 use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::otel::SpanRelation;
@@ -317,7 +318,7 @@ where
     type Dedup = MemoryDeduplicationStoreProvider;
     type EventLoader = MemoryLoader<C::Payload>;
     type Messages = MemoryMessageDeferStoreProvider;
-    type State = MemoryStateProvider<C::Payload>;
+    type State = MemoryStateProvider<C, MemoryDecisionStore>;
     type Timers = MemoryTimerDeferStoreProvider;
     type Trigger = InMemoryTriggerStoreProvider;
 

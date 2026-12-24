@@ -27,6 +27,7 @@ use crate::output::{GUARD, Output};
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use futures::future::try_join;
 use futures::{StreamExt, TryStreamExt, stream};
+use prosody::KafkaCluster;
 use prosody::codec::{JsonCodecError, UnitCodec};
 use prosody::consumer::event_context::{EventContext, StateAccessError};
 use prosody::consumer::message::ConsumerMessage;
@@ -63,7 +64,7 @@ const SENDS: usize = 32;
 
 /// How a handler call sends its output record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Workload {
+pub(super) enum Workload {
     Ordinary,
     Empty,
     Held,
@@ -72,7 +73,7 @@ enum Workload {
 /// The handler of the baseline: one ledger write and the send of its
 /// workload.
 #[derive(Clone)]
-struct Writer {
+pub(super) struct Writer {
     workload: Workload,
     output: Topic,
     direct: ProsodyProducer<JsonCodec>,
@@ -82,7 +83,7 @@ struct Writer {
 
 /// The end of one handler call: its settle time, or the category of its
 /// error.
-type Settle = Result<Instant, ErrorCategory>;
+pub(super) type Settle = Result<Instant, ErrorCategory>;
 
 /// The measurements of one workload.
 #[derive(Debug)]
@@ -97,7 +98,7 @@ struct Measurement {
 
 /// A failure of the baseline handler.
 #[derive(Debug, Error)]
-enum WriterError {
+pub(super) enum WriterError {
     #[error(transparent)]
     Access(#[from] StateAccessError),
     #[error(transparent)]
@@ -250,6 +251,10 @@ async fn control_markers() -> Result<i64> {
             producer.commit_transaction(GUARD)?;
             Ok::<_, color_eyre::Report>(())
         })?;
+        ensure!(
+            output.next().await?.0 == "control",
+            "the control record differs"
+        );
         output.markers().await
     }
     .await;
@@ -286,7 +291,7 @@ async fn run(
     source: Topic,
     output: &mut Output,
 ) -> Result<Measurement> {
-    let client = pipeline_client::<Writer>(&[source]).await?;
+    let client = pipeline_client::<Writer>(&[source], None, &Uuid::new_v4().to_string()).await?;
     let timed = Box::pin(timed(&client, workload, records, source, output)).await;
     let stopped = client.shutdown().await;
     let (throughput, visibility_p99) = timed?;
@@ -298,6 +303,31 @@ async fn run(
     })
 }
 
+/// Register the ledger and report the outcome of each handler call.
+pub(super) async fn writer(
+    client: &CassandraHighLevelClient<Writer>,
+    workload: Workload,
+    output: Topic,
+    records: u64,
+) -> Result<(Writer, Receiver<Settle>)> {
+    let ledger = client.register(value_state("tx_ledger")).await?;
+    let (settled, settles) = channel(usize::try_from(records)?);
+    let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
+    let writer = Writer {
+        workload,
+        output,
+        direct: ProsodyProducer::new(
+            &ProducerConfiguration::builder()
+                .source_system("tx-baseline-direct")
+                .build(&kafka)?,
+            Telemetry::new().sender(),
+        )?,
+        ledger,
+        settled,
+    };
+    Ok((writer, settles))
+}
+
 /// Writes the source records, subscribes `client`, and returns the
 /// throughput and the p99 visibility.
 async fn timed(
@@ -307,21 +337,7 @@ async fn timed(
     source: Topic,
     output: &mut Output,
 ) -> Result<(f64, Option<Duration>)> {
-    let ledger = client.register(value_state("tx_ledger")).await?;
-    let (settled, mut settles) = channel(usize::try_from(records)?);
-    let writer = Writer {
-        workload,
-        output: output.topic,
-        direct: ProsodyProducer::new(
-            &ProducerConfiguration::builder()
-                .bootstrap_servers(vec![BOOTSTRAP.to_owned()])
-                .source_system("tx-baseline-direct")
-                .build()?,
-            Telemetry::new().sender(),
-        )?,
-        ledger,
-        settled,
-    };
+    let (writer, mut settles) = writer(client, workload, output.topic, records).await?;
 
     stream::iter(0..records)
         .map(|seq| {

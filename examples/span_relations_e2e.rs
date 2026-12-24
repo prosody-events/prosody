@@ -24,6 +24,7 @@
 
 use color_eyre::eyre::{Error, Result, eyre};
 use opentelemetry::trace::TraceContextExt as _;
+use prosody::KafkaCluster;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use prosody::consumer::KeyedStateConfiguration;
 use prosody::high_level::CassandraHighLevelClient;
@@ -235,6 +236,7 @@ async fn main() -> Result<()> {
     let bootstrap_servers = vec!["localhost:9094".to_owned()];
 
     let admin = ProsodyAdminClient::cached(&AdminConfiguration::new(bootstrap_servers.clone())?)?;
+    let kafka = KafkaCluster::new(bootstrap_servers)?;
     admin
         .create_topic(
             &TopicConfiguration::builder()
@@ -247,16 +249,13 @@ async fn main() -> Result<()> {
 
     let mut consumer_config = ConsumerConfiguration::builder();
     consumer_config
-        .bootstrap_servers(bootstrap_servers.clone())
         .group_id(Uuid::new_v4().to_string())
         .probe_port(None)
         .timer_spans(relation)
         .subscribed_topics([topic.to_string()]);
 
     let mut producer_config = ProducerConfiguration::builder();
-    producer_config
-        .bootstrap_servers(bootstrap_servers)
-        .source_system("span-relations-e2e");
+    producer_config.source_system("span-relations-e2e");
 
     let mut cassandra_config = CassandraConfigurationBuilder::default();
     cassandra_config.nodes(vec!["localhost:9042".to_owned()]);
@@ -275,6 +274,7 @@ async fn main() -> Result<()> {
     let (sender, mut receiver) = channel(keys * 2 + 4);
     let client = Box::pin(CassandraHighLevelClient::<SpanProbe>::new(
         cassandra_config.build()?,
+        &kafka,
         Mode::Pipeline,
         &mut producer_config,
         &consumer_builders,

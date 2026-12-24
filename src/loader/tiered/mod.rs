@@ -95,7 +95,7 @@ pub trait Backstop: Clone + Send + Sync + 'static {
 pub struct TieredLoader<T, B: Backstop> {
     memory: Arc<Cache<Coordinates, DecodedRecord<B::Payload>>>,
     tier: T,
-    pub(in crate::loader) backstop: B,
+    pub(crate) backstop: B,
     pub(in crate::loader) semaphore: Arc<Semaphore>,
     responder: Option<SubsystemName>,
     message_spans: SpanRelation,

@@ -1,5 +1,6 @@
 //! The standalone reader's capability error.
 
+use crate::KafkaClusterError;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::access::StateAccessError;
 use crate::subsystem::SubsystemName;
@@ -23,6 +24,10 @@ use thiserror::Error;
 #[cfg_attr(test, strum_discriminants(derive(strum::VariantArray)))]
 #[non_exhaustive]
 pub enum StateReaderError {
+    /// The reader requires a live Kafka cluster for its Cassandra loader.
+    #[error(transparent)]
+    KafkaCluster(#[from] KafkaClusterError),
+
     /// No publication rows exist for the collection yet. Always transient.
     /// Zero rows cannot distinguish a misconfigured name from a group that has
     /// not written the collection yet. A withdrawal that empties the snapshot
@@ -128,7 +133,8 @@ impl ClassifyError for StateReaderError {
             Self::UnknownPublication { .. }
             | Self::IdentityUnavailable { .. }
             | Self::RefreshUnavailable { .. } => ErrorCategory::Transient,
-            Self::IdentityMismatch { .. }
+            Self::KafkaCluster(_)
+            | Self::IdentityMismatch { .. }
             | Self::TooManySources { .. }
             | Self::EmptyKey
             | Self::InvalidReadCache { .. }
@@ -188,6 +194,7 @@ mod tests {
     /// until the new variant returns a sample.
     fn sample(variant: Variant, subsystem: &SubsystemName) -> StateReaderError {
         match variant {
+            Variant::KafkaCluster => KafkaClusterError::MockWithCassandra.into(),
             Variant::UnknownPublication => StateReaderError::UnknownPublication {
                 subsystem: subsystem.clone(),
                 name: "cart".into(),

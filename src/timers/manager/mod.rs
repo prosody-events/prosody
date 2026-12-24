@@ -1,20 +1,7 @@
-//! Timer management and coordination for scheduled events.
-//!
-//! The [`TimerManager`] serves as the primary interface for scheduling,
-//! querying, and canceling timers within a specific segment. It coordinates
-//! between:
-//! - **Persistent Storage**: Durable [`TriggerStore`] for timer metadata.
-//! - **Scheduler actor**: Owns timer memory, preloads upcoming timer slabs, and
-//!   dispatches each timer from a delay queue.
-//! - **Application**: Delivers timers as an async stream of [`PendingTimer`].
-//! - **Per-Type Backpressure**: A [`TimerSemaphores`] array provides one
-//!   [`tokio::sync::Semaphore`] per [`TimerType`] variant, bounding in-flight
-//!   timer events independently so retry timers cannot starve application
-//!   timers; the stream blocks when all permits for a type are held and
-//!   terminates if the semaphore is closed.
-//!
-//! The manager ensures timers survive restarts, supports distributed ownership,
-//! and provides at-least-once delivery semantics for timer events.
+//! The [`TimerManager`] stores and schedules timers for one segment.
+//! Its scheduler loads upcoming slabs and delivers [`PendingTimer`] events.
+//! Each [`TimerType`] has its own limit on deliveries in progress.
+//! The stream waits for a permit and ends if the semaphore closes.
 
 use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::HeartbeatRegistry;
@@ -27,7 +14,7 @@ use crate::{Key, Partition, Topic};
 pub use crate::timers::error::TimerManagerError;
 use crate::timers::scheduler::{Inserted, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
-use crate::timers::store::TriggerStore;
+use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::{
     DELETE_CONCURRENCY, PendingTimer, TimerRequest, TimerSemaphores, TimerType, Trigger, TriggerId,
 };
@@ -54,16 +41,8 @@ pub struct TimerManagerConfig<T> {
     pub source: Arc<str>,
 }
 
-/// Manages timer scheduling, storage, and delivery for a specific segment.
-///
-/// Partitions timers into time-based slabs, persists them in a
-/// [`TriggerStore`], schedules them in memory, and delivers them as an async
-/// stream of [`PendingTimer`]. Supports concurrent operations and
-/// automatically cleans up resources when dropped.
-///
-/// # Type Parameters
-///
-/// * `T`: The [`TriggerStore`] backend for persistent timer data.
+/// Stores timers in a [`TriggerStore`] and delivers them as [`PendingTimer`]
+/// events.
 #[derive(Educe)]
 #[educe(Debug(bound = ""), Clone(bound()))]
 pub struct TimerManager<T: TriggerStore>(#[educe(Debug(ignore))] Arc<TimerManagerInner<T>>);
@@ -83,6 +62,8 @@ pub struct TimerManagerInner<T: TriggerStore> {
     telemetry: TelemetryPartitionSender,
     /// Consumer group ID used as the `source` field in telemetry events.
     source: Arc<str>,
+    /// Recovery uses the version from acquisition to avoid another read.
+    acquired_version: SegmentVersion,
 }
 
 impl<T> TimerManager<T>
@@ -114,12 +95,13 @@ where
     {
         // Ensure the segment exists in persistent storage.
         let segment = get_or_create_segment(&config.store).await?;
+        let version = segment.version();
 
         // The scheduler actor owns timer memory and slab metadata. The manager
         // keeps its own `store` clone for row writes.
         let (trigger_rx, scheduler) =
             TriggerScheduler::new(config.store.clone(), segment, &heartbeats, shutdown_rx);
-        let manager = Self::assemble(config, scheduler);
+        let manager = Self::assemble(config, scheduler, version);
         let cloned_manager = manager.clone();
 
         // Wrap the scheduler receiver into a PendingTimer stream, acquiring a
@@ -144,12 +126,14 @@ where
     pub(in crate::timers) fn assemble(
         config: TimerManagerConfig<T>,
         scheduler: TriggerScheduler<T::Error>,
+        version: SegmentVersion,
     ) -> Self {
         Self(Arc::new(TimerManagerInner {
             store: config.store,
             scheduler,
             telemetry: config.telemetry,
             source: config.source,
+            acquired_version: version,
         }))
     }
 
@@ -395,6 +379,18 @@ where
     /// Returns the topic and partition that own these timers.
     pub(crate) fn partition(&self) -> (Topic, Partition) {
         self.0.telemetry.source()
+    }
+
+    pub(crate) fn acquired_version(&self) -> SegmentVersion {
+        self.0.acquired_version
+    }
+
+    /// Write the new version. The version at acquisition stays fixed.
+    pub(crate) async fn raise_version(
+        &self,
+        version: SegmentVersion,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        (self.0.store.update_segment_version(version).await).map_err(TimerManagerError::Store)
     }
 
     /// Aborts a timer delivery, or its delivered attempt with `tag` that

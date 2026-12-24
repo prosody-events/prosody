@@ -7,6 +7,7 @@ use super::gate::{AccessLocks, JoinFacts};
 use super::method::{Scope, end_object};
 use super::table::{BatchRegistration, Retired, Row, Table, Used};
 use super::{Batch, CancelSignal};
+use crate::coordinator::Plan;
 use crate::error::ClassifyError;
 use crate::state::session::StageStatus;
 use futures::future::{OptionFuture, join, join3};
@@ -21,9 +22,13 @@ use std::time::Duration;
 pub(super) struct Stage<S> {
     /// Starts the stage.
     pub(super) start: S,
-    /// Whether the stage names later ids, so the attempt is a run of two or
-    /// more calls.
-    pub(super) run: bool,
+    /// Whether a rejected stage fails the attempt. It does in a run of two
+    /// or more calls, and when the attempt sends transactionally.
+    pub(super) rejects: bool,
+    /// The calls that a transaction of the held sends of this flush
+    /// completes: at the end of an attempt and for a whole commit. `None`
+    /// for a collection commit, which no transaction can follow.
+    pub(super) publish: Option<Plan>,
 }
 
 /// The tables of one subscription's definitions, as a list: `()`, or a
@@ -330,11 +335,15 @@ impl<H: Head, T: Tables> Tables for (H, T) {
 /// object that a merger returned runs its pre-flush alone again first.
 ///
 /// Returns the most severe failure. A rejected stage is a failure when an
-/// object of the attempt has a pre-flush, or when the attempt is a run of two
-/// or more calls. The run then splits, so the rejection reaches only the
-/// message that causes it. The stage starts inside this function. The caller
+/// object of the attempt has a pre-flush, or when [`Stage::rejects`] says so.
+/// A run then splits, so the rejection reaches only the message that causes
+/// it. The stage starts inside this function. The caller
 /// pins the flush of the held work. Each future then takes space in the
 /// attempt's future once.
+///
+/// The join polls the held flush first. A prepare sizes its decision from
+/// the buffer of keyed state before its first await, and a stage that ends
+/// at once drains that buffer. The decide refuses a run whose size differs.
 pub(super) async fn phases<T, S, F, X>(
     held: &mut T::Entries,
     facts: JoinFacts,
@@ -348,10 +357,10 @@ where
     F: Future<Output = StageStatus>,
     X: Future<Output = Option<PhaseFailure<T::Error>>>,
 {
-    let (status, tally, held_failure) = join3(
+    let (held_failure, status, tally) = join3(
+        held_flush,
         (stage.start)(),
         T::phase_one(held, facts, cancel),
-        held_flush,
     )
     .await;
     // The result of `decide` repeats the phase-1 check. This check comes first
@@ -366,7 +375,7 @@ where
     let stage = match status {
         StageStatus::Ready => None,
         StageStatus::Rejected => {
-            (tally.pre_flushed || stage.run).then_some(PhaseFailure::StageRejected)
+            (tally.pre_flushed || stage.rejects).then_some(PhaseFailure::StageRejected)
         }
         StageStatus::Abandoned => Some(PhaseFailure::StageAbandoned),
     };

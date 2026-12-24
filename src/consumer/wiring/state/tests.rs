@@ -2,10 +2,10 @@
 //! from broker metadata.
 
 use super::*;
-use crate::JsonCodec;
 use crate::state::descriptor::{StateDescriptor, value_state};
 use crate::subsystem::SubsystemName;
 use crate::test_util::kafka::extends_base;
+use crate::{JsonCodec, KafkaCluster};
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
 use quickcheck_macros::quickcheck;
@@ -63,11 +63,11 @@ async fn fetch_counts_requires_every_topic() -> Result<()> {
 /// Falsify: pass no idle limit to `base_config` in `KeyedStateInputs::new`.
 #[quickcheck]
 fn count_client_keeps_the_base(idle: Option<Duration>) -> Result<()> {
+    let kafka = KafkaCluster::new(vec!["kafka:9092".to_owned()])?;
     let consumer = ConsumerConfiguration::builder()
-        .bootstrap_servers(vec!["kafka:9092".to_owned()])
         .group_id("idle")
         .connections_max_idle(idle)
-        .build()?;
+        .build(&kafka)?;
     let state = KeyedStateConfiguration::builder().build()?;
 
     let inputs = KeyedStateInputs::new(state, &consumer, "v1", Ttl::MIN)?;
@@ -80,24 +80,24 @@ fn count_client_keeps_the_base(idle: Option<Duration>) -> Result<()> {
 /// its routes.
 #[test]
 fn published_routes_need_literal_topics_and_mock_memory() -> Result<()> {
-    let routes = |mock: bool, topic: &str| -> Result<Result<Routes<_>, ConsumerError>> {
+    let routes = |kafka: &KafkaCluster, topic: &str| -> Result<Result<Routes<_>, ConsumerError>> {
         let mut state = KeyedStateConfiguration::builder()
             .subsystem(Some(SubsystemName::try_new("orders")?))
             .build()?;
         let _ = state.register(value_state::<JsonCodec>("cart").published(true));
         let consumer = ConsumerConfiguration::builder()
-            .bootstrap_servers(vec!["unused:9092".to_owned()])
             .group_id("orders")
             .subscribed_topics(&[topic.to_owned()])
-            .mock(mock)
-            .build()?;
+            .build(kafka)?;
         Ok(KeyedStateInputs::new(state, &consumer, "v1", Ttl::MIN)
             .and_then(|inputs| inputs.memory_routes(MemoryPublicationStore::new())))
     };
 
+    let live = KafkaCluster::new(vec!["unused:9092".to_owned()])?;
+    let mock = KafkaCluster::mock();
     ensure!(
         matches!(
-            routes(false, "orders")?,
+            routes(&live, "orders")?,
             Err(ConsumerError::KeyedState(
                 KeyedStateInitError::PublishedMemoryStorage
             ))
@@ -106,7 +106,7 @@ fn published_routes_need_literal_topics_and_mock_memory() -> Result<()> {
     );
     ensure!(
         matches!(
-            routes(true, "^orders-.*")?,
+            routes(&mock, "^orders-.*")?,
             Err(ConsumerError::KeyedState(KeyedStateInitError::Routing(
                 RoutingError::Pattern(_)
             )))
@@ -114,7 +114,7 @@ fn published_routes_need_literal_topics_and_mock_memory() -> Result<()> {
         "a pattern subscription must not publish"
     );
     ensure!(
-        matches!(routes(true, "orders")?, Ok(Routes::Subsystem(_))),
+        matches!(routes(&mock, "orders")?, Ok(Routes::Subsystem(_))),
         "a mock consumer with literal topics must publish"
     );
     Ok(())

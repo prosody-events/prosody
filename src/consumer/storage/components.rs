@@ -16,9 +16,9 @@ use crate::consumer::middleware::defer::timer::store::CassandraTimerDeferStorePr
 use crate::consumer::middleware::defer::timer::store::TimerDeferStoreProvider;
 use crate::consumer::middleware::defer::timer::store::cassandra::queries::Queries as TimerQueries;
 use crate::consumer::wiring::state::{
-    CassandraStateProvider, KeyedStateInputs, MemoryStateProvider, cassandra_state_provider,
-    memory_state_provider,
+    CassandraStateProvider, KeyedStateInputs, MemoryStateProvider, memory_state_provider,
 };
+use crate::decision::store::MemoryDecisionStore;
 use crate::loader::MessageLoader;
 use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::otel::SpanRelation;
@@ -27,6 +27,7 @@ use crate::state::cassandra::{
 };
 use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
+use crate::state::production::CassandraStateBackendFactory;
 use crate::state::session::EventSession;
 use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
@@ -91,7 +92,7 @@ pub(crate) async fn memory<C>(
     ConsumerComponents<
         InMemoryTriggerStoreProvider,
         MemoryDeduplicationStoreProvider,
-        MemoryStateProvider<C::Payload>,
+        MemoryStateProvider<C, MemoryDecisionStore>,
         MemoryLoader<C::Payload>,
     >,
     ConsumerError,
@@ -100,18 +101,21 @@ where
     C: Codec,
     C::Payload: crate::EventIdentity + crate::EventType + Clone + Send + Sync + 'static,
 {
+    let trigger = InMemoryTriggerStoreProvider::new();
     let dedup = MemoryDeduplicationStoreProvider::new();
     let routes = keyed_state.memory_routes(publications)?;
-    let state = memory_state_provider::<C>(
+    let state = memory_state_provider::<C, _>(
         keyed_state,
         dedup.clone(),
         cells,
         identities,
         loader.clone(),
         routes,
-    );
+        &trigger,
+    )
+    .await?;
     Ok(ConsumerComponents {
-        trigger: InMemoryTriggerStoreProvider::new(),
+        trigger,
         dedup,
         state,
         loader,
@@ -146,8 +150,15 @@ where
     let store = cells.session.clone();
     let keyspace = store.keyspace();
     let session = store.session();
-    let (trigger, dedup_queries, routes, cache) = try_join!(
-        CassandraTriggerStoreProvider::with_store(store.clone(), keyspace).err_into(),
+    let paired = async {
+        let trigger = CassandraTriggerStoreProvider::with_store(store.clone(), keyspace)
+            .await
+            .map_err(creation_error)?;
+        let sends = keyed_state.sends(&trigger, loader.backstop.clone()).await?;
+        Ok::<_, ConsumerError>((trigger, sends))
+    };
+    let ((trigger, sends), dedup_queries, routes, cache) = try_join!(
+        paired,
         DeduplicationQueries::new(session, keyspace).map_err(creation_error),
         keyed_state.cassandra_routes(publications),
         keyed_state.open_cache(),
@@ -159,15 +170,9 @@ where
         inputs.dedup_ttl,
         inputs.dedup_cache_capacity,
     );
-    let state = cassandra_state_provider::<C>(
-        keyed_state,
-        dedup.clone(),
-        cells,
-        identities,
-        cache,
-        loader.clone(),
-        routes,
-    );
+    let backend =
+        CassandraStateBackendFactory::new(cache, cells, identities, dedup.clone(), routes, sends);
+    let state = keyed_state.provider(backend, loader.clone());
     Ok(ConsumerComponents {
         trigger,
         dedup,

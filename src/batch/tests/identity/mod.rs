@@ -2,7 +2,8 @@
 //! handler to a consumer.
 //!
 //! A run of source messages sends records with event ids, records without
-//! one, and excises to a few output keys. One call can commit between its
+//! one, and excises to a few output keys. One call can also send to many
+//! keys, so it counts its sends in an index. One call can commit between its
 //! sends. A later call of the run can fail after its sends. The leaf discards
 //! it, and the run ends before it. A failure replays a suffix of the run, one
 //! message for each attempt. A replay can send other records than the first
@@ -45,6 +46,10 @@ const TOPIC: &str = "out";
 /// The count of output keys.
 const KEYS: u8 = 3;
 
+/// The count of distinct keys of a wide call. A call with more than 64 keys
+/// counts its sends in an index.
+const WIDE: usize = 70;
+
 /// The dedup coordinates of the consumer of the output topic.
 const READER: DedupIdentity<'static> = DedupIdentity {
     version: "1",
@@ -83,6 +88,9 @@ struct Case {
     /// The sends of each message of the run, in offset order: the output key
     /// and the kind.
     messages: Vec<Vec<(u8, Kind)>>,
+    /// The message that also sends one record to each of [`WIDE`] other keys,
+    /// before its send at this position or at its end.
+    wide: Option<(usize, u8)>,
     /// The call of the run that commits, and the count of its sends before
     /// the commit. The commit completes the messages before it, so they do
     /// not replay.
@@ -144,6 +152,8 @@ impl Arbitrary for Case {
         let retries = |g: &mut Gen| (0..usize::arbitrary(g) % 3).map(|_| retry(g)).collect();
         Self {
             messages: (0..messages).map(|_| sends(g)).collect(),
+            wide: bool::arbitrary(g)
+                .then(|| (usize::arbitrary(g) % messages, u8::arbitrary(g) % 5)),
             commit: bool::arbitrary(g)
                 .then(|| (usize::arbitrary(g) % messages, u8::arbitrary(g) % 5)),
             fails: (messages > 1 && bool::arbitrary(g))
@@ -161,7 +171,7 @@ impl Arbitrary for Case {
             self.retries.clone(),
             self.finals.clone(),
         );
-        let (commit, fails) = (self.commit, self.fails);
+        let (wide, commit, fails) = (self.wide, self.commit, self.fails);
         Box::new(
             parts
                 .shrink()
@@ -172,11 +182,13 @@ impl Arbitrary for Case {
                     calls > 0
                         && retries.len() == calls
                         && finals.len() == calls
+                        && wide.is_none_or(|(at, _)| at < calls)
                         && commit.is_none_or(|(at, _)| at < calls)
                         && fails.is_none_or(|at| at < calls)
                 })
                 .map(move |(messages, confirms, retries, finals)| Self {
                     messages,
+                    wide,
                     commit,
                     fails,
                     confirms,
@@ -191,13 +203,13 @@ impl Arbitrary for Case {
 /// each replay makes the same sends, it also applies each record once.
 ///
 /// The checks:
-/// - The consumer skips a record only when it applied an identical record
-///   of the same key before.
-/// - When each replay makes the same sends, the last record of each key on
-///   the topic is the last record that the handlers sent for it.
+/// - The consumer skips a record only when it applied an identical record of
+///   the same key before.
+/// - When each replay makes the same sends, the last record of each key on the
+///   topic is the last record that the handlers sent for it.
 /// - When each replay makes the same sends, the records of each key that a
-///   consumer applies are the records that the handlers sent for it, once
-///   each, in send order.
+///   consumer applies are the records that the handlers sent for it, once each,
+///   in send order.
 #[test]
 fn prop_replays_keep_the_last_record() {
     QuickCheck::new().quickcheck((|case| paused(replay(case))) as fn(Case) -> TestResult);
@@ -208,7 +220,7 @@ async fn replay(case: Case) -> Result<()> {
     let ids: Vec<_> = (1..=case.messages.len() as u128)
         .map(Uuid::from_u128)
         .collect();
-    let payloads = payloads(&case.messages);
+    let payloads = payloads(&case.messages, case.wide);
     let broker = Broker::default();
 
     broker.confirm(case.confirms);
@@ -310,20 +322,36 @@ async fn run(
 
 /// The record of each send, by message: its key, and its payload or `None`
 /// for an excise. Each payload has a distinct tag, and a payload with an
-/// event id has a distinct id.
-fn payloads(messages: &[Vec<(u8, Kind)>]) -> Vec<Vec<(Key, Option<Value>)>> {
+/// event id has a distinct id. The `wide` message also sends a record without
+/// an event id to each of [`WIDE`] other keys.
+fn payloads(
+    messages: &[Vec<(u8, Kind)>],
+    wide: Option<(usize, u8)>,
+) -> Vec<Vec<(Key, Option<Value>)>> {
     let mut tag = 0_u32;
-    let mut record = |&(key, kind): &(u8, Kind)| {
+    let mut record = |key: String, kind: Kind| {
         tag += 1;
         let payload = match kind {
             Kind::Event => Some(json!({ "tag": tag, "id": format!("event-{tag}") })),
             Kind::Plain => Some(json!({ "tag": tag })),
             Kind::Excise => None,
         };
-        (Key::from(key.to_string()), payload)
+        (Key::from(key), payload)
     };
-    let sends = |sends: &Vec<(u8, Kind)>| sends.iter().map(&mut record).collect();
-    messages.iter().map(sends).collect()
+    let mut records = Vec::with_capacity(messages.len());
+    for (index, sends) in messages.iter().enumerate() {
+        let mut sent: Vec<_> = (sends.iter())
+            .map(|&(key, kind)| record(key.to_string(), kind))
+            .collect();
+        if let Some((_, at)) = wide.filter(|&(message, _)| message == index) {
+            let at = usize::from(at).min(sent.len());
+            let after = sent.split_off(at);
+            sent.extend((0..WIDE).map(|key| record(format!("wide-{key}"), Kind::Plain)));
+            sent.extend(after);
+        }
+        records.push(sent);
+    }
+    records
 }
 
 /// The sends of replay `attempt` of a message that first sent `sent`.

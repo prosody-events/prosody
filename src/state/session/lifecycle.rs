@@ -1,15 +1,19 @@
 //! The settlement lifecycle and message-marker identity of a session.
 
 use super::KeyedStateSession;
-use super::checkpoint::{Extent, checkpoint};
+use super::checkpoint::{Extent, Publish, checkpoint, publish, refuse_after_recovery};
+use super::sealed::DecisionRun;
 use super::sealed::{
     Checkpoint, Clean, MarkerIdentity, MessageMarker, OpPermit, Reload, StageResult, StageStatus,
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
-use crate::batch::{AttemptView, CallScope, HandleScope};
+use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
+use crate::coordinator::Completes;
+use crate::coordinator::{Plan, Transactional};
+use crate::decision::{Run, Source, Stage};
 use crate::error::RetryAlert;
 use crate::record::timer_source;
 use crate::state::access::StateAccessError;
@@ -17,6 +21,12 @@ use crate::state::identity::CollectionId;
 use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
+use futures::future::join;
+use smallvec::SmallVec;
+use std::future::Future;
+use std::iter::once;
+use std::mem::replace;
+use std::sync::atomic::Ordering;
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -36,6 +46,117 @@ where
 {
     type Cell = B::Cell;
     type Checks = B::Checks;
+    type Transactional = B::Transactional;
+
+    fn transactional(&self) -> &B::Transactional {
+        &self.inner.transactional
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        sends: Sends,
+        plan: Plan,
+        cancel: CancelSignal<'a>,
+    ) -> Result<
+        impl Future<Output = Result<(), <B::Transactional as Transactional>::Error>> + Send + 'a,
+        Sends,
+    > {
+        let prepare = self
+            .inner
+            .transactional
+            .prepare(sends, self, plan, cancel)?;
+        Ok(async move {
+            let prepared = prepare.await?;
+            *self.inner.prepared.lock() = Publish::Prepared(prepared);
+            Ok(())
+        })
+    }
+
+    fn take_prepared(
+        &self,
+        _permit: &OpPermit<'_>,
+    ) -> Option<<B::Transactional as Transactional>::Prepared> {
+        self.inner.prepared.lock().end()
+    }
+
+    fn publishing(&self) -> bool {
+        self.inner.prepared.lock().open()
+    }
+
+    async fn wait_for_checkpoint(&self) {
+        drop(self.permit().await);
+    }
+
+    fn give_to_recovery(&self) {
+        self.inner.recovery.store(true, Ordering::Release);
+    }
+
+    fn recovery_owns(&self) -> bool {
+        self.inner.recovery.load(Ordering::Acquire)
+    }
+
+    fn planned_len(&self, plan: Plan) -> usize {
+        let inner = &*self.inner;
+        // The same sources as `decision_run`, by count.
+        let source = match (plan, inner.event) {
+            (Plan::Attempt { later }, EventRef::Message { .. }) => Source::messages_len(1 + later),
+            (Plan::Attempt { .. }, EventRef::Timer(_)) => Source::timer_len(*inner.reload.lock()),
+            (Plan::Commit { calls }, _) => Source::messages_len(calls),
+        };
+        let key = &inner.state_key.key;
+        let names = inner.overlay.dirty().touched_collections(key);
+        let stage = Stage::staged_len(names.iter().map(|(_, name)| name));
+        Run::planned_len(key, source, stage)
+    }
+
+    fn decision_run(
+        &self,
+        stage: &StageResult<B::Cell, B::Checks>,
+        completes: Completes<'_>,
+    ) -> Option<DecisionRun> {
+        let (stage, later) = match stage {
+            StageResult::Staged(staged) => {
+                let id = staged.collections.first()?.stage.marker().stage();
+                let collections = (staged.collections.iter())
+                    .map(|staged| {
+                        let id = staged.collection.id();
+                        (id.state_type(), id.name().clone())
+                    })
+                    .collect();
+                (Stage::Staged { id, collections }, staged.later.clone())
+            }
+            StageResult::Clean(Clean(later)) => (Stage::Clean, later.clone()),
+            StageResult::Rejected(_) | StageResult::Abandoned => return None,
+        };
+        // A message names the effective dedup id of each completed call, so a
+        // deferred reload keeps its identity override. A context commit names
+        // only the earlier calls, also in a timer event.
+        let source = match (completes, self.inner.event) {
+            (Completes::Commit(earlier), _) => {
+                Source::Messages(earlier.map_or_else(SmallVec::new, |earlier| {
+                    let (head, later) = earlier.evidence();
+                    once(head)
+                        .chain(later.ids().map(MessageMarker::new))
+                        .collect()
+                }))
+            }
+            (Completes::Attempt, EventRef::Message { .. }) => Source::Messages(
+                once(self.message_marker()?)
+                    .chain(later.ids().map(MessageMarker::new))
+                    .collect(),
+            ),
+            (Completes::Attempt, EventRef::Timer(fired)) => Source::Timer {
+                fired,
+                reload: *self.inner.reload.lock(),
+            },
+        };
+        Some(DecisionRun(Run {
+            key: self.inner.state_key.key.clone(),
+            source,
+            stage,
+            outputs: SmallVec::new(),
+        }))
+    }
 
     async fn close_state(&self) -> OpPermit<'_> {
         let event = self.inner.event;
@@ -100,14 +221,32 @@ where
         self.inner.attempt_gate.attempt_view(self.scope)
     }
 
-    async fn checkpoint(&self) -> Result<Checkpoint<'_>, StateAccessError> {
+    async fn checkpoint(
+        &self,
+    ) -> Result<Checkpoint<'_, <B::Transactional as Transactional>::Committed>, StateAccessError>
+    {
         let access = self.attempt_view().lock_accesses().await;
         let permit = self.mutate_permit().await?;
-        let emptied = self.attempt_view().flush(access, &permit).await?;
-        let completed = checkpoint(&self.inner, emptied, Extent::Whole).await?;
+        refuse_after_recovery(self)?;
+        // A failed flush leaves the transaction of its serve in the slot. Its
+        // call then fails the attempt, and the reset aborts the transaction.
+        let emptied = (self.attempt_view())
+            .flush(access, &permit, CommitKind::Whole)
+            .await?;
+        // A dropped dispatch can terminate the event after the flush,
+        // even while this commit holds the session permit.
+        let prepared = self.inner.prepared.lock().take()?;
+        let (completed, batch) = match prepared {
+            Some(prepared) => {
+                let (completed, batch) = publish(self, prepared, emptied).await?;
+                (completed, Some(batch))
+            }
+            None => (checkpoint(&self.inner, emptied, Extent::Whole).await?, None),
+        };
         Ok(Checkpoint {
             _permit: permit,
             completed,
+            batch,
         })
     }
 
@@ -136,6 +275,10 @@ where
 
     fn terminate(&self) {
         self.inner.attempt_gate.end();
+        // A retained handle must not keep the batch open after cancellation.
+        // Release the slot lock before the transaction leaves the batch.
+        let slot = replace(&mut *self.inner.prepared.lock(), Publish::Terminated);
+        drop(slot);
     }
 
     async fn ended(&self) {
@@ -148,10 +291,13 @@ where
         let permit = self.inner.gate.lock().await;
         // An incomplete restore needs no other action: the restore removed
         // the admission proof, so admission resolves the residue.
-        let _ = restore(self.take_stage(&permit), &RetryAlert::default(), || {
+        // The next attempt starts only after the abort and the restore end.
+        let abort = (self.inner.transactional).abort_open(self.take_prepared(&permit));
+        let alert = RetryAlert::default();
+        let restore = restore(self.take_stage(&permit), &alert, || {
             self.inner.termination.is_shutdown()
-        })
-        .await;
+        });
+        let _ = join(abort, restore).await;
         self.discard_dirty(&permit);
         self.inner.attempt_gate.reset(&permit);
     }

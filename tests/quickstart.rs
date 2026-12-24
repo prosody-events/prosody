@@ -10,12 +10,12 @@
 #![recursion_limit = "512"]
 
 use color_eyre::eyre::{Result, eyre};
-use prosody::Topic;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use prosody::codec::JsonCodec;
 use prosody::high_level::CassandraHighLevelClient;
 use prosody::prelude::*;
 use prosody::tracing::init_test_logging;
+use prosody::{KafkaCluster, Topic};
 use serde_json::json;
 use std::convert::Infallible;
 use std::future::{Future, ready};
@@ -88,6 +88,7 @@ async fn quickstart() -> Result<()> {
     let bootstrap_servers = vec!["localhost:9094".to_owned()];
 
     let admin = ProsodyAdminClient::cached(&AdminConfiguration::new(bootstrap_servers.clone())?)?;
+    let kafka = KafkaCluster::new(bootstrap_servers)?;
     admin
         .create_topic(
             &TopicConfiguration::builder()
@@ -100,15 +101,12 @@ async fn quickstart() -> Result<()> {
 
     let mut consumer_config = ConsumerConfiguration::builder();
     consumer_config
-        .bootstrap_servers(bootstrap_servers.clone())
         .group_id(Uuid::new_v4().to_string())
         .probe_port(None)
         .subscribed_topics([topic.to_string()]);
 
     let mut producer_config = ProducerConfiguration::builder();
-    producer_config
-        .bootstrap_servers(bootstrap_servers)
-        .source_system("my-source");
+    producer_config.source_system("my-source");
 
     let mut cassandra_config = CassandraConfigurationBuilder::default();
     cassandra_config.nodes(vec!["localhost:9042".to_owned()]);
@@ -123,6 +121,7 @@ async fn quickstart() -> Result<()> {
 
     let client = Box::pin(CassandraHighLevelClient::<MyHandler>::new(
         cassandra_config.build()?,
+        &kafka,
         Mode::Pipeline,
         &mut producer_config,
         &consumer_builders,

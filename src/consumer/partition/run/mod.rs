@@ -198,11 +198,14 @@ where
         log_split(SplitCause::RepeatedId, calls.head().record());
         return Some(Next::Replay(calls.into_sources()));
     }
-    let admission = services
-        .state_manager
-        .admit(key.clone(), services.timer_manager, services.shutdown_rx)
-        .await;
-    if admission == Admission::Abandoned {
+    // A stopped partition and an abandoned admission release each record.
+    let admitted = services.recover().await
+        && services
+            .state_manager
+            .admit(key.clone(), services.timer_manager, services.shutdown_rx)
+            .await
+            == Admission::Fresh;
+    if !admitted {
         for source in calls.into_sources() {
             source.abort().await;
         }

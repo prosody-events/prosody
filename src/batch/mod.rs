@@ -46,8 +46,8 @@
 //!
 //! When the group fails, each member flushes its own object alone. The
 //! failure of one key never fails another key. An attempt with failure
-//! demand never joins a group. The wait for a group is part of the phases at
-//! the end of an attempt, so it never counts as handler time.
+//! demand or transactional sends flushes its objects separately. The wait
+//! for a group counts as phase time.
 //!
 //! # Commits and key runs
 //!
@@ -144,10 +144,12 @@ pub use error::{
     FlushError, Method, MissingMethod, PhaseFailure, SendError,
 };
 pub(crate) use gate::{
-    Access, AttemptGate, AttemptView, CallScope, EarlierCalls, Emptied, HandleScope, RunView,
-    phase_start, with_run_view,
+    Access, AttemptGate, AttemptView, CallScope, CommitKind, EarlierCalls, Emptied, HandleScope,
+    RunView, phase_start, unpublished, with_run_view,
 };
-pub(crate) use held::{Answer, EnqueueError, Outbox, Record, Unsent, hold_answer};
+pub use held::CallLimitError;
+pub(crate) use held::{Admission, Size, admit, check_call};
+pub(crate) use held::{Answer, EnqueueError, Outbox, Record, Sends, Unsent, Weight, hold_answer};
 use limit::{Limit, MemberSize};
 pub(crate) use merge::Mergers;
 pub use set::DefinitionSet;

@@ -5,6 +5,29 @@
 //! memory cell store. The oracle computes the state that a correct run
 //! leaves, so a fixture compares the real run with it.
 
+use crate::decision::limits::{Budget, TRANSACTION};
+
+mod batches;
+pub(crate) mod broker;
+mod capacity;
+mod dispatch;
+mod failures;
 mod fixture;
+mod handler;
+mod large;
+mod limit;
+mod mixed;
 mod oracle;
+mod order;
+pub(crate) mod probes;
+mod publish;
+mod restart;
+mod retire;
 mod visibility;
+mod workload;
+
+/// The largest supported call has 16,384 records and 8 MiB.
+const REQUIRED: Budget = Budget {
+    records: 16_384,
+    bytes: TRANSACTION.bytes,
+};

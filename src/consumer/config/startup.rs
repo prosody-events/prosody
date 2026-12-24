@@ -1,8 +1,10 @@
 //! The rules that a consumer checks before it starts, the flush budget that the
 //! check returns, the resolved `max_uncommitted`, and the start log.
 
+use super::transactional::check_sends;
 use super::{CommonConfiguration, ConsumerConfiguration, MAX_UNCOMMITTED};
 use crate::consumer::middleware::scheduler::SchedulerConfiguration;
+use crate::high_level::mode::Mode;
 use humantime::format_duration;
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
@@ -12,6 +14,19 @@ use tracing::{info, warn};
 /// The smallest derived `max_uncommitted`. A consumer without scheduler
 /// settings takes it.
 const MIN_DERIVED_UNCOMMITTED: usize = 64;
+
+/// The transaction timeout of each transactional producer.
+pub(crate) const TRANSACTION_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// The transactional producer of a consumer. Each caller of [`check`] names
+/// one of the two cases, which `Option<Mode>` would hide behind `None`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Producer {
+    /// A low-level consumer has no transactional producer.
+    Missing,
+    /// A consumer with a transactional producer, in its processing mode.
+    Present(Mode),
+}
 
 /// The flush budget of a consumer: a quarter of the smaller of two values. The
 /// values are the handler timeout, and the stall threshold less the timeout.
@@ -103,14 +118,15 @@ impl MaxUncommitted {
 
 /// Checks each rule that a consumer needs before it starts, and returns the
 /// flush budget and the resolved `max_uncommitted`. Each pipeline,
-/// low-latency, and best-effort constructor calls it. A high-level
-/// `subscribe` calls it before it reads storage or registers batches. Each
-/// caller checks the range of the scheduler settings first.
+/// low-latency, and best-effort constructor calls it with its `producer`. A
+/// high-level `subscribe` calls it before it reads storage or registers
+/// batches. Each caller checks the range of the scheduler settings first.
 ///
 /// A consumer starts only with a flush budget above zero. When runs are on, it
 /// also needs a `max_uncommitted` of at least twice the run length.
 /// Otherwise one run can hold every message permit. Only a run length that
-/// the user set can break this rule.
+/// the user set can break this rule. Transactional sends also need the rules
+/// of [`check_sends`].
 ///
 /// # Errors
 ///
@@ -118,6 +134,7 @@ impl MaxUncommitted {
 pub(crate) fn check(
     consumer: &ConsumerConfiguration,
     common: &CommonConfiguration,
+    producer: Producer,
 ) -> Result<(FlushBudget, MaxUncommitted), StartupError> {
     let stall = consumer.stall_threshold;
     let budget = FlushBudget::new(common.timeout.effective(stall), stall);
@@ -131,10 +148,14 @@ pub(crate) fn check(
         },
     );
 
-    match (budget, runs) {
-        (Ok(budget), None) => Ok((budget, max_uncommitted)),
-        (Ok(_), Some(rule)) => Err(StartupError(rule, None)),
-        (Err(rule), runs) => Err(StartupError(rule, runs)),
+    let [sends, collection] = check_sends(consumer, &common.keyed_state, producer);
+
+    let mut broken = [budget.err(), runs, sends, collection]
+        .into_iter()
+        .flatten();
+    match broken.next() {
+        Some(first) => Err(StartupError(first, broken.collect())),
+        None => Ok((budget?, max_uncommitted)),
     }
 }
 
@@ -170,15 +191,23 @@ pub(crate) fn log_start(
 
 /// A configuration that breaks one or more rules that the consumer checks
 /// before it starts. Each broken rule gives one line, which names the
-/// environment variables and the fix. Only the startup check makes one. It
-/// holds the first broken rule, and the second when both break.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub struct StartupError(StartupRule, Option<StartupRule>);
+/// environment variables and the fix. Only the startup checks make one. It
+/// holds the first broken rule, so it is never empty, and a boxed list of the
+/// later rules. The box keeps [`ConsumerError`](crate::consumer::ConsumerError)
+/// small, and it allocates only when two or more rules break.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub struct StartupError(StartupRule, Box<[StartupRule]>);
+
+impl From<StartupRule> for StartupError {
+    fn from(rule: StartupRule) -> Self {
+        Self(rule, Box::default())
+    }
+}
 
 impl Display for StartupError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)?;
-        self.1.iter().try_for_each(|rule| write!(f, "\n{rule}"))
+        (self.1.iter()).try_for_each(|rule| write!(f, "\n{rule}"))
     }
 }
 
@@ -212,4 +241,36 @@ pub(crate) enum StartupRule {
         /// The run length.
         run_length: usize,
     },
+
+    /// Transactional sends are selected, but the consumer has no
+    /// transactional producer.
+    #[error(
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics, but this consumer has no \
+         transactional producer, so Prosody cannot start. Use the high-level client, or remove \
+         the topics."
+    )]
+    NoProducer,
+
+    /// Transactional sends are selected outside the pipeline mode.
+    #[error(
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics, but the mode is {0}, so Prosody \
+         cannot start. Transactional sends need the pipeline mode. Use the pipeline mode, or \
+         remove the topics."
+    )]
+    Mode(Mode),
+
+    /// Transactional sends are selected, and a collection is read-uncommitted.
+    #[error(
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics, but the state collection {0} is \
+         read-uncommitted, so Prosody cannot start. Register it read-committed, or remove the \
+         topics."
+    )]
+    Uncommitted(&'static str),
+
+    /// Transactional sends are selected, and a collection has a data TTL.
+    #[error(
+        "PROSODY_TRANSACTIONAL_SENDS_FROM_TOPICS names topics, but the state collection {0} has a \
+         TTL, so Prosody cannot start. Register it without a TTL, or remove the topics."
+    )]
+    Ttl(&'static str),
 }

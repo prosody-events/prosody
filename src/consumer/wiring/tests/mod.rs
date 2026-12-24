@@ -3,6 +3,7 @@
 
 use super::runtime::{StartupServices, initialize_consumer};
 use super::state::{KeyedStateInputs, memory_state_provider};
+use crate::KafkaCluster;
 use crate::cassandra::Ttl;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::handler::{DemandType, EventHandler, HandlerProvider, Uncommitted};
@@ -325,7 +326,7 @@ impl EventHandler for SweptHandler {
 ///
 /// Its handler records the end of its task, which is what makes the sweep's
 /// position in the shutdown order observable.
-fn retain_manager(
+async fn retain_manager(
     config: &ConsumerConfiguration,
     managers: &Managers,
     log: EventLog,
@@ -336,6 +337,7 @@ fn retain_manager(
         DEFAULT_IDEMPOTENCE_VERSION,
         Ttl::MIN,
     )?;
+    let triggers = InMemoryTriggerStoreProvider::new();
     let partition_config = PartitionConfiguration {
         group_id: Arc::from(config.group_id.as_str()),
         max_uncommitted: 1,
@@ -344,15 +346,17 @@ fn retain_manager(
         stall_threshold: config.stall_threshold,
         watermark_version: Arc::new(CachePadded::new(AtomicUsize::new(0))),
         version: keyed_state.version.clone(),
-        trigger_provider: InMemoryTriggerStoreProvider::new(),
-        state_provider: memory_state_provider::<JsonCodec>(
+        state_provider: memory_state_provider::<JsonCodec, _>(
             &keyed_state,
             MemoryDeduplicationStoreProvider::new(),
             MemoryCells::new(),
             MemoryDescriptorIdentityStore::new(),
             MemoryLoader::new(),
             Routes::Unpublished,
-        ),
+            &triggers,
+        )
+        .await?,
+        trigger_provider: triggers,
         timer_slab_size: CompactDuration::new(30),
         timer_semaphores: Arc::new(from_fn(|_| Arc::new(Semaphore::new(1)))),
         telemetry_sender: Telemetry::new().sender(),
@@ -388,12 +392,10 @@ fn pipeline_config() -> Result<PipelineMiddlewareConfiguration> {
 
 fn consumer_config(group: &str) -> Result<ConsumerConfiguration> {
     Ok(ConsumerConfiguration::builder()
-        .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
         .group_id(group)
         .subscribed_topics(vec![TOPIC.to_owned()])
-        .mock(true)
         .probe_port(None)
-        .build()?)
+        .build(&KafkaCluster::mock())?)
 }
 
 fn common_config(subsystem: Option<SubsystemName>) -> Result<CommonConfiguration> {
@@ -432,19 +434,22 @@ async fn start(
         DEFAULT_IDEMPOTENCE_VERSION,
         Ttl::MIN,
     )?;
-    let state = memory_state_provider::<JsonCodec>(
+    let triggers = InMemoryTriggerStoreProvider::new();
+    let state = memory_state_provider::<JsonCodec, _>(
         &keyed_state,
         MemoryDeduplicationStoreProvider::new(),
         MemoryCells::new(),
         MemoryDescriptorIdentityStore::new(),
         MemoryLoader::new(),
         Routes::Unpublished,
-    );
+        &triggers,
+    )
+    .await?;
     Box::pin(initialize_consumer::<_, _, _, JsonCodec, _>(
         config,
         RecordingProvider::new(log),
         PartitionProviders {
-            triggers: InMemoryTriggerStoreProvider::new(),
+            triggers,
             state,
             strategy: Singles,
         },

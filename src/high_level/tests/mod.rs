@@ -1,7 +1,6 @@
 use super::*;
 use crate::EventIdentity;
 use crate::JsonCodec;
-use crate::Key;
 use crate::PeerConfiguration;
 use crate::cassandra::config::CassandraConfigurationBuilder;
 use crate::codec::{BinaryPayload, JsonBinaryCodec, JsonBinaryMessageCodec, UnitCodec};
@@ -24,6 +23,7 @@ use crate::subsystem::SubsystemName;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::Trigger;
 use crate::tracing::init_test_logging;
+use crate::{KafkaCluster, Key};
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
 use lifecycle::subsystem;
@@ -60,19 +60,14 @@ where
     T::Payload: EventIdentity + Clone,
 {
     let mut producer_builder = ProducerConfiguration::builder();
-    producer_builder
-        .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
-        .mock(false);
     if let Some(source) = source_system {
         producer_builder.source_system(source);
     }
 
     let mut consumer_builder = ConsumerConfiguration::builder();
     consumer_builder
-        .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
         .group_id(group_id)
-        .subscribed_topics(&["test-topic".to_owned()])
-        .mock(false);
+        .subscribed_topics(&["test-topic".to_owned()]);
 
     let consumer_builders = ConsumerBuilders {
         consumer: consumer_builder,
@@ -91,12 +86,9 @@ where
     T::Payload: EventIdentity + Clone,
 {
     let mut producer = ProducerConfiguration::builder();
-    producer
-        .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
-        .source_system("peer-requester");
+    producer.source_system("peer-requester");
     let mut consumer = ConsumerConfiguration::builder();
     consumer
-        .bootstrap_servers(vec!["unused-in-mock-mode:9092".to_owned()])
         .group_id(group_id)
         .subscribed_topics(&["test-topic".to_owned()])
         .poll_interval(Duration::from_millis(1));
@@ -236,7 +228,7 @@ fn source_system_uses_the_explicit_value_or_consumer_group() -> Result<()> {
     for (configured, expected) in [(None, group_id), (Some(explicit_source), explicit_source)] {
         let client = create_test_client::<NoOpHandler>(group_id, configured)?;
         assert_eq!(client.source_system(), expected);
-        assert!(client.producer_config().mock);
+        assert!(client.producer_config().kafka.is_mock());
     }
     Ok(())
 }
@@ -345,7 +337,7 @@ impl ClientHandler for BinaryHandler {
     type Codecs = Codecs<JsonBinaryMessageCodec, UnitCodec>;
 }
 
-/// Erased backend selection reads only mock mode. Invalid consumer-only fields
+/// The Kafka cluster selects the backend. Invalid consumer-only fields
 /// remain deferred, so the producer half constructs and subscription reports
 /// the retained configuration error.
 mod lifecycle;

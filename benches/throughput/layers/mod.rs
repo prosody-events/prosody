@@ -8,7 +8,6 @@ use crate::progress::{Measurement, Progress};
 use crate::settings::Settings;
 use crate::workload::Workload;
 use color_eyre::eyre::{Result, bail};
-use prosody::JsonCodec;
 use prosody::cassandra::config::CassandraConfigurationBuilder;
 use prosody::consumer::middleware::CloneProvider;
 use prosody::consumer::middleware::scheduler::SchedulerConfiguration;
@@ -20,6 +19,7 @@ use prosody::high_level::{CassandraHighLevelClient, ConsumerBuilders, Mode};
 use prosody::peer::PeerConfiguration;
 use prosody::producer::ProducerConfiguration;
 use prosody::telemetry::Telemetry;
+use prosody::{JsonCodec, KafkaCluster};
 use rdkafka::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -114,7 +114,8 @@ async fn rdkafka(settings: &Settings, workload: &Workload, group: String) -> Res
 
 /// Runs `ProsodyConsumer::new` with a handler that counts and commits.
 async fn direct(settings: &Settings, workload: &Workload, group: String) -> Result<Measurement> {
-    let config = consumer_config(settings, workload, group).build()?;
+    let kafka = KafkaCluster::new(settings.bootstrap.clone())?;
+    let config = consumer_config(workload, group).build(&kafka)?;
     let progress = Arc::new(Progress::new(workload.messages));
     let max_concurrency = SchedulerConfiguration::builder().build()?.max_concurrency;
     let handler = DirectHandler::new(progress.clone(), settings.handler_delay, max_concurrency);
@@ -141,8 +142,9 @@ async fn high_level(
     group: String,
     mode: Mode,
 ) -> Result<Measurement> {
+    let kafka = KafkaCluster::new(settings.bootstrap.clone())?;
     let consumer_builders = ConsumerBuilders {
-        consumer: consumer_config(settings, workload, group),
+        consumer: consumer_config(workload, group),
         peer: PeerConfiguration::builder()
             .bind_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .build()?,
@@ -150,9 +152,7 @@ async fn high_level(
     };
 
     let mut producer = ProducerConfiguration::builder();
-    producer
-        .bootstrap_servers(settings.bootstrap.clone())
-        .source_system("prosody-bench");
+    producer.source_system("prosody-bench");
 
     let mut cassandra = CassandraConfigurationBuilder::default();
     cassandra.nodes(settings.cassandra.clone());
@@ -163,6 +163,7 @@ async fn high_level(
     let started = Instant::now();
     let client = Box::pin(CassandraHighLevelClient::<BenchHandler>::new(
         cassandra.build()?,
+        &kafka,
         mode,
         &mut producer,
         &consumer_builders,
@@ -177,14 +178,9 @@ async fn high_level(
 
 /// The consumer settings both prosody layers share. Every other field keeps
 /// its `PROSODY_*` environment value or default.
-fn consumer_config(
-    settings: &Settings,
-    workload: &Workload,
-    group: String,
-) -> ConsumerConfigurationBuilder {
+fn consumer_config(workload: &Workload, group: String) -> ConsumerConfigurationBuilder {
     let mut builder = ConsumerConfiguration::builder();
     builder
-        .bootstrap_servers(settings.bootstrap.clone())
         .group_id(group)
         .subscribed_topics([workload.topic.to_string()])
         .probe_port(None);

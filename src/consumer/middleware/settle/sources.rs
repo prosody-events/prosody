@@ -10,6 +10,7 @@ use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
 
 use super::{abort, record_required};
+use crate::batch::EarlierCalls;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::error::RetryAlert;
@@ -23,11 +24,12 @@ use crate::state::session::sealed::{
 /// `record_all` makes it.
 pub(crate) struct RecordedAll(());
 
-/// Shows that the sources can commit. Each dedup record that a success needs
-/// succeeded. A result needs none when the stage restored or the context has
-/// no session. Only this module makes this value, and [`Sources::commit`] is
-/// the only step in settle that commits a source.
-pub(crate) struct Recorded(());
+/// Shows that each dedup record that a result needs succeeded. A result needs
+/// none when the stage restored or the context has no session. Only this
+/// module makes this value. [`Sources::commit`] takes it, and is the only step
+/// in settle that commits a source. A committed transactional batch retires
+/// only with it.
+pub struct Recorded(());
 
 /// The sources that one settle resolves, each with the result of its own
 /// call, in offset order.
@@ -40,6 +42,12 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
 
     /// The result that classifies the sources.
     fn result(&self) -> Result<&O, &E>;
+
+    /// Retire the timer after Kafka commits and all required dedup writes
+    /// succeed. A run of messages has no timer.
+    fn retire_timer(&mut self, _: &Recorded) -> impl Future<Output = bool> + Send {
+        ready(true)
+    }
 
     /// Commits each source in offset order. Returns the result of each call
     /// that settles, and the result of a discarded call, which settles no
@@ -89,6 +97,10 @@ where
 
     fn result(&self) -> Result<&O, &E> {
         self.1.as_ref()
+    }
+
+    fn retire_timer(&mut self, recorded: &Recorded) -> impl Future<Output = bool> + Send {
+        self.0.retire_timer(recorded)
     }
 
     async fn commit(self, _: Recorded) -> (Self::Results, Option<Result<O, E>>) {
@@ -157,7 +169,7 @@ where
 /// records the same ids that admission records from a Committed row.
 pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
     lifecycle: &L,
-    persisted: Persisted,
+    persisted: &Persisted,
     alert: &RetryAlert,
     shutdown: impl Fn() -> bool + Copy + Send + Sync,
 ) -> Option<Recorded> {
@@ -167,8 +179,30 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
     if let Some(count) = NonZeroUsize::new(count) {
         let later = later.ids().map(MessageMarker::new);
         let markers = head.into_iter().chain(later).skip(recorded);
-        record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?;
+        record_all(lifecycle, markers, count, persisted, alert, shutdown).await?;
     }
+    Some(Recorded(()))
+}
+
+/// Records the dedup ids of the earlier calls of a run that a whole
+/// checkpoint completed, in the order of its `Persisted` proof. It skips the
+/// ids that an earlier checkpoint of the run recorded. `completed` is `None`
+/// when the checkpoint completed no call. Returns `None` when shutdown stops
+/// a record.
+pub(super) async fn record_completed<L: StateLifecycle>(
+    lifecycle: &L,
+    completed: Option<(Persisted, EarlierCalls)>,
+    alert: &RetryAlert,
+    shutdown: impl Fn() -> bool + Copy + Send + Sync,
+) -> Option<Recorded> {
+    let Some((persisted, returned)) = completed else {
+        return Some(Recorded(()));
+    };
+    let Some((markers, count)) = returned.unrecorded() else {
+        return Some(Recorded(()));
+    };
+    let all = record_all(lifecycle, markers, count, &persisted, alert, shutdown).await?;
+    lifecycle.attempt_view().run_view().recorded(returned, all);
     Some(Recorded(()))
 }
 
@@ -181,7 +215,7 @@ pub(super) async fn record<L: StateLifecycle + MarkerIdentity>(
 ///
 /// One record runs directly, with no allocation, because it is the record of
 /// each single event.
-pub(super) async fn record_all<L: StateLifecycle>(
+async fn record_all<L: StateLifecycle>(
     lifecycle: &L,
     markers: impl Iterator<Item = MessageMarker> + Send,
     count: NonZeroUsize,
