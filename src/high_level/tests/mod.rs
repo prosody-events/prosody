@@ -337,8 +337,9 @@ impl ClientHandler for BinaryHandler {
     type Codecs = Codecs<JsonBinaryMessageCodec, UnitCodec>;
 }
 
+mod exit;
+
 /// The Kafka cluster selects the backend. Invalid consumer-only fields
 /// remain deferred, so the producer half constructs and subscription reports
 /// the retained configuration error.
-mod exit;
 mod lifecycle;

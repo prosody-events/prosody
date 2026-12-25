@@ -106,12 +106,6 @@ struct Inner {
 }
 
 impl InMemoryTriggerStore {
-    /// Holds the slab rows. Each slab call then waits until the result drops.
-    #[cfg(test)]
-    pub(crate) fn hold_slabs(&self) -> impl Sized + '_ {
-        self.inner.segment_slabs.entry_sync(self.segment.id)
-    }
-
     /// Create a new, empty in-memory trigger store scoped to the given segment.
     #[must_use]
     pub fn new(segment: Segment) -> Self {
@@ -181,6 +175,14 @@ mod test {
     use crate::timers::test_support::test_segment;
     use crate::trigger_store_tests;
     use std::convert::Infallible;
+
+    impl InMemoryTriggerStore {
+        /// Holds the slab index. Each call that uses the index then waits until
+        /// the result drops.
+        pub(crate) fn hold_slabs(&self) -> impl Sized + '_ {
+            self.inner.segment_slabs.entry_sync(self.segment.id)
+        }
+    }
 
     // Run the full suite of TriggerStore compliance tests on this
     // implementation. Low-level tests use InMemoryTriggerStore directly

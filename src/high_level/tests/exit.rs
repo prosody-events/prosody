@@ -6,6 +6,7 @@ use crate::high_level::backend::MemoryClientBackend;
 use crate::high_level::construction::new_with_backend;
 use rdkafka::mocking::MockCluster;
 use std::env;
+use std::future::pending;
 use std::io::{BufRead, BufReader, Write, stdout};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -14,9 +15,6 @@ use std::thread;
 use std::time::Instant;
 use tokio::runtime::Builder;
 use tokio::sync::Notify;
-
-/// The variable that makes [`the_client_shuts_down_during_an_outage`] run.
-const CHILD_VAR: &str = "PROSODY_TEST_EXIT_CHILD";
 
 /// The name of the test that the child process runs.
 const CHILD_TEST: &str = "high_level::tests::exit::the_client_shuts_down_during_an_outage";
@@ -43,9 +41,13 @@ const PARTITIONS: Duration = Duration::from_secs(2);
 /// seconds for the peer router, a second for a transaction call, and a margin.
 const BOUND: Duration = Duration::from_secs(25);
 
-/// Holds one transactional send, and reports the call.
-#[derive(Clone)]
-struct Sender(Arc<Notify>);
+/// Holds one send, reports its call, and waits for the outage. So the
+/// transaction of the call starts in the outage.
+#[derive(Clone, Default)]
+struct Sender {
+    called: Arc<Notify>,
+    outage: Arc<Notify>,
+}
 
 impl FallibleHandler for Sender {
     type Error = Infallible;
@@ -61,15 +63,14 @@ impl FallibleHandler for Sender {
     where
         C: EventContext<Payload = Value>,
     {
-        // The parent sees a client that did not send, because it then has no
-        // transaction and reports no call.
-        if context
-            .send(Topic::from(TOPIC), "output", json!({}))
-            .is_ok()
-        {
-            self.0.notify_one();
+        let held = context.send(Topic::from(TOPIC), "output", json!({}));
+        async move {
+            if held.is_ok() {
+                self.called.notify_one();
+            }
+            self.outage.notified().await;
+            Ok(())
         }
-        ready(Ok(()))
     }
 
     fn on_excise<C>(
@@ -112,8 +113,13 @@ impl ClientHandler for Sender {
 #[test]
 fn a_process_ends_within_the_shutdown_limits_during_an_outage() -> Result<()> {
     let mut child = Command::new(env::current_exe()?)
-        .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD_VAR, "1")
+        .args([
+            CHILD_TEST,
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .stdout(Stdio::piped())
         .spawn()?;
     let output = child
@@ -157,12 +163,11 @@ fn a_process_ends_within_the_shutdown_limits_during_an_outage() -> Result<()> {
 }
 
 /// The child of [`a_process_ends_within_the_shutdown_limits_during_an_outage`].
-/// It does nothing in a normal test run.
+/// `only_selected_inputs_send_in_transactions` in `tests/transactional` proves
+/// that the selected topic sends in a transaction.
 #[test]
+#[ignore = "a_process_ends_within_the_shutdown_limits_during_an_outage runs it"]
 fn the_client_shuts_down_during_an_outage() -> Result<()> {
-    if env::var_os(CHILD_VAR).is_none() {
-        return Ok(());
-    }
     // The program owns its runtime, as `tokio::main` does. The runtime waits
     // for each blocking thread when it drops.
     Builder::new_multi_thread()
@@ -189,13 +194,16 @@ fn the_client_shuts_down_during_an_outage() -> Result<()> {
                 &builders,
             ))
             .await?;
-            let called = Arc::new(Notify::new());
-            Box::pin(client.subscribe(Sender(called.clone()))).await?;
+            let handler = Sender::default();
+            Box::pin(client.subscribe(handler.clone())).await?;
             client
                 .send(Topic::from(TOPIC), "key", json!({ "id": "1" }))
                 .await?;
-            timeout(GUARD, called.notified()).await?;
+            timeout(GUARD, handler.called.notified()).await?;
             cluster.broker_round_trip_time(BROKER, OUTAGE)?;
+            handler.outage.notify_one();
+            // Let the transaction call start and wait for the broker.
+            drop(timeout(Duration::from_secs(2), pending::<()>()).await);
 
             writeln!(stdout(), "{STARTED}")?;
             client.shutdown().await?;
