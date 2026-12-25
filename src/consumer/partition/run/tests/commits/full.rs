@@ -33,7 +33,6 @@ use crate::consumer::middleware::tests::test_support::{
 use crate::consumer::middleware::{
     FallibleCloneProvider, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
 };
-use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::offsets::OffsetTracker;
@@ -387,9 +386,10 @@ async fn dispatch(key: &str, shapes: &[Shape], commit: Option<usize>) -> Result<
         started: Arc::default(),
     };
     let decisions = Decisions::with_limits(&cells, tally.decisions.clone(), limits).await?;
+    let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let coordinator = coordinator(
         flood.transactions.clone(),
-        Assignment::default(),
+        shutdown.clone(),
         decisions,
         row(),
         limits,
@@ -406,13 +406,10 @@ async fn dispatch(key: &str, shapes: &[Shape], commit: Option<usize>) -> Result<
         coordinator,
     );
 
-    let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown_rx = shutdown.subscribe();
     let services = Services {
-        shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
-        assignment: &Assignment::default(),
+        assignment: &shutdown,
     };
     let producer = tally.producer.clone();
     let leaf = LeafHandler::with_tables(flood.clone(), (), producer, FlushBudget::DEFAULT);

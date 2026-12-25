@@ -18,7 +18,6 @@ use opentelemetry::global::meter;
 use opentelemetry::metrics::Histogram;
 use tracing::{Instrument, debug, debug_span};
 
-use super::ShutdownPhase;
 use super::dispatch::{Services, process_event};
 use super::keyed::{Rest, Run, RunBuf};
 use crate::EventIdentity;
@@ -34,6 +33,7 @@ use crate::consumer::{EventHandler, Keyed, Uncommitted};
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
+use crate::producer::transaction::Ownership;
 use crate::state::EventRef;
 use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::EventSession;
@@ -106,7 +106,7 @@ pub(crate) async fn process_run<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let draining = || *services.shutdown_rx.borrow() >= ShutdownPhase::Draining;
+    let draining = || !services.assignment.owned();
     let (mut pending, mut failed) = (Some(Rest::Run(run)), None);
     while let Some(rest) = pending {
         let run = match rest {
@@ -190,7 +190,7 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let calls = RunRecords::new(run, calls, identity, services.shutdown_rx.clone());
+    let calls = RunRecords::new(run, calls, identity, services.assignment.subscribe());
     let key = calls.key().clone();
     if repeats(calls.ids()) {
         let end = <&str>::from(SplitCause::RepeatedId);
@@ -198,11 +198,15 @@ where
         log_split(SplitCause::RepeatedId, calls.head().record());
         return Some(Next::Replay(calls.into_sources()));
     }
-    // A stopped partition and an abandoned admission release each record.
-    let admitted = services.recover().await
+    // An ended assignment and an abandoned admission release each record.
+    let admitted = services.assignment.owned()
         && services
             .state_manager
-            .admit(key.clone(), services.timer_manager, services.shutdown_rx)
+            .admit(
+                key.clone(),
+                services.timer_manager,
+                &services.assignment.subscribe(),
+            )
             .await
             == Admission::Fresh;
     if !admitted {

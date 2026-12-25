@@ -17,8 +17,8 @@ use super::selected::{self, Decisions, check_commit_run};
 use super::{Commit, GUARD, Leave, Plan, Publisher, Shared, Tally, filter};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::keyed::Runs;
-use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::error::ErrorCategory;
 use crate::producer::transaction::Ownership;
 use crate::state::manager::PartitionStateManager;
@@ -58,10 +58,10 @@ async fn recover(commit: Commit, length: usize) -> Result<()> {
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shared = Shared {
         timers,
-        shutdown_rx: shutdown.subscribe(),
-        assignment: Assignment::default(),
+        assignment: shutdown.clone(),
     };
     let manager = decisions.owner(dedup.clone(), segment, broker, &shared.assignment)?;
+    manager.recover(&shared.timers).await?;
     let publisher = Publisher {
         plan: Plan {
             at: 0,
@@ -116,8 +116,6 @@ async fn recover(commit: Commit, length: usize) -> Result<()> {
         timeout(GUARD, first.shutdown()).await?.is_none(),
         "the old owner committed the source"
     );
-    // The next admission must observe the stopped coordinator.
-    ensure!(!shared.services(&manager).recover().await);
     ensure!(!shared.assignment.owned(), "the partition did not stop");
 
     broker.expire();
@@ -143,7 +141,7 @@ async fn recover(commit: Commit, length: usize) -> Result<()> {
         resume(&script, &ids, &dedup, &handler, shared.services(&next)),
     )
     .await??;
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     check_redelivery(&tally, &ids)
 }
 

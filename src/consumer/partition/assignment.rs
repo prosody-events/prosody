@@ -24,8 +24,8 @@ const GRACE_FIFTHS: u32 = 4;
 #[derive(Clone, Debug, Default)]
 pub struct Assignment {
     phase: watch::Sender<ShutdownPhase>,
-    /// The writes of the segment row, which can outlive the partition task.
-    writes: TaskTracker,
+    /// The tasks that can outlive the partition task.
+    tasks: TaskTracker,
 }
 
 impl Assignment {
@@ -34,13 +34,12 @@ impl Assignment {
         self.phase.subscribe()
     }
 
-    /// Waits until no write of the segment row runs, then terminates. Call it
-    /// after the assignment ended: no write starts then, and one that runs
-    /// ends with its store call.
-    pub(super) async fn finish(&self) {
-        self.writes.close();
-        self.writes.wait().await;
+    /// Terminates, and waits until each tracked task ended. Then nothing of
+    /// this assignment writes to a row that the next one owns.
+    pub(crate) async fn finish(&self) {
         self.advance(ShutdownPhase::Terminating);
+        self.tasks.close();
+        self.tasks.wait().await;
     }
 
     /// Waits for the drain, then cancels the handlers at four fifths of
@@ -56,7 +55,7 @@ impl Assignment {
 
     /// Advances to `phase`. Returns `false` when the assignment already
     /// reached it.
-    pub(super) fn advance(&self, phase: ShutdownPhase) -> bool {
+    pub(crate) fn advance(&self, phase: ShutdownPhase) -> bool {
         let advanced = self.phase.send_if_modified(|current| {
             let later = *current < phase;
             if later {
@@ -89,8 +88,8 @@ impl Ownership for Assignment {
         self.advance(ShutdownPhase::Draining)
     }
 
-    fn track<W: Future + Send>(&self, write: W) -> impl Future<Output = W::Output> + Send {
-        self.writes.track_future(write)
+    fn track<W: Future + Send>(&self, work: W) -> impl Future<Output = W::Output> + Send + use<W> {
+        self.tasks.track_future(work)
     }
 }
 

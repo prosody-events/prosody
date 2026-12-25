@@ -8,7 +8,11 @@ use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Result, WrapErr, ensure};
 use std::future::pending;
+use std::panic::resume_unwind;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+use tokio::sync::mpsc::Receiver;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 /// A handler whose events do not end by themselves. The key selects what the
@@ -19,6 +23,21 @@ struct Busy {
     started: Sender<Key>,
     /// The timer calls that failed before the cancel signal.
     refused: Arc<AtomicUsize>,
+    /// When the flush got the cancel signal.
+    cancelled: Arc<OnceLock<Instant>>,
+}
+
+impl Busy {
+    /// The handler, and the receiver of its started events.
+    fn new() -> (Self, Receiver<Key>) {
+        let (started, events) = channel(RECORD_CAPACITY);
+        let handler = Self {
+            started,
+            refused: Arc::default(),
+            cancelled: Arc::default(),
+        };
+        (handler, events)
+    }
 }
 
 impl EventHandler for Busy {
@@ -56,8 +75,13 @@ impl EventHandler for Busy {
                 }
                 sleep(Duration::from_secs(1)).await;
             },
+            "panic" => resume_unwind(Box::new("the test handler panicked")),
             // A batch flush that ignores its cancel signal.
-            _ => pending().await,
+            _ => {
+                context.on_cancel().await;
+                let _ = self.cancelled.set(Instant::now());
+                pending::<()>().await;
+            }
         }
         message.abort().await;
     }
@@ -83,36 +107,32 @@ impl EventHandler for Busy {
 /// What ends the assignment.
 #[derive(Clone, Copy, Debug)]
 enum Cause {
-    /// The recovery before an event fails.
-    Recovery,
+    /// A transactional batch that cannot finish.
+    Batch,
     /// The client revokes the partition or shuts down.
     Shutdown,
 }
 
 /// The assignment ends while events wait on a store, a timer and a flush. The
-/// partition ends within the shutdown timeout. Until the cancel signal, the
-/// timer scheduler still serves the event that schedules timers.
+/// handlers get the cancel signal at four fifths of the shutdown timeout, and
+/// the partition ends at the timeout. Until the cancel signal, the timer
+/// scheduler still serves the event that schedules timers.
 ///
-/// Falsify: end only the event stream at a stop, or end the scheduler when
-/// the timer stream drops.
+/// Falsify: end only the event stream at a stop, change either time, or end
+/// the scheduler when the timer stream drops.
 #[tokio::test(start_paused = true)]
 async fn an_ended_assignment_stops_within_the_shutdown_timeout() -> Result<()> {
     init_test_logging();
-    for cause in [Cause::Recovery, Cause::Shutdown] {
+    for cause in [Cause::Batch, Cause::Shutdown] {
         end(cause).await.wrap_err_with(|| format!("{cause:?}"))?;
     }
     Ok(())
 }
 
 async fn end(cause: Cause) -> Result<()> {
-    let (started, mut events) = channel(RECORD_CAPACITY);
-    let refused = Arc::<AtomicUsize>::default();
-    let handler = Busy {
-        started,
-        refused: refused.clone(),
-    };
+    let (handler, mut events) = Busy::new();
     let limit = Duration::from_secs(20);
-    let (mut partition, records, gate) = start_gated(handler, limit);
+    let (mut partition, records, gate) = start_gated(handler.clone(), limit);
     gate.outcome.send_replace(Some(Ok(())));
 
     for (offset, key) in ["store", "timer", "flush"].into_iter().enumerate() {
@@ -121,29 +141,58 @@ async fn end(cause: Cause) -> Result<()> {
         timeout(GUARD, events.recv()).await?;
     }
     let stopped = Instant::now();
-    match cause {
-        Cause::Recovery => {
-            gate.failing.store(5, Ordering::Release);
-            gate.fail.notify_one();
-            let failing = create_test_message(3, "failing")?;
-            records.send(ConsumerRecord::Message(failing)).await?;
-        }
-        Cause::Shutdown => {
+    let watermark = match cause {
+        Cause::Batch => {
             partition.assignment.relinquish();
+            timeout(limit * 3, &mut partition.handle).await??;
+            partition.watermark()
         }
-    }
-    let ended = timeout(limit * 3, &mut partition.handle).await;
-    ensure!(ended.is_ok(), "the stopped partition never ended");
+        Cause::Shutdown => timeout(limit * 3, partition.shutdown()).await?,
+    };
+    ensure!(watermark.is_none(), "unfinished work committed");
+    let cancelled = (handler.cancelled.get()).map(|at| at.duration_since(stopped).as_secs());
+    ensure!(
+        cancelled == Some(16),
+        "the cancel signal came at {cancelled:?}"
+    );
     let elapsed = stopped.elapsed();
     ensure!(
-        elapsed <= limit + Duration::from_secs(1),
-        "the stopped partition ended after {elapsed:?}"
+        elapsed.as_secs() == 20,
+        "the partition ended at {elapsed:?}"
     );
-    let refused = refused.load(Ordering::Relaxed);
+    let refused = handler.refused.load(Ordering::Relaxed);
     ensure!(
         refused == 0,
         "the scheduler refused {refused} timer calls before the cancel signal"
     );
-    ensure!(partition.watermark().is_none(), "unfinished work committed");
+    Ok(())
+}
+
+/// A handler panics while a write of the assignment runs. The shutdown still
+/// waits for the write, so the next assignment cannot start before it.
+///
+/// Falsify: return from the shutdown when the partition task panicked.
+#[tokio::test(start_paused = true)]
+async fn a_panic_keeps_the_wait_for_a_write() -> Result<()> {
+    init_test_logging();
+    let (handler, mut events) = Busy::new();
+    let (mut partition, records, gate) = start_gated(handler, GUARD);
+    gate.outcome.send_replace(Some(Ok(())));
+    let (written, write) = oneshot::channel::<()>();
+    let write = partition.assignment.track(write);
+    let message = create_test_message(0, "panic")?;
+    records.send(ConsumerRecord::Message(message)).await?;
+    timeout(GUARD, events.recv()).await?;
+    ensure!(timeout(GUARD, &mut partition.handle).await?.is_err());
+
+    // The join of a finished task cannot repeat, so the shutdown gets a task
+    // that ended in the same way.
+    partition.handle = spawn(async { resume_unwind(Box::new("the test task panicked")) });
+    let mut shutdown = Box::pin(partition.shutdown());
+    let early = timeout(GUARD, &mut shutdown).await;
+    ensure!(early.is_err(), "the shutdown did not wait for the write");
+    drop(written);
+    drop(write.await);
+    timeout(GUARD, shutdown).await?;
     Ok(())
 }

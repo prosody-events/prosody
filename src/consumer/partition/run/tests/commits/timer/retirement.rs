@@ -18,7 +18,6 @@ use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
-use crate::consumer::partition::Assignment;
 use crate::consumer::partition::ShutdownPhase;
 use crate::record::timer_source;
 use crate::state::TimerEventRef;
@@ -115,12 +114,8 @@ impl Fixture {
             Stop::Cleared => decisions.stalling(Stall::Cleared, tally.crashed.clone()),
             Stop::Shutdown => decisions.clone(),
         };
-        let owner = first.owner(
-            dedup.clone(),
-            segment,
-            &tally.broker,
-            &Assignment::default(),
-        )?;
+        let owner = first.owner(dedup.clone(), segment, &tally.broker, &shutdown)?;
+        owner.recover(&timers).await?;
         timers
             .schedule_trigger(Trigger::new(key.clone(), time, kind, Span::current()))
             .await?;
@@ -129,8 +124,7 @@ impl Fixture {
             .ok_or_eyre("the timer never fired")?;
         let original = TimerEventRef::new(kind, time, pending.trigger().tag);
         let event = UncommittedEvent::Timer(pending);
-        let rx = shutdown.subscribe();
-        let process = dispatch(event, &handler, &timers, &owner, &rx, tally);
+        let process = dispatch(event, &handler, &timers, &owner, &shutdown, tally);
         match stop {
             Stop::Cleared => {
                 ensure!(process.await?, "the first owner missed the clear");
@@ -146,7 +140,7 @@ impl Fixture {
                     () = tally.broker.applied() => {}
                     ended = &mut process => bail!("dispatch ended before Kafka committed: {ended:?}"),
                 }
-                shutdown.send_replace(ShutdownPhase::Cancelling);
+                shutdown.advance(ShutdownPhase::Cancelling);
                 ensure!(
                     timeout(GUARD, stream.next()).await?.is_none(),
                     "another timer fired"
@@ -183,13 +177,13 @@ impl Fixture {
         let key = Key::from(KEY);
         let kind = original.timer_type;
         let broker = tally.broker.restarted();
-        let owner = decisions.owner(dedup.clone(), segment, &broker, &Assignment::default())?;
         let (stream, timers, shutdown) = setup_timer_manager_with_store(
             store.clone(),
             ShutdownPhase::default(),
             &Telemetry::new(),
         )
         .await?;
+        let owner = decisions.owner(dedup.clone(), segment, &broker, &shutdown)?;
         timeout(GUARD, owner.recover(&timers)).await??;
         ensure!(
             decisions.saved().await?.is_none(),
@@ -212,11 +206,10 @@ impl Fixture {
                 "the timer changed tags"
             );
             let event = UncommittedEvent::Timer(pending);
-            let rx = shutdown.subscribe();
-            let ended = dispatch(event, &handler, &timers, &owner, &rx, tally).await?;
+            let ended = dispatch(event, &handler, &timers, &owner, &shutdown, tally).await?;
             ensure!(!ended, "the second delivery did not finish");
         }
-        shutdown.send_replace(ShutdownPhase::Cancelling);
+        shutdown.advance(ShutdownPhase::Cancelling);
         tally.check(1, |_| (1, 1), |_| timer_source(segment, &key, original))?;
         ensure!(row.is_none(), "the cleared decision left a slab row");
         ensure!(tag.is_none(), "the cleared decision left timer tag {tag:?}");

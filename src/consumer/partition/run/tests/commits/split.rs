@@ -28,7 +28,6 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
-use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
@@ -359,9 +358,10 @@ async fn split_run(case: Case) -> Result<()> {
     let limits = Limits::new(case.limit)?;
     let decisions = Decisions::with_limits(&cells, tally.decisions.clone(), limits).await?;
     let transactions = client(&tally.broker, limits)?;
+    let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let coordinator = coordinator(
         transactions.clone(),
-        Assignment::default(),
+        shutdown.clone(),
         decisions,
         row(),
         limits,
@@ -379,13 +379,10 @@ async fn split_run(case: Case) -> Result<()> {
         coordinator,
     );
 
-    let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown_rx = shutdown.subscribe();
     let services = Services {
-        shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
-        assignment: &Assignment::default(),
+        assignment: &shutdown,
     };
     let handler = retry(filter(publisher, dedup.clone()))?;
     timeout(GUARD, drain(queue, Runs::new(length), &handler, services)).await?;

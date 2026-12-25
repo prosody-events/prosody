@@ -317,7 +317,7 @@ async fn rejoined(category: ErrorCategory, code: RDKafkaErrorCode) -> Result<()>
     let stopped = !dispatch.owner.owned();
     ensure!(
         stopped != transient,
-        "the coordinator stop is {stopped} after a failed rejoin"
+        "the end of the assignment is {stopped} after a failed rejoin"
     );
     // The first batch, the failed rejoin and, after a retry, the next one.
     let batches = if transient { 3 } else { 2 };
@@ -334,7 +334,7 @@ async fn rejoined(category: ErrorCategory, code: RDKafkaErrorCode) -> Result<()>
 async fn stops(dispatch: &Dispatch) -> Result<()> {
     ensure!(
         !dispatch.owner.owned(),
-        "the coordinator stop is false on a stopped partition"
+        "the client still owns the stopped partition"
     );
     let begins = dispatch.broker.begins();
     let next = dispatch.again(EVENT + 1).await?;

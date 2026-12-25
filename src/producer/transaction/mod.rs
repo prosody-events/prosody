@@ -69,10 +69,13 @@ pub(crate) trait Ownership: Send + Sync {
     fn relinquish(&self) -> bool;
 
     /// Keeps this client from starting its next assignment of the partition
-    /// before `write` ends. It tracks each write of the segment row, which can
-    /// outlive the partition task. A late write would replace what the next
-    /// owner read.
-    fn track<W: Future + Send>(&self, write: W) -> impl Future<Output = W::Output> + Send;
+    /// before `work` ends. Track the work that can outlive the partition task
+    /// and that writes to a row of the partition, such as the decision write
+    /// of a batch task.
+    fn track<W: Future + Send>(
+        &self,
+        work: W,
+    ) -> impl Future<Output = W::Output> + Send + use<Self, W>;
 }
 
 /// The transactional producers of one client.

@@ -204,22 +204,6 @@ pub(super) async fn recover<H>(
         }
     }
 
-    let cost = || {
-        let (reads, writes) = (&store.reads, &store.writes);
-        let count = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
-        (count(reads), count(writes), broker.begins())
-    };
-    let before = cost();
-    let again = recovering.recover(&restarted.cell, restarted.segment, restarted.dedup, &timers);
-    again
-        .await
-        .map_err(|error| eyre!("the next dispatch did not recover: {error}"))?;
-    ensure!(
-        cost() == before,
-        "the hook before the next dispatch changed the reads, writes and begins from {before:?} \
-         to {:?}",
-        cost()
-    );
     let selected = recovering.call_limit().is_some();
     ensure!(
         selected == (store.mode == Mode::Selected),

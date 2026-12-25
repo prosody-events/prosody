@@ -16,15 +16,15 @@ use bytes::Bytes;
 use color_eyre::eyre::{Result, bail, ensure};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::super::{Adapter, COUNT, IDENTITY, registry};
 use super::{KEY, SENDS};
 use crate::Topic;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
-use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::coordinator::Settings;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
@@ -60,16 +60,15 @@ pub(super) enum Stall {
     Cleared,
 }
 
-/// The timers and the shutdown signal that each owner of the partition
-/// shares, and the assignment of the current owner.
+/// The timers that each owner of the partition shares, and the assignment of
+/// the current owner.
 pub(super) struct Shared {
     pub(super) timers: TimerManager<Adapter>,
-    pub(super) shutdown_rx: watch::Receiver<ShutdownPhase>,
     pub(super) assignment: Assignment,
 }
 
 impl Shared {
-    /// The same timers and signal for the next owner, which has an assignment
+    /// The same timers for the next owner, which has an assignment
     /// of its own.
     pub(super) fn next(self) -> Self {
         Self {
@@ -81,7 +80,6 @@ impl Shared {
     /// The services of an owner whose state manager is `manager`.
     pub(super) fn services<'a, M>(&'a self, manager: &'a M) -> Services<'a, Adapter, M> {
         Services {
-            shutdown_rx: &self.shutdown_rx,
             timer_manager: &self.timers,
             state_manager: manager,
             assignment: &self.assignment,
@@ -231,8 +229,11 @@ impl DecisionStore for Decisions {
     }
 
     async fn write(&self, key: SegmentKey, bytes: Bytes) -> Result<(), Self::Error> {
-        let stall = (self.stalls.as_ref()).filter(|(stall, _)| {
-            matches!(stall, Stall::Clearing | Stall::Cleared) == bytes.is_empty()
+        // Recovery clears an idle row before the first decision.
+        let retires = bytes.is_empty() && !self.log.lock().is_empty();
+        let stall = (self.stalls.as_ref()).filter(|(stall, _)| match stall {
+            Stall::Clearing | Stall::Cleared => retires,
+            Stall::Deciding | Stall::Decided => !bytes.is_empty(),
         });
         if let Some((Stall::Deciding | Stall::Clearing, crashed)) = stall {
             crashed.notify_one();

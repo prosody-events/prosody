@@ -20,8 +20,8 @@ use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDedup
 use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
-use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::loader::MessageLoader;
 use crate::producer::transaction::Ownership;
 use crate::state::manager::PartitionStateManager;
@@ -87,8 +87,7 @@ async fn stopped(failure: Failure) -> Result<()> {
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shared = Shared {
         timers,
-        shutdown_rx: shutdown.subscribe(),
-        assignment: Assignment::default(),
+        assignment: shutdown.clone(),
     };
 
     match failure {
@@ -98,6 +97,7 @@ async fn stopped(failure: Failure) -> Result<()> {
         Failure::Commit => tally.broker.fail_commits(true),
     }
     let manager = decisions.owner(dedup.clone(), segment, &tally.broker, &shared.assignment)?;
+    manager.recover(&shared.timers).await?;
     let process = drain(queue, None, &handler, shared.services(&manager));
     timeout(GUARD, process).await?;
     let called = tally.calls.lock().clone();
@@ -136,6 +136,7 @@ async fn stopped(failure: Failure) -> Result<()> {
     broker.expire();
     let shared = shared.next();
     let next = decisions.owner(dedup.clone(), segment, &broker, &shared.assignment)?;
+    next.recover(&shared.timers).await?;
     resume(&script, &ids, &dedup, &handler, shared.services(&next)).await?;
     let called = tally.calls.lock().clone();
     ensure!(called == expected, "the handler calls are {called:?}");
@@ -144,7 +145,7 @@ async fn stopped(failure: Failure) -> Result<()> {
         |index| (expected.iter().filter(|&&call| call == index).count(), 1),
         |index| ids[index],
     )?;
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 

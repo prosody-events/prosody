@@ -137,8 +137,9 @@ async fn idle_rows(dispatch: &Dispatch, owner: &Broker, name: &str) -> Result<()
     Ok(())
 }
 
-/// Recovers the idle row of `store` and checks its cost: one read, no write
-/// and no transaction.
+/// Recovers the idle row of `store` and checks its cost: one read, one
+/// clear with a producer, and no transaction. The clear replaces a decision
+/// that a failed write of the last owner can still make visible.
 async fn settles(dispatch: &Dispatch, owner: &Broker, store: &Gated, case: &str) -> Result<()> {
     let begins = owner.begins();
     let never = pending::<Result<()>>();
@@ -153,7 +154,7 @@ async fn settles(dispatch: &Dispatch, owner: &Broker, store: &Gated, case: &str)
         store.writes.load(Ordering::SeqCst),
     );
     ensure!(
-        (reads, writes) == (1, 0),
+        (reads, writes) == (1, usize::from(store.mode != Mode::NoProducer)),
         "{case}: an idle row cost {reads} reads and {writes} writes"
     );
     ensure!(

@@ -283,7 +283,7 @@ impl Ownership for Owner {
         !self.lost.swap(true, Ordering::SeqCst)
     }
 
-    fn track<W: Future + Send>(&self, write: W) -> impl Future<Output = W::Output> + Send {
+    fn track<W: Future + Send>(&self, write: W) -> impl Future<Output = W::Output> + Send + use<W> {
         write
     }
 }

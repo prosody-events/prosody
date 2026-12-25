@@ -365,7 +365,9 @@ impl<D: PeerDirectory> PeerRuntime<D> {
         match timeout(TEARDOWN, &mut listener).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => error!(%error, "the peer listener task did not exit cleanly"),
-            Err(_) => debug!("Prosody closed the peer connections that did not end at shutdown."),
+            Err(_) => debug!(
+                "Some peer connections did not end in time. The shutdown continues without them."
+            ),
         }
         deregistered
     }

@@ -36,8 +36,8 @@ use crate::batch::CallLimitError;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::keyed::Runs;
-use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::decision::limits::TRANSACTION;
 use crate::error::ErrorCategory;
 use crate::state::manager::PartitionStateManager;
@@ -270,8 +270,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shared = Shared {
         timers,
-        shutdown_rx: shutdown.subscribe(),
-        assignment: Assignment::default(),
+        assignment: shutdown.clone(),
     };
     let handler = retry(filter(publisher.clone(), stalling.clone()))?;
     let runs = Runs::new(length);
@@ -281,6 +280,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
             Some(Point::Record(_)) | None => decisions.clone(),
         };
         let manager = store.owner(stalling, segment, &tally.broker, &shared.assignment)?;
+        manager.recover(&shared.timers).await?;
         let process = drain(queue, runs, &handler, shared.services(&manager));
         until_crash(process, &tally, plan).await?;
     } else {
@@ -331,7 +331,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
         progress == settled,
         "the first owner committed the offsets up to {progress:?}, expected {settled:?}"
     );
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     check_case(&case, &tally, &ids, &decisions).await
 }
 

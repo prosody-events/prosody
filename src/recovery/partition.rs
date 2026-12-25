@@ -109,7 +109,6 @@ where
     }
 }
 
-/// The first call recovers the partition. A later call costs one load.
 impl<F, O, P, S, C, D> Recover<C, D> for Recovering<F, O, P, S>
 where
     F: Factory,
@@ -129,9 +128,6 @@ where
         timers: &TimerManager<T>,
     ) -> Result<(), Self::Error> {
         let parts = &*self.parts;
-        if parts.recovered.get().is_some() {
-            return Ok(());
-        }
         let transactions = match &parts.sending {
             Sending::NoProducer => None,
             Sending::Unselected(transactions) | Sending::Selected(transactions) => {
@@ -162,8 +158,7 @@ where
             )),
             Sending::NoProducer | Sending::Unselected(_) => None,
         };
-        // Only the first recovery of an assignment comes here, before any
-        // dispatch, and a failed one stops the partition. So the set
+        // The partition recovers once, before any dispatch. So the set
         // succeeds.
         drop(parts.recovered.set(coordinator));
         Ok(())

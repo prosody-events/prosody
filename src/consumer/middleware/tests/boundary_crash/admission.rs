@@ -48,7 +48,6 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
         UncommittedEvent::Message(message),
         &handler,
         Services {
-            shutdown_rx: &shutdown.subscribe(),
             timer_manager: &timers,
             state_manager: &manager,
             assignment: &Assignment::default(),
@@ -64,7 +63,7 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
         tracker.shutdown().await.is_some(),
         "admission did not commit the source"
     );
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 

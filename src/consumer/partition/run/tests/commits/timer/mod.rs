@@ -17,7 +17,6 @@ use futures::StreamExt;
 use quickcheck::QuickCheck;
 use serde_json::Value;
 use tokio::select;
-use tokio::sync::watch;
 use tokio::time::timeout;
 use tracing::Span;
 use uuid::Uuid;
@@ -251,27 +250,26 @@ async fn timer_commit(
         tally: tally.clone(),
     };
     let raw = MemoryCellStore::new(MemoryCells::new());
-    let shutdown_rx = shutdown.subscribe();
     let handler = retry(Reloading {
         inner: filter(publisher, dedup.clone()),
         reload: fired.reload,
     })?;
     let segment = fired.segment;
     if selected {
-        let assignment = Assignment::default();
         let cells = selected::cells(&raw, false)?;
         let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
         let first = match stall {
             Some(stall) => decisions.stalling(stall, tally.crashed.clone()),
             None => decisions.clone(),
         };
-        let manager = first.owner(dedup.clone(), segment, &tally.broker, &assignment)?;
-        let crashed = dispatch(event, &handler, &timers, &manager, &shutdown_rx, &tally).await?;
+        let manager = first.owner(dedup.clone(), segment, &tally.broker, &shutdown)?;
+        manager.recover(&timers).await?;
+        let crashed = dispatch(event, &handler, &timers, &manager, &shutdown, &tally).await?;
         ensure!(crashed == stall.is_some(), "unexpected stop at {stall:?}");
         if stall.is_some() {
             let broker = tally.broker.restarted();
             broker.expire();
-            let next = decisions.owner(dedup.clone(), segment, &broker, &Assignment::default())?;
+            let next = decisions.owner(dedup.clone(), segment, &broker, &shutdown)?;
             restart(
                 &tally, &next, &decisions, &timers, &fired, &dedup, reschedule,
             )
@@ -287,13 +285,13 @@ async fn timer_commit(
                     "recovery left no slab row for the original timer tag"
                 );
             }
-            shutdown.send_replace(ShutdownPhase::Cancelling);
+            shutdown.advance(ShutdownPhase::Cancelling);
             return Ok(());
         }
     } else {
         let loader = MemoryLoader::<Value>::new();
         let manager = test_manager(raw, dedup.clone(), registry()?, segment, (), loader);
-        let ended = dispatch(event, &handler, &timers, &manager, &shutdown_rx, &tally).await?;
+        let ended = dispatch(event, &handler, &timers, &manager, &shutdown, &tally).await?;
         ensure!(!ended, "the dispatch ended with {ended:?}");
     }
 
@@ -314,7 +312,7 @@ async fn timer_commit(
         "the key row holds {replacement:?}, not a replacement of tag {}",
         original.tag
     );
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 
@@ -344,7 +342,7 @@ async fn dispatch<T, S, M>(
     handler: &T,
     timers: &TimerManager<S>,
     manager: &M,
-    shutdown_rx: &watch::Receiver<ShutdownPhase>,
+    assignment: &Assignment,
     tally: &Tally,
 ) -> Result<bool>
 where
@@ -353,10 +351,9 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
 {
     let services = Services {
-        shutdown_rx,
         timer_manager: timers,
         state_manager: manager,
-        assignment: &Assignment::default(),
+        assignment,
     };
     let relation = SpanRelation::default();
     let process = Box::pin(process_event(event, handler, services, IDENTITY, relation));

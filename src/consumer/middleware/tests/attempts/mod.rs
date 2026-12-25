@@ -263,7 +263,7 @@ async fn run(script: Script) -> Result<()> {
         manager
             .admit(key.key.clone(), &timers, &shutdown.subscribe())
             .await;
-        shutdown.send_replace(ShutdownPhase::Cancelling);
+        shutdown.advance(ShutdownPhase::Cancelling);
     }
     let (value, recorded) = match expect {
         Expect::Commit { value, dedup } => (value, dedup),

@@ -129,8 +129,8 @@ async fn upgrade(
             );
             if !matches!(row, Row::Decided) {
                 ensure!(
-                    writes == 0 && after == before,
-                    "idle recovery changed the row or wrote {writes} times"
+                    writes == usize::from(mode != Mode::NoProducer),
+                    "idle recovery wrote {writes} times"
                 );
             }
         }

@@ -49,7 +49,7 @@ pub(super) struct Held<F: Factory> {
     pub(super) request: OwnedMutexGuard<()>,
     /// The longest time to retry a retriable commit or abort.
     pub(super) timeout: Duration,
-    /// Fires when the client stops.
+    /// Fires when the client drops its transactions.
     pub(super) stop: CancellationToken,
 }
 

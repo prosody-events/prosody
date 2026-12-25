@@ -12,6 +12,7 @@ use crate::consumer::kafka_context::PartitionProviders;
 use crate::consumer::middleware::CloneProvider;
 use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
 use crate::kafka::base_config;
+use crate::producer::transaction::Ownership;
 use crate::state::fjall::OwnedPartitions;
 use crate::test_util::TEST_RUNTIME;
 use crate::test_util::kafka::{BOOTSTRAP, consumer, with_topic};
@@ -22,12 +23,13 @@ use std::sync::atomic::Ordering;
 use tokio::time::{interval, timeout};
 use uuid::Uuid;
 
-/// Fail the first or last admission. Kafka already holds both inputs.
-/// The replacement must replay the gap without repeating the committed prefix.
+/// The assignment ends at the first or the last admission. Kafka already holds
+/// both inputs. The replacement must replay the gap without repeating the
+/// committed prefix.
 #[test]
 fn a_failed_partition_resumes_without_another_record() -> Result<()> {
     TEST_RUNTIME.block_on(async {
-        for call in [2, 3] {
+        for admission in [1, 2] {
             let name = format!("resume_{}", Uuid::new_v4());
             with_topic(&name, 1, async |topic| {
                 let producer: FutureProducer = base_config(BOOTSTRAP, None).create()?;
@@ -40,15 +42,14 @@ fn a_failed_partition_resumes_without_another_record() -> Result<()> {
                 }
                 let gate = Arc::new(Gate::default());
                 gate.outcome.send_replace(Some(Ok(())));
-                gate.failing.store(call, Ordering::Release);
-                gate.fail.notify_one();
+                gate.ending.store(admission, Ordering::Release);
                 let handler = TestHandler::new();
                 let client = start_consumer(topic, handler.clone(), gate.clone()).await?;
                 let result = wait_for_processed_offsets(&handler, 2, Duration::from_secs(30)).await;
                 client.shutdown().await;
                 result?;
                 ensure!(*handler.processed_offsets.lock().await == [0, 1]);
-                ensure!(gate.calls.load(Ordering::Acquire) == 5);
+                ensure!(gate.calls.load(Ordering::Acquire) == 2);
                 Ok(())
             })
             .await?;
@@ -57,7 +58,7 @@ fn a_failed_partition_resumes_without_another_record() -> Result<()> {
     })
 }
 
-/// Every partition fails while the store is down, and the first restarts fail
+/// Every assignment ends while the store is down, and the first restarts fail
 /// too. When the store returns, each partition resumes in order in the same
 /// process, and no event runs twice.
 ///
@@ -93,11 +94,14 @@ fn partitions_that_fail_together_resume_when_the_store_returns() -> Result<()> {
 
                 let before = gate.calls.load(Ordering::Acquire);
                 gate.outcome.send_replace(Some(Err(Stopped)));
+                for assignment in &*gate.assignments.lock() {
+                    assignment.relinquish();
+                }
                 send().await?;
-                // One failed admission and two failed restarts of each.
+                // Two failed restarts of each.
                 let mut ticks = interval(Duration::from_millis(50));
                 let failed = async {
-                    while gate.calls.load(Ordering::Acquire) < before + 3 * count {
+                    while gate.calls.load(Ordering::Acquire) < before + 2 * count {
                         ticks.tick().await;
                     }
                 };

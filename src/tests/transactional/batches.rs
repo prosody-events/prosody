@@ -184,7 +184,7 @@ fn a_member_that_gives_up_its_decision_stops_the_partition() -> Result<()> {
         );
         ensure!(
             !dispatch.owner.owned(),
-            "the coordinator stop is false after member 0 gave up"
+            "the assignment is still owned after member 0 gave up"
         );
         Ok(())
     })

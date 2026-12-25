@@ -36,6 +36,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::spawn;
 use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, instrument};
 
 mod assignment;
@@ -240,7 +241,8 @@ impl PartitionManager {
         let heartbeats =
             HeartbeatRegistry::new(format!("{topic}:{partition}"), config.stall_threshold);
         let assignment = Assignment::default();
-        let wind_down = spawn(assignment.clone().wind_down(config.shutdown_timeout));
+        let wind_down =
+            AbortOnDropHandle::new(spawn(assignment.clone().wind_down(config.shutdown_timeout)));
 
         // Spawn the background task for message handling
         let partition_info = PartitionInfo { topic, partition };
@@ -255,12 +257,11 @@ impl PartitionManager {
         let progress = offsets.progress.clone();
         let ended = assignment.clone();
         let handle = spawn(async move {
+            let _wind_down = wind_down;
             handle_messages(config, partition_info, handler, context).await;
             offsets.shutdown().await;
             // A partition can also end because its event stream ended.
-            ended.relinquish();
             ended.finish().await;
-            wind_down.abort();
         });
 
         Self {
@@ -334,6 +335,8 @@ impl PartitionManager {
                 partition = self.partition,
                 "error occurred while shutting down partition: {error:#}"
             );
+            // A panic skipped the end of the task.
+            self.assignment.finish().await;
             return None;
         }
 

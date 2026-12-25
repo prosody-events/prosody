@@ -1,6 +1,7 @@
 use super::*;
 use crate::Topic;
 use crate::consumer::Uncommitted;
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::telemetry::Telemetry;
 use crate::timers::UncommittedTimer;
@@ -15,13 +16,14 @@ use crate::timers::test_support::{
 };
 use crate::timers::uncommitted::UncommittedTriggerGuard;
 use color_eyre::eyre::{OptionExt, Result, eyre};
+use futures::FutureExt;
 use futures::{StreamExt, pin_mut};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::collections::BTreeSet;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Builder;
-use tokio::sync::watch;
 use tokio::task;
 use tokio::time::{self, advance, timeout};
 use tracing::Span;
@@ -117,7 +119,7 @@ async fn test_new_timer_manager_creation() -> Result<()> {
     let store = memory_store(segment.clone());
     let telemetry = Telemetry::new();
 
-    let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
+    let assignment = Assignment::default();
     let config = TimerManagerConfig {
         store,
         telemetry: telemetry.partition_sender(Topic::from("test"), 0),
@@ -126,7 +128,7 @@ async fn test_new_timer_manager_creation() -> Result<()> {
     let result = TimerManager::new(
         config,
         HeartbeatRegistry::test(),
-        shutdown_rx,
+        &assignment,
         test_semaphores(),
     )
     .await;
@@ -238,25 +240,21 @@ async fn actor_exits_at_cancelling() -> Result<()> {
         ))
         .await?;
 
-    // Advancing to Cancelling must terminate the actor. Poll an idempotent
-    // scheduler-reaching op until it observes the closed channel; the await
-    // itself synchronizes with the actor (a nextest timeout is the sole
-    // hang-guard, per TESTING.md — never the assertion).
-    shutdown_tx.send(ShutdownPhase::Cancelling)?;
-    loop {
-        match manager
-            .unschedule(&Key::from("never-scheduled"), time, TimerType::Application)
-            .await
-        {
-            Err(error @ TimerManagerError::Scheduler(TimerSchedulerError::Shutdown)) => {
-                // A retry of a call to an ended actor can never succeed.
-                assert_eq!(error.classify_error(), ErrorCategory::Terminal);
-                break;
-            }
-            Ok(()) => task::yield_now().await,
-            Err(e) => return Err(eyre!("unexpected error awaiting actor exit: {e:#}")),
-        }
-    }
+    // The assignment waits for the actor, so nothing of the actor runs after
+    // it. A retry of a later call can never succeed.
+    let mut finish = pin!(shutdown_tx.finish());
+    assert!(
+        finish.as_mut().now_or_never().is_none(),
+        "the assignment did not wait for its actor"
+    );
+    finish.await;
+    let refused = manager
+        .unschedule(&Key::from("never-scheduled"), time, TimerType::Application)
+        .await;
+    let Err(error @ TimerManagerError::Scheduler(TimerSchedulerError::Shutdown)) = refused else {
+        return Err(eyre!("the actor still served a call: {refused:?}"));
+    };
+    assert_eq!(error.classify_error(), ErrorCategory::Terminal);
     Ok(())
 }
 

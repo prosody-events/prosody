@@ -2,6 +2,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::error;
 
 use aho_corasick::AhoCorasick;
 use async_stream::stream;
@@ -193,8 +194,6 @@ where
         heartbeats,
         assignment,
     } = context;
-    let shutdown_rx = assignment.subscribe();
-
     let mut highest_offset_seen = -1;
 
     let message_events = build_message_stream::<S, P, _>(
@@ -219,19 +218,12 @@ where
             TimerManager::new(
                 config,
                 heartbeats.clone(),
-                shutdown_rx.clone(),
+                &assignment,
                 timer_semaphores.clone(),
             )
         },
     )
     .await?;
-
-    let services = Services {
-        shutdown_rx: &shutdown_rx,
-        timer_manager: &timer_manager,
-        state_manager: &state_manager,
-        assignment: &assignment,
-    };
 
     // The pending batch of an earlier owner finishes before the first
     // admission. A revoke stops recovery, and the next owner recovers again.
@@ -239,8 +231,13 @@ where
     // that does not end.
     let heartbeat = heartbeats.register("event processor");
     tokio::select! {
-        recovered = services.recover() => {
-            if !recovered {
+        recovered = state_manager.recover(&timer_manager) => {
+            if let Err(error) = recovered {
+                error!(
+                    topic = %partition_info.topic,
+                    partition = partition_info.partition,
+                    "Prosody will restart the partition and recover its pending batch. {error:#}"
+                );
                 return None;
             }
         }
@@ -252,7 +249,7 @@ where
         group_id.clone(),
         partition_info.topic,
         partition_info.partition,
-        shutdown_rx.clone(),
+        assignment.subscribe(),
     ));
 
     let timer_events = stream! {
@@ -267,6 +264,11 @@ where
         group_id: group_id.as_ref(),
         topic: partition_info.topic.as_ref(),
         partition: partition_info.partition,
+    };
+    let services = Services {
+        timer_manager: &timer_manager,
+        state_manager: &state_manager,
+        assignment: &assignment,
     };
     strategy
         .process(

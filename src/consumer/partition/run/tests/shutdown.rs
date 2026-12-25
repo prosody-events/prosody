@@ -15,7 +15,6 @@ use color_eyre::eyre::{Result, ensure};
 use futures::join;
 use quickcheck::QuickCheck;
 use serde_json::{Value, from_value};
-use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::Level;
 use uuid::Uuid;
@@ -48,7 +47,7 @@ const OUTAGE: Duration = Duration::from_secs(10);
 pub(super) struct Signal {
     pub(super) at: usize,
     pub(super) phase: ShutdownPhase,
-    pub(super) shutdown: Arc<watch::Sender<ShutdownPhase>>,
+    pub(super) shutdown: Assignment,
 }
 
 /// What a signaled run left: the leaf's calls and apply hooks, the
@@ -235,8 +234,6 @@ pub(super) async fn signaled_run(
         MemoryLoader::<Value>::new(),
     );
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown = Arc::new(shutdown);
-    let shutdown_rx = shutdown.subscribe();
 
     let signal = signal.map(|(at, phase)| Signal {
         at,
@@ -249,16 +246,15 @@ pub(super) async fn signaled_run(
     let ([queue, ..], ids) = events(script, &tracker).await?;
 
     let services = Services {
-        shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
-        assignment: &Assignment::default(),
+        assignment: &shutdown,
     };
     let process = drain(queue, Runs::new(script.limit), &handler, services);
     let cancel = async {
         if let Some(outage) = outage {
             sleep(outage).await;
-            shutdown.send_replace(ShutdownPhase::Cancelling);
+            shutdown.advance(ShutdownPhase::Cancelling);
         }
     };
     timeout(Duration::from_secs(600), async { join!(process, cancel) }).await?;
@@ -276,7 +272,7 @@ pub(super) async fn signaled_run(
         let collection = CollectionId::new(key.clone(), StateType::Application, name);
         residue |= raw.marker_state(&collection).await?.staged.is_some();
     }
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(Signaled {
         calls: leaf.calls.load(Ordering::SeqCst),
         hooks: leaf.hooks.load(Ordering::SeqCst),

@@ -14,8 +14,7 @@ use std::future::{Future, ready};
 /// message dedup store of the partition.
 ///
 /// The partition runs it after its timer manager starts and before the first
-/// admission, and no event dispatches until it returns. The partition runs it
-/// again before each later admission. A later run takes no I/O.
+/// admission, and no event dispatches until it returns.
 pub trait Recover<C: CellStore, D: DeduplicationStore>: Send + Sync {
     /// The error that stops the partition.
     type Error: Error + Send + Sync + 'static;

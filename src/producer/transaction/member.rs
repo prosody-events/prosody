@@ -132,7 +132,7 @@ pub(crate) struct Members<F> {
     /// never holds more producers than the pool size. That includes the
     /// producers that the pool removed and that still close.
     pub(super) producers: Arc<Semaphore>,
-    /// Fires when the client stops.
+    /// Fires when the client drops its transactions.
     pub(super) stop: CancellationToken,
 }
 

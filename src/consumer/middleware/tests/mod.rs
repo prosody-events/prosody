@@ -373,7 +373,7 @@ async fn invalidated_context_commits_its_source() -> color_eyre::Result<()> {
     );
     assert_eq!(ends, (1, 0), "the source commits once");
     assert_eq!(*handler.log.lock(), vec![HookEvent::AfterCommit(Ok(7))]);
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 

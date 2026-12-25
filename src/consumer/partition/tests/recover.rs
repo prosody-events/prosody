@@ -1,7 +1,8 @@
-//! A partition recovers its pending batch before each admission, and a
-//! failed recovery stops the partition.
+//! A partition recovers its pending batch before its first admission, and a
+//! failed recovery ends the assignment.
 
 use super::*;
+use crate::producer::transaction::Ownership;
 use crate::state::EventRef;
 use crate::state::manager::{
     Admission, EventStateScope, PartitionStateManager, PartitionStateProvider,
@@ -10,9 +11,10 @@ use crate::state::session::TerminationWatch;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
 use color_eyre::eyre::{Result, ensure};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 use tokio::time::{interval, timeout};
 
 /// The hang guard of each wait.
@@ -25,11 +27,11 @@ pub(super) struct Gate {
     pub(super) outcome: watch::Sender<Option<Result<(), Stopped>>>,
     /// The recoveries that started.
     pub(super) calls: AtomicUsize,
-    /// The number of the recovery that waits for `fail`, from 1. Zero
-    /// selects none.
-    pub(super) failing: AtomicUsize,
-    /// Ends the selected recovery with [`Stopped`].
-    pub(super) fail: Notify,
+    /// The number of the admission that ends its assignment, from 1, as a
+    /// batch that cannot finish does. Zero selects none.
+    pub(super) ending: AtomicUsize,
+    /// Every assignment so far.
+    pub(super) assignments: Mutex<Vec<Assignment>>,
     /// Whether a recovery returned `Ok`.
     recovered: AtomicBool,
     /// The admissions of the partition.
@@ -56,6 +58,7 @@ pub(super) struct GatedProvider {
 pub(super) struct GatedManager<M> {
     inner: M,
     gate: Arc<Gate>,
+    assignment: Assignment,
 }
 
 /// A [`TestHandler`] that also signals its shutdown.
@@ -80,13 +83,15 @@ where
         triggers: T,
         assignment: Assignment,
     ) -> Result<Self::Manager, Self::AcquireError> {
+        self.gate.assignments.lock().push(assignment.clone());
         let inner = self
             .inner
-            .acquire(topic, partition, triggers, assignment)
+            .acquire(topic, partition, triggers, assignment.clone())
             .await?;
         Ok(GatedManager {
             inner,
             gate: self.gate.clone(),
+            assignment,
         })
     }
 }
@@ -113,11 +118,17 @@ impl<M: PartitionStateManager> PartitionStateManager for GatedManager<M> {
     where
         T: TriggerStore,
     {
-        self.gate.admits.fetch_add(1, Ordering::AcqRel);
+        let admit = self.gate.admits.fetch_add(1, Ordering::AcqRel) + 1;
         if !self.gate.recovered.load(Ordering::Acquire) {
             self.gate.early.fetch_add(1, Ordering::AcqRel);
         }
-        self.inner.admit(key, timers, shutdown)
+        async move {
+            if admit == self.gate.ending.load(Ordering::Acquire) {
+                self.assignment.relinquish();
+                return Admission::Abandoned;
+            }
+            self.inner.admit(key, timers, shutdown).await
+        }
     }
 
     fn recover<'a, T>(
@@ -128,13 +139,8 @@ impl<M: PartitionStateManager> PartitionStateManager for GatedManager<M> {
         T: TriggerStore,
     {
         let mut outcome = self.gate.outcome.subscribe();
-        let call = self.gate.calls.fetch_add(1, Ordering::AcqRel) + 1;
-        let failing = self.gate.failing.load(Ordering::Acquire) == call;
+        self.gate.calls.fetch_add(1, Ordering::AcqRel);
         async move {
-            if failing {
-                self.gate.fail.notified().await;
-                return Err(Stopped);
-            }
             let result = match outcome.wait_for(Option::is_some).await {
                 Ok(result) => (*result).unwrap_or(Err(Stopped)),
                 Err(_) => Err(Stopped),
@@ -301,47 +307,6 @@ async fn a_stopped_recovery_processes_no_events() -> Result<()> {
     );
     let processed = handler.inner.processed_offsets.lock().await.len();
     ensure!(processed == 0, "the partition processed {processed} events");
-    reports_stall(&partition).await?;
-    partition.shutdown().await;
-    Ok(())
-}
-
-/// A recovery that fails before an admission stops the partition, as a
-/// stopped recovery at the assignment does. The partition ends, and no later
-/// event on any key admits, runs, or commits its offset. A message of the
-/// same key that waited for the failed event releases its offset too. The
-/// stall detection reports the partition.
-#[tokio::test]
-async fn a_recovery_error_before_an_admission_stops_the_partition() -> Result<()> {
-    init_test_logging();
-    let (handler, mut shutdown) = signalling();
-    let (partition, records, gate) = start_gated(handler.clone(), Duration::from_secs(1));
-    let message = |offset, key| create_test_message(offset, key).map(ConsumerRecord::Message);
-
-    gate.outcome.send_replace(Some(Ok(())));
-    records.send(message(0, "a")?).await?;
-    wait_for_processed_offsets(&handler.inner, 1, GUARD).await?;
-
-    // The assignment and message 0 recovered. Message 1 waits in its
-    // recovery, so message 2 of the same key waits behind it. Message 3
-    // processes, so message 2 left the stream before the failure.
-    gate.failing.store(3, Ordering::Release);
-    records.send(message(1, "b")?).await?;
-    records.send(message(2, "b")?).await?;
-    records.send(message(3, "c")?).await?;
-    wait_for_processed_offsets(&handler.inner, 2, GUARD).await?;
-    let admits = gate.admits.load(Ordering::Acquire);
-    gate.fail.notify_one();
-    timeout(GUARD, shutdown.wait_for(|ended| *ended))
-        .await
-        .map_err(|_| eyre!("the partition kept running after its recovery failed"))??;
-
-    let later = gate.admits.load(Ordering::Acquire) - admits;
-    ensure!(later == 0, "{later} admissions started after the failure");
-    let processed = handler.inner.processed_offsets.lock().await.clone();
-    ensure!(processed == [0, 3], "the partition processed {processed:?}");
-    let watermark = partition.watermark();
-    ensure!(watermark == Some(0), "the watermark moved to {watermark:?}");
     reports_stall(&partition).await?;
     partition.shutdown().await;
     Ok(())

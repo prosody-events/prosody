@@ -25,7 +25,6 @@ use std::time::Duration;
 use color_eyre::eyre::{Result, ensure};
 use quickcheck::QuickCheck;
 use serde_json::{Value, from_value, json};
-use tokio::sync::watch;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -114,8 +113,6 @@ async fn crash(
     };
     let first = owner(&raw, stalled.clone(), segment)?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown = Arc::new(shutdown);
-    let shutdown_rx = shutdown.subscribe();
     let signal = Signal {
         at: ran,
         phase: ShutdownPhase::Draining,
@@ -124,10 +121,9 @@ async fn crash(
     let handler = stack(Leaf::new(script.clone(), Some(signal)), stalled)?;
     let run = one_run(queue, length)?;
     let services = Services {
-        shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &first,
-        assignment: &Assignment::default(),
+        assignment: &shutdown,
     };
     let alert = RetryAlert::default();
     let process = Box::pin(process_run(run, &handler, services, IDENTITY, &alert));
@@ -143,9 +139,11 @@ async fn crash(
     let before = |index| index < kept && index != recorded;
     check_ids(&dedup, &ids, before, "before admission").await?;
     let state = StateKey::new(segment, Arc::from("k0"));
-    let (_running, next_rx) = watch::channel(ShutdownPhase::Running);
+    let running = Assignment::default();
     for admission in (0..2_u8).filter(|_| admits) {
-        let admitted = next.admit(Arc::from("k0"), &timers, &next_rx).await;
+        let admitted = next
+            .admit(Arc::from("k0"), &timers, &running.subscribe())
+            .await;
         ensure!(
             admitted == Admission::Fresh,
             "admission {admission}: {admitted:?}"
@@ -160,10 +158,9 @@ async fn crash(
     }
 
     let services = Services {
-        shutdown_rx: &next_rx,
         timer_manager: &timers,
         state_manager: &next,
-        assignment: &Assignment::default(),
+        assignment: &running,
     };
     let limit = Runs::new(length).filter(|_| runs);
     redeliver(&script, limit, &dedup, services).await?;
@@ -173,7 +170,7 @@ async fn crash(
         count == (!clean).then(|| json!((0..length).collect::<Vec<_>>())),
         "the next owner: count {count:?}"
     );
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 
@@ -235,10 +232,9 @@ async fn crash_checkpoint(
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let handler = stack(Leaf::new(script.clone(), None), blocking)?;
     let services = Services {
-        shutdown_rx: &shutdown.subscribe(),
         timer_manager: &timers,
         state_manager: &first,
-        assignment: &Assignment::default(),
+        assignment: &shutdown,
     };
     let alert = RetryAlert::default();
     let process = async {
@@ -281,9 +277,11 @@ async fn crash_checkpoint(
     check_ids(&dedup, &ids, before, "before admission").await?;
 
     let next = owner(&raw, dedup.clone(), segment)?;
-    let (_running, next_rx) = watch::channel(ShutdownPhase::Running);
+    let running = Assignment::default();
     for admission in (0..2_u8).filter(|_| admits) {
-        let admitted = next.admit(name.clone(), &timers, &next_rx).await;
+        let admitted = next
+            .admit(name.clone(), &timers, &running.subscribe())
+            .await;
         ensure!(
             admitted == Admission::Fresh,
             "admission {admission}: {admitted:?}"
@@ -298,10 +296,9 @@ async fn crash_checkpoint(
     }
 
     let services = Services {
-        shutdown_rx: &next_rx,
         timer_manager: &timers,
         state_manager: &next,
-        assignment: &Assignment::default(),
+        assignment: &running,
     };
     let counting = Arc::new(Script::one_key(&vec![Step::Count; length], length));
     let limit = Runs::new(length).filter(|_| runs);
@@ -318,7 +315,7 @@ async fn crash_checkpoint(
         count == expected,
         "the next owner: count {count:?}, expected {expected:?}"
     );
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 
