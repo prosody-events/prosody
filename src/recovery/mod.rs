@@ -179,10 +179,7 @@ where
             // A decision write of the last owner can have failed on some
             // replicas only, and appear after this read. The clear is later,
             // so it replaces that decision.
-            return Ok(match self.transactions {
-                Some(_) => writer.write(Update::CLEAR, &alert, lost).await?,
-                None => writer,
-            });
+            return Ok(writer.write(Update::CLEAR, &alert, lost).await?);
         };
         let mut decision = *decision;
         if *decision.version() != self.settings.version {

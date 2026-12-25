@@ -231,6 +231,8 @@ where
     // that does not end.
     let heartbeat = heartbeats.register("event processor");
     tokio::select! {
+        biased;
+        () = assignment.revoked() => return None,
         recovered = state_manager.recover(&timer_manager) => {
             if let Err(error) = recovered {
                 error!(
@@ -241,7 +243,6 @@ where
                 return None;
             }
         }
-        () = assignment.revoked() => return None,
     }
 
     spawn(metrics::run(

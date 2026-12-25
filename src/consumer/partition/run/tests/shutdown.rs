@@ -20,7 +20,8 @@ use tracing::Level;
 use uuid::Uuid;
 
 use super::leaf::Read;
-use super::{COUNT, Leaf, POISON, Script, Step, drain, events, registry, stack, tracker};
+use super::queue::one_run;
+use super::{COUNT, IDENTITY, Leaf, POISON, Script, Step, drain, events, registry, stack, tracker};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::tests::test_support::{
     FlakyMarkerDedup, committed_json_value, paused,
@@ -29,8 +30,10 @@ use crate::consumer::partition::Assignment;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
-use crate::error::ErrorCategory;
+use crate::consumer::partition::run::process_run;
+use crate::error::{ErrorCategory, RetryAlert};
 use crate::loader::MemoryLoader;
+use crate::producer::transaction::Ownership;
 use crate::state::manager::test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::store::CellStore;
@@ -280,5 +283,52 @@ pub(super) async fn signaled_run(
         recorded,
         count,
         residue,
+    })
+}
+
+/// An event or a run that dispatches after its assignment ended calls no
+/// handler and commits no source, because the next owner can already own the
+/// key.
+///
+/// Falsify: admit the event or the run without a check of the assignment.
+#[test]
+fn an_ended_assignment_calls_no_handler() -> Result<()> {
+    paused(async {
+        for runs in [false, true] {
+            let length = 2;
+            let dedup = FlakyMarkerDedup::new(0, ErrorCategory::Transient);
+            let manager = test_manager(
+                MemoryCellStore::new(MemoryCells::new()),
+                dedup.clone(),
+                registry()?,
+                Uuid::new_v4(),
+                (),
+                MemoryLoader::<Value>::new(),
+            );
+            let (_stream, timers, shutdown) = setup_timer_manager().await?;
+            let script = Script::one_key(&vec![Step::Count; length], length);
+            let leaf = Leaf::new(Arc::new(script.clone()), None);
+            let handler = stack(leaf.clone(), dedup)?;
+            let tracker = tracker(length);
+            let ([queue, ..], _) = events(&script, &tracker).await?;
+            let services = Services {
+                timer_manager: &timers,
+                state_manager: &manager,
+                assignment: &shutdown,
+            };
+            shutdown.relinquish();
+            if runs {
+                let (run, alert) = (one_run(queue, length)?, RetryAlert::default());
+                Box::pin(process_run(run, &handler, services, IDENTITY, &alert)).await;
+            } else {
+                drain(queue, None, &handler, services).await;
+            }
+            let calls = leaf.calls.load(Ordering::SeqCst);
+            ensure!(calls == 0, "runs {runs}: the handler ran {calls} times");
+            let watermark = tracker.shutdown().await;
+            ensure!(watermark.is_none(), "runs {runs}: committed {watermark:?}");
+            shutdown.advance(ShutdownPhase::Cancelling);
+        }
+        Ok(())
     })
 }

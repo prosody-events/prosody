@@ -128,10 +128,7 @@ async fn upgrade(
                 "the row after recovery is not idle"
             );
             if !matches!(row, Row::Decided) {
-                ensure!(
-                    writes == usize::from(mode != Mode::NoProducer),
-                    "idle recovery wrote {writes} times"
-                );
+                ensure!(writes == 1, "idle recovery wrote {writes} times");
             }
         }
     }

@@ -34,8 +34,8 @@ impl Assignment {
         self.phase.subscribe()
     }
 
-    /// Terminates, and waits until each tracked task ended. Then nothing of
-    /// this assignment writes to a row that the next one owns.
+    /// Terminates, and waits until each tracked task ended. The next
+    /// assignment starts after it, so no tracked task issues a write then.
     pub(crate) async fn finish(&self) {
         self.advance(ShutdownPhase::Terminating);
         self.tasks.close();
