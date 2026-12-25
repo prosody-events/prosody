@@ -231,15 +231,18 @@ where
     // that does not end.
     let heartbeat = heartbeats.register("event processor");
     tokio::select! {
-        biased;
         () = assignment.revoked() => return None,
         recovered = state_manager.recover(&timer_manager) => {
             if let Err(error) = recovered {
-                error!(
-                    topic = %partition_info.topic,
-                    partition = partition_info.partition,
-                    "Prosody will restart the partition and recover its pending batch. {error:#}"
-                );
+                // A revoke that stops recovery is routine.
+                if assignment.relinquish() {
+                    error!(
+                        topic = %partition_info.topic,
+                        partition = partition_info.partition,
+                        "Prosody will restart the partition and recover its pending batch. \
+                         {error:#}"
+                    );
+                }
                 return None;
             }
         }

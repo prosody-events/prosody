@@ -138,8 +138,11 @@ where
     T: TriggerStore,
 {
     /// Reads the row of `segment` from `store`, and finishes its decided
-    /// batch. Returns the writer of the idle row, so the partition can decide
-    /// its next batch.
+    /// batch. Returns the writer of the row, so the partition can decide its
+    /// next batch.
+    ///
+    /// Clears an idle row, so a late decision of the last owner cannot stay.
+    /// An ordinary partition without a row gets none.
     ///
     /// Each assignment upgrades the segment to V6, even without a producer.
     ///

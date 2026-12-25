@@ -71,7 +71,7 @@ struct Parts<F: Factory, O, P, S> {
     segment: SegmentKey,
     settings: Settings,
     registry: Arc<CollectionDefRegistry>,
-    /// Set by the first recovery that succeeds: the coordinator of a
+    /// Set when recovery succeeds: the coordinator of a
     /// selected partition, and `None` for any other partition.
     recovered: OnceLock<Option<Coordinator<F, O, S>>>,
 }

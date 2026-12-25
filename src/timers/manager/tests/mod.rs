@@ -12,7 +12,8 @@ use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::{InMemoryTriggerStore, memory_store};
 use crate::timers::test_support::{
-    create_test_trigger, setup_timer_manager, setup_timer_manager_at, test_segment, test_semaphores,
+    create_test_trigger, setup_timer_manager, setup_timer_manager_at,
+    setup_timer_manager_with_store, test_segment, test_semaphores,
 };
 use crate::timers::uncommitted::UncommittedTriggerGuard;
 use color_eyre::eyre::{OptionExt, Result, eyre};
@@ -218,14 +219,13 @@ async fn clear_and_schedule_succeeds_while_draining() -> Result<()> {
     Ok(())
 }
 
-/// The actor serves commands through `Draining` but exits at `Cancelling`:
-/// once `Cancelling` is visible, its command channel closes and every
-/// subsequent scheduler-reaching op surfaces `Scheduler(Shutdown)`. The
-/// retained top-of-loop gate bounds the transition race to at most one
-/// command completing after `Cancelling`, so the poll loop terminates.
+/// The actor serves commands through `Draining`. The assignment then ends the
+/// actor and waits for it, so a later call can never succeed.
+///
+/// Falsify: spawn the actor without the assignment.
 #[tokio::test]
-async fn actor_exits_at_cancelling() -> Result<()> {
-    let (_stream, manager, shutdown_tx) = setup_timer_manager_at(ShutdownPhase::Draining).await?;
+async fn an_assignment_waits_for_its_timer_actor() -> Result<()> {
+    let (_stream, manager, assignment) = setup_timer_manager_at(ShutdownPhase::Draining).await?;
 
     let key = Key::from("cancel-exit");
     let time = CompactDateTime::now()?.add_duration(CompactDuration::new(60))?;
@@ -242,7 +242,7 @@ async fn actor_exits_at_cancelling() -> Result<()> {
 
     // The assignment waits for the actor, so nothing of the actor runs after
     // it. A retry of a later call can never succeed.
-    let mut finish = pin!(shutdown_tx.finish());
+    let mut finish = pin!(assignment.finish());
     assert!(
         finish.as_mut().now_or_never().is_none(),
         "the assignment did not wait for its actor"
@@ -255,6 +255,33 @@ async fn actor_exits_at_cancelling() -> Result<()> {
         return Err(eyre!("the actor still served a call: {refused:?}"));
     };
     assert_eq!(error.classify_error(), ErrorCategory::Terminal);
+    Ok(())
+}
+
+/// The assignment ends while a store call of the timer actor never returns.
+///
+/// Falsify: check the phase only between the commands of the actor.
+#[tokio::test(start_paused = true)]
+async fn an_assignment_ends_while_the_timer_store_hangs() -> Result<()> {
+    let store = memory_store(test_segment("hung-store", 300_u32));
+    let (_stream, manager, assignment) =
+        setup_timer_manager_with_store(store.clone(), ShutdownPhase::default(), &Telemetry::new())
+            .await?;
+    let _held = store.operations().hold_slabs();
+    let trigger = create_test_trigger("hung", 60, TimerType::Application)?;
+    let mut call = pin!(manager.schedule(timer_request(&trigger)));
+    let waiting = timeout(Duration::from_secs(1), call.as_mut()).await;
+    assert!(waiting.is_err(), "the store call returned: {waiting:?}");
+
+    timeout(Duration::from_secs(1), assignment.finish()).await?;
+    let ended = timeout(Duration::from_secs(1), call).await?;
+    assert!(
+        matches!(
+            ended,
+            Err(TimerManagerError::Scheduler(TimerSchedulerError::Shutdown))
+        ),
+        "the call ended with {ended:?}"
+    );
     Ok(())
 }
 

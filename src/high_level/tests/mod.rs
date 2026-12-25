@@ -340,4 +340,5 @@ impl ClientHandler for BinaryHandler {
 /// The Kafka cluster selects the backend. Invalid consumer-only fields
 /// remain deferred, so the producer half constructs and subscription reports
 /// the retained configuration error.
+mod exit;
 mod lifecycle;

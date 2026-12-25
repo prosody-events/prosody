@@ -57,7 +57,7 @@ pub(crate) enum Stored {
 pub(crate) enum Pending {
     /// The segment has no row: no owner saved a decision, or the row expired.
     Absent,
-    /// The partition has no decided batch.
+    /// The row is empty: the partition has no decided batch.
     Idle,
     /// The owner must finish this batch. It is boxed, because a decision
     /// keeps one run inline.

@@ -24,7 +24,8 @@ const GRACE_FIFTHS: u32 = 4;
 #[derive(Clone, Debug, Default)]
 pub struct Assignment {
     phase: watch::Sender<ShutdownPhase>,
-    /// The tasks that can outlive the partition task.
+    /// The decision writes and the timer actor. They can outlive the partition
+    /// task.
     tasks: TaskTracker,
 }
 

@@ -106,6 +106,12 @@ struct Inner {
 }
 
 impl InMemoryTriggerStore {
+    /// Holds the slab rows. Each slab call then waits until the result drops.
+    #[cfg(test)]
+    pub(crate) fn hold_slabs(&self) -> impl Sized + '_ {
+        self.inner.segment_slabs.entry_sync(self.segment.id)
+    }
+
     /// Create a new, empty in-memory trigger store scoped to the given segment.
     #[must_use]
     pub fn new(segment: Segment) -> Self {
@@ -176,8 +182,8 @@ mod test {
     use crate::trigger_store_tests;
     use std::convert::Infallible;
 
-    // Run the full suite of TriggerStore compliance tests on this implementation.
-    // Low-level tests use InMemoryTriggerStore directly
+    // Run the full suite of TriggerStore compliance tests on this
+    // implementation. Low-level tests use InMemoryTriggerStore directly
     // High-level tests use TableAdapter<InMemoryTriggerStore>
     // Uses QuickCheck's default test count (no external systems involved)
     trigger_store_tests!(
