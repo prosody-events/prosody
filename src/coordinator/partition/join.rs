@@ -104,12 +104,13 @@ where
         sends: &Arc<Sends>,
         planned: Planned,
     ) -> Result<Link, PartitionError> {
-        if self.stopped() {
-            return Err(PartitionError::Stopped);
-        }
         let records = sends.records();
         let destinations = self.destinations(records, planned)?;
-        let reservation = self.transactions.reserve(records).await;
+        let reservation = select! {
+            biased;
+            () = self.owner.revoked() => return Err(PartitionError::Stopped),
+            reservation = self.transactions.reserve(records) => reservation,
+        };
         let reservation = reservation.inspect_err(|error| {
             if matches!(error, CapacityError::Exceeded) {
                 error!(

@@ -2,9 +2,9 @@
 //!
 //! Each source partition has at most one segment row. Its
 //! `recovery_data` column holds the encoded [`Decision`] of the partition, or
-//! empty bytes when the partition is idle. A missing row is also idle. Only the owner
-//! of the partition reads or writes it, through one [`DecisionWriter`]. The
-//! memory store and the Cassandra store share this contract.
+//! empty bytes when the partition is idle. A missing row is also idle. Only the
+//! owner of the partition reads or writes it, through one [`DecisionWriter`].
+//! The memory store and the Cassandra store share this contract.
 
 use super::limits::Limits;
 use super::{Decision, DecodeError, SegmentKey};
@@ -55,7 +55,9 @@ pub(crate) enum Stored {
 /// The pending work of a segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pending {
-    /// The partition has no decided batch.
+    /// The segment has no row: no owner saved a decision, or the row expired.
+    Absent,
+    /// The row is empty: the partition has no decided batch.
     Idle,
     /// The owner must finish this batch. It is boxed, because a decision
     /// keeps one run inline.
@@ -144,7 +146,7 @@ impl<S: DecisionStore> DecisionWriter<S> {
 /// The pending work that `stored` holds under `limits`.
 fn pending<E>(stored: Stored, limits: Limits) -> Result<Pending, OpenError<E>> {
     match stored {
-        Stored::Missing => Ok(Pending::Idle),
+        Stored::Missing => Ok(Pending::Absent),
         Stored::Null => Err(OpenError::Null),
         Stored::Value(bytes) if bytes.is_empty() => Ok(Pending::Idle),
         Stored::Value(bytes) => Ok(Pending::Decided(Box::new(Decision::decode(bytes, limits)?))),

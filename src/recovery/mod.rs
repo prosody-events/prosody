@@ -14,8 +14,8 @@
 //! - **Replay.** Recovery finishes each decided stage. It sends only surviving
 //!   records again, with their bytes, in a fresh transaction. It saves the new
 //!   offsets in one update before it requests the commit. The batch keeps its
-//!   identity. With no surviving records, recovery skips the transaction.
-//!   It retires all sources in both cases.
+//!   identity. With no surviving records, recovery skips the transaction. It
+//!   retires all sources in both cases.
 //!
 //! An open transaction keeps the proof pending.
 //!
@@ -109,10 +109,9 @@ pub(crate) trait Prove: Send + Sync {
 
 /// The recovery of one source partition.
 pub(crate) struct Recovery<'a, F: Factory, O, P, C, D, T: TriggerStore> {
-    /// The transactional producers of the client. A resend leases one.
-    /// `None` when the client has no producer: recovery then finishes only
-    /// an idle row, and stops on a decided batch.
-    pub(crate) transactions: Option<&'a Transactions<F>>,
+    /// The producers of the client. A resend leases one. Without a producer,
+    /// recovery stops on a decided batch.
+    pub(crate) sending: &'a Sending<F>,
     /// The ownership of the partition. Recovery stops when the client loses
     /// it.
     pub(crate) owner: O,
@@ -139,8 +138,11 @@ where
     T: TriggerStore,
 {
     /// Reads the row of `segment` from `store`, and finishes its decided
-    /// batch. Returns the writer of the idle row, so the partition can decide
-    /// its next batch.
+    /// batch. Returns the writer of the row, so the partition can decide its
+    /// next batch.
+    ///
+    /// Clears an idle row, so a late decision of the last owner cannot stay.
+    /// An ordinary partition without a row gets none.
     ///
     /// Each assignment upgrades the segment to V6, even without a producer.
     ///
@@ -175,14 +177,26 @@ where
                 return Err(RecoveryError::Revoked);
             }
         }
-        let Pending::Decided(decision) = pending else {
-            return Ok(writer);
+        let mut decision = match pending {
+            Pending::Decided(decision) => *decision,
+            // An ordinary partition never creates a row.
+            Pending::Absent if !matches!(self.sending, Sending::Selected(_)) => return Ok(writer),
+            // A decision write of the last owner can have failed on some
+            // replicas only, and appear after this read. The clear is later,
+            // so it replaces that decision. A selected owner writes the row
+            // before its first decision, so a late decision has an absent row
+            // only after the row expired.
+            Pending::Absent | Pending::Idle => {
+                return Ok(writer.write(Update::CLEAR, &alert, lost).await?);
+            }
         };
-        let mut decision = *decision;
         if *decision.version() != self.settings.version {
             return Err(RecoveryError::Version(decision.version().clone()));
         }
-        let transactions = self.transactions.ok_or(RecoveryError::NoProducer)?;
+        let transactions = self
+            .sending
+            .transactions()
+            .ok_or(RecoveryError::NoProducer)?;
 
         loop {
             let targets = Arc::new(Targets::new(segment, &decision)?);
@@ -332,10 +346,6 @@ pub(crate) enum RecoveryError<E: Error + 'static, C: Error + 'static> {
     /// The client lost the partition.
     #[error("the client lost the partition during recovery")]
     Revoked,
-
-    /// The coordinator stopped the partition after a batch gave up.
-    #[error("a transactional batch of this assignment stopped before it finished")]
-    Stopped,
 
     /// The row holds a decided batch, and the client has no producer to
     /// prove or send it.

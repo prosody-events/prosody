@@ -136,8 +136,12 @@ impl Harness {
         self.publications.fail_writes_with(failure);
         let removes = self.publications.removes();
         let acquired = join_all(slots.iter().map(|&(topic, partition)| {
-            let (_, phase) = watch::channel(ShutdownPhase::Running);
-            provider.acquire(Topic::from(TOPICS[topic].0), partition, (), phase)
+            provider.acquire(
+                Topic::from(TOPICS[topic].0),
+                partition,
+                (),
+                Assignment::default(),
+            )
         }))
         .await;
         self.publications.fail_writes_with(None);
@@ -166,11 +170,12 @@ impl Harness {
     }
 
     /// Runs write number `n` through a new session of its assignment. Returns
-    /// whether the commit applied or the attempt stage staged, and whether a cell is
-    /// durable afterwards. A failure returns its error category. The attempt stage
-    /// and the commit repeat a failure until shutdown, so the harness shuts
-    /// its session down after [`STOP_AFTER`] of paused time. A stopped attempt stage
-    /// fails `Terminal`, and a stopped commit fails `Transient`.
+    /// whether the commit applied or the attempt stage staged, and whether a
+    /// cell is durable afterwards. A failure returns its error category. The
+    /// attempt stage and the commit repeat a failure until shutdown, so the
+    /// harness shuts its session down after [`STOP_AFTER`] of paused time. A
+    /// stopped attempt stage fails `Terminal`, and a stopped commit fails
+    /// `Transient`.
     pub(super) async fn write(
         &self,
         write: Write,

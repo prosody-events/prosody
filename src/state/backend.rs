@@ -4,7 +4,7 @@
 use super::store::CellStore;
 use crate::Key;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::Assignment;
 use crate::coordinator::Transactional;
 use crate::error::ClassifyError;
 use crate::state::descriptor_identity::DescriptorIdentityStore;
@@ -15,7 +15,6 @@ use crate::{Partition, Topic};
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, ready};
-use tokio::sync::watch;
 
 /// Bundles partition dependencies behind one type parameter.
 /// This trait exists for type-parameter compression across managers and
@@ -162,13 +161,13 @@ pub trait StateBackendFactory<T>: Clone + Send + Sync + 'static {
     type Backend: StateBackend;
 
     /// Creates the backend for the partition without waiting for any I/O.
-    /// `phase` reports the shutdown phase of the partition.
+    /// `assignment` is the lifecycle of the partition.
     fn for_partition(
         &self,
         topic: Topic,
         partition: Partition,
         triggers: T,
-        phase: watch::Receiver<ShutdownPhase>,
+        assignment: Assignment,
     ) -> Self::Backend;
 }
 
@@ -219,7 +218,7 @@ where
         _topic: Topic,
         _partition: Partition,
         _triggers: T,
-        _phase: watch::Receiver<ShutdownPhase>,
+        _assignment: Assignment,
     ) -> Self::Backend {
         PartitionBackend::new(
             self.dedup.clone(),

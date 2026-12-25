@@ -16,11 +16,16 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::select;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until};
-use tracing::{error, warn};
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{debug, error, warn};
 use validator::Validate;
+
+/// The longest wait for the directory delete, and for the open connections, at
+/// shutdown. A store or a peer that does not answer must not hold the process.
+const TEARDOWN: Duration = Duration::from_secs(5);
 
 mod config;
 mod discovery;
@@ -57,8 +62,8 @@ pub(in crate::peer::router) use tests::start_runtime;
 /// to completion. A dropped shutdown future stops between two steps and leaves
 /// the remaining tasks detached.
 ///
-/// A runtime that is dropped instead still ends: the refresher stops when the
-/// watch channel closes, the listener stops when the one-shot sender drops, the
+/// A runtime that is dropped instead still ends: the refresher aborts, the
+/// listener stops when the one-shot sender drops, the
 /// registry drops when its last [`Arc`] drops, and this peer's entry expires on
 /// its lease. What a plain drop cannot do is wake a parked waiter or wait for a
 /// reservation. This is why shutdown exists.
@@ -76,8 +81,7 @@ pub(crate) struct PeerRuntime<D> {
     /// the two directions stay separate types rather than one that does both.
     directory: D,
     registration: PeerRegistration,
-    stop_refresh: watch::Sender<bool>,
-    refresh: JoinHandle<()>,
+    refresh: AbortOnDropHandle<()>,
     /// Dropping it resolves the listener's shutdown future.
     stop_listener: oneshot::Sender<()>,
     listener: JoinHandle<()>,
@@ -221,20 +225,17 @@ impl<D: PeerDirectory> PreparedPeerRuntime<D> {
             return Err((Box::new(self), error));
         }
         let ttl = self.directory.ttl();
-        let (stop_refresh, stopped) = watch::channel(false);
-        let refresh = tokio::spawn(refresh_registration(
+        let refresh = AbortOnDropHandle::new(tokio::spawn(refresh_registration(
             self.directory.clone(),
             self.registration.clone(),
             self.heartbeats.register("directory refresh"),
             ttl,
-            stopped,
-        ));
+        )));
         Ok(PeerRuntime {
             local: self.local,
             network: self.network,
             directory: self.directory,
             registration: self.registration,
-            stop_refresh,
             refresh,
             stop_listener: self.stop_listener,
             listener: self.listener,
@@ -306,11 +307,12 @@ impl<D: PeerDirectory> PeerRuntime<D> {
     /// The body reads as the order. Three of its steps are where they are for a
     /// reason the code cannot show:
     ///
-    /// - **Join the refresher before the delete.** A refresh that landed after
+    /// - **End the refresher before the delete.** A refresh that landed after
     ///   the delete would republish this peer under a fresh lease and outlive
-    ///   the process. The delete's outcome is returned, but every later step
-    ///   runs whatever it was — a failed delete heals on the lease, and an
-    ///   abandoned teardown does not.
+    ///   the process. A write that the abort interrupts has an earlier
+    ///   timestamp than the delete, so the delete wins. The delete's outcome is
+    ///   returned, but every later step runs whatever it was — a failed delete
+    ///   heals on the lease, and an abandoned teardown does not.
     /// - **Wake every parked request before the listener is joined.** One
     ///   long-lived inbound call could hold tonic's graceful shutdown open, and
     ///   every parked caller would then wait behind it. That call's own frame
@@ -330,7 +332,6 @@ impl<D: PeerDirectory> PeerRuntime<D> {
         let Self {
             directory,
             registration,
-            stop_refresh,
             refresh,
             stop_listener,
             listener,
@@ -340,31 +341,44 @@ impl<D: PeerDirectory> PeerRuntime<D> {
 
         let pending = Arc::clone(&local.registry);
         drop((local, network));
-        // `send_replace` rather than `send`: a refresh task that already exited
-        // leaves no receiver, and that is not a failure.
-        stop_refresh.send_replace(true);
-        if let Err(error) = refresh.await {
+        refresh.abort();
+        if let Err(error) = refresh.await
+            && !error.is_cancelled()
+        {
             error!(%error, "peer registration refresh task did not exit cleanly");
         }
-        let deregistered = directory.deregister(&registration).await;
+        let deregistered = timeout(TEARDOWN, directory.deregister(&registration))
+            .await
+            .unwrap_or_else(|_| {
+                warn!(
+                    peer = %registration.peer,
+                    "The peer directory did not answer at shutdown. The registration of this \
+                     process expires by itself."
+                );
+                Ok(())
+            });
 
         drop(stop_listener);
         pending.terminate();
         drain().await;
-        if let Err(error) = listener.await {
-            error!(%error, "the peer listener task did not exit cleanly");
+        let mut listener = AbortOnDropHandle::new(listener);
+        match timeout(TEARDOWN, &mut listener).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => error!(%error, "the peer listener task did not exit cleanly"),
+            Err(_) => debug!(
+                "Some peer connections did not end in time. The shutdown continues without them."
+            ),
         }
         deregistered
     }
 }
 
-/// Refreshes one registration until shutdown starts.
+/// Refreshes one registration until its task aborts.
 async fn refresh_registration<D: PeerDirectory>(
     directory: D,
     registration: PeerRegistration,
     heartbeat: Heartbeat,
     ttl: RegistrationTtl,
-    mut stopped: watch::Receiver<bool>,
 ) {
     heartbeat.beat();
     let mut refresh_at = Instant::now() + refresh_delay(ttl);
@@ -375,16 +389,6 @@ async fn refresh_registration<D: PeerDirectory>(
                 heartbeat.beat();
                 continue;
             }
-            outcome = stopped.changed() => {
-                if outcome.is_err() {
-                    break;
-                }
-            }
-        }
-        // Checked before every write, so a refresh cannot land after the
-        // shutdown delete and resurrect this peer.
-        if *stopped.borrow() {
-            break;
         }
         // A store failure must never end this task: a dead refresher makes the
         // peer vanish one lease later.

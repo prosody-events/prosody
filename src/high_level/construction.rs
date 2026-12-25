@@ -19,7 +19,7 @@ use crate::telemetry::{Telemetry, spawn_telemetry_emitter};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
-async fn new_with_backend<T, B>(
+pub(super) async fn new_with_backend<T, B>(
     backend: B,
     kafka: &KafkaCluster,
     mode: Mode,

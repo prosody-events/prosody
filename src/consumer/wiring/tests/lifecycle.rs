@@ -174,8 +174,8 @@ async fn failed_activation_rolls_back_and_releases_the_listener() -> Result<()> 
 }
 
 /// A construction that fails after the probe server binds releases the probe
-/// port before it returns. Dropping the server only signals graceful shutdown,
-/// so a caller that retried construction on the same port would find the
+/// port before it returns. Dropping the server only aborts its task, so a
+/// caller that retried construction on the same port would find the
 /// listener still bound.
 ///
 /// An empty subscription makes `subscribe` fail after the bind.

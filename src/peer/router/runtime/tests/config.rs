@@ -17,7 +17,6 @@ use color_eyre::Result;
 use quickcheck::TestResult;
 use quickcheck_macros::quickcheck;
 use std::time::Duration;
-use tokio::sync::watch;
 use tokio::task::yield_now;
 use tokio::time::advance;
 use validator::Validate;
@@ -84,13 +83,11 @@ fn prop_two_lost_refreshes_still_heal_inside_the_lease(seconds: u64) -> TestResu
 async fn heartbeat_checks_preserve_the_refresh_deadline() -> Result<()> {
     let directory = test_directory(Duration::from_mins(1))?;
     let registered = registration(PeerId::new());
-    let (stop, stopped) = watch::channel(false);
     let refresh = tokio::spawn(refresh_registration(
         directory.clone(),
         registered.clone(),
         HeartbeatRegistry::test().register("directory refresh"),
         directory.ttl(),
-        stopped,
     ));
 
     yield_now().await;
@@ -103,8 +100,7 @@ async fn heartbeat_checks_preserve_the_refresh_deadline() -> Result<()> {
         "heartbeat checks postponed the registration refresh"
     );
 
-    stop.send_replace(true);
-    refresh.await?;
+    refresh.abort();
     Ok(())
 }
 

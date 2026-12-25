@@ -2,7 +2,7 @@
 
 use crate::Codec;
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::Assignment;
 use crate::decision::store::{CassandraDecisionStore, DecisionStore};
 use crate::state::cached::Cached;
 use crate::state::cassandra::{
@@ -18,7 +18,6 @@ use crate::state::{MemoryBackend, PartitionBackend, StateBackendFactory};
 use crate::timers::store::TriggerStore;
 use crate::{Partition, Topic};
 use educe::Educe;
-use tokio::sync::watch;
 
 mod transactional;
 
@@ -84,7 +83,7 @@ where
         topic: Topic,
         partition: Partition,
         _triggers: S,
-        phase: watch::Receiver<ShutdownPhase>,
+        assignment: Assignment,
     ) -> Self::Backend {
         let slot = self.client.slot();
         let dedup = self.dedup.create_store(topic, partition, &self.sends.group);
@@ -97,7 +96,7 @@ where
         let cell = Cached::new(slot.clone(), cassandra);
         let routes = self.routes.clone();
         PartitionBackend::new(dedup, self.identity.clone(), cell, slot.into(), routes)
-            .with_transactional(self.sends.for_partition(topic, partition, phase))
+            .with_transactional(self.sends.for_partition(topic, partition, assignment))
     }
 }
 
@@ -149,11 +148,11 @@ where
         topic: Topic,
         partition: Partition,
         _triggers: S,
-        phase: watch::Receiver<ShutdownPhase>,
+        assignment: Assignment,
     ) -> Self::Backend {
         let dedup = self.dedup.create_store(topic, partition, &self.sends.group);
         let cell = MemoryCellStore::new(self.cells.clone());
         PartitionBackend::new(dedup, self.identity.clone(), cell, (), self.routes.clone())
-            .with_transactional(self.sends.for_partition(topic, partition, phase))
+            .with_transactional(self.sends.for_partition(topic, partition, assignment))
     }
 }

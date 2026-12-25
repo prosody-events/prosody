@@ -64,6 +64,17 @@ pub(crate) trait Ownership: Send + Sync {
 
     /// Completes when the client loses the partition.
     fn revoked(&self) -> impl Future<Output = ()> + Send;
+
+    /// Gives up the partition. Returns whether the client still owned it.
+    fn relinquish(&self) -> bool;
+
+    /// Keeps this client from starting its next assignment of the partition
+    /// before `work` ends. The client tracks each decision write of a batch
+    /// task, and the actor that owns the timers of the partition.
+    fn track<W: Future + Send>(
+        &self,
+        work: W,
+    ) -> impl Future<Output = W::Output> + Send + use<Self, W>;
 }
 
 /// The transactional producers of one client.
@@ -112,11 +123,11 @@ impl<F: Factory> Transactions<F> {
             factory.source_system().into(),
         ));
         let size = config.max_concurrent_transactions.get().into();
-        let pool = Pool::builder(Members::new(factory, size))
+        let stop = CancellationToken::new();
+        let pool = Pool::builder(Members::new(factory, size, stop.clone()))
             .max_size(size)
             .queue_mode(QueueMode::Lifo)
             .build()?;
-        let stop = CancellationToken::new();
         spawn(idle::release(pool.clone(), capacity.clone(), stop.clone()));
         Ok(Self {
             pool,
@@ -250,6 +261,7 @@ impl<F: Factory, O: Ownership> Requester<F, O> {
             reservation,
             request,
             timeout: self.timeout,
+            stop: self.pool.manager().stop.clone(),
         }))
     }
 }

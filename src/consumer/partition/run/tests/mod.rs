@@ -35,9 +35,9 @@ use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::keyed::{Gather, Runs, Unit};
-use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::error::{ErrorCategory, RetryAlert};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
@@ -250,12 +250,10 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
         MemoryLoader::<Value>::new(),
     );
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown_rx = shutdown.subscribe();
     let services = Services {
-        shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &shutdown,
     };
 
     let total = script.messages.len();
@@ -305,7 +303,7 @@ async fn run(script: Script) -> Result<Vec<Uuid>> {
     check_leaf(&leaf, &script, &model)?;
     check_sends(&script, &model, &leaf.producer)?;
     check_answers(&script, &ids, &model, &answers(&mut deliveries).await?)?;
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(dedup.recorded().lock().clone())
 }
 

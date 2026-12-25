@@ -18,6 +18,7 @@
 //! once, and each collection that the first owner did not promote gets one
 //! promotion.
 
+mod expiry;
 mod loss;
 mod owner;
 mod retired;
@@ -380,7 +381,9 @@ async fn interrupted(
 async fn decided(store: &Gated, segment: SegmentKey) -> Result<Decision> {
     match DecisionWriter::open(store.inner.clone(), segment, store.limits).await? {
         (_, Pending::Decided(decision)) => Ok(*decision),
-        (_, Pending::Idle) => bail!("the row lost its decision before recovery finished"),
+        (_, Pending::Absent | Pending::Idle) => {
+            bail!("the row lost its decision before recovery finished")
+        }
     }
 }
 

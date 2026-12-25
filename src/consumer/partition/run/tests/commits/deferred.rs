@@ -18,7 +18,6 @@ use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::select;
-use tokio::sync::watch;
 use tokio::time::timeout;
 use tracing::Span;
 use uuid::Uuid;
@@ -39,7 +38,7 @@ use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDef
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::state::manager::PartitionStateManager;
@@ -92,7 +91,7 @@ struct Fixture<S: TriggerStore> {
     past: CompactDateTime,
     segment: Uuid,
     timers: TimerManager<S>,
-    shutdown_rx: watch::Receiver<ShutdownPhase>,
+    assignment: Assignment,
     dedup: MemoryDeduplicationStore,
     tally: Tally,
 }
@@ -109,7 +108,7 @@ async fn reload(writes: bool, traffic: Traffic) -> Result<()> {
         past,
         segment: Uuid::new_v4(),
         timers,
-        shutdown_rx: shutdown.subscribe(),
+        assignment: shutdown.clone(),
         dedup: MemoryDeduplicationStore::new(),
         tally: Tally::default(),
     };
@@ -134,7 +133,7 @@ async fn reload(writes: bool, traffic: Traffic) -> Result<()> {
     };
     let inner = filter(publisher, fixture.dedup.clone());
     fixture.reload_message(inner, stream).await?;
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 
@@ -212,14 +211,14 @@ impl<S: TriggerStore> Fixture<S> {
             Some(stall) => decisions.stalling(stall, tally.crashed.clone()),
             None => decisions.clone(),
         };
-        let owner = selected::partition(
-            &cells,
+        let owner = first.partition(
             dedup.clone(),
             self.segment,
             &tally.broker,
-            first,
             inputs,
+            &self.assignment,
         )?;
+        owner.recover(&self.timers).await?;
         let event = fired(stream.as_mut()).await?;
         let crashed = self.dispatch(event, handler, &owner).await?;
         ensure!(
@@ -234,7 +233,8 @@ impl<S: TriggerStore> Fixture<S> {
         if stall.is_some() {
             let broker = tally.broker.restarted();
             broker.expire();
-            let next = selected::owner(&cells, dedup.clone(), self.segment, &broker, decisions)?;
+            let next = decisions.owner(dedup.clone(), self.segment, &broker, &self.assignment)?;
+            next.recover(&self.timers).await?;
             let event = fired(stream).await?;
             let ended = self.dispatch(event, handler, &next).await?;
             ensure!(!ended, "the retry stopped before completion");
@@ -276,10 +276,9 @@ impl<S: TriggerStore> Fixture<S> {
         M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>,
     {
         let services = Services {
-            shutdown_rx: &self.shutdown_rx,
             timer_manager: &self.timers,
             state_manager: manager,
-            stop: &Stop::new("test-topic".into(), 0),
+            assignment: &self.assignment,
         };
         let event = UncommittedEvent::Timer(event);
         let relation = SpanRelation::default();

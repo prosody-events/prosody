@@ -1,7 +1,7 @@
 //! The members of the pool: the producers that run transactions, and the
 //! slots that hold them between leases.
 
-use super::lease::Failure;
+use super::lease::{Failure, retry};
 use super::{SendError, TransactionConfiguration};
 use crate::Codec;
 use crate::batch::{EnqueueError, Record};
@@ -30,6 +30,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::Span;
 use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
@@ -45,11 +46,14 @@ pub(crate) trait Member: Send + Sync + 'static {
     /// Begins a transaction.
     fn begin(&self) -> KafkaResult<()>;
 
-    /// Commits the transaction. It waits for each enqueued record first.
-    fn commit(&self) -> Result<(), Failure>;
+    /// Commits the transaction. It waits for each enqueued record first. After
+    /// `wait` it fails with [`Failure::Retriable`], and the next call resumes
+    /// the commit.
+    fn commit(&self, wait: Duration) -> Result<(), Failure>;
 
     /// Aborts the transaction. It fails each record that waits for delivery.
-    fn abort(&self) -> Result<(), Failure>;
+    /// It ends its wait as [`Self::commit`] does.
+    fn abort(&self, wait: Duration) -> Result<(), Failure>;
 
     /// Enqueues `record` in the transaction now, with the trace context of
     /// `span`. The returned future resolves to the partition and offset of
@@ -91,12 +95,13 @@ pub(crate) trait Factory: Send + Sync + 'static {
     type Member: Member;
 
     /// Creates member `n` of the pool, and initializes its transactions. Each
-    /// member has a transactional ID that no other producer uses. It can block.
+    /// member has a transactional ID that no other producer uses. It can block
+    /// until `stop` fires.
     ///
     /// # Errors
     ///
     /// Returns the error of the creation or of the initialization.
-    fn create(&self, n: usize) -> KafkaResult<Self::Member>;
+    fn create(&self, n: usize, stop: &CancellationToken) -> KafkaResult<Self::Member>;
 
     /// The source system that each record of its members carries in a
     /// header.
@@ -127,6 +132,8 @@ pub(crate) struct Members<F> {
     /// never holds more producers than the pool size. That includes the
     /// producers that the pool removed and that still close.
     pub(super) producers: Arc<Semaphore>,
+    /// Fires when the client drops its transactions.
+    pub(super) stop: CancellationToken,
 }
 
 /// A value whose drop can block, such as a producer. It drops on a blocking
@@ -186,11 +193,12 @@ impl<T: Send + 'static> Drop for Blocking<T> {
 
 impl<F> Members<F> {
     /// The members that `factory` creates, at most `size` at once.
-    pub(super) fn new(factory: F, size: usize) -> Self {
+    pub(super) fn new(factory: F, size: usize, stop: CancellationToken) -> Self {
         Self {
             factory: Arc::new(factory),
             next: AtomicUsize::new(0),
             producers: Arc::new(Semaphore::new(size)),
+            stop,
         }
     }
 }
@@ -210,9 +218,9 @@ impl<F: Factory> Manager for Members<F> {
             .await
             .map_err(|_| KafkaError::Canceled)?;
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let factory = self.factory.clone();
+        let (factory, stop) = (self.factory.clone(), self.stop.clone());
         run_blocking(move || {
-            factory.create(n).map(|member| Slot {
+            factory.create(n, &stop).map(|member| Slot {
                 member: Some(member),
                 returned: Instant::now(),
                 _permit: permit,
@@ -262,11 +270,15 @@ impl<C: Codec> KafkaFactory<C> {
 impl<C: Codec> Factory for KafkaFactory<C> {
     type Member = ProsodyProducer<C>;
 
-    fn create(&self, n: usize) -> KafkaResult<ProsodyProducer<C>> {
+    fn create(&self, n: usize, stop: &CancellationToken) -> KafkaResult<ProsodyProducer<C>> {
         let mut client = self.client.clone();
         client.set("transactional.id", format!("{}-{n}", self.prefix));
         let producer: FutureProducer<LogContext> = client.create_with_context(LogContext)?;
-        producer.init_transactions(self.timeout)?;
+        retry(
+            |wait| Ok(producer.init_transactions(wait)?),
+            self.timeout,
+            stop,
+        )?;
         Ok(ProsodyProducer {
             send_timeout: Timeout::Never,
             source_system: self.source_system.clone(),
@@ -282,19 +294,17 @@ impl<C: Codec> Factory for KafkaFactory<C> {
     }
 }
 
-/// The commit and the abort pass no timeout. librdkafka then waits at most for
-/// the remaining transaction time, as it recommends.
 impl<C: Codec> Member for ProsodyProducer<C> {
     fn begin(&self) -> KafkaResult<()> {
         self.producer.begin_transaction()
     }
 
-    fn commit(&self) -> Result<(), Failure> {
-        Ok(self.producer.commit_transaction(Timeout::Never)?)
+    fn commit(&self, wait: Duration) -> Result<(), Failure> {
+        Ok(self.producer.commit_transaction(wait)?)
     }
 
-    fn abort(&self) -> Result<(), Failure> {
-        Ok(self.producer.abort_transaction(Timeout::Never)?)
+    fn abort(&self, wait: Duration) -> Result<(), Failure> {
+        Ok(self.producer.abort_transaction(wait)?)
     }
 
     fn enqueue<'a>(

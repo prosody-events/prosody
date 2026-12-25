@@ -8,8 +8,9 @@ use super::broker::Broker;
 use super::dispatch::{Dispatch, EVENT, KEY, Setup};
 use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::Op;
-use crate::consumer::startup::TRANSACTION_TIMEOUT;
+use crate::coordinator::DECISION_LIMIT;
 use crate::decision::store::Pending;
+use crate::producer::transaction::Ownership;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -86,8 +87,9 @@ fn a_stop_during_retirement_keeps_the_decision() -> Result<()> {
     })
 }
 
-/// B expires while A holds the writer. B aborts before it decides, then
-/// publishes once in a fresh transaction without another handler call.
+/// B grows too old for a decision while A holds the writer. B aborts before it
+/// decides, then publishes once in a fresh transaction without another handler
+/// call.
 #[tokio::test(start_paused = true)]
 async fn a_batch_that_expires_while_it_waits_for_the_writer_aborts() -> Result<()> {
     init_test_logging();
@@ -104,13 +106,13 @@ async fn a_batch_that_expires_while_it_waits_for_the_writer_aborts() -> Result<(
 
     let held = broker.hold_aborts().await;
     let aborting = broker.aborting();
-    advance(TRANSACTION_TIMEOUT).await;
+    advance(DECISION_LIMIT).await;
     dispatch.seen.retiring().release();
     select! {
         started = timeout(GUARD, aborting) => started?,
         ended = &mut later => bail!("B finished without an abort: {ended:?}"),
     }
-    ensure!(!coordinator.stopped(), "the timeout stopped the partition");
+    ensure!(dispatch.owner.owned(), "the timeout stopped the partition");
     ensure!(dispatch.decisions.writes() == 2, "B wrote a decision");
     let clearing = dispatch.decisions.clearing();
     clearing.arm(1);

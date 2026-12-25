@@ -45,7 +45,7 @@ pub(crate) async fn admit_registered<S: CellStore>(
             &shutdown.subscribe(),
         )
         .await;
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(admission)
 }
 

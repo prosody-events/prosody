@@ -5,12 +5,14 @@
 //! owns the partition and recovers the batch. The first client keeps its
 //! producers, so its open transaction survives and commits last.
 
-use super::super::broker::{Broker, Owner};
+use super::super::broker::Broker;
 use super::super::dispatch::{Dispatch, Setup, TOPIC};
 use super::super::fixture::{INDEX, LEDGER};
 use super::{Crash, Gated, VERSION, decided, recover, settled, stop_at};
+use crate::consumer::partition::Assignment;
 use crate::decision::limits::Limits;
 use crate::loader::RawRecord;
+use crate::producer::transaction::Ownership;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -76,7 +78,7 @@ async fn lose(loss: Loss) -> Result<()> {
         payload: Some(Box::from(*b"other")),
         headers: Vec::new(),
     };
-    let requester = producers.requester(Owner::default());
+    let requester = producers.requester(Assignment::default());
     let reserved = producers.reserve_raw(from_ref(&other)).await?;
     let open = requester.begin(reserved).await?;
     let open = (open.send(from_ref(&other), drop).await).map_err(|failed| failed.error)?;
@@ -95,7 +97,7 @@ async fn lose(loss: Loss) -> Result<()> {
             Loss::Checkout => client.beginning().await,
             Loss::Decided => client.committing().await,
         }
-        owner.revoke();
+        owner.relinquish();
         drop(held);
         pending::<Result<()>>().await
     };
@@ -121,7 +123,7 @@ async fn lose(loss: Loss) -> Result<()> {
 
     // The client still serves its other partitions.
     let empty: [RawRecord; 0] = [];
-    let later = producers.requester(Owner::default());
+    let later = producers.requester(Assignment::default());
     let lease = later.begin(producers.reserve_raw(&empty).await?).await?;
     lease.commit().await?;
 

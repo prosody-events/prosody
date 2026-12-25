@@ -16,11 +16,17 @@ use crate::producer::transaction::{Coordinates, Factory, Lease, Ownership, Reser
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::{ptr, slice};
 use tokio::select;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{error, warn};
+
+/// The age at which a transaction takes no decision. Kafka starts its clock at
+/// the first record, which is later. So a decided batch has at least half of
+/// [`TRANSACTION_TIMEOUT`] for its decision write and its promotions.
+pub(crate) const DECISION_LIMIT: Duration = Duration::from_secs(TRANSACTION_TIMEOUT.as_secs() / 2);
 
 /// The members of a batch after its freeze, in member order.
 type Members = SmallVec<[Member; INLINE]>;
@@ -114,7 +120,7 @@ where
         };
         let mut slot = Slot {
             guard,
-            stopped: self.stopped.clone(),
+            owner: &self.owner,
         };
         let update = match self.decision(batch, &members, &outputs, started) {
             Ok(update) => update,
@@ -130,8 +136,8 @@ where
         };
         // From this write on, the batch belongs to recovery until it retires.
         let alert = RetryAlert::default();
-        let decide = writer.write(update, &alert, || self.revoked());
-        let Ok(writer) = decide.await else {
+        let decide = writer.write(update, &alert, || self.stopped());
+        let Ok(writer) = self.owner.track(decide).await else {
             warn!(
                 segment = ?self.segment,
                 "The client lost the partition during the decision write of a transactional \
@@ -257,8 +263,8 @@ where
 
         // Keep each run with its member so it can rejoin without a new
         // handler call. After the write starts, only recovery can retry.
-        if started.elapsed() >= TRANSACTION_TIMEOUT {
-            warn!(segment = ?self.segment, "The transaction expired before the decision. Prosody retries the batch.");
+        if started.elapsed() >= DECISION_LIMIT {
+            warn!(segment = ?self.segment, "The transaction is too old for a decision. Prosody retries the batch in a new transaction.");
             return Err(End::Again);
         }
 
@@ -320,7 +326,7 @@ where
     /// Puts `writer` back after every member retired. While another batch
     /// task lives, the row keeps the retired decision, and the next decision
     /// replaces it. Otherwise the row clears.
-    async fn hand_back(&self, slot: &mut Slot<S>, writer: DecisionWriter<S>) {
+    async fn hand_back(&self, slot: &mut Slot<'_, O, S>, writer: DecisionWriter<S>) {
         if self.batches.load(Ordering::Acquire) > 1 {
             *slot.guard = Some(Idle {
                 writer,
@@ -340,7 +346,7 @@ where
         }
         let mut slot = Slot {
             guard: self.writer.clone().lock_owned().await,
-            stopped: self.stopped.clone(),
+            owner: &self.owner,
         };
         // A new batch can start before this task gets the writer.
         let last = self.batches.load(Ordering::Acquire) == 0;
@@ -363,8 +369,8 @@ where
     /// partition first.
     async fn clear(&self, writer: DecisionWriter<S>) -> Option<Idle<S>> {
         let alert = RetryAlert::default();
-        let clear = writer.write(Update::CLEAR, &alert, || self.revoked());
-        let writer = clear.await.ok()?;
+        let clear = writer.write(Update::CLEAR, &alert, || self.stopped());
+        let writer = self.owner.track(clear).await.ok()?;
         Some(Idle {
             writer,
             row: Row::Clear,
