@@ -132,7 +132,7 @@ Pipeline mode retries a transient error without a limit. Deferral lets the other
 |---------------------------|----------------------------------|---------|
 | `PROSODY_MAX_RETRIES`     | Low-latency retries before routing to the failure topic (count) | 3 |
 | `PROSODY_RETRY_BASE`      | Wait this long before first retry (at least 1ms) | 20ms |
-| `PROSODY_RETRY_MAX_DELAY` | Never wait longer than this (at least `PROSODY_RETRY_BASE`) | 5m |
+| `PROSODY_RETRY_MAX_DELAY` | Never wait longer than this (at least `PROSODY_RETRY_BASE`). After an outage, a partition can wait this long before it continues. | 30s |
 
 ## Deferral (Pipeline Mode)
 

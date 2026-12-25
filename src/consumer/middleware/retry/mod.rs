@@ -123,11 +123,16 @@ pub struct RetryConfiguration {
     /// Maximum retry delay. The value must not be below
     /// [`base`](Self::base).
     ///
+    /// A message that waits for its next attempt holds the offsets of its
+    /// partition. So this delay is also the longest time that a partition
+    /// waits after a dependency returns from an outage. Keep it far below the
+    /// stall threshold.
+    ///
     /// Environment variable: `PROSODY_RETRY_MAX_DELAY`
-    /// Default: 5 minutes
+    /// Default: 30 seconds
     #[builder(
         default = "from_duration_env_with_fallback(\"PROSODY_RETRY_MAX_DELAY\", \
-                   Duration::from_mins(5))?",
+                   Duration::from_secs(30))?",
         setter(into)
     )]
     max_delay: Duration,
