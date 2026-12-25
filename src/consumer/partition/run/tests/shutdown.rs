@@ -287,8 +287,8 @@ pub(super) async fn signaled_run(
 }
 
 /// An event or a run that dispatches after its assignment ended calls no
-/// handler and commits no source, because the next owner can already own the
-/// key.
+/// handler and commits no source, because an earlier event of the key can
+/// still wait for recovery.
 ///
 /// Falsify: admit the event or the run without a check of the assignment.
 #[test]

@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering;
 /// The producers of a client.
 const MODES: [Mode; 3] = [Mode::NoProducer, Mode::Unselected, Mode::Selected];
 
-/// For each producer, an idle row costs one read, no reservation
+/// For each producer, an idle row costs what [`settles`] checks, no reservation
 /// and no transaction, also when the client can run two transactions at
 /// once. A decided batch stops a client without a producer and keeps
 /// its row. A client whose input left the selection finishes the batch, and

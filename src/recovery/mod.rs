@@ -181,8 +181,8 @@ where
             // A decision write of the last owner can have failed on some
             // replicas only, and appear after this read. The clear is later,
             // so it replaces that decision. A selected owner writes the row
-            // before its first decision, so no late decision has an absent
-            // row.
+            // before its first decision, so a late decision has an absent row
+            // only after the row expired.
             Pending::Absent | Pending::Idle => {
                 return Ok(writer.write(Update::CLEAR, &alert, lost).await?);
             }

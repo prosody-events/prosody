@@ -55,7 +55,7 @@ pub(crate) enum Stored {
 /// The pending work of a segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pending {
-    /// The segment has no row, so no owner ever saved a decision.
+    /// The segment has no row: no owner saved a decision, or the row expired.
     Absent,
     /// The partition has no decided batch.
     Idle,
