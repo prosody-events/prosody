@@ -219,10 +219,17 @@ fn prop_cassandra_admit_soundness() {
 /// The late write carries the timestamp of the promote that the earlier owner
 /// sent, as a write does that reaches a replica late. Only a test that plays
 /// that owner can set a timestamp. The last write wins, so the evidence
-/// write of this admission hides it.
+/// write of this admission hides it. The evidence of an `earlier` event stays.
 #[tokio::test]
 async fn late_evidence_loses_to_a_restore() -> Result<()> {
     init_test_logging();
+    for earlier in [false, true] {
+        late_evidence(earlier).await?;
+    }
+    Ok(())
+}
+
+async fn late_evidence(earlier: bool) -> Result<()> {
     let fx = fixture().await?;
     let store = fx.bottom_store();
     let dedup = MemoryDeduplicationStore::new();
@@ -233,7 +240,14 @@ async fn late_evidence_loses_to_a_restore() -> Result<()> {
         value_cell(),
         ProvisionalWrite::new(Some(bytes(2)), Committed::new(Some(bytes(1))), event),
     )];
-    let touched = [(c.id().state_type(), c.id().name().clone())].into();
+    let touched: Arc<[_]> = [(c.id().state_type(), c.id().name().clone())].into();
+    let old = EventRef::Message {
+        dedup_id: Uuid::new_v4(),
+    };
+    if earlier {
+        let marker = EventMarker::frozen(old, &[], Vec::new(), &evidence(touched.clone(), None));
+        store.commit_provisional(&c, &marker, &[]).await?;
+    }
     let evidence = evidence(touched, Some(dedup_id));
     let marker = EventMarker::frozen(event, &writes, Vec::new(), &evidence);
     store
@@ -262,6 +276,11 @@ async fn late_evidence_loses_to_a_restore() -> Result<()> {
     ensure!(
         !dedup.exists(dedup_id).await?,
         "late evidence retired the message of a restored stage"
+    );
+    let kept = store.marker_state(c.id()).await?.committed;
+    ensure!(
+        kept.map(|kept| kept.event) == earlier.then_some(old),
+        "the restore kept the wrong evidence"
     );
     let (value, _) = CellRead::<Values>::read(&store, c.id(), value_cell().as_ref()).await?;
     ensure!(value.get() == Some(&bytes(1)), "the restore lost its value");

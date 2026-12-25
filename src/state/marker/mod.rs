@@ -2,8 +2,8 @@
 //! provisional cells that an attempt staged and that no promote or restore
 //! resolved.
 //! `Committed` carries positive commit evidence. Only a promote writes
-//! new evidence. Admission writes the evidence that it read again before it
-//! restores a stage.
+//! new evidence. Before admission restores a stage, it writes again the
+//! evidence that it read.
 //!
 //! The frozen payload lists staged coordinates, clear survivors, and touched
 //! collections. Version 2 adds touched collections, the shared evidence TTL,
@@ -118,7 +118,7 @@ impl CommittedMarker {
     }
 
     /// The marker that writes this evidence again, for `evidence_ttl`.
-    pub(crate) fn marker(&self, evidence_ttl: CompactDuration) -> EventMarker {
+    pub(crate) fn evidence_marker(&self, evidence_ttl: CompactDuration) -> EventMarker {
         EventMarker::from_parts(EventMarkerData {
             version: MarkerVersion::V2,
             stage: self.stage,
@@ -435,9 +435,9 @@ impl EventMarker {
 /// Committed evidence uses the finite dedup TTL, regardless of collection TTLs.
 /// Interrupted settlement leaves the source uncommitted, so redelivery runs
 /// admission. The dedup TTL bounds that redelivery window.
-/// Evidence precedes the dedup row and expires no later than that row.
-/// Thus retained evidence without a dedup row requires recovery of the dedup
-/// record.
+/// Evidence precedes the dedup row. Admission records the dedup id of retained
+/// evidence without a dedup row. A restore can write the evidence again for a
+/// full TTL, so the id can stay recorded for longer than one dedup TTL.
 pub(crate) struct EventEvidence {
     pub(crate) stage: StageId,
     pub(crate) touched: Arc<[(StateType, StateName)]>,

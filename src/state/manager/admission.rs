@@ -250,7 +250,7 @@ where
             .await
     }
 
-    /// Writes the evidence that admission read again, in each collection whose
+    /// Writes again the evidence that admission read, in each collection whose
     /// stage it restores. A promote of the stage can still become visible, and
     /// this newer write hides its evidence. Without it, a later admission takes
     /// that evidence as proof, and retires the source of a restored stage.
@@ -277,7 +277,8 @@ where
                     let (collection, state) = &states[index];
                     let id = collection.id();
                     let evidence = state.committed.as_ref();
-                    let evidence = evidence.map(|entry| entry.marker(self.inner.dedup_ttl));
+                    let evidence =
+                        evidence.map(|entry| entry.evidence_marker(self.inner.dedup_ttl));
                     let step = "replace the commit evidence during admission";
                     admission_step(scope, key, step, Some(id.name()), || {
                         self.inner.cell.replace_evidence(id, evidence.as_ref())

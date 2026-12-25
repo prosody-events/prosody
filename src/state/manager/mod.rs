@@ -177,6 +177,10 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     /// - Admission deletes an uncertified version 1 row in an unregistered
     ///   collection.
     ///
+    /// Before the first abort, admission writes again the Committed row that it
+    /// read, or deletes the row when it read none. This hides the evidence of a
+    /// promote that becomes visible late.
+    ///
     /// Admission then retires each committed source: the message dedup id or
     /// the timer trigger. A permanent store rejection skips its step and does
     /// not block dispatch. Shutdown returns [`Admission::Abandoned`].
