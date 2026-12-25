@@ -28,14 +28,14 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
-use crate::consumer::partition::Stop;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::loader::MemoryLoader;
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
-use crate::tests::transactional::broker::{Owner, client, coordinator};
+use crate::tests::transactional::broker::{client, coordinator};
 use crate::tests::transactional::probes::Watched;
 use crate::timers::test_support::setup_timer_manager;
 
@@ -361,7 +361,7 @@ async fn split_run(case: Case) -> Result<()> {
     let transactions = client(&tally.broker, limits)?;
     let coordinator = coordinator(
         transactions.clone(),
-        Owner::default(),
+        Assignment::default(),
         decisions,
         row(),
         limits,
@@ -385,7 +385,7 @@ async fn split_run(case: Case) -> Result<()> {
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &Assignment::default(),
     };
     let handler = retry(filter(publisher, dedup.clone()))?;
     timeout(GUARD, drain(queue, Runs::new(length), &handler, services)).await?;

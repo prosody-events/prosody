@@ -14,8 +14,8 @@
 //! - **Replay.** Recovery finishes each decided stage. It sends only surviving
 //!   records again, with their bytes, in a fresh transaction. It saves the new
 //!   offsets in one update before it requests the commit. The batch keeps its
-//!   identity. With no surviving records, recovery skips the transaction.
-//!   It retires all sources in both cases.
+//!   identity. With no surviving records, recovery skips the transaction. It
+//!   retires all sources in both cases.
 //!
 //! An open transaction keeps the proof pending.
 //!
@@ -332,10 +332,6 @@ pub(crate) enum RecoveryError<E: Error + 'static, C: Error + 'static> {
     /// The client lost the partition.
     #[error("the client lost the partition during recovery")]
     Revoked,
-
-    /// The coordinator stopped the partition after a batch gave up.
-    #[error("a transactional batch of this assignment stopped before it finished")]
-    Stopped,
 
     /// The row holds a decided batch, and the client has no producer to
     /// prove or send it.

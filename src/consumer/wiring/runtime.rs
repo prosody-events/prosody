@@ -235,8 +235,8 @@ where
 
 /// Releases the probe port, then returns `error` for construction to fail with.
 ///
-/// Dropping a [`ProbeServer`] only signals its graceful shutdown; nothing waits
-/// for the listener to close. A caller that retries construction on the same
+/// Dropping a [`ProbeServer`] only aborts its task; nothing waits for the
+/// listener to close. A caller that retries construction on the same
 /// port would race the old listener, so the failure path waits here instead.
 async fn release_probe(probe_server: Option<ProbeServer>, error: ConsumerError) -> ConsumerError {
     if let Some(server) = probe_server {

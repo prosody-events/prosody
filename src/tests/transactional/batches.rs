@@ -11,13 +11,14 @@
 
 use super::broker::{Broker, Seen};
 use super::dispatch::{Dispatch, EVENT, KEY, Setup, TAG, TOPIC};
-use super::fixture::{GUARD, INDEX, LEDGER};
+use super::fixture::{GUARD, LEDGER};
 use super::handler::Keys;
 use super::oracle::{Call, Op, expect};
 use crate::Key;
 use crate::decision::limits::TRANSACTION;
 use crate::decision::store::Pending;
 use crate::error::ErrorCategory;
+use crate::producer::transaction::Ownership;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -169,7 +170,7 @@ fn a_member_that_gives_up_its_decision_stops_the_partition() -> Result<()> {
         let begins = broker.hold_begins().await;
         drop(aborts);
         dispatch.placed(3).await?;
-        dispatch.owner.revoke();
+        dispatch.owner.relinquish();
         drop(begins);
 
         let handled = finish(&mut dispatch, others).await?;
@@ -182,7 +183,7 @@ fn a_member_that_gives_up_its_decision_stops_the_partition() -> Result<()> {
             "the source of member 0 committed"
         );
         ensure!(
-            dispatch.coordinator.inner().stopped(),
+            !dispatch.owner.owned(),
             "the coordinator stop is false after member 0 gave up"
         );
         Ok(())
@@ -190,8 +191,8 @@ fn a_member_that_gives_up_its_decision_stops_the_partition() -> Result<()> {
 }
 
 /// Batch A fails its Kafka commit while batch B of another key waits for
-/// it. B sends, but it makes no decision, and its transaction aborts. B
-/// restores its staged cells. The row keeps the decision of A for recovery,
+/// it. B makes no decision, and a transaction that it began aborts. No
+/// state change of B is visible. The row keeps the decision of A for recovery,
 /// and neither event settles.
 #[test]
 fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
@@ -200,6 +201,10 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
         let broker = Broker::default();
         let mut setup = Setup::new("tx_batches_failed_commit", broker.clone());
         setup.gated = &[LEDGER];
+        let later_call = Call {
+            key: key(1),
+            ..setup.call()
+        };
         let mut dispatch = Dispatch::start(setup).await?;
         let gate = dispatch.gate(LEDGER)?;
         timeout(GUARD, gate.entered())
@@ -219,26 +224,21 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
         };
         let keys: Vec<&str> = (decision.runs().iter()).map(|run| &*run.key).collect();
         ensure!(
-            keys == [KEY] && broker.begins() == 2,
-            "the row holds the runs of {keys:?} after {} transactions, not the run of A after 2",
-            broker.begins()
+            keys == [KEY],
+            "the row holds the runs of {keys:?}, not the run of A"
         );
         ensure!(
             !dispatch.fixture.recorded(event(1)?).await?,
             "the event of batch B recorded its dedup id"
         );
+        let ends = (broker.commits(), broker.aborts() + 1);
+        ensure!(ends == (1, broker.begins()), "a transaction stays open");
+        let state = expect([&later_call]);
+        let committed = dispatch.fixture.committed(state.keys()).await?;
         ensure!(
-            broker.aborts() == 1,
-            "batch B made {} aborts after batch A failed, not 1",
-            broker.aborts()
+            committed.values().all(Option::is_none),
+            "batch B changed the committed state to {committed:?}"
         );
-        for name in [LEDGER, INDEX] {
-            let staged = dispatch.fixture.provisional(&key(1), name).await?;
-            ensure!(
-                staged == 0,
-                "batch B kept {staged} staged cells of {name} after its abort"
-            );
-        }
         Ok(())
     })
 }

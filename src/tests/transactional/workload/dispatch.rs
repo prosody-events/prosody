@@ -7,7 +7,6 @@
 //! ordinary record to the destination partition and to a control partition.
 //! The gate then opens, and the run reads both partitions.
 
-use super::super::broker::Owner;
 use super::super::fixture::{Fixture, GUARD, LEDGER, index, ledger};
 use super::super::oracle::{Call, Op, State, expect};
 use super::Case;
@@ -24,7 +23,7 @@ use crate::consumer::middleware::tests::test_support::{
     MockEventContext, TestError, create_test_message_from,
 };
 use crate::consumer::middleware::{FallibleHandler, LeafHandler};
-use crate::consumer::partition::Stop;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
@@ -341,7 +340,7 @@ pub(super) struct Started {
 /// the fixture skips an event that it recorded.
 pub(super) async fn start<S: DecisionStore + Clone>(
     fixture: &Fixture,
-    coordinator: Coordinator<Timed<Factory>, Owner, Counted<S>>,
+    coordinator: Coordinator<Timed<Factory>, Assignment, Counted<S>>,
     writer: Writer,
     key: &str,
     event: u128,
@@ -402,18 +401,17 @@ pub(super) async fn coordinator<S: DecisionStore + Clone>(
     transactions: Pool,
     decisions: &Counted<S>,
     segment: SegmentKey,
-) -> Result<Coordinator<Timed<Factory>, Owner, Counted<S>>> {
+) -> Result<Coordinator<Timed<Factory>, Assignment, Counted<S>>> {
     let (writer, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
     if pending != Pending::Idle {
         return Err(eyre!("the segment row is not idle"));
     }
     Ok(Coordinator::new(
         transactions,
-        Owner::default(),
+        Assignment::default(),
         writer,
         segment,
         settings(limits),
-        Stop::new("test-topic".into(), 0),
     ))
 }
 

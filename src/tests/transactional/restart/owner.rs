@@ -1,11 +1,12 @@
 //! The recovering owner of the restart tests: its decision store, its
 //! producer and timer store, and the recovery it runs.
 
-use super::super::broker::{Broker, Owner};
+use super::super::broker::Broker;
 use super::super::dispatch::Dispatch;
 use super::super::fixture::GUARD;
 use super::super::probes::{Decisions, Lost};
 use super::decided;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::ShutdownPhase;
 use crate::coordinator::{Settings, Transactional};
 use crate::decision::SegmentKey;
@@ -60,7 +61,7 @@ pub(super) struct Gated {
     /// The timer store of the partition. It holds the segment version.
     pub(super) triggers: Triggers,
     /// The ownership of the partition. A test revokes it.
-    pub(super) owner: Owner,
+    pub(super) owner: Assignment,
     /// The transactional producers of the client, when the client also
     /// sends for other partitions. Otherwise each recovery has its own.
     pub(super) client: Option<Arc<Transactions<Broker>>>,
@@ -79,7 +80,7 @@ impl Gated {
             mode: Mode::Selected,
             triggers: triggers(SegmentVersion::V5),
             capacity: limits.queue(),
-            owner: Owner::default(),
+            owner: Assignment::default(),
             client: None,
             reads: Arc::default(),
             writes: Arc::default(),

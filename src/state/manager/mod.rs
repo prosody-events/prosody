@@ -21,7 +21,7 @@ mod tests;
 
 #[cfg(test)]
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 #[cfg(test)]
 use crate::coordinator::Transactional;
 use crate::error::ClassifyError;
@@ -188,11 +188,6 @@ pub trait PartitionStateManager: Clone + Send + Sync + 'static {
     where
         T: TriggerStore;
 
-    /// The coordinator signals the event stream even if no new input arrives.
-    fn stop(&self) -> Option<&Stop> {
-        None
-    }
-
     /// The error that stops the partition at [`Self::recover`].
     type RecoverError: Error + Send + Sync + 'static;
 
@@ -242,8 +237,8 @@ pub trait PartitionStateProvider<T>: Clone + Send + Sync + 'static {
 
     /// Acquires the manager for `(topic, partition)` and validates descriptor
     /// identities against the group-wide identity table.
-    /// Passes the partition's `triggers` handle and its shutdown `phase` to
-    /// the backend factory.
+    /// Passes the partition's `triggers` handle and its `assignment` to the
+    /// backend factory.
     ///
     /// # Errors
     ///
@@ -254,7 +249,7 @@ pub trait PartitionStateProvider<T>: Clone + Send + Sync + 'static {
         topic: Topic,
         partition: Partition,
         triggers: T,
-        phase: watch::Receiver<ShutdownPhase>,
+        assignment: Assignment,
     ) -> impl Future<Output = Result<Self::Manager, Self::AcquireError>> + Send + use<'_, Self, T>;
 }
 
@@ -359,10 +354,6 @@ where
             Ok(_) => Admission::Fresh,
             Err(admission) => admission,
         }
-    }
-
-    fn stop(&self) -> Option<&Stop> {
-        self.inner.transactional.stop()
     }
 
     fn recover<'a, T>(

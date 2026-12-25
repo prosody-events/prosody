@@ -38,8 +38,8 @@ use crate::Key;
 use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::ShutdownPhase;
-use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::run::process_run;
@@ -127,7 +127,7 @@ async fn crash(
         shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &first,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &Assignment::default(),
     };
     let alert = RetryAlert::default();
     let process = Box::pin(process_run(run, &handler, services, IDENTITY, &alert));
@@ -163,7 +163,7 @@ async fn crash(
         shutdown_rx: &next_rx,
         timer_manager: &timers,
         state_manager: &next,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &Assignment::default(),
     };
     let limit = Runs::new(length).filter(|_| runs);
     redeliver(&script, limit, &dedup, services).await?;
@@ -238,7 +238,7 @@ async fn crash_checkpoint(
         shutdown_rx: &shutdown.subscribe(),
         timer_manager: &timers,
         state_manager: &first,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &Assignment::default(),
     };
     let alert = RetryAlert::default();
     let process = async {
@@ -301,7 +301,7 @@ async fn crash_checkpoint(
         shutdown_rx: &next_rx,
         timer_manager: &timers,
         state_manager: &next,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &Assignment::default(),
     };
     let counting = Arc::new(Script::one_key(&vec![Step::Count; length], length));
     let limit = Runs::new(length).filter(|_| runs);

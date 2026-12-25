@@ -18,6 +18,7 @@ use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::middleware::retry::RetryHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::ShutdownPhase;
 use crate::record::timer_source;
 use crate::state::TimerEventRef;
@@ -114,7 +115,12 @@ impl Fixture {
             Stop::Cleared => decisions.stalling(Stall::Cleared, tally.crashed.clone()),
             Stop::Shutdown => decisions.clone(),
         };
-        let owner = selected::owner(cells, dedup.clone(), segment, &tally.broker, first)?;
+        let owner = first.owner(
+            dedup.clone(),
+            segment,
+            &tally.broker,
+            &Assignment::default(),
+        )?;
         timers
             .schedule_trigger(Trigger::new(key.clone(), time, kind, Span::current()))
             .await?;
@@ -168,16 +174,16 @@ impl Fixture {
     async fn next(&self, decisions: &Decisions, original: TimerEventRef) -> Result<()> {
         let Self {
             store,
-            cells,
             dedup,
             tally,
+            ..
         } = self;
         let segment = store.segment_id();
         let handler = self.handler()?;
         let key = Key::from(KEY);
         let kind = original.timer_type;
         let broker = tally.broker.restarted();
-        let owner = selected::owner(cells, dedup.clone(), segment, &broker, decisions.clone())?;
+        let owner = decisions.owner(dedup.clone(), segment, &broker, &Assignment::default())?;
         let (stream, timers, shutdown) = setup_timer_manager_with_store(
             store.clone(),
             ShutdownPhase::default(),

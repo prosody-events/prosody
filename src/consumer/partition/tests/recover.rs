@@ -2,47 +2,34 @@
 //! failed recovery stops the partition.
 
 use super::*;
-use crate::consumer::config::startup::MaxUncommitted;
-use crate::consumer::kafka_context::PartitionProviders;
-use crate::consumer::middleware::CloneProvider;
-use crate::consumer::wiring::runtime::{StartupServices, initialize_consumer};
-use crate::kafka::base_config;
 use crate::state::EventRef;
-use crate::state::fjall::OwnedPartitions;
 use crate::state::manager::{
     Admission, EventStateScope, PartitionStateManager, PartitionStateProvider,
 };
 use crate::state::session::TerminationWatch;
-use crate::test_util::{
-    TEST_RUNTIME,
-    kafka::{BOOTSTRAP, consumer, with_topic},
-};
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStore;
-use crate::{JsonCodec, KafkaCluster};
 use color_eyre::eyre::{Result, ensure};
-use rdkafka::producer::{FutureProducer, FutureRecord};
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
 use tokio::time::{interval, timeout};
-use uuid::Uuid;
 
 /// The hang guard of each wait.
-const GUARD: Duration = Duration::from_secs(10);
+pub(super) const GUARD: Duration = Duration::from_secs(10);
 
 /// What the test lets a recovery return, and what the partition did.
 #[derive(Default)]
-struct Gate {
+pub(super) struct Gate {
     /// `None` holds each recovery. `Some` ends it with that result.
-    outcome: watch::Sender<Option<Result<(), Stopped>>>,
+    pub(super) outcome: watch::Sender<Option<Result<(), Stopped>>>,
     /// The recoveries that started.
-    calls: AtomicUsize,
+    pub(super) calls: AtomicUsize,
     /// The number of the recovery that waits for `fail`, from 1. Zero
     /// selects none.
-    failing: AtomicUsize,
+    pub(super) failing: AtomicUsize,
     /// Ends the selected recovery with [`Stopped`].
-    fail: Notify,
+    pub(super) fail: Notify,
     /// Whether a recovery returned `Ok`.
     recovered: AtomicBool,
     /// The admissions of the partition.
@@ -54,19 +41,19 @@ struct Gate {
 /// The error of a recovery that the test stops.
 #[derive(Clone, Copy, Debug, Error)]
 #[error("the test stopped recovery")]
-struct Stopped;
+pub(super) struct Stopped;
 
 /// A memory state provider whose managers recover through [`Gate`].
 #[derive(Clone)]
-struct GatedProvider {
-    inner: MemoryStateProvider,
-    gate: Arc<Gate>,
+pub(super) struct GatedProvider {
+    pub(super) inner: MemoryStateProvider,
+    pub(super) gate: Arc<Gate>,
 }
 
 /// A memory state manager that recovers through [`Gate`] and counts its
 /// admissions.
 #[derive(Clone)]
-struct GatedManager<M> {
+pub(super) struct GatedManager<M> {
     inner: M,
     gate: Arc<Gate>,
 }
@@ -91,11 +78,11 @@ where
         topic: Topic,
         partition: Partition,
         triggers: T,
-        phase: watch::Receiver<ShutdownPhase>,
+        assignment: Assignment,
     ) -> Result<Self::Manager, Self::AcquireError> {
         let inner = self
             .inner
-            .acquire(topic, partition, triggers, phase)
+            .acquire(topic, partition, triggers, assignment)
             .await?;
         Ok(GatedManager {
             inner,
@@ -201,8 +188,9 @@ impl EventHandler for Signalling {
 }
 
 /// Starts a partition whose recovery waits for the returned gate.
-fn start_gated(
-    handler: Signalling,
+pub(super) fn start_gated(
+    handler: impl EventHandler<Payload = serde_json::Value> + Send + Sync + 'static,
+    shutdown_timeout: Duration,
 ) -> (
     PartitionManager,
     Sender<ConsumerRecord<serde_json::Value>>,
@@ -213,7 +201,6 @@ fn start_gated(
         group_id,
         max_uncommitted,
         allowed_events,
-        shutdown_timeout,
         stall_threshold,
         watermark_version,
         version,
@@ -225,6 +212,7 @@ fn start_gated(
         timer_spans,
         strategy,
         _payload: payload,
+        ..
     } = default_config();
     let config = PartitionConfiguration {
         group_id,
@@ -269,7 +257,7 @@ fn signalling() -> (Signalling, watch::Receiver<bool>) {
 async fn recovery_ends_before_the_first_admission() -> Result<()> {
     init_test_logging();
     let (handler, _shutdown) = signalling();
-    let (partition, records, gate) = start_gated(handler.clone());
+    let (partition, records, gate) = start_gated(handler.clone(), Duration::from_secs(1));
 
     records
         .send(ConsumerRecord::Message(create_test_message(0, "key")?))
@@ -296,7 +284,7 @@ async fn recovery_ends_before_the_first_admission() -> Result<()> {
 async fn a_stopped_recovery_processes_no_events() -> Result<()> {
     init_test_logging();
     let (handler, mut shutdown) = signalling();
-    let (partition, records, gate) = start_gated(handler.clone());
+    let (partition, records, gate) = start_gated(handler.clone(), Duration::from_secs(1));
 
     records
         .send(ConsumerRecord::Message(create_test_message(0, "key")?))
@@ -327,7 +315,7 @@ async fn a_stopped_recovery_processes_no_events() -> Result<()> {
 async fn a_recovery_error_before_an_admission_stops_the_partition() -> Result<()> {
     init_test_logging();
     let (handler, mut shutdown) = signalling();
-    let (partition, records, gate) = start_gated(handler.clone());
+    let (partition, records, gate) = start_gated(handler.clone(), Duration::from_secs(1));
     let message = |offset, key| create_test_message(offset, key).map(ConsumerRecord::Message);
 
     gate.outcome.send_replace(Some(Ok(())));
@@ -370,65 +358,4 @@ async fn reports_stall(partition: &PartitionManager) -> Result<()> {
     timeout(GUARD, stalled)
         .await
         .map_err(|_| eyre!("the stall detection does not report the stopped partition"))
-}
-
-/// Fail the first or last admission. Kafka already holds both inputs.
-/// The replacement must replay the gap without repeating the committed prefix.
-#[test]
-fn a_failed_partition_resumes_without_another_record() -> Result<()> {
-    TEST_RUNTIME.block_on(async {
-        for call in [2, 3] {
-            let name = format!("resume_{}", Uuid::new_v4());
-            with_topic(&name, 1, async |topic| {
-                let producer: FutureProducer = base_config(BOOTSTRAP, None).create()?;
-                for _ in 0..2_usize {
-                    let record = FutureRecord::to(topic).key("key").payload("{}");
-                    producer
-                        .send(record, GUARD)
-                        .await
-                        .map_err(|(error, _)| error)?;
-                }
-                let gate = Arc::new(Gate::default());
-                gate.outcome.send_replace(Some(Ok(())));
-                gate.failing.store(call, Ordering::Release);
-                gate.fail.notify_one();
-                let handler = TestHandler::new();
-                let config = consumer()
-                    .group_id(topic)
-                    .subscribed_topics(&[topic.to_owned()])
-                    .build(&KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?)?;
-                let client = initialize_consumer::<_, _, _, JsonCodec, _>(
-                    &config,
-                    CloneProvider::new(handler.clone()),
-                    PartitionProviders {
-                        triggers: InMemoryTriggerStoreProvider::new(),
-                        state: GatedProvider {
-                            inner: memory_state_provider(CollectionDefRegistry::default()),
-                            gate: gate.clone(),
-                        },
-                        strategy: Singles,
-                    },
-                    StartupServices {
-                        version: "1".into(),
-                        telemetry: &Telemetry::new(),
-                        heartbeats: HeartbeatRegistry::new(topic.to_owned(), GUARD),
-                        managers: Arc::default(),
-                        owned: OwnedPartitions::default(),
-                        scheduler: None,
-                        max_uncommitted: MaxUncommitted::without_scheduler(&config),
-                    },
-                    None,
-                )
-                .await?;
-                let result = wait_for_processed_offsets(&handler, 2, Duration::from_secs(30)).await;
-                client.shutdown().await;
-                result?;
-                ensure!(*handler.processed_offsets.lock().await == [0, 1]);
-                ensure!(gate.calls.load(Ordering::Acquire) == 5);
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(())
-    })
 }

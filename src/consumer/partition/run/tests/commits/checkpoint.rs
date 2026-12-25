@@ -37,7 +37,7 @@ use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDedup
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::keyed::Runs;
-use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::decision::limits::TRANSACTION;
 use crate::error::ErrorCategory;
 use crate::state::manager::PartitionStateManager;
@@ -271,7 +271,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
     let shared = Shared {
         timers,
         shutdown_rx: shutdown.subscribe(),
-        stop: Stop::new("test-topic".into(), 0),
+        assignment: Assignment::default(),
     };
     let handler = retry(filter(publisher.clone(), stalling.clone()))?;
     let runs = Runs::new(length);
@@ -280,7 +280,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
             Some(Point::Decision) => decisions.stalling(Stall::Decided, tally.crashed.clone()),
             Some(Point::Record(_)) | None => decisions.clone(),
         };
-        let manager = selected::owner(&cells, stalling, segment, &tally.broker, store)?;
+        let manager = store.owner(stalling, segment, &tally.broker, &shared.assignment)?;
         let process = drain(queue, runs, &handler, shared.services(&manager));
         until_crash(process, &tally, plan).await?;
     } else {
@@ -290,6 +290,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
     }
 
     if plan.crash {
+        let shared = shared.next();
         let interrupted = tally.calls.lock().len();
         let healed = Publisher {
             plan: Plan {
@@ -302,7 +303,7 @@ async fn commit_in_run(case: Case) -> Result<()> {
         if selected {
             let broker = tally.broker.restarted();
             broker.expire();
-            let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
+            let next = decisions.owner(dedup.clone(), segment, &broker, &shared.assignment)?;
             timeout(GUARD, next.recover(&shared.timers)).await??;
             check_recovered(&case, &tally, &ids)?;
             resume(&script, &ids, &dedup, &handler, shared.services(&next)).await?;

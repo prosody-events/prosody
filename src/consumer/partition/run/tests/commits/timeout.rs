@@ -18,7 +18,7 @@ use crate::consumer::middleware::timeout::{TimeoutConfiguration, TimeoutMiddlewa
 use crate::consumer::middleware::{
     FallibleCloneProvider, FallibleHandlerProvider, HandlerMiddleware,
 };
-use crate::consumer::partition::Stop;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::startup::FlushBudget;
@@ -38,13 +38,14 @@ async fn a_split_waits_for_the_abort_of_a_timed_out_delivery() -> Result<()> {
     let cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?;
     let dedup = MemoryDeduplicationStore::new();
     let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
-    let manager = selected::owner(&cells, dedup.clone(), Uuid::new_v4(), broker, decisions)?;
+    let assignment = Assignment::default();
+    let manager = decisions.owner(dedup.clone(), Uuid::new_v4(), broker, &assignment)?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let services = Services {
         shutdown_rx: &shutdown.subscribe(),
         timer_manager: &timers,
         state_manager: &manager,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &assignment,
     };
 
     let publisher = Publisher {

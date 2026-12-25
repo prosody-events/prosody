@@ -18,8 +18,9 @@ use super::{Commit, GUARD, Leave, Plan, Publisher, Shared, Tally, filter};
 use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDeduplicationStore};
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::partition::keyed::Runs;
-use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::error::ErrorCategory;
+use crate::producer::transaction::Ownership;
 use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::timers::test_support::setup_timer_manager;
@@ -54,13 +55,13 @@ async fn recover(commit: Commit, length: usize) -> Result<()> {
     let segment = Uuid::new_v4();
     let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
     let broker = &tally.broker;
-    let manager = selected::owner(&cells, dedup.clone(), segment, broker, decisions.clone())?;
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shared = Shared {
         timers,
         shutdown_rx: shutdown.subscribe(),
-        stop: Stop::new("test-topic".into(), 0),
+        assignment: Assignment::default(),
     };
+    let manager = decisions.owner(dedup.clone(), segment, broker, &shared.assignment)?;
     let publisher = Publisher {
         plan: Plan {
             at: 0,
@@ -117,14 +118,11 @@ async fn recover(commit: Commit, length: usize) -> Result<()> {
     );
     // The next admission must observe the stopped coordinator.
     ensure!(!shared.services(&manager).recover().await);
-    ensure!(shared.stop.is_set(), "the partition did not stop");
+    ensure!(!shared.assignment.owned(), "the partition did not stop");
 
     broker.expire();
-    let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
-    let shared = Shared {
-        stop: Stop::new("test-topic".into(), 0),
-        ..shared
-    };
+    let shared = shared.next();
+    let next = decisions.owner(dedup.clone(), segment, &broker, &shared.assignment)?;
     timeout(GUARD, next.recover(&shared.timers)).await??;
     ensure!(decisions.saved().await?.is_none());
     ensure!(

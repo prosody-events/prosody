@@ -1,7 +1,7 @@
 //! Admission repairs residue before a dispatch.
 
 use super::*;
-use crate::consumer::partition::Stop;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
 
 /// Admission repairs corrupt markers and dispatches the next event.
@@ -51,7 +51,7 @@ async fn repaired_dispatch(poisoned: bool) -> Result<()> {
             shutdown_rx: &shutdown.subscribe(),
             timer_manager: &timers,
             state_manager: &manager,
-            stop: &Stop::new("test-topic".into(), 0),
+            assignment: &Assignment::default(),
         },
         identity,
         SpanRelation::default(),

@@ -1,10 +1,11 @@
 //! Every owner reads its row once and upgrades its segment to V6.
 
-use super::super::broker::{Broker, Owner};
+use super::super::broker::Broker;
 use super::super::dispatch::{Dispatch, Setup};
 use super::super::fixture::{INDEX, LEDGER};
 use super::super::probes::Decisions;
 use super::{Crash, Gated, Mode, VERSION, recover, stop_at};
+use crate::consumer::partition::Assignment;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Stored};
 use crate::test_util::TEST_RUNTIME;
@@ -79,7 +80,7 @@ async fn upgrade(
     let segment = dispatch.segment;
     let store = Gated {
         mode,
-        ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
+        ..Gated::over(Decisions::new(Assignment::default()), Limits::DEFAULT)
     };
     if let Some(version) = version {
         store.triggers.insert_segment().await?;

@@ -370,8 +370,8 @@ where
 {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Scheduler is shutting down — partition rebalance / draining.
-            Self::Shutdown => ErrorCategory::Transient,
+            // The actor ends only with its partition, so no retry can succeed.
+            Self::Shutdown => ErrorCategory::Terminal,
             Self::Store(e) => e.classify_error(),
         }
     }

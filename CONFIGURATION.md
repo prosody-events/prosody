@@ -62,7 +62,7 @@ the default for its target. A bare level below `warn` also applies to `scylla` a
 | `PROSODY_TIMEOUT`                | Cancel handler if it runs longer than this; must be above zero and below `PROSODY_STALL_THRESHOLD` | 80% of stall threshold |
 | `PROSODY_COMMIT_INTERVAL`        | How often to save progress to Kafka; must be between 1ms and 24h | 1s |
 | `PROSODY_POLL_INTERVAL`          | How often to serve Kafka events and store offsets (above zero) | 100ms        |
-| `PROSODY_SHUTDOWN_TIMEOUT`       | Shutdown budget per partition; handlers complete freely before cancellation fires near the deadline (above zero) | 30s |
+| `PROSODY_SHUTDOWN_TIMEOUT`       | Shutdown budget per partition; handlers complete freely before cancellation fires near the deadline (above zero). After a transactional batch that cannot finish, Prosody stops the event processing of the partition within this budget, and then starts it again | 30s |
 | `PROSODY_STALL_THRESHOLD`        | Report unhealthy if a partition makes no progress for this long (1ms to 24h) | 5m |
 | `PROSODY_STATISTICS_INTERVAL`    | How often librdkafka reports client statistics; must be between 1ms and 24h | 5s |
 | `PROSODY_PROBE_PORT`             | HTTP port for health checks ('none' to disable)      | 8000                   |

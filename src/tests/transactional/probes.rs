@@ -4,16 +4,17 @@
 //! that succeeded, signals each commit request and each awaited abort, can
 //! park each retire, and samples a dedup record when each Kafka commit returns.
 
-use super::broker::Owner;
 use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
+use crate::consumer::partition::Assignment;
 use crate::coordinator::{Completes, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
 use crate::error::{ClassifyError, ErrorCategory};
+use crate::producer::transaction::Ownership;
 use crate::state::fanout::CollectionBudget;
 use crate::state::manager::Recover;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
@@ -38,9 +39,13 @@ pub(super) struct Decisions {
     /// While set, a decision lands but its acknowledgment is lost, and the
     /// owner loses the partition.
     losing: Arc<AtomicBool>,
+    /// While set, the store is down, and it refuses each write.
+    down: Arc<AtomicBool>,
+    /// Notified when the store refuses a write.
+    refused: Arc<Notify>,
     /// Parks each clear of the segment row before it reaches the store.
     clearing: Arc<Hold>,
-    owner: Owner,
+    owner: Assignment,
 }
 
 /// A wrapper that observes the calls into a coordinator. Clones share the
@@ -71,14 +76,14 @@ pub(crate) struct Seen {
     recorded_at_commit: Mutex<Vec<bool>>,
 }
 
-/// The acknowledgment of a write was lost.
+/// The store did not acknowledge a write.
 #[derive(Debug, Error)]
-#[error("the test store lost the acknowledgment of a write")]
+#[error("the test store did not acknowledge a write")]
 pub(super) struct Lost;
 
 impl Decisions {
     /// A store for the partition of `owner`.
-    pub(super) fn new(owner: Owner) -> Self {
+    pub(super) fn new(owner: Assignment) -> Self {
         Self {
             owner,
             ..Self::default()
@@ -94,6 +99,16 @@ impl Decisions {
     /// partition at that write.
     pub(super) fn lose_decisions(&self) {
         self.losing.store(true, Ordering::SeqCst);
+    }
+
+    /// Sets whether the store is down.
+    pub(super) fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    /// Waits for a write that the store refuses.
+    pub(super) async fn refused(&self) {
+        self.refused.notified().await;
     }
 
     /// The gate of each clear of the segment row, such as the retire of a
@@ -112,6 +127,10 @@ impl DecisionStore for Decisions {
 
     async fn write(&self, key: SegmentKey, pending: Bytes) -> Result<(), Lost> {
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            self.refused.notify_one();
+            return Err(Lost);
+        }
         let decides = !pending.is_empty();
         if !decides {
             self.clearing.park().await;
@@ -121,7 +140,7 @@ impl DecisionStore for Decisions {
             .await
             .map_err(|never| match never {})?;
         if decides && self.losing.load(Ordering::SeqCst) {
-            self.owner.revoke();
+            self.owner.relinquish();
             return Err(Lost);
         }
         Ok(())

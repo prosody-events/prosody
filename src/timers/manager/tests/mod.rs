@@ -1,6 +1,7 @@
 use super::*;
 use crate::Topic;
 use crate::consumer::Uncommitted;
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::telemetry::Telemetry;
 use crate::timers::UncommittedTimer;
 use crate::timers::active::Listed;
@@ -247,7 +248,11 @@ async fn actor_exits_at_cancelling() -> Result<()> {
             .unschedule(&Key::from("never-scheduled"), time, TimerType::Application)
             .await
         {
-            Err(TimerManagerError::Scheduler(TimerSchedulerError::Shutdown)) => break,
+            Err(error @ TimerManagerError::Scheduler(TimerSchedulerError::Shutdown)) => {
+                // A retry of a call to an ended actor can never succeed.
+                assert_eq!(error.classify_error(), ErrorCategory::Terminal);
+                break;
+            }
             Ok(()) => task::yield_now().await,
             Err(e) => return Err(eyre!("unexpected error awaiting actor exit: {e:#}")),
         }

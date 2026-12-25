@@ -44,6 +44,8 @@ use std::future::{Future, Pending, pending};
 
 mod partition;
 mod publish;
+#[cfg(test)]
+pub(crate) use partition::DECISION_LIMIT;
 pub(crate) use partition::{Coordinator, Settings};
 pub(crate) use publish::{Publishable, Unpublished, decide_and_promote};
 

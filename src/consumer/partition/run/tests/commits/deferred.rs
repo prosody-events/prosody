@@ -39,7 +39,7 @@ use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDef
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
 use crate::state::manager::PartitionStateManager;
@@ -212,13 +212,12 @@ impl<S: TriggerStore> Fixture<S> {
             Some(stall) => decisions.stalling(stall, tally.crashed.clone()),
             None => decisions.clone(),
         };
-        let owner = selected::partition(
-            &cells,
+        let owner = first.partition(
             dedup.clone(),
             self.segment,
             &tally.broker,
-            first,
             inputs,
+            &Assignment::default(),
         )?;
         let event = fired(stream.as_mut()).await?;
         let crashed = self.dispatch(event, handler, &owner).await?;
@@ -234,7 +233,8 @@ impl<S: TriggerStore> Fixture<S> {
         if stall.is_some() {
             let broker = tally.broker.restarted();
             broker.expire();
-            let next = selected::owner(&cells, dedup.clone(), self.segment, &broker, decisions)?;
+            let next =
+                decisions.owner(dedup.clone(), self.segment, &broker, &Assignment::default())?;
             let event = fired(stream).await?;
             let ended = self.dispatch(event, handler, &next).await?;
             ensure!(!ended, "the retry stopped before completion");
@@ -279,7 +279,7 @@ impl<S: TriggerStore> Fixture<S> {
             shutdown_rx: &self.shutdown_rx,
             timer_manager: &self.timers,
             state_manager: manager,
-            stop: &Stop::new("test-topic".into(), 0),
+            assignment: &Assignment::default(),
         };
         let event = UncommittedEvent::Timer(event);
         let relation = SpanRelation::default();

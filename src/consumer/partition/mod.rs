@@ -18,6 +18,7 @@ use crate::consumer::partition::offsets::{OffsetTracker, Progress};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
+use crate::producer::transaction::Ownership;
 use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::session::EventSession;
 use crate::telemetry::sender::TelemetrySender;
@@ -34,10 +35,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::spawn;
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until};
-use tracing::{debug, error, instrument};
+use tracing::{error, instrument};
 
 mod assignment;
 pub(crate) mod dispatch;
@@ -46,7 +45,6 @@ mod metrics;
 pub mod offsets;
 mod run;
 mod runtime;
-mod stop;
 mod strategy;
 mod util;
 
@@ -56,17 +54,10 @@ use runtime::handle_messages;
 
 pub(crate) use assignment::Assignment;
 pub(crate) use keyed::{Rest, Run, RunBuf, Runs, Singles};
-pub(crate) use stop::Stop;
 pub(crate) use strategy::Strategy;
 
 #[cfg(test)]
 mod tests;
-
-/// Grace period numerator: handlers run uninterrupted for this fraction of
-/// `shutdown_timeout` before the abort signal fires.
-const GRACE_PERIOD_NUMERATOR: u32 = 4;
-/// Grace period denominator.
-const GRACE_PERIOD_DENOMINATOR: u32 = 5;
 
 /// Lifecycle phase of a partition, used to coordinate shutdown across all
 /// partition subsystems.
@@ -112,8 +103,8 @@ struct PartitionContext<Q> {
     records: Q,
     /// Registry for monitoring processing and timer heartbeats.
     heartbeats: HeartbeatRegistry,
-    /// Channel receiving shutdown phase transitions.
-    shutdown_rx: watch::Receiver<ShutdownPhase>,
+    /// The lifecycle of the assignment.
+    assignment: Assignment,
 }
 
 /// Configuration settings for a partition manager.
@@ -204,12 +195,9 @@ pub struct PartitionManager {
     #[educe(Debug(ignore))]
     heartbeats: HeartbeatRegistry,
 
-    /// Drives partition shutdown phase transitions
+    /// The lifecycle of the assignment
     #[educe(Debug(ignore))]
-    shutdown_tx: watch::Sender<ShutdownPhase>,
-
-    /// Total time budget for shutdown phase transitions
-    shutdown_timeout: Duration,
+    assignment: Assignment,
 
     /// Handle for the message processing task
     #[educe(Debug(ignore))]
@@ -248,11 +236,11 @@ impl PartitionManager {
             config.watermark_version.clone(),
         );
 
-        // Initialize heartbeats and shutdown signals
+        // Initialize heartbeats and the lifecycle
         let heartbeats =
             HeartbeatRegistry::new(format!("{topic}:{partition}"), config.stall_threshold);
-        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::default());
-        let shutdown_timeout = config.shutdown_timeout;
+        let assignment = Assignment::default();
+        let wind_down = spawn(assignment.clone().wind_down(config.shutdown_timeout));
 
         // Spawn the background task for message handling
         let partition_info = PartitionInfo { topic, partition };
@@ -261,13 +249,18 @@ impl PartitionManager {
             offsets: offsets.clone(),
             records: records(Arc::clone(&first)),
             heartbeats: heartbeats.clone(),
-            shutdown_rx,
+            assignment: assignment.clone(),
         };
         // A finished task must expose its final contiguous watermark.
         let progress = offsets.progress.clone();
+        let ended = assignment.clone();
         let handle = spawn(async move {
             handle_messages(config, partition_info, handler, context).await;
             offsets.shutdown().await;
+            // A partition can also end because its event stream ended.
+            ended.relinquish();
+            ended.finish().await;
+            wind_down.abort();
         });
 
         Self {
@@ -276,8 +269,7 @@ impl PartitionManager {
             first,
             offsets: progress,
             heartbeats,
-            shutdown_tx,
-            shutdown_timeout,
+            assignment,
             handle,
         }
     }
@@ -332,37 +324,11 @@ impl PartitionManager {
     /// final committed offset watermark, or `None` if an error occurs during
     /// shutdown.
     #[instrument(level = "debug")]
-    pub async fn shutdown(self) -> Option<Offset> {
-        // Advance to Draining immediately, then schedule Cancelling and
-        // Terminating at 80% and 100% of shutdown_timeout respectively.
-        // If send returns Err, all receivers have dropped (partition already
-        // exited) — no point spawning the phase task.
-        if self.shutdown_tx.send(ShutdownPhase::Draining).is_ok() {
-            debug!(topic = %self.topic, partition = self.partition, phase = "draining", "shutdown phase transition");
-
-            let now = Instant::now();
-            let grace = self.shutdown_timeout * GRACE_PERIOD_NUMERATOR / GRACE_PERIOD_DENOMINATOR;
-            let cancelling_at = now + grace;
-            let terminating_at = now + self.shutdown_timeout;
-            let topic = self.topic;
-            let partition = self.partition;
-            let shutdown_tx = self.shutdown_tx;
-
-            spawn(async move {
-                sleep_until(cancelling_at).await;
-                if shutdown_tx.send(ShutdownPhase::Cancelling).is_err() {
-                    return;
-                }
-                debug!(topic = %topic, partition, phase = "cancelling", "shutdown phase transition");
-
-                sleep_until(terminating_at).await;
-                let _ = shutdown_tx.send(ShutdownPhase::Terminating);
-                debug!(topic = %topic, partition, phase = "terminating", "shutdown phase transition");
-            });
-        }
+    pub async fn shutdown(mut self) -> Option<Offset> {
+        self.assignment.relinquish();
 
         // Wait for message processing to complete
-        if let Err(error) = self.handle.await {
+        if let Err(error) = (&mut self.handle).await {
             error!(
                 topic = %self.topic,
                 partition = self.partition,
@@ -372,5 +338,13 @@ impl PartitionManager {
         }
 
         self.offsets.watermark()
+    }
+}
+
+impl Drop for PartitionManager {
+    /// Ends the assignment. The partition task then ends within the shutdown
+    /// timeout.
+    fn drop(&mut self) {
+        self.assignment.relinquish();
     }
 }

@@ -1,12 +1,13 @@
 //! Recovery that stops on a row that no batch can explain. A stop makes no
 //! change, and the next owner with the expected row finishes the batch.
 
-use super::super::broker::{Broker, Owner};
+use super::super::broker::Broker;
 use super::super::dispatch::{Dispatch, EVENT, Setup};
 use super::super::fixture::{INDEX, LEDGER};
 use super::super::oracle::expect;
 use super::super::probes::Decisions;
 use super::{Crash, Gated, VERSION, recover, stop_at, triggers};
+use crate::consumer::partition::Assignment;
 use crate::decision::Decision;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
 use crate::decision::store::{DecisionStore, Stored};
@@ -114,7 +115,7 @@ async fn stops(dispatch: &Dispatch, owner: &Broker, saved: &Bytes) -> Result<()>
     for (case, row, version, reason) in rows {
         let store = Gated {
             triggers: triggers(SegmentVersion::V6),
-            ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
+            ..Gated::over(Decisions::new(Assignment::default()), Limits::DEFAULT)
         };
         store.inner.write(segment, row.clone()).await?;
         let never = pending::<Result<()>>();

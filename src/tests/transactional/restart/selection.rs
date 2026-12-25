@@ -4,12 +4,13 @@
 //! finishes whenever the client has a producer, also after its input left
 //! the selection.
 
-use super::super::broker::{Broker, Owner};
+use super::super::broker::Broker;
 use super::super::dispatch::{Dispatch, EVENT, Setup};
 use super::super::fixture::{INDEX, LEDGER};
 use super::super::oracle::expect;
 use super::super::probes::Decisions;
 use super::{Crash, Gated, Mode, VERSION, recover, stop_at};
+use crate::consumer::partition::Assignment;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter, Pending, Stored};
 use crate::test_util::TEST_RUNTIME;
@@ -52,7 +53,7 @@ fn recovery_follows_the_producer_of_the_client() -> Result<()> {
 
         let store = Gated {
             mode: Mode::NoProducer,
-            ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
+            ..Gated::over(Decisions::new(Assignment::default()), Limits::DEFAULT)
         };
         store.inner.write(segment, saved.clone()).await?;
         let begins = owner.begins();
@@ -121,7 +122,7 @@ async fn idle_rows(dispatch: &Dispatch, owner: &Broker, name: &str) -> Result<()
     for mode in MODES {
         let mut store = Gated {
             mode,
-            ..Gated::over(Decisions::new(Owner::default()), Limits::DEFAULT)
+            ..Gated::over(Decisions::new(Assignment::default()), Limits::DEFAULT)
         };
         let client = store.producers(owner, concurrency)?;
         store.client = Some(client.clone());

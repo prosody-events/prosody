@@ -18,6 +18,7 @@
 //! once, and each collection that the first owner did not promote gets one
 //! promotion.
 
+mod expiry;
 mod loss;
 mod owner;
 mod retired;

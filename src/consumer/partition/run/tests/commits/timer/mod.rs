@@ -35,7 +35,7 @@ use crate::consumer::middleware::{
     FallibleEventHandler, FallibleHandler, Settlement, SettlementHandler,
 };
 use crate::consumer::partition::dispatch::{Services, process_event};
-use crate::consumer::partition::{ShutdownPhase, Stop};
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::consumer::{DemandType, EventHandler};
 use crate::decision::Decision;
 use crate::loader::{MemoryLoader, MessageLoader};
@@ -258,19 +258,20 @@ async fn timer_commit(
     })?;
     let segment = fired.segment;
     if selected {
+        let assignment = Assignment::default();
         let cells = selected::cells(&raw, false)?;
         let decisions = Decisions::new(&cells, tally.decisions.clone()).await?;
         let first = match stall {
             Some(stall) => decisions.stalling(stall, tally.crashed.clone()),
             None => decisions.clone(),
         };
-        let manager = selected::owner(&cells, dedup.clone(), segment, &tally.broker, first)?;
+        let manager = first.owner(dedup.clone(), segment, &tally.broker, &assignment)?;
         let crashed = dispatch(event, &handler, &timers, &manager, &shutdown_rx, &tally).await?;
         ensure!(crashed == stall.is_some(), "unexpected stop at {stall:?}");
         if stall.is_some() {
             let broker = tally.broker.restarted();
             broker.expire();
-            let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions.clone())?;
+            let next = decisions.owner(dedup.clone(), segment, &broker, &Assignment::default())?;
             restart(
                 &tally, &next, &decisions, &timers, &fired, &dedup, reschedule,
             )
@@ -355,7 +356,7 @@ where
         shutdown_rx,
         timer_manager: timers,
         state_manager: manager,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &Assignment::default(),
     };
     let relation = SpanRelation::default();
     let process = Box::pin(process_event(event, handler, services, IDENTITY, relation));

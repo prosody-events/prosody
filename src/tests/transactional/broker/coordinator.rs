@@ -1,9 +1,9 @@
 //! The coordinator of one source partition over the broker of the test.
 
-use super::{Broker, Owner};
+use super::Broker;
 use crate::SegmentId;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::partition::Stop;
+use crate::consumer::partition::Assignment;
 use crate::coordinator::{Coordinator, Settings};
 use crate::decision::SegmentKey;
 use crate::decision::limits::Limits;
@@ -36,11 +36,11 @@ pub(crate) fn client(broker: &Broker, limits: Limits) -> Result<Arc<Transactions
 /// decisions in `decisions`. The segment row must be idle.
 pub(crate) async fn coordinator<S: DecisionStore>(
     transactions: Arc<Transactions<Broker>>,
-    owner: Owner,
+    owner: Assignment,
     decisions: S,
     segment: SegmentKey,
     limits: Limits,
-) -> Result<Coordinator<Broker, Owner, S>> {
+) -> Result<Coordinator<Broker, Assignment, S>> {
     let (writer, pending) = DecisionWriter::open(decisions, segment, limits).await?;
     ensure!(pending == Pending::Idle, "the segment row is not idle");
     let settings = Settings {
@@ -53,7 +53,6 @@ pub(crate) async fn coordinator<S: DecisionStore>(
         writer,
         segment,
         settings,
-        Stop::new("test-topic".into(), 0),
     ))
 }
 

@@ -121,25 +121,26 @@ pub(super) async fn run_actor<T>(
         let load_deadline = state.next_load_at;
 
         // A trigger that the full channel refused waits for space before the
-        // queue releases the next one.
+        // queue releases the next one. A drain drops the timer stream, which
+        // closes the channel. No trigger fires then, and the actor still
+        // serves the commands of the handlers in flight.
+        let delivering = !trigger_tx.is_closed();
         let waiting = trigger_to_send.is_some();
         select! {
             result = commands.recv() => {
                 let Some(command) = result else { break; };
                 process_command(&mut state, &mut timers, &mut lanes, &tickets, command).await;
             }
-            result = trigger_tx.reserve(), if waiting => {
-                let Ok(permit) = result else { break; };
-                if let Some(trigger) = trigger_to_send.take() {
+            result = trigger_tx.reserve(), if delivering && waiting => {
+                if let Ok(permit) = result
+                    && let Some(trigger) = trigger_to_send.take()
+                {
                     permit.send(trigger);
                 }
             }
-            Some(trigger) = timers.next(), if !waiting => {
-                if let Err(err) = trigger_tx.try_send(trigger) {
-                    match err {
-                        TrySendError::Full(t) => trigger_to_send = Some(t),
-                        TrySendError::Closed(_) => break,
-                    }
+            Some(trigger) = timers.next(), if delivering && !waiting => {
+                if let Err(TrySendError::Full(trigger)) = trigger_tx.try_send(trigger) {
+                    trigger_to_send = Some(trigger);
                 }
             }
             () = sleep_until(load_deadline) => {

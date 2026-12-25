@@ -7,8 +7,7 @@ use futures::{FutureExt, Stream, StreamExt, pin_mut};
 use tokio::sync::watch;
 use tracing::{Instrument, debug, debug_span, error, info_span};
 
-use super::ShutdownPhase;
-use super::stop::Stop;
+use super::{Assignment, ShutdownPhase};
 use crate::consumer::event_context::PartitionEventContext;
 use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
@@ -18,6 +17,7 @@ use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
+use crate::producer::transaction::Ownership;
 use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
@@ -25,34 +25,42 @@ use crate::timers::store::TriggerStore;
 use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
 use crate::{EventIdentity, EventType, Key, ProcessScope};
 
-/// The shutdown signal, the timer manager, the state manager, and the stop of
-/// one partition, which each event's dispatch borrows.
+/// The shutdown signal, the timer manager, the state manager, and the
+/// assignment of one partition, which each event's dispatch borrows.
 #[derive(Educe)]
 #[educe(Clone, Copy)]
 pub(crate) struct Services<'a, S: TriggerStore, M> {
     pub(crate) shutdown_rx: &'a watch::Receiver<ShutdownPhase>,
     pub(crate) timer_manager: &'a TimerManager<S>,
     pub(crate) state_manager: &'a M,
-    pub(crate) stop: &'a Stop,
+    pub(crate) assignment: &'a Assignment,
 }
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
     /// Finishes a transactional batch that the partition left pending, before
-    /// an admission. Returns `false` when the partition stopped: then the
+    /// an admission. Returns `false` when the assignment ended: then the
     /// event must release its source without a commit.
     ///
-    /// A recovery failure sets the [`Stop`]. A partition with no pending
-    /// batch reads a few atomic values, and takes no lock and no I/O.
+    /// A recovery failure ends the [`Assignment`], and the poll loop then
+    /// starts a new one. A partition with no pending batch takes no I/O.
     pub(super) async fn recover(self) -> bool {
-        if self.stop.is_set() {
+        if !self.assignment.owned() {
             return false;
         }
         match self.state_manager.recover(self.timer_manager).await {
-            // A concurrent dispatch can stop the partition during this
+            // A concurrent dispatch can end the assignment during this
             // recovery.
-            Ok(()) => !self.stop.is_set(),
+            Ok(()) => self.assignment.owned(),
             Err(error) => {
-                self.stop.set(&error);
+                if self.assignment.relinquish() {
+                    let (topic, partition) = self.timer_manager.partition();
+                    error!(
+                        %topic,
+                        partition,
+                        "Prosody will restart the partition and recover its pending batch. \
+                         {error:#}"
+                    );
+                }
                 false
             }
         }

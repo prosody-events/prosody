@@ -1,6 +1,6 @@
 //! The transactional sends that a client shares across its partitions.
 
-use crate::consumer::partition::{Assignment, ShutdownPhase};
+use crate::consumer::partition::Assignment;
 use crate::consumer::startup::TRANSACTION_TIMEOUT;
 use crate::consumer::{
     ConsumerConfiguration, TransactionalLimitError, TransactionalProducer, decision_limits,
@@ -23,7 +23,6 @@ use deadpool::managed::BuildError;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::sync::watch;
 
 /// The transactional sends of one partition of a client.
 pub(crate) type PartitionSends<C, S> = Recovering<KafkaFactory<C>, Assignment, KafkaProof<C>, S>;
@@ -107,17 +106,17 @@ where
     }
 
     /// The sends of `partition` of `topic`, which the client holds until
-    /// `phase` starts to drain it. Selection decides only new sends.
+    /// `assignment` ends. Selection decides only new sends.
     /// Recovery finishes a pending batch of any partition.
     pub(crate) fn for_partition(
         &self,
         topic: Topic,
         partition: Partition,
-        phase: watch::Receiver<ShutdownPhase>,
+        assignment: Assignment,
     ) -> PartitionSends<C, S> {
         Recovering::new(
             sending(self.transactions.as_ref(), &self.selected, topic),
-            Assignment::new(phase),
+            assignment,
             self.prover.clone(),
             self.store.clone(),
             SegmentKey::new(topic, partition, &self.group),

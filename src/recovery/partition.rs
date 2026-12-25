@@ -5,7 +5,6 @@ use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::partition::Stop;
 use crate::coordinator::{
     Completes, Coordinator, Plan, Publishable, SessionStage, Settings, Transactional, Undecided,
 };
@@ -110,9 +109,7 @@ where
     }
 }
 
-/// The first call recovers the partition. A later call costs one load for a
-/// partition that is not selected, and one more atomic load for a selected
-/// one. It fails when the coordinator stopped the partition.
+/// The first call recovers the partition. A later call costs one load.
 impl<F, O, P, S, C, D> Recover<C, D> for Recovering<F, O, P, S>
 where
     F: Factory,
@@ -124,10 +121,6 @@ where
 {
     type Error = RecoveryError<S::Error, C::Error>;
 
-    fn stop(&self) -> Option<&Stop> {
-        self.coordinator().map(Coordinator::failure_signal)
-    }
-
     async fn recover<T: TriggerStore>(
         &self,
         cell: &C,
@@ -136,12 +129,8 @@ where
         timers: &TimerManager<T>,
     ) -> Result<(), Self::Error> {
         let parts = &*self.parts;
-        match parts.recovered.get() {
-            Some(Some(coordinator)) if coordinator.stopped() => {
-                return Err(RecoveryError::Stopped);
-            }
-            Some(_) => return Ok(()),
-            None => {}
+        if parts.recovered.get().is_some() {
+            return Ok(());
         }
         let transactions = match &parts.sending {
             Sending::NoProducer => None,
@@ -163,7 +152,6 @@ where
             },
         };
         let writer = recovery.recover(parts.store.clone(), parts.segment).await?;
-        let (topic, partition) = timers.partition();
         let coordinator = match &parts.sending {
             Sending::Selected(transactions) => Some(Coordinator::new(
                 transactions.clone(),
@@ -171,7 +159,6 @@ where
                 writer,
                 parts.segment,
                 parts.settings.clone(),
-                Stop::new(topic, partition),
             )),
             Sending::NoProducer | Sending::Unselected(_) => None,
         };

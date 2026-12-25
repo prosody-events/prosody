@@ -14,6 +14,11 @@ use tokio::runtime::Handle;
 use tokio::sync::OwnedMutexGuard;
 use tokio::task::coop::cooperative;
 use tokio::task::spawn_blocking;
+use tokio_util::sync::CancellationToken;
+
+/// The longest wait of one librdkafka transaction call. A client that stops
+/// waits at most this long for the call to return.
+const WAIT: Duration = Duration::from_secs(1);
 
 /// One transaction on a producer that the lease owns alone.
 ///
@@ -44,6 +49,8 @@ pub(super) struct Held<F: Factory> {
     pub(super) request: OwnedMutexGuard<()>,
     /// The longest time to retry a retriable commit or abort.
     pub(super) timeout: Duration,
+    /// Fires when the client stops.
+    pub(super) stop: CancellationToken,
 }
 
 /// A failed commit or abort, by what the lease does next.
@@ -255,8 +262,9 @@ impl<F: Factory> Held<F> {
             reservation,
             request,
             timeout,
+            stop,
         } = self;
-        let result = resolve(&member, end, timeout);
+        let result = resolve(&member, end, timeout, &stop);
         if matches!(result, Err(TransactionError::Unresolved(_))) {
             drop(member);
         } else {
@@ -269,17 +277,23 @@ impl<F: Factory> Held<F> {
 
 /// Ends the transaction of `member`.
 ///
-/// It retries a retriable failure on the same member for up to `timeout`. A
+/// It retries a retriable failure on the same member, as [`retry`] does. A
 /// commit that requires an abort aborts. Any other failure leaves the outcome
 /// unknown.
-fn resolve<M: Member>(member: &M, end: End, timeout: Duration) -> Result<(), TransactionError> {
+fn resolve<M: Member>(
+    member: &M,
+    end: End,
+    timeout: Duration,
+    stop: &CancellationToken,
+) -> Result<(), TransactionError> {
+    let abort = || retry(|wait| member.abort(wait), timeout, stop);
     let ended = match end {
-        End::Commit => retry(|| member.commit(), timeout),
-        End::Abort => retry(|| member.abort(), timeout),
+        End::Commit => retry(|wait| member.commit(wait), timeout, stop),
+        End::Abort => abort(),
     };
     match (end, ended) {
         (_, Ok(())) => Ok(()),
-        (End::Commit, Err(Failure::Abortable(error))) => match retry(|| member.abort(), timeout) {
+        (End::Commit, Err(Failure::Abortable(error))) => match abort() {
             Ok(()) => Err(TransactionError::Aborted(error)),
             Err(failure) => Err(TransactionError::Unresolved(failure.into())),
         },
@@ -287,14 +301,21 @@ fn resolve<M: Member>(member: &M, end: End, timeout: Duration) -> Result<(), Tra
     }
 }
 
-/// Runs `op` until it succeeds, it fails without a retriable error, or
-/// `timeout` passes. It retries at once: librdkafka returns a retriable error
-/// of a commit or an abort only after its own wait.
-fn retry<O: Fn() -> Result<(), Failure>>(op: O, timeout: Duration) -> Result<(), Failure> {
+/// Calls `op` until it succeeds, it fails without a retriable error, `timeout`
+/// passes, or the client stops. Each call waits at most [`WAIT`], and the next
+/// one resumes it.
+///
+/// A Tokio runtime waits for its blocking threads when it drops. So a call
+/// that waits for an unavailable broker must not hold its thread for longer.
+pub(super) fn retry(
+    op: impl Fn(Duration) -> Result<(), Failure>,
+    timeout: Duration,
+    stop: &CancellationToken,
+) -> Result<(), Failure> {
     let deadline = Instant::now() + timeout;
     loop {
-        match op() {
-            Err(Failure::Retriable(_)) if Instant::now() < deadline => {}
+        match op(WAIT) {
+            Err(Failure::Retriable(_)) if Instant::now() < deadline && !stop.is_cancelled() => {}
             result => return result,
         }
     }

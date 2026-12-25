@@ -36,6 +36,7 @@ mod idle;
 mod large;
 mod measure;
 mod order;
+mod outage;
 mod pool;
 mod stop;
 
@@ -157,7 +158,7 @@ impl Default for Worker {
 impl Factory for Scripts {
     type Member = ScriptedMember;
 
-    fn create(&self, n: usize) -> KafkaResult<ScriptedMember> {
+    fn create(&self, n: usize, _stop: &CancellationToken) -> KafkaResult<ScriptedMember> {
         self.0.created.fetch_add(1, Ordering::SeqCst);
         drop(self.0.init.blocking_read());
         if self.0.fail_create.swap(false, Ordering::SeqCst) {
@@ -213,11 +214,11 @@ impl Member for ScriptedMember {
         Ok(())
     }
 
-    fn commit(&self) -> Result<(), Failure> {
+    fn commit(&self, _wait: Duration) -> Result<(), Failure> {
         self.end(Call::Commit)
     }
 
-    fn abort(&self) -> Result<(), Failure> {
+    fn abort(&self, _wait: Duration) -> Result<(), Failure> {
         self.end(Call::Abort)
     }
 
@@ -275,6 +276,15 @@ impl Ownership for Owner {
 
     fn revoked(&self) -> impl Future<Output = ()> + Send {
         self.revoked.clone().cancelled_owned()
+    }
+
+    fn relinquish(&self) -> bool {
+        self.revoked.cancel();
+        !self.lost.swap(true, Ordering::SeqCst)
+    }
+
+    fn track<W: Future + Send>(&self, write: W) -> impl Future<Output = W::Output> + Send {
+        write
     }
 }
 

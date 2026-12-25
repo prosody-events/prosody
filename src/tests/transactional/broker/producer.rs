@@ -11,6 +11,7 @@ use rdkafka::error::{KafkaError, KafkaResult};
 use std::future::Future;
 use std::mem::take;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::time::sleep;
 use tracing::Span;
 
@@ -73,7 +74,7 @@ impl Member for Producer {
         Ok(())
     }
 
-    fn commit(&self) -> Result<(), Failure> {
+    fn commit(&self, _wait: Duration) -> Result<(), Failure> {
         let log = &self.broker.log;
         log.commits.fetch_add(1, Ordering::SeqCst);
         if log.forbidden.load(Ordering::SeqCst) {
@@ -90,7 +91,7 @@ impl Member for Producer {
         Ok(())
     }
 
-    fn abort(&self) -> Result<(), Failure> {
+    fn abort(&self, _wait: Duration) -> Result<(), Failure> {
         let log = &self.broker.log;
         log.aborting.notify_waiters();
         drop(log.hold.blocking_read());
