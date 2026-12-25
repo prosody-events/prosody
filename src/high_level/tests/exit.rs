@@ -6,7 +6,6 @@ use crate::high_level::backend::MemoryClientBackend;
 use crate::high_level::construction::new_with_backend;
 use rdkafka::mocking::MockCluster;
 use std::env;
-use std::future::pending;
 use std::io::{BufRead, BufReader, Write, stdout};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -15,6 +14,7 @@ use std::thread;
 use std::time::Instant;
 use tokio::runtime::Builder;
 use tokio::sync::Notify;
+use tokio::time::sleep;
 
 /// The name of the test that the child process runs.
 const CHILD_TEST: &str = "high_level::tests::exit::the_client_shuts_down_during_an_outage";
@@ -202,8 +202,10 @@ fn the_client_shuts_down_during_an_outage() -> Result<()> {
             timeout(GUARD, handler.called.notified()).await?;
             cluster.broker_round_trip_time(BROKER, OUTAGE)?;
             handler.outage.notify_one();
-            // Let the transaction call start and wait for the broker.
-            drop(timeout(Duration::from_secs(2), pending::<()>()).await);
+            // Let the transaction call start and wait for the broker. The
+            // client has no signal for that start. If the call starts later,
+            // the test proves less, but it does not fail.
+            sleep(Duration::from_secs(2)).await;
 
             writeln!(stdout(), "{STARTED}")?;
             client.shutdown().await?;

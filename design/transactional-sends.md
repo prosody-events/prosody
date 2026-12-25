@@ -478,7 +478,7 @@ starts follows the same rule. Never infer failure from a timeout.
 A crash before acknowledgment can leave a [partial write][repair].
 No promotion or Kafka commit can start on that attempt. If the owner
 cannot establish the decision under the existing handoff rules, stop
-and preserve the evidence. An idle quorum read proves that no decision
+and preserve the evidence. Unless the row expired, an idle quorum read proves that no decision
 was acknowledged, so the next owner can clear the row.
 
 ## One version for every segment
