@@ -44,6 +44,7 @@ use split::Shape;
 mod checkpoint;
 mod deferred;
 mod full;
+mod late;
 mod recovery;
 mod resume;
 mod selected;

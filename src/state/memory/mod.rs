@@ -2,7 +2,7 @@
 
 use super::cell::{Cell, Committed, Projection, ProvisionalCell, ProvisionalWrite};
 use super::cell_key::{CellKey, Coordinate, Scan, Section};
-use super::marker::{EventMarker, MarkerState, SectionClear};
+use super::marker::{CommittedMarker, EventMarker, MarkerState, SectionClear};
 use super::resolve::{EvidenceLookup, ResolveCellError};
 use super::store::{
     CacheBatch, CellBackend, CellBuffer, CellRead, CellStore, CoordinateBatch, Durable,
@@ -331,6 +331,17 @@ impl CellStore for MemoryCellStore {
             if entry.get().committed.is_none() {
                 let _ = entry.remove();
             }
+        }
+        Ok(())
+    }
+
+    async fn replace_evidence<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        evidence: Option<&'a EventMarker>,
+    ) -> Result<(), Self::Error> {
+        if let Some(mut entry) = self.cells.markers.get_async(collection).await {
+            entry.get_mut().committed = evidence.map(CommittedMarker::from);
         }
         Ok(())
     }

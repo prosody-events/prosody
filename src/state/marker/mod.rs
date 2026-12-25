@@ -2,7 +2,8 @@
 //! provisional cells that an attempt staged and that no promote or restore
 //! resolved.
 //! `Committed` carries positive commit evidence. Only a promote writes
-//! evidence.
+//! new evidence. Before admission restores a stage, it writes again the
+//! evidence that it read.
 //!
 //! The frozen payload lists staged coordinates, clear survivors, and touched
 //! collections. Version 2 adds touched collections, the shared evidence TTL,
@@ -74,7 +75,7 @@ impl StageId {
 /// The two addresses in a collection's marker slice.
 ///
 /// A Committed row certifies residue through its [`StageId`].
-/// Only a promote writes this row, before any destructive promote chunk.
+/// A promote writes this row before any destructive promote chunk.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum MarkerRow {
     Staged,
@@ -114,6 +115,21 @@ pub(crate) struct CommittedMarker {
 impl CommittedMarker {
     pub(crate) fn certifies(&self, marker: &EventMarker) -> bool {
         self.stage == marker.stage()
+    }
+
+    /// The marker that writes this evidence again, for `evidence_ttl`.
+    pub(crate) fn evidence_marker(&self, evidence_ttl: CompactDuration) -> EventMarker {
+        EventMarker::from_parts(EventMarkerData {
+            version: MarkerVersion::V2,
+            stage: self.stage,
+            event: self.event,
+            staged: Vec::new(),
+            clears: Vec::new(),
+            touched: Arc::clone(&self.touched),
+            evidence_ttl,
+            dedup: self.dedup,
+            run: self.run.clone(),
+        })
     }
 }
 
@@ -419,9 +435,9 @@ impl EventMarker {
 /// Committed evidence uses the finite dedup TTL, regardless of collection TTLs.
 /// Interrupted settlement leaves the source uncommitted, so redelivery runs
 /// admission. The dedup TTL bounds that redelivery window.
-/// Evidence precedes the dedup row and expires no later than that row.
-/// Thus retained evidence without a dedup row requires recovery of the dedup
-/// record.
+/// Evidence precedes the dedup row. Admission records the dedup id of retained
+/// evidence without a dedup row. A restore can write the evidence again for a
+/// full TTL, so the id can stay recorded for longer than one dedup TTL.
 pub(crate) struct EventEvidence {
     pub(crate) stage: StageId,
     pub(crate) touched: Arc<[(StateType, StateName)]>,
