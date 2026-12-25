@@ -565,6 +565,7 @@ Each attempt makes its own stage id. A reader accepts a provisional cell only wh
 The promote writes evidence before cell changes. Each stage chunk writes its discovery row atomically with its cells.
 
 Admission runs before the key's first dispatch. It resolves residue and retires committed sources.
+Before it restores a stage, it writes the Committed rows that it read again, or deletes them when it read none. This newer write hides the evidence of a promote that becomes visible late.
 The disk-backed check set records complete admission. A failed stage, a restore, an abandoned event, and a promote that shutdown stops remove that proof.
 Permanent admission errors receive local repair and do not block dispatch.
 A permanent stage rejection restores the touched collections before the source commits.

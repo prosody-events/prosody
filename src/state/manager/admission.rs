@@ -1,13 +1,14 @@
 //! Admission resolves durable residue and retires committed sources before a
 //! key dispatches.
 
+use super::sources::{Origin, retain_sources, same_timer_coordinate};
 use super::{Admission, StateManager};
 use crate::Key;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::partition::ShutdownPhase;
 use crate::error::{ClassifyError, RetryAlert};
 use crate::state::CommitDecision;
-use crate::state::marker::{EventMarker, LaterIds, MarkerState, MarkerVersion};
+use crate::state::marker::{EventMarker, MarkerState, MarkerVersion};
 use crate::state::resolve::resolve_event_marker;
 use crate::state::retry::{Step, StepOutcome, retry_step};
 use crate::state::store::CellStore;
@@ -26,7 +27,6 @@ use std::future::Future;
 use std::sync::LazyLock;
 use tokio::sync::watch;
 use tokio::task::coop::cooperative;
-use uuid::Uuid;
 
 /// Counts each marker read that admission skips after a permanent rejection.
 static CORRUPT_MARKER: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -53,10 +53,6 @@ pub(super) struct AdmissionScope<'a> {
     shutdown: &'a watch::Receiver<ShutdownPhase>,
     alert: RetryAlert,
 }
-
-/// The sources that one marker names: its event, its dedup id, and its later
-/// ids.
-type Origin<'a> = (EventRef, Option<Uuid>, &'a LaterIds);
 
 impl<'a> AdmissionScope<'a> {
     pub(super) fn new(shutdown: &'a watch::Receiver<ShutdownPhase>) -> Self {
@@ -219,6 +215,9 @@ where
             resolutions.push((collection.clone(), marker.clone(), decision));
         }
 
+        self.replace_evidence(key, &states, &resolutions, scope)
+            .await?;
+
         // Owned shared handles avoid higher-ranked closures and large future buffers.
         stream::iter(resolutions)
             .map(|(collection, marker, decision)| {
@@ -245,6 +244,47 @@ where
                     timers,
                     scope,
                 ))
+            })
+            .buffer_unordered(STATE_FANOUT_CONCURRENCY)
+            .try_collect::<()>()
+            .await
+    }
+
+    /// Writes the evidence that admission read again, in each collection whose
+    /// stage it restores. A promote of the stage can still become visible, and
+    /// this newer write hides its evidence. Without it, a later admission takes
+    /// that evidence as proof, and retires the source of a restored stage.
+    ///
+    /// Every write ends before the first restore. A stop before that leaves
+    /// each stage in place, so late evidence still commits all collections of
+    /// the event.
+    async fn replace_evidence(
+        &self,
+        key: &Key,
+        states: &[(CollectionRef, MarkerState)],
+        resolutions: &[(CollectionRef, EventMarker, CommitDecision)],
+        scope: &AdmissionScope<'_>,
+    ) -> Result<(), Admission> {
+        let restored = (0..states.len()).filter(|&index| {
+            let id = states[index].0.id();
+            resolutions.iter().any(|(collection, _, decision)| {
+                collection.id() == id && *decision == CommitDecision::NotCommitted
+            })
+        });
+        stream::iter(restored)
+            .map(|index| {
+                cooperative(async move {
+                    let (collection, state) = &states[index];
+                    let id = collection.id();
+                    let evidence = state.committed.as_ref();
+                    let evidence = evidence.map(|entry| entry.marker(self.inner.dedup_ttl));
+                    let step = "replace the commit evidence during admission";
+                    admission_step(scope, key, step, Some(id.name()), || {
+                        self.inner.cell.replace_evidence(id, evidence.as_ref())
+                    })
+                    .await
+                    .map(drop)
+                })
             })
             .buffer_unordered(STATE_FANOUT_CONCURRENCY)
             .try_collect::<()>()
@@ -397,44 +437,6 @@ where
                 .await?;
                 Ok(tag.map(|tag| tag != Some(timer.tag)))
             }
-        }
-    }
-}
-
-/// Compares durable timer coordinates within one admitted key.
-fn same_timer_coordinate(left: EventRef, right: EventRef) -> bool {
-    match (left, right) {
-        (EventRef::Timer(left), EventRef::Timer(right)) => {
-            left.time == right.time && left.timer_type == right.timer_type
-        }
-        _ => false,
-    }
-}
-
-/// Retains each dedup id and timer attempt of `origin` once for this
-/// admission. Run ids follow the head id. A repeated origin retains nothing
-/// new, so `retained` skips it.
-fn retain_sources<'a>(
-    sources: &mut SmallVec<[EventRef; 32]>,
-    retained: &mut SmallVec<[Origin<'a>; 16]>,
-    origin: Origin<'a>,
-) {
-    if retained.contains(&origin) {
-        return;
-    }
-    retained.push(origin);
-    let (event, dedup, run) = origin;
-    let timer = match event {
-        EventRef::Timer(_) => Some(event),
-        EventRef::Message { .. } => None,
-    };
-    let messages = dedup.into_iter().chain(run.ids());
-    for source in messages
-        .map(|dedup_id| EventRef::Message { dedup_id })
-        .chain(timer)
-    {
-        if !sources.contains(&source) {
-            sources.push(source);
         }
     }
 }

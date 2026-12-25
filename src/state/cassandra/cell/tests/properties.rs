@@ -1,7 +1,13 @@
 use super::*;
+use crate::cassandra::encoding::encode;
+use crate::state::EventRef;
 use crate::state::cassandra::cell::TABLE_KEYED_STATE_CELL;
-use crate::state::tests::support::run_admit_soundness;
+use crate::state::cell::Values;
+use crate::state::marker::{MarkerRow, encode_committed_payload};
+use crate::state::store::CellRead;
+use crate::state::tests::support::{evidence, listed, run_admit_soundness};
 use color_eyre::eyre::ensure;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Proves recovery parity for the production Cassandra cache.
 ///
@@ -205,4 +211,59 @@ fn prop_cassandra_admit_soundness() {
     QuickCheck::new()
         .tests(integration_test_count(25))
         .quickcheck(ModelProperty(property));
+}
+
+/// Commit evidence that becomes visible after admission restored its stage
+/// cannot retire the source of the event.
+///
+/// The late write carries the timestamp of the promote that the earlier owner
+/// sent, as a write does that reaches a replica late. Only a test that plays
+/// that owner can set a timestamp. The last write wins, so the evidence
+/// write of this admission hides it.
+#[tokio::test]
+async fn late_evidence_loses_to_a_restore() -> Result<()> {
+    init_test_logging();
+    let fx = fixture().await?;
+    let store = fx.bottom_store();
+    let dedup = MemoryDeduplicationStore::new();
+    let c = collection("late-evidence")?;
+    let dedup_id = Uuid::new_v4();
+    let event = EventRef::Message { dedup_id };
+    let writes = [(
+        value_cell(),
+        ProvisionalWrite::new(Some(bytes(2)), Committed::new(Some(bytes(1))), event),
+    )];
+    let touched = [(c.id().state_type(), c.id().name().clone())].into();
+    let evidence = evidence(touched, Some(dedup_id));
+    let marker = EventMarker::frozen(event, &writes, Vec::new(), &evidence);
+    store
+        .write_provisional(&c, listed(&marker, &writes)?)
+        .await?;
+    let sent = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
+
+    ensure!(admit_collection(&store, &dedup, &c).await?);
+    let blob = encode(&encode_committed_payload(&marker)?)?;
+    let mut statement = fx.queries.cells.marker_write.clone();
+    statement.set_timestamp(Some(i64::try_from(sent)?));
+    let row = MarkerWriteRow {
+        ttl: 3_600,
+        payload: blob.as_ref(),
+        encoding: blob.encoding(),
+        event,
+        run: marker.run(),
+        addr: CellAddr::marker(Pk::of(c.id()), MarkerRow::Committed),
+    };
+    fx.cassandra
+        .session()
+        .execute_unpaged(&statement, row)
+        .await?;
+
+    ensure!(admit_collection(&store, &dedup, &c).await?);
+    ensure!(
+        !dedup.exists(dedup_id).await?,
+        "late evidence retired the message of a restored stage"
+    );
+    let (value, _) = CellRead::<Values>::read(&store, c.id(), value_cell().as_ref()).await?;
+    ensure!(value.get() == Some(&bytes(1)), "the restore lost its value");
+    Ok(())
 }

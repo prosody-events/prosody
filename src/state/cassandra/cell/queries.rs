@@ -213,8 +213,7 @@ cassandra_queries! {
             TABLE_KEYED_STATE_CELL
         ),
 
-        /// Deletes Staged after the whole stage resolves. An absent marker makes the
-        /// delete a no-op.
+        /// Deletes one marker row. An absent row makes the delete a no-op.
         marker_delete: (
             "DELETE FROM $keyspace.{} \
              WHERE segment_id = ? AND key = ? AND state_type = ? AND name = ? \

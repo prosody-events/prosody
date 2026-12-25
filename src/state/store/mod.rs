@@ -312,6 +312,22 @@ pub trait CellStore: CellRead<Values> + CellRead<Presence> {
         collection: &'a CollectionRef,
         writes: &'a [(CellKey, ProvisionalWrite)],
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a, Self>;
+
+    /// Writes `evidence` as Committed, or deletes Committed without it. It
+    /// changes no cell and no Staged row.
+    ///
+    /// Admission passes the evidence that it read, before it restores a stage.
+    /// A promote of an earlier owner can become visible after that read. This
+    /// write is newer, so it hides the evidence of that promote.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Self::Error`] on a store failure.
+    fn replace_evidence<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        evidence: Option<&'a EventMarker>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a, Self>;
 }
 
 #[cfg(test)]

@@ -221,4 +221,12 @@ where
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a, S> {
         self.inner.abort_provisional(collection, writes)
     }
+
+    fn replace_evidence<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        evidence: Option<&'a EventMarker>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a, S> {
+        self.inner.replace_evidence(collection, evidence)
+    }
 }

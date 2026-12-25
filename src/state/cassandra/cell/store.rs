@@ -10,7 +10,9 @@ use super::{
     SHARD_FANOUT_CONCURRENCY, Scan, Section, Stream, TryStreamExt, blob_weight, distinct, encode,
     encode_marker_payload, pin_mut, smallvec, try_stream, ttl_seconds_to_duration,
 };
+use crate::cassandra::encoding::EncodedBlob;
 use crate::state::cell_key::CellRef;
+use crate::state::marker::encode_committed_payload;
 use crate::state::store::Durable;
 use crate::state::store::{CellRead, ReadBatch};
 
@@ -129,6 +131,16 @@ impl CassandraStore {
         }
         Ok(())
     }
+}
+
+/// Encodes the evidence of `marker` for the Committed row.
+pub(super) fn committed_blob(marker: &EventMarker) -> Result<EncodedBlob, CellStoreError> {
+    let payload = encode_committed_payload(marker)
+        .map_err(CassandraCellStoreError::from)
+        .map_err(ResolveCellError::Store)?;
+    encode(&payload)
+        .map_err(CassandraCellStoreError::from)
+        .map_err(ResolveCellError::Store)
 }
 
 /// Encodes one stage payload for the marker row.

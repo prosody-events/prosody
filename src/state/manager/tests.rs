@@ -27,12 +27,15 @@ use crate::state::TimerEventRef;
 use crate::state::cell::{Committed, ProvisionalWrite};
 use crate::state::descriptor::value_state;
 use crate::state::registry::CollectionDef;
-use crate::state::tests::cell_suite::{bytes, value_cell};
+use crate::state::tests::cell_suite::{FailingCellStore, Poison, bytes, value_cell};
+use crate::state::tests::support::write_evidence;
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
 use color_eyre::eyre::ensure;
+use std::time::Duration;
+use tokio::time::timeout;
 
 use tracing::Span;
 use uuid::Uuid;
@@ -428,5 +431,63 @@ async fn retire_timer_residue(
         },
     ))
     .await?;
+    Ok(())
+}
+
+/// An owner stops after it replaced the evidence of one collection. The late
+/// promote of the event then becomes visible in the other collection. The next
+/// admission commits both collections, because no stage was restored yet.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_admission_cannot_split_a_late_promote() -> Result<()> {
+    use crate::state::tests::support::admit_registered;
+
+    let raw = MemoryCellStore::new(MemoryCells::new());
+    let dedup = MemoryDeduplicationStore::new();
+    let key = StateKey::new(Uuid::new_v4(), Arc::from("late"));
+    let names = [StateName::try_new("a")?, StateName::try_new("b")?];
+    let collections = names.clone().map(|name| {
+        CollectionRef::new(
+            CollectionId::new(key.clone(), StateType::Application, name),
+            None,
+        )
+    });
+    let dedup_id = Uuid::new_v4();
+    let event = EventRef::Message { dedup_id };
+    let writes = [(
+        value_cell(),
+        ProvisionalWrite::new(Some(bytes(2)), Committed::new(Some(bytes(1))), event),
+    )];
+    let touched = names.clone().map(|name| (StateType::Application, name));
+    let evidence = evidence(touched.into(), Some(dedup_id));
+    let marker = EventMarker::frozen(event, &writes, Vec::new(), &evidence);
+    for collection in &collections {
+        raw.write_provisional(collection, listed(&marker, &writes)?)
+            .await?;
+    }
+
+    let [_, late] = &names;
+    let poison = Poison::Evidence(late.clone(), ErrorCategory::Transient);
+    let stopped = FailingCellStore::with_handle(raw.clone(), Arc::default());
+    stopped.set_poison(Some(poison));
+    let admission = admit_registered(&stopped, &dedup, &collections);
+    let stopped = timeout(Duration::from_secs(600), Box::pin(admission)).await;
+    ensure!(
+        stopped.is_err(),
+        "the admission finished without its evidence write"
+    );
+
+    // The stage of the late collection stays until its promote ends.
+    write_evidence(&raw, &collections[1], &marker).await?;
+    admit_registered(&raw, &dedup, &collections).await?;
+    ensure!(dedup.exists(dedup_id).await?, "the evidence did not count");
+    for collection in &collections {
+        let (value, _) =
+            CellRead::<Values>::read(&raw, collection.id(), value_cell().as_ref()).await?;
+        ensure!(
+            value.get() == Some(&bytes(2)),
+            "the finished event lost its write to {}",
+            collection.id().name().as_str()
+        );
+    }
     Ok(())
 }

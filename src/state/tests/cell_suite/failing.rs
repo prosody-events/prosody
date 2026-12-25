@@ -11,6 +11,9 @@ pub(crate) enum Poison {
     Collection(StateName, ErrorCategory),
     /// Rejects stage writes for one collection with the given error category.
     WriteProvisional(StateName, ErrorCategory),
+    /// Rejects evidence replacements for one collection with the given error
+    /// category.
+    Evidence(StateName, ErrorCategory),
     /// Rejects direct writes for one collection with the given error category.
     WriteResolved(StateName, ErrorCategory),
     /// Rejects selected coordinates during projected reads.
@@ -32,6 +35,7 @@ enum Op<'a> {
     MarkerRead,
     Promote(&'a StateName),
     Stage(&'a StateName),
+    Evidence(&'a StateName),
     WriteResolved(&'a StateName),
     Read(CellRef<'a>),
 }
@@ -43,6 +47,7 @@ impl Poison {
             (Self::MarkerRead(category), Op::MarkerRead) => Some(*category),
             (Self::Collection(name, category), Op::Promote(target))
             | (Self::WriteProvisional(name, category), Op::Stage(target))
+            | (Self::Evidence(name, category), Op::Evidence(target))
             | (Self::WriteResolved(name, category), Op::WriteResolved(target))
                 if name == target =>
             {
@@ -294,6 +299,18 @@ where
     ) -> Result<(), Self::Error> {
         self.inner
             .abort_provisional(collection, writes)
+            .await
+            .map_err(FailCellError::Inner)
+    }
+
+    async fn replace_evidence<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        evidence: Option<&'a EventMarker>,
+    ) -> Result<(), Self::Error> {
+        self.fire(Op::Evidence(collection.name()))?;
+        self.inner
+            .replace_evidence(collection, evidence)
             .await
             .map_err(FailCellError::Inner)
     }

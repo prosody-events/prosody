@@ -12,6 +12,7 @@
 mod admission;
 mod provider;
 mod recover;
+mod sources;
 
 use admission::{AdmissionScope, admission_step};
 pub use provider::{StateAcquireError, StateManagerProvider};

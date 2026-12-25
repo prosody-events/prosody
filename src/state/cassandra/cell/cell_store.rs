@@ -1,7 +1,8 @@
 #[cfg(test)]
 use super::Ordering;
-use super::batch::marker_delete_unit;
+use super::batch::{evidence_unit, marker_delete_unit};
 use super::read::{decode_point, fetch_batch, fetch_marker_state, fetch_point};
+use super::store::committed_blob;
 use super::{
     BatchUnit, Bytes, CassandraStore, Cell, CellAddr, CellBatchRow, CellBuffer, CellKey, CellKind,
     CellStore, CellStoreError, CollectionId, CollectionRef, Coordinate, CoordinateBatch,
@@ -10,10 +11,9 @@ use super::{
     encode_cell_blobs, extend_gap_units, gap_count, smallvec, sorted_unique_coordinates,
     write_provisional,
 };
-use super::{CassandraCellStoreError, MarkerWriteRow, encode};
 use crate::state::cell::Values;
 use crate::state::marker::ProvisionalStage;
-use crate::state::marker::{MarkerRow, MarkerState, encode_committed_payload};
+use crate::state::marker::{MarkerRow, MarkerState};
 use crate::state::store::{CELL_BATCH, CellBackend};
 use smallvec::SmallVec;
 
@@ -167,12 +167,7 @@ impl CellStore for CassandraStore {
         marker: &'a EventMarker,
         writes: &'a [(CellKey, ProvisionalWrite)],
     ) -> Result<(), Self::Error> {
-        let payload = encode_committed_payload(marker)
-            .map_err(CassandraCellStoreError::from)
-            .map_err(ResolveCellError::Store)?;
-        let payload = encode(&payload)
-            .map_err(CassandraCellStoreError::from)
-            .map_err(ResolveCellError::Store)?;
+        let payload = committed_blob(marker)?;
         let clears = marker.clears();
         // Commit applies natively — present data promotes in place, a staged
         // clear deletes its row (the row-absence invariant).
@@ -202,17 +197,9 @@ impl CellStore for CassandraStore {
             )
         }));
         extend_gap_units(&mut units, &self.queries, pk, clears);
-        let evidence = MarkerWriteRow {
-            ttl: bind_ttl(Some(marker.evidence_ttl())),
-            payload: payload.as_ref(),
-            encoding: payload.encoding(),
-            event: marker.event(),
-            run: marker.run(),
-            addr: CellAddr::marker(pk, MarkerRow::Committed),
-        }
-        .unit(&self.queries.cells.marker_write);
-        self.issue_markers(Some(evidence), units, marker_delete_unit(pk, &self.queries))
-            .await?;
+        let evidence = evidence_unit(pk, &self.queries, marker, &payload);
+        let staged = marker_delete_unit(pk, &self.queries, MarkerRow::Staged);
+        self.issue_markers(Some(evidence), units, staged).await?;
         Ok(())
     }
 
@@ -241,8 +228,28 @@ impl CellStore for CassandraStore {
         let ttl = bind_ttl(collection.ttl());
         let mut units = Vec::with_capacity(cells.len() + 1);
         units.extend(self.resolved_units(pk, ttl, &blobs, &cells));
-        self.issue_markers(None, units, marker_delete_unit(pk, &self.queries))
-            .await?;
+        let staged = marker_delete_unit(pk, &self.queries, MarkerRow::Staged);
+        self.issue_markers(None, units, staged).await?;
         Ok(())
+    }
+
+    async fn replace_evidence<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        evidence: Option<&'a EventMarker>,
+    ) -> Result<(), Self::Error> {
+        let pk = Pk::of(collection);
+        let Some(marker) = evidence else {
+            let delete = marker_delete_unit(pk, &self.queries, MarkerRow::Committed);
+            return self
+                .run_batches(&[delete])
+                .await
+                .map_err(ResolveCellError::Store);
+        };
+        let payload = committed_blob(marker)?;
+        let write = evidence_unit(pk, &self.queries, marker, &payload);
+        self.run_batches(&[write])
+            .await
+            .map_err(ResolveCellError::Store)
     }
 }
