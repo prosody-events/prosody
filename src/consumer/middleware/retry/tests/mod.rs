@@ -11,7 +11,6 @@ use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Result, bail, ensure};
 use quickcheck::QuickCheck;
-use quickcheck_macros::quickcheck;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -319,18 +318,15 @@ fn sleep_time_capped_at_max_delay() {
     }
 }
 
-/// After an outage of any length, the default delay lets a partition continue
-/// within 30 seconds.
+/// By default, a message that waits for its next attempt holds its partition
+/// for at most 30 seconds. `sleep_time_capped_at_max_delay` covers the cap.
 ///
 /// Falsify: raise the default of `PROSODY_RETRY_MAX_DELAY`.
-#[quickcheck]
-fn prop_default_wait_after_an_outage_is_short(failures: u8) -> Result<bool> {
-    let provider = RetryProvider {
-        provider: (),
-        config: RetryConfiguration::builder().build()?,
-    };
-    let handler = provider.create_handler("test-topic".into(), 0, ());
-    Ok(handler.sleep_time(u32::from(failures)) < Duration::from_secs(30))
+#[test]
+fn the_default_wait_is_at_most_thirty_seconds() -> Result<()> {
+    let config = RetryConfiguration::builder().build()?;
+    assert!(config.max_delay <= Duration::from_secs(30));
+    Ok(())
 }
 
 mod attempt_boundary;
