@@ -123,12 +123,15 @@ async fn upgrade(
             let (_, pending) = DecisionWriter::open(store.inner.clone(), segment, Limits::DEFAULT)
                 .await
                 .map_err(|error| eyre!("the row after recovery: {error}"))?;
-            ensure!(
-                pending == Pending::Idle,
-                "the row after recovery is not idle"
-            );
+            let absent = matches!(row, Row::Missing) && mode != Mode::Selected;
+            let (expected, clears) = if absent {
+                (Pending::Absent, 0)
+            } else {
+                (Pending::Idle, 1)
+            };
+            ensure!(pending == expected, "recovery left {pending:?}");
             if !matches!(row, Row::Decided) {
-                ensure!(writes == 1, "idle recovery wrote {writes} times");
+                ensure!(writes == clears, "idle recovery wrote {writes} times");
             }
         }
     }

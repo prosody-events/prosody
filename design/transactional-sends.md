@@ -35,6 +35,7 @@ logical operations in addition to normal state and deduplication work.
 
 The last write sets `recovery_data` to empty bytes. Every partition
 assignment adds one direct read of the row, including ordinary inputs.
+It adds one clear when the row exists or the input is selected.
 Count [one-time migration writes](#one-version-for-every-segment)
 separately. Each producer initializes once.
 Kafka also writes transaction markers.
@@ -489,10 +490,13 @@ for memory and Cassandra, even when the selection is empty.
 1. Finish earlier migrations under exclusive ownership. Read the row
    directly once. Bypass the [deduplication cache](../src/consumer/middleware/deduplication/cassandra/mod.rs).
 2. Validate the row. Treat absence as idle. Stop on a failed read or
-   invalid data. Never initialize an empty row.
+   invalid data. Never create a row for an ordinary input.
 3. Raise the segment to V6 if necessary. Never lower the version.
 4. Pass the result to [recovery](#recovery-before-dispatch) without a
    second read. Admit new work only after the segment is idle.
+5. Clear an idle row before admission when the row exists or the input is
+   selected. A decision write with an unknown outcome can become visible
+   after the read. The later clear replaces it.
 
 ## Recovery before dispatch
 

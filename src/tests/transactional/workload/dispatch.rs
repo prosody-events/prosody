@@ -403,7 +403,7 @@ pub(super) async fn coordinator<S: DecisionStore + Clone>(
     segment: SegmentKey,
 ) -> Result<Coordinator<Timed<Factory>, Assignment, Counted<S>>> {
     let (writer, pending) = DecisionWriter::open(decisions.clone(), segment, limits).await?;
-    if pending != Pending::Idle {
+    if let Pending::Decided(_) = pending {
         return Err(eyre!("the segment row is not idle"));
     }
     Ok(Coordinator::new(

@@ -42,7 +42,10 @@ pub(crate) async fn coordinator<S: DecisionStore>(
     limits: Limits,
 ) -> Result<Coordinator<Broker, Assignment, S>> {
     let (writer, pending) = DecisionWriter::open(decisions, segment, limits).await?;
-    ensure!(pending == Pending::Idle, "the segment row is not idle");
+    ensure!(
+        !matches!(pending, Pending::Decided(_)),
+        "the segment row is not idle"
+    );
     let settings = Settings {
         version: Arc::from("v1"),
         limits,

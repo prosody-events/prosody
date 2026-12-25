@@ -109,10 +109,9 @@ pub(crate) trait Prove: Send + Sync {
 
 /// The recovery of one source partition.
 pub(crate) struct Recovery<'a, F: Factory, O, P, C, D, T: TriggerStore> {
-    /// The transactional producers of the client. A resend leases one.
-    /// `None` when the client has no producer: recovery then finishes only
-    /// an idle row, and stops on a decided batch.
-    pub(crate) transactions: Option<&'a Transactions<F>>,
+    /// The producers of the client. A resend leases one. Without a producer,
+    /// recovery stops on a decided batch.
+    pub(crate) sending: &'a Sending<F>,
     /// The ownership of the partition. Recovery stops when the client loses
     /// it.
     pub(crate) owner: O,
@@ -175,17 +174,26 @@ where
                 return Err(RecoveryError::Revoked);
             }
         }
-        let Pending::Decided(decision) = pending else {
+        let mut decision = match pending {
+            Pending::Decided(decision) => *decision,
+            // An ordinary partition never creates a row.
+            Pending::Absent if !matches!(self.sending, Sending::Selected(_)) => return Ok(writer),
             // A decision write of the last owner can have failed on some
             // replicas only, and appear after this read. The clear is later,
-            // so it replaces that decision.
-            return Ok(writer.write(Update::CLEAR, &alert, lost).await?);
+            // so it replaces that decision. A selected owner writes the row
+            // before its first decision, so no late decision has an absent
+            // row.
+            Pending::Absent | Pending::Idle => {
+                return Ok(writer.write(Update::CLEAR, &alert, lost).await?);
+            }
         };
-        let mut decision = *decision;
         if *decision.version() != self.settings.version {
             return Err(RecoveryError::Version(decision.version().clone()));
         }
-        let transactions = self.transactions.ok_or(RecoveryError::NoProducer)?;
+        let transactions = self
+            .sending
+            .transactions()
+            .ok_or(RecoveryError::NoProducer)?;
 
         loop {
             let targets = Arc::new(Targets::new(segment, &decision)?);

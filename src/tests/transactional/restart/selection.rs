@@ -1,6 +1,7 @@
 //! Recovery for each producer of a client: none, an ordinary one, or a
 //! transactional one. Every assignment reads its row once. An idle row then
-//! costs no write, no reservation and no transaction. A decided batch
+//! costs no reservation and no transaction, and an ordinary partition never
+//! creates a row. A decided batch
 //! finishes whenever the client has a producer, also after its input left
 //! the selection.
 
@@ -23,7 +24,7 @@ use std::sync::atomic::Ordering;
 /// The producers of a client.
 const MODES: [Mode; 3] = [Mode::NoProducer, Mode::Unselected, Mode::Selected];
 
-/// For each producer, an idle row costs one read, no write, no reservation
+/// For each producer, an idle row costs one read, no reservation
 /// and no transaction, also when the client can run two transactions at
 /// once. A decided batch stops a client without a producer and keeps
 /// its row. A client whose input left the selection finishes the batch, and
@@ -137,11 +138,14 @@ async fn idle_rows(dispatch: &Dispatch, owner: &Broker, name: &str) -> Result<()
     Ok(())
 }
 
-/// Recovers the idle row of `store` and checks its cost: one read, one
-/// clear and no transaction. The clear replaces a decision
-/// that a failed write of the last owner can still make visible.
+/// Recovers the idle row of `store` and checks its cost: one read and no
+/// transaction. It also costs one clear when the row exists or the owner can
+/// save a decision. The clear replaces a decision that a failed write of the
+/// last owner can still make visible.
 async fn settles(dispatch: &Dispatch, owner: &Broker, store: &Gated, case: &str) -> Result<()> {
     let begins = owner.begins();
+    let absent = store.inner.read(dispatch.segment).await? == Stored::Missing;
+    let clears = !absent || store.mode == Mode::Selected;
     let never = pending::<Result<()>>();
     if recover(dispatch, owner, store, case, VERSION, never)
         .await?
@@ -154,7 +158,7 @@ async fn settles(dispatch: &Dispatch, owner: &Broker, store: &Gated, case: &str)
         store.writes.load(Ordering::SeqCst),
     );
     ensure!(
-        (reads, writes) == (1, 1),
+        (reads, writes) == (1, usize::from(clears)),
         "{case}: an idle row cost {reads} reads and {writes} writes"
     );
     ensure!(
@@ -163,6 +167,11 @@ async fn settles(dispatch: &Dispatch, owner: &Broker, store: &Gated, case: &str)
     );
     let (_, pending) =
         DecisionWriter::open(store.inner.clone(), dispatch.segment, store.limits).await?;
-    ensure!(pending == Pending::Idle, "{case}: the row is not idle");
+    let expected = if clears {
+        Pending::Idle
+    } else {
+        Pending::Absent
+    };
+    ensure!(pending == expected, "{case}: the row is {pending:?}");
     Ok(())
 }

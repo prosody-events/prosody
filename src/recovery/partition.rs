@@ -38,6 +38,17 @@ pub(crate) enum Sending<F: Factory> {
     Selected(Arc<Transactions<F>>),
 }
 
+impl<F: Factory> Sending<F> {
+    /// The producers of the client. Recovery can resend through them, also
+    /// when the handlers do not.
+    pub(super) fn transactions(&self) -> Option<&Transactions<F>> {
+        match self {
+            Self::NoProducer => None,
+            Self::Unselected(transactions) | Self::Selected(transactions) => Some(transactions),
+        }
+    }
+}
+
 /// The transactional sends of one source partition. Recovery finishes the
 /// pending batch of an earlier owner, and only then creates the coordinator
 /// of a selected partition over the writer of the idle row.
@@ -128,14 +139,8 @@ where
         timers: &TimerManager<T>,
     ) -> Result<(), Self::Error> {
         let parts = &*self.parts;
-        let transactions = match &parts.sending {
-            Sending::NoProducer => None,
-            Sending::Unselected(transactions) | Sending::Selected(transactions) => {
-                Some(&**transactions)
-            }
-        };
         let recovery = Recovery {
-            transactions,
+            sending: &parts.sending,
             owner: parts.owner.clone(),
             prover: &parts.prover,
             settings: &parts.settings,
