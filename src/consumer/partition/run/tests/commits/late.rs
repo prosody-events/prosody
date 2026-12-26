@@ -24,9 +24,9 @@ use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{committed_json_value, paused};
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::offsets::OffsetTracker;
-use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::loader::MemoryLoader;
 use crate::otel::SpanRelation;
 use crate::state::manager::{Admission, PartitionStateManager, test_manager};
@@ -97,7 +97,7 @@ impl Fixture {
     async fn schedule(&self) -> Result<()> {
         let time = own_past_slabs(&self.timers).await?;
         let trigger = Trigger::new(KEY.into(), time, TimerType::Application, Span::current());
-        let (_stream, timers, _shutdown) = setup_timer_manager_with_store(
+        let (_stream, timers, _assignment) = setup_timer_manager_with_store(
             self.timers.clone(),
             ShutdownPhase::default(),
             &Telemetry::new(),
@@ -109,7 +109,7 @@ impl Fixture {
 
     /// Runs one owner that gets the event from its source.
     async fn dispatch(&self, timer: bool, owner: Owner) -> Result<()> {
-        let (stream, timers, shutdown) = setup_timer_manager_with_store(
+        let (stream, timers, assignment) = setup_timer_manager_with_store(
             self.timers.clone(),
             ShutdownPhase::default(),
             &Telemetry::new(),
@@ -150,10 +150,9 @@ impl Fixture {
         };
         let handler = retry(filter(publisher, self.dedup.clone()))?;
         let services = Services {
-            shutdown_rx: &shutdown.subscribe(),
             timer_manager: &timers,
             state_manager: &manager,
-            stop: &Stop::new("test-topic".into(), 0),
+            assignment: &assignment,
         };
         let relation = SpanRelation::default();
         let process = Box::pin(process_event(event, &handler, services, IDENTITY, relation));
@@ -170,7 +169,7 @@ impl Fixture {
                 );
             }
         }
-        shutdown.send_replace(ShutdownPhase::Cancelling);
+        assignment.advance(ShutdownPhase::Cancelling);
         Ok(())
     }
 
@@ -183,7 +182,7 @@ impl Fixture {
         let staged = self.raw.marker_state(self.collection.id()).await?.staged;
         let marker = staged.ok_or_eyre("the first owner staged nothing")?;
         let store = CountingCellStore::new(self.raw.clone());
-        let (_stream, timers, shutdown) = setup_timer_manager_with_store(
+        let (_stream, timers, assignment) = setup_timer_manager_with_store(
             self.timers.clone(),
             ShutdownPhase::default(),
             &Telemetry::new(),
@@ -193,7 +192,7 @@ impl Fixture {
         let dedup = self.dedup.clone();
         let manager = test_manager(store.clone(), dedup, registry()?, segment, (), ());
         let admitted = manager
-            .admit(KEY.into(), &timers, &shutdown.subscribe())
+            .admit(KEY.into(), &timers, &assignment.subscribe())
             .await;
         ensure!(admitted == Admission::Fresh, "admission: {admitted:?}");
         ensure!(self.value().await?.is_none(), "the stage was not restored");
