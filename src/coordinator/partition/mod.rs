@@ -10,7 +10,6 @@
 use super::{Completes, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::batch::{CancelSignal, Record, Sends, Weight};
 use crate::consumer::middleware::Recorded;
-use crate::consumer::partition::Stop;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, DecisionWriter};
 use crate::decision::{
@@ -37,6 +36,8 @@ mod join;
 #[cfg(test)]
 mod probe;
 mod task;
+#[cfg(test)]
+pub(crate) use task::DECISION_LIMIT;
 
 use error::PartitionError;
 
@@ -55,9 +56,10 @@ use error::PartitionError;
 /// interrupts dedup or timer retirement, the batch task stops the partition
 /// at the end of the batch.
 ///
-/// The stop applies only to this coordinator. Each new prepare fails before it
-/// sends. The next call of `Recovering::recover` fails before admission.
-/// The next owner recovers any decision before it admits events.
+/// The stop ends the assignment, as a revoke does. Each new prepare fails
+/// before it sends, and no event admits. The events in flight end within the
+/// shutdown timeout. The next assignment starts after the last decision write
+/// returned, and recovers any decision before it admits events.
 ///
 /// **Lock order:** a batch task takes the request lock of its lease, then
 /// the slot lock.
@@ -78,8 +80,8 @@ struct Inner<F: Factory, O, S> {
     transactions: Arc<Transactions<F>>,
     requester: Requester<F, O>,
     budget: CollectionBudget,
-    /// The ownership of the partition. A decision write stops retrying when
-    /// the client loses the partition.
+    /// The ownership of the partition. A batch that cannot finish gives it up.
+    /// A decision write stops retrying when it ends.
     owner: O,
     /// The batch that later members can join. The `join` module owns it.
     open: parking_lot::Mutex<Option<Open>>,
@@ -91,8 +93,6 @@ struct Inner<F: Factory, O, S> {
     writer: Arc<Mutex<Option<Idle<S>>>>,
     #[cfg(test)]
     probe: probe::Probe,
-    /// Whether the partition stopped. Nothing clears it. See [`Coordinator`].
-    stopped: Arc<Stop>,
     segment: SegmentKey,
     settings: Settings,
 }
@@ -137,9 +137,9 @@ pub(crate) struct Retiring {
 
 /// The slot lock that a batch holds while it takes the writer. Its release
 /// with an empty slot stops the partition.
-struct Slot<S> {
+struct Slot<'a, O: Ownership, S> {
     guard: OwnedMutexGuard<Option<Idle<S>>>,
-    stopped: Arc<Stop>,
+    owner: &'a O,
 }
 
 impl<F: Factory, O, S> Clone for Coordinator<F, O, S> {
@@ -160,7 +160,6 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
         writer: DecisionWriter<S>,
         segment: SegmentKey,
         settings: Settings,
-        stop: Stop,
     ) -> Self {
         let requester = transactions.requester(owner.clone());
         Self {
@@ -177,20 +176,10 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 }))),
                 #[cfg(test)]
                 probe: probe::Probe::default(),
-                stopped: Arc::new(stop),
                 segment,
                 settings,
             }),
         }
-    }
-
-    /// Whether the partition stopped. See [`Coordinator`].
-    pub(crate) fn stopped(&self) -> bool {
-        self.inner.stopped()
-    }
-
-    pub(crate) fn failure_signal(&self) -> &Stop {
-        &self.inner.stopped
     }
 
     /// Joins a later batch after another member's failure released this
@@ -287,14 +276,9 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
 }
 
 impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
-    /// Whether the client lost the partition.
-    fn revoked(&self) -> bool {
-        !self.owner.owned()
-    }
-
-    /// Whether the partition stopped. See [`Coordinator`].
+    /// Whether the assignment ended. See [`Coordinator`].
     fn stopped(&self) -> bool {
-        self.stopped.is_set()
+        !self.owner.owned()
     }
 
     /// Checks the decision before any reservation. Returns the distinct
@@ -382,7 +366,7 @@ where
                 .await
                 .inspect_err(|error| {
                     if error.classify_error() == ErrorCategory::Terminal {
-                        self.inner.stopped.signal();
+                        self.inner.owner.relinquish();
                     }
                 })?;
             if cancel.should_cancel() {
@@ -413,7 +397,7 @@ where
             .decide_in_batches(prepared, session, stage, completes)
             .await;
         if matches!(decided, Err(Undecided::Aborted)) {
-            self.inner.stopped.signal();
+            self.inner.owner.relinquish();
         }
         decided
     }
@@ -428,10 +412,10 @@ where
     }
 }
 
-impl<S> Drop for Slot<S> {
+impl<O: Ownership, S> Drop for Slot<'_, O, S> {
     fn drop(&mut self) {
         if self.guard.is_none() {
-            self.stopped.signal();
+            self.owner.relinquish();
         }
     }
 }

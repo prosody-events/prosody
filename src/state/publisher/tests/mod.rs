@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::JsonCodec;
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::segment::partition_segment_id;
 use crate::state::cell::Values;
 use crate::state::descriptor::value_state;
@@ -238,9 +238,10 @@ async fn run_writes(
             write.seeded && published(write.collection) && !model.latched.contains(&route);
         if needs_upsert && failure.is_some() {
             // The route is not durable, so no cell can be durable. A routing
-            // failure is never Permanent. The attempt stage and the commit repeat the
-            // failure until the harness stops them. A stopped attempt stage fails
-            // Terminal, and a stopped commit fails Transient.
+            // failure is never Permanent. The attempt stage and the commit
+            // repeat the failure until the harness stops them. A stopped
+            // attempt stage fails Terminal, and a stopped commit fails
+            // Transient.
             let expected = if write.commit {
                 ErrorCategory::Transient
             } else {
@@ -251,7 +252,8 @@ async fn run_writes(
             }
         } else {
             // An unseeded write writes nothing, and it never fails. A
-            // `ReadUncommitted` attempt stage writes its cells but stages nothing.
+            // `ReadUncommitted` attempt stage writes its cells but stages
+            // nothing.
             let reported = write.seeded
                 && (write.commit || COLLECTIONS[write.collection].2 == CommitMode::ReadCommitted);
             if !matches!(result, Ok(staged) if staged == reported) || durable != write.seeded {
@@ -340,9 +342,8 @@ async fn run_trace(trace: Trace) -> Result<bool> {
     // A publishing process never acquires a topic that it does not subscribe
     // to.
     let unsubscribed = Topic::from("orders-unsubscribed");
-    let (_, phase) = watch::channel(ShutdownPhase::Running);
     let acquired = harness.processes[0]
-        .acquire(unsubscribed, 0, (), phase)
+        .acquire(unsubscribed, 0, (), Assignment::default())
         .await;
     Ok(matches!(acquired, Err(StateAcquireError::Unrouted(topic)) if topic == unsubscribed))
 }

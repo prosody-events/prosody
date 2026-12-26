@@ -11,6 +11,7 @@ use super::dispatch::{Dispatch, EVENT, KEY, Setup, sent};
 use super::fixture::{GUARD, INDEX, LEDGER};
 use super::oracle::{Op, State, expect};
 use crate::error::ErrorCategory;
+use crate::producer::transaction::Ownership;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, ensure, eyre};
@@ -165,7 +166,7 @@ fn a_failed_kafka_commit_stops_the_partition() -> Result<()> {
         let after = expect([&setup.call()]);
         let mut dispatch = Dispatch::start(setup).await?;
         dispatch.abandoned().await?;
-        timeout(GUARD, dispatch.coordinator.inner().failure_signal().wait()).await?;
+        timeout(GUARD, dispatch.owner.revoked()).await?;
         let committed = dispatch.fixture.committed(after.keys()).await?;
         ensure!(
             committed == after,
@@ -313,10 +314,10 @@ async fn rejoined(category: ErrorCategory, code: RDKafkaErrorCode) -> Result<()>
         published == transient,
         "the failed rejoin of member A published is {published}, not {transient}"
     );
-    let stopped = dispatch.coordinator.inner().stopped();
+    let stopped = !dispatch.owner.owned();
     ensure!(
         stopped != transient,
-        "the coordinator stop is {stopped} after a failed rejoin"
+        "the end of the assignment is {stopped} after a failed rejoin"
     );
     // The first batch, the failed rejoin and, after a retry, the next one.
     let batches = if transient { 3 } else { 2 };
@@ -332,8 +333,8 @@ async fn rejoined(category: ErrorCategory, code: RDKafkaErrorCode) -> Result<()>
 /// event begins no transaction and leaves its source uncommitted.
 async fn stops(dispatch: &Dispatch) -> Result<()> {
     ensure!(
-        dispatch.coordinator.inner().stopped(),
-        "the coordinator stop is false on a stopped partition"
+        !dispatch.owner.owned(),
+        "the client still owns the stopped partition"
     );
     let begins = dispatch.broker.begins();
     let next = dispatch.again(EVENT + 1).await?;

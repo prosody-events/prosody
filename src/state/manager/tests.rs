@@ -148,7 +148,7 @@ async fn legacy_and_timer_residue(value: u8, mode: u8) -> Result<bool> {
             .await
             == Admission::Fresh
     );
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     legacy_deregistration(value).await?;
     retire_timer_residue(value, mode, store, dedup).await?;
     Ok(true)
@@ -369,7 +369,7 @@ async fn run_admission_proof(mode: u8, value: u8) -> Result<bool> {
             ensure!(raw.marker_state(&id).await?.staged.is_none());
         }
     }
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(true)
 }
 

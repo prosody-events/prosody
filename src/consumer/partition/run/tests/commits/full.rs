@@ -33,7 +33,6 @@ use crate::consumer::middleware::tests::test_support::{
 use crate::consumer::middleware::{
     FallibleCloneProvider, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
 };
-use crate::consumer::partition::Stop;
 use crate::consumer::partition::dispatch::Services;
 use crate::consumer::partition::keyed::Runs;
 use crate::consumer::partition::offsets::OffsetTracker;
@@ -47,7 +46,7 @@ use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::state::manager::transactional_test_manager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::telemetry::Telemetry;
-use crate::tests::transactional::broker::{Broker, Owner, client, coordinator};
+use crate::tests::transactional::broker::{Broker, client, coordinator};
 use crate::tests::transactional::probes::Watched;
 use crate::timers::Trigger;
 use crate::timers::test_support::setup_timer_manager;
@@ -387,9 +386,10 @@ async fn dispatch(key: &str, shapes: &[Shape], commit: Option<usize>) -> Result<
         started: Arc::default(),
     };
     let decisions = Decisions::with_limits(&cells, tally.decisions.clone(), limits).await?;
+    let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let coordinator = coordinator(
         flood.transactions.clone(),
-        Owner::default(),
+        shutdown.clone(),
         decisions,
         row(),
         limits,
@@ -406,13 +406,10 @@ async fn dispatch(key: &str, shapes: &[Shape], commit: Option<usize>) -> Result<
         coordinator,
     );
 
-    let (_stream, timers, shutdown) = setup_timer_manager().await?;
-    let shutdown_rx = shutdown.subscribe();
     let services = Services {
-        shutdown_rx: &shutdown_rx,
         timer_manager: &timers,
         state_manager: &manager,
-        stop: &Stop::new("test-topic".into(), 0),
+        assignment: &shutdown,
     };
     let producer = tally.producer.clone();
     let leaf = LeafHandler::with_tables(flood.clone(), (), producer, FlushBudget::DEFAULT);

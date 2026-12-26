@@ -5,7 +5,6 @@ use crate::SegmentId;
 use crate::batch::{CancelSignal, Sends, Weight};
 use crate::consumer::middleware::Recorded;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
-use crate::consumer::partition::Stop;
 use crate::coordinator::{
     Completes, Coordinator, Plan, Publishable, SessionStage, Settings, Transactional, Undecided,
 };
@@ -39,6 +38,17 @@ pub(crate) enum Sending<F: Factory> {
     Selected(Arc<Transactions<F>>),
 }
 
+impl<F: Factory> Sending<F> {
+    /// The producers of the client. Recovery can resend through them, also
+    /// when the handlers do not.
+    pub(super) fn transactions(&self) -> Option<&Transactions<F>> {
+        match self {
+            Self::NoProducer => None,
+            Self::Unselected(transactions) | Self::Selected(transactions) => Some(transactions),
+        }
+    }
+}
+
 /// The transactional sends of one source partition. Recovery finishes the
 /// pending batch of an earlier owner, and only then creates the coordinator
 /// of a selected partition over the writer of the idle row.
@@ -61,7 +71,7 @@ struct Parts<F: Factory, O, P, S> {
     segment: SegmentKey,
     settings: Settings,
     registry: Arc<CollectionDefRegistry>,
-    /// Set by the first recovery that succeeds: the coordinator of a
+    /// Set when recovery succeeds: the coordinator of a
     /// selected partition, and `None` for any other partition.
     recovered: OnceLock<Option<Coordinator<F, O, S>>>,
 }
@@ -110,9 +120,6 @@ where
     }
 }
 
-/// The first call recovers the partition. A later call costs one load for a
-/// partition that is not selected, and one more atomic load for a selected
-/// one. It fails when the coordinator stopped the partition.
 impl<F, O, P, S, C, D> Recover<C, D> for Recovering<F, O, P, S>
 where
     F: Factory,
@@ -124,10 +131,6 @@ where
 {
     type Error = RecoveryError<S::Error, C::Error>;
 
-    fn stop(&self) -> Option<&Stop> {
-        self.coordinator().map(Coordinator::failure_signal)
-    }
-
     async fn recover<T: TriggerStore>(
         &self,
         cell: &C,
@@ -136,21 +139,8 @@ where
         timers: &TimerManager<T>,
     ) -> Result<(), Self::Error> {
         let parts = &*self.parts;
-        match parts.recovered.get() {
-            Some(Some(coordinator)) if coordinator.stopped() => {
-                return Err(RecoveryError::Stopped);
-            }
-            Some(_) => return Ok(()),
-            None => {}
-        }
-        let transactions = match &parts.sending {
-            Sending::NoProducer => None,
-            Sending::Unselected(transactions) | Sending::Selected(transactions) => {
-                Some(&**transactions)
-            }
-        };
         let recovery = Recovery {
-            transactions,
+            sending: &parts.sending,
             owner: parts.owner.clone(),
             prover: &parts.prover,
             settings: &parts.settings,
@@ -163,7 +153,6 @@ where
             },
         };
         let writer = recovery.recover(parts.store.clone(), parts.segment).await?;
-        let (topic, partition) = timers.partition();
         let coordinator = match &parts.sending {
             Sending::Selected(transactions) => Some(Coordinator::new(
                 transactions.clone(),
@@ -171,12 +160,10 @@ where
                 writer,
                 parts.segment,
                 parts.settings.clone(),
-                Stop::new(topic, partition),
             )),
             Sending::NoProducer | Sending::Unselected(_) => None,
         };
-        // Only the first recovery of an assignment comes here, before any
-        // dispatch, and a failed one stops the partition. So the set
+        // The partition recovers once, before any dispatch. So the set
         // succeeds.
         drop(parts.recovered.set(coordinator));
         Ok(())

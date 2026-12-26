@@ -7,8 +7,7 @@ use futures::{FutureExt, Stream, StreamExt, pin_mut};
 use tokio::sync::watch;
 use tracing::{Instrument, debug, debug_span, error, info_span};
 
-use super::ShutdownPhase;
-use super::stop::Stop;
+use super::Assignment;
 use crate::consumer::event_context::PartitionEventContext;
 use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
@@ -18,6 +17,7 @@ use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
+use crate::producer::transaction::Ownership;
 use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
@@ -25,39 +25,17 @@ use crate::timers::store::TriggerStore;
 use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
 use crate::{EventIdentity, EventType, Key, ProcessScope};
 
-/// The shutdown signal, the timer manager, the state manager, and the stop of
-/// one partition, which each event's dispatch borrows.
+/// The timer manager, the state manager and the assignment of one partition,
+/// which each event's dispatch borrows.
 #[derive(Educe)]
 #[educe(Clone, Copy)]
 pub(crate) struct Services<'a, S: TriggerStore, M> {
-    pub(crate) shutdown_rx: &'a watch::Receiver<ShutdownPhase>,
     pub(crate) timer_manager: &'a TimerManager<S>,
     pub(crate) state_manager: &'a M,
-    pub(crate) stop: &'a Stop,
+    pub(crate) assignment: &'a Assignment,
 }
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
-    /// Finishes a transactional batch that the partition left pending, before
-    /// an admission. Returns `false` when the partition stopped: then the
-    /// event must release its source without a commit.
-    ///
-    /// A recovery failure sets the [`Stop`]. A partition with no pending
-    /// batch reads a few atomic values, and takes no lock and no I/O.
-    pub(super) async fn recover(self) -> bool {
-        if self.stop.is_set() {
-            return false;
-        }
-        match self.state_manager.recover(self.timer_manager).await {
-            // A concurrent dispatch can stop the partition during this
-            // recovery.
-            Ok(()) => !self.stop.is_set(),
-            Err(error) => {
-                self.stop.set(&error);
-                false
-            }
-        }
-    }
-
     /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
     /// on its context through
     /// [`EventStateScope::run`](crate::state::manager::EventStateScope::run),
@@ -78,13 +56,13 @@ impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
         Fut: Future,
     {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let watch = TerminationWatch::new(self.shutdown_rx.clone(), cancel_rx.clone());
+        let watch = TerminationWatch::new(self.assignment.subscribe(), cancel_rx.clone());
         let scope = self.state_manager.session(key.clone(), event, watch);
         let (context, output) = scope
             .run(|session| {
                 let context = PartitionEventContext::new(
                     key,
-                    self.shutdown_rx.clone(),
+                    self.assignment.subscribe(),
                     (cancel_tx, cancel_rx),
                     self.timer_manager.clone(),
                     session,
@@ -110,7 +88,7 @@ pub(crate) async fn process_event<T, S, M, P>(
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    if !services.recover().await {
+    if !services.assignment.owned() {
         match event {
             UncommittedEvent::Message(message) => message.abort().await,
             UncommittedEvent::Excise(message) => message.abort().await,
@@ -121,7 +99,11 @@ pub(crate) async fn process_event<T, S, M, P>(
     let key = event.key().clone();
     let admission = services
         .state_manager
-        .admit(key, services.timer_manager, services.shutdown_rx)
+        .admit(
+            key,
+            services.timer_manager,
+            &services.assignment.subscribe(),
+        )
         .await;
     match event {
         UncommittedEvent::Message(message) => {

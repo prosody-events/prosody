@@ -21,9 +21,10 @@
 //! once, before it or anyone else on the key can start another operation.
 
 use crate::Key;
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::heartbeat::HeartbeatRegistry;
+use crate::producer::transaction::Ownership;
 use crate::timers::active::{Change, Insert, Listed, Outcome, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::{StoredSegment, TriggerStore};
@@ -32,9 +33,10 @@ use educe::Educe;
 use smallvec::SmallVec;
 use std::error::Error as StdError;
 use thiserror::Error;
+use tokio::select;
 use tokio::spawn;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 mod actor;
 #[cfg(test)]
@@ -147,13 +149,15 @@ where
     /// Creates a new scheduler, spawning the actor task.
     ///
     /// The actor serves commands through `Draining` (so settling handlers can
-    /// still schedule) and exits at `shutdown_rx >= Cancelling`. Returns the
-    /// receiver end of the expired-trigger channel along with the handle.
+    /// still schedule) and stops at `Cancelling`, also in the middle of a store
+    /// call. The assignment tracks it, because it deletes slabs that the next
+    /// assignment can use. Returns the receiver end of the expired-trigger
+    /// channel along with the handle.
     pub fn new<T>(
         store: T,
         segment: StoredSegment,
         heartbeats: &HeartbeatRegistry,
-        shutdown_rx: watch::Receiver<ShutdownPhase>,
+        assignment: &Assignment,
     ) -> (mpsc::Receiver<Trigger>, Self)
     where
         T: TriggerStore<Error = E>,
@@ -162,15 +166,22 @@ where
         let (trigger_tx, triggers_rx) = mpsc::channel(BUFFER_SIZE);
         let heartbeat = heartbeats.register("timer scheduler");
 
-        spawn(actor::run_actor(
+        let actor = actor::run_actor(
             store,
             segment,
             scheduler.command_tx.downgrade(),
             commands_rx,
             trigger_tx,
             heartbeat,
-            shutdown_rx,
-        ));
+        );
+        let mut phase = assignment.subscribe();
+        spawn(assignment.track(async move {
+            select! {
+                biased;
+                _ = phase.wait_for(|phase| *phase >= ShutdownPhase::Cancelling) => {}
+                () = actor => {}
+            }
+        }));
 
         (triggers_rx, scheduler)
     }
@@ -370,8 +381,8 @@ where
 {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            // Scheduler is shutting down — partition rebalance / draining.
-            Self::Shutdown => ErrorCategory::Transient,
+            // The actor ends only with its partition, so no retry can succeed.
+            Self::Shutdown => ErrorCategory::Terminal,
             Self::Store(e) => e.classify_error(),
         }
     }

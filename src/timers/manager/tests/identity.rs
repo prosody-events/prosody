@@ -1,4 +1,5 @@
 use super::*;
+use crate::consumer::partition::ShutdownPhase;
 use crate::timers::slab::Slab;
 use crate::timers::store::SegmentVersion;
 use crate::timers::store::adapter::TableAdapter;

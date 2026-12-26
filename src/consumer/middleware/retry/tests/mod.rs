@@ -318,5 +318,16 @@ fn sleep_time_capped_at_max_delay() {
     }
 }
 
+/// By default, a message that waits for its next attempt holds its partition
+/// for at most 30 seconds. `sleep_time_capped_at_max_delay` covers the cap.
+///
+/// Falsify: raise the default of `PROSODY_RETRY_MAX_DELAY`.
+#[test]
+fn the_default_wait_is_at_most_thirty_seconds() -> Result<()> {
+    let config = RetryConfiguration::builder().build()?;
+    assert!(config.max_delay <= Duration::from_secs(30));
+    Ok(())
+}
+
 mod attempt_boundary;
 mod dispatch_signals;

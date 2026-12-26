@@ -3,7 +3,7 @@
 //! Each [`TimerType`] has its own limit on deliveries in progress.
 //! The stream waits for a permit and ends if the semaphore closes.
 
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::Assignment;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
@@ -23,7 +23,6 @@ use educe::Educe;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
 use smallvec::SmallVec;
 use std::sync::Arc;
-use tokio::sync::watch;
 use tokio::task::coop::cooperative;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -75,8 +74,8 @@ where
     /// Initializes a persistent segment record, creating or retrieving it,
     /// and the scheduler actor that owns timer memory and preloads slabs.
     ///
-    /// `shutdown_rx` signals partition shutdown; the scheduler actor serves
-    /// commands through `Draining` and exits at `>= ShutdownPhase::Cancelling`.
+    /// The scheduler actor serves commands until the
+    /// `Cancelling` phase of `assignment`.
     /// `semaphores` bounds in-flight timer
     /// events per type (see module docs). Returns a [`Stream`] of
     /// [`PendingTimer<T>`] alongside the [`TimerManager<T>`] used to
@@ -89,7 +88,7 @@ where
     pub async fn new(
         config: TimerManagerConfig<T>,
         heartbeats: HeartbeatRegistry,
-        shutdown_rx: watch::Receiver<ShutdownPhase>,
+        assignment: &Assignment,
         semaphores: Arc<TimerSemaphores>,
     ) -> Result<(impl Stream<Item = PendingTimer<T>> + use<T>, Self), TimerManagerError<T::Error>>
     {
@@ -100,7 +99,7 @@ where
         // The scheduler actor owns timer memory and slab metadata. The manager
         // keeps its own `store` clone for row writes.
         let (trigger_rx, scheduler) =
-            TriggerScheduler::new(config.store.clone(), segment, &heartbeats, shutdown_rx);
+            TriggerScheduler::new(config.store.clone(), segment, &heartbeats, assignment);
         let manager = Self::assemble(config, scheduler, version);
         let cloned_manager = manager.clone();
 

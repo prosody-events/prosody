@@ -5,7 +5,7 @@
 //! broker, the committed state, the dedup record, the segment row and the
 //! source offset. It shares no step with the coordinator.
 
-use super::broker::{Broker, Owner, Seen, client, coordinator};
+use super::broker::{Broker, Seen, client, coordinator};
 use super::fixture::{Fixture, GUARD, Store};
 use super::handler::{Input, Keys, Writer};
 use super::oracle::{Call, Op, State};
@@ -17,6 +17,7 @@ use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_message_from,
 };
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::startup::FlushBudget;
 use crate::consumer::{DemandType, EventHandler};
@@ -57,7 +58,7 @@ pub(super) const TAG: u8 = 9;
 pub(super) const EVENT: u128 = 7;
 
 /// The coordinator of the dispatch.
-pub(super) type Tx = Watched<Coordinator<Broker, Owner, Decisions>>;
+pub(super) type Tx = Watched<Coordinator<Broker, Assignment, Decisions>>;
 
 type Session = SessionOver<Store, MemoryDeduplicationStore, MemoryLoader<Value>, Tx>;
 
@@ -123,7 +124,7 @@ pub(super) struct Dispatch {
     pub(super) outbox: Model,
     pub(super) coordinator: Tx,
     /// The owner of the partition, which a test can revoke.
-    pub(super) owner: Owner,
+    pub(super) owner: Assignment,
     pub(super) handle: JoinHandle<()>,
     /// A clone of the session that outlives the dispatch.
     pub(super) session: Session,
@@ -183,7 +184,7 @@ impl Dispatch {
             fixture.holds.promotion(&StateName::try_new(*name)?).arm(1);
         }
         fixture.holds.stage().arm(setup.parked_stages);
-        let owner = Owner::default();
+        let owner = Assignment::default();
         let decisions = Decisions::new(owner.clone());
         let segment = SegmentKey::new(TOPIC.into(), setup.partition, setup.name);
         decisions.write(segment, Bytes::new()).await?;

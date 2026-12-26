@@ -20,9 +20,10 @@ use crate::consumer::middleware::deduplication::{DeduplicationStore, MemoryDedup
 use crate::consumer::middleware::run::RunHandler;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
+use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::dispatch::Services;
-use crate::consumer::partition::{ShutdownPhase, Stop};
 use crate::loader::MessageLoader;
+use crate::producer::transaction::Ownership;
 use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::EventSession;
@@ -86,8 +87,7 @@ async fn stopped(failure: Failure) -> Result<()> {
     let (_stream, timers, shutdown) = setup_timer_manager().await?;
     let shared = Shared {
         timers,
-        shutdown_rx: shutdown.subscribe(),
-        stop: Stop::new("test-topic".into(), 0),
+        assignment: shutdown.clone(),
     };
 
     match failure {
@@ -96,13 +96,8 @@ async fn stopped(failure: Failure) -> Result<()> {
             .fail_next_delivery(KafkaError::MessageProduction(RDKafkaErrorCode::Fatal)),
         Failure::Commit => tally.broker.fail_commits(true),
     }
-    let manager = selected::owner(
-        &cells,
-        dedup.clone(),
-        segment,
-        &tally.broker,
-        decisions.clone(),
-    )?;
+    let manager = decisions.owner(dedup.clone(), segment, &tally.broker, &shared.assignment)?;
+    manager.recover(&shared.timers).await?;
     let process = drain(queue, None, &handler, shared.services(&manager));
     timeout(GUARD, process).await?;
     let called = tally.calls.lock().clone();
@@ -111,7 +106,7 @@ async fn stopped(failure: Failure) -> Result<()> {
         "the first owner made the calls {called:?}, so a later message ran before the abandoned \
          one"
     );
-    ensure!(shared.stop.is_set(), "the partition did not stop");
+    ensure!(!shared.assignment.owned(), "the partition did not stop");
     ensure!(
         first.watermark().is_none(),
         "the stopped partition committed an offset"
@@ -139,11 +134,9 @@ async fn stopped(failure: Failure) -> Result<()> {
     };
     let broker = tally.broker.restarted();
     broker.expire();
-    let next = selected::owner(&cells, dedup.clone(), segment, &broker, decisions)?;
-    let shared = Shared {
-        stop: Stop::new("test-topic".into(), 0),
-        ..shared
-    };
+    let shared = shared.next();
+    let next = decisions.owner(dedup.clone(), segment, &broker, &shared.assignment)?;
+    next.recover(&shared.timers).await?;
     resume(&script, &ids, &dedup, &handler, shared.services(&next)).await?;
     let called = tally.calls.lock().clone();
     ensure!(called == expected, "the handler calls are {called:?}");
@@ -152,7 +145,7 @@ async fn stopped(failure: Failure) -> Result<()> {
         |index| (expected.iter().filter(|&&call| call == index).count(), 1),
         |index| ids[index],
     )?;
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 

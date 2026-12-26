@@ -30,8 +30,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::spawn;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info};
 
 /// HTTP server providing health check endpoints for a Kafka consumer.
@@ -42,7 +41,7 @@ use tracing::{debug, error, info};
 /// - `/livez` - Liveness probe that checks if the consumer's processing is
 ///   stalled
 ///
-/// The server runs in a background task and can be gracefully shut down.
+/// The server runs in a background task, which stops when this value drops.
 #[derive(Educe)]
 #[educe(Debug)]
 pub struct ProbeServer {
@@ -50,13 +49,9 @@ pub struct ProbeServer {
     #[cfg(test)]
     address: SocketAddr,
 
-    /// Channel for signaling server shutdown
-    #[educe(Debug(ignore))]
-    shutdown_tx: oneshot::Sender<()>,
-
     /// Handle to the server task for awaiting completion
     #[educe(Debug(ignore))]
-    handle: JoinHandle<()>,
+    handle: AbortOnDropHandle<()>,
 }
 
 /// Shared state for health check handlers.
@@ -97,8 +92,7 @@ impl ProbeServer {
             .route_with_tsr("/livez", get(liveness_probe))
             .with_state(state);
 
-        // Setup shutdown channel and bind to network interface
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        // Bind to network interface
         let listener = block_on(async { TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await })?;
         let address = listener.local_addr()?;
 
@@ -110,29 +104,20 @@ impl ProbeServer {
         });
 
         // Spawn server in background task
-        let handle = spawn(async move {
-            // Define graceful shutdown handler
-            let shutdown_signal = async move {
-                let _ = shutdown_rx.await;
-            };
-
+        let handle = AbortOnDropHandle::new(spawn(async move {
             info!("starting probe server on {address}");
 
-            // Run server until shutdown is signaled
-            let Err(error) = axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_signal)
-                .await
-            else {
+            // Run server until its task aborts
+            let Err(error) = axum::serve(listener, app).await else {
                 return;
             };
 
             error!("probe server failed: {error:#}");
-        });
+        }));
 
         Ok(Self {
             #[cfg(test)]
             address,
-            shutdown_tx,
             handle,
         })
     }
@@ -144,16 +129,14 @@ impl ProbeServer {
         self.address
     }
 
-    /// Gracefully shuts down the probe server.
+    /// Stops the probe server and closes its listener.
     ///
-    /// Sends a shutdown signal to the server task and waits for it to complete.
+    /// It waits for no open connection, because a client that stalls must not
+    /// hold the shutdown of the process.
     pub async fn shutdown(self) {
         debug!("shutting down probe server");
 
-        // Signal the server to shut down
-        let _ = self.shutdown_tx.send(());
-
-        // Wait for the server task to complete
+        self.handle.abort();
         let _ = self.handle.await;
 
         info!("probe server shutdown");

@@ -66,7 +66,7 @@ impl<T: EventHandler + Sync> Strategy<T> for Singles {
     {
         let process = |event| process_event(event, handler, services, identity, timer_spans);
         KeyManager::new(self, process)
-            .process_messages(events, heartbeat, services.shutdown_rx.clone())
+            .process_messages(events, heartbeat, services.assignment.subscribe())
             .await;
     }
 }
@@ -107,7 +107,7 @@ where
             }
         };
         KeyManager::new(runs, process)
-            .process_messages(events, heartbeat, services.shutdown_rx.clone())
+            .process_messages(events, heartbeat, services.assignment.subscribe())
             .await;
     }
 }

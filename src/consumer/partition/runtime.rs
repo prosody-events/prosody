@@ -2,27 +2,26 @@ use std::fmt::Display;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::error;
 
 use aho_corasick::AhoCorasick;
 use async_stream::stream;
 use futures::stream::select;
 use futures::{Stream, StreamExt, pin_mut};
 use tokio::spawn;
-use tokio::sync::watch;
 use tokio::task::coop::cooperative;
 use tokio::time::sleep;
 
 use super::dispatch::{Services, build_message_stream};
 use super::strategy::Strategy;
-use super::{
-    PartitionConfiguration, PartitionContext, PartitionInfo, ShutdownPhase, Stop, metrics,
-};
+use super::{Assignment, PartitionConfiguration, PartitionContext, PartitionInfo, metrics};
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
+use crate::producer::transaction::Ownership;
 use crate::state::manager::{PartitionStateManager, PartitionStateProvider};
 use crate::state::session::EventSession;
 use crate::telemetry::sender::TelemetrySender;
@@ -34,7 +33,7 @@ use crate::{EventIdentity, EventType};
 /// at a drain. The partition processes no events until `init` succeeds, so a
 /// failure that does not heal alerts once.
 async fn retry_init<R, E, Fut>(
-    shutdown_rx: &watch::Receiver<ShutdownPhase>,
+    assignment: &Assignment,
     partition: &PartitionInfo,
     what: &str,
     mut init: impl FnMut() -> Fut,
@@ -44,26 +43,27 @@ where
     E: ClassifyError + Display,
 {
     let alert = RetryAlert::default();
-    let draining = || *shutdown_rx.borrow() >= ShutdownPhase::Draining;
-    while !draining() {
-        let error = match init().await {
-            Ok(value) => return Some(value),
-            Err(error) => error,
-        };
-        // A failure from a revoke is expected, so it does not alert.
-        if draining() {
-            break;
+    let attempts = async {
+        loop {
+            let error = match init().await {
+                Ok(value) => return value,
+                Err(error) => error,
+            };
+            log_at!(
+                alert.level(error.classify_error()),
+                topic = %partition.topic,
+                partition = partition.partition,
+                "Prosody cannot {what}: {error:#}. The partition processes no events while \
+                 Prosody retries every second."
+            );
+            sleep(Duration::from_secs(1)).await;
         }
-        log_at!(
-            alert.level(error.classify_error()),
-            topic = %partition.topic,
-            partition = partition.partition,
-            "Prosody cannot {what}: {error:#}. The partition processes no events while \
-             Prosody retries every second."
-        );
-        sleep(Duration::from_secs(1)).await;
+    };
+    tokio::select! {
+        biased;
+        () = assignment.revoked() => None,
+        value = attempts => Some(value),
     }
-    None
 }
 
 /// Store-agnostic fields extracted from [`PartitionConfiguration`] for
@@ -125,7 +125,7 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
 
     // Acquisition validates descriptor identities before event dispatch.
     let state_manager = retry_init(
-        &context.shutdown_rx,
+        &context.assignment,
         &partition_info,
         "get the keyed-state manager",
         || {
@@ -133,7 +133,7 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
                 partition_info.topic,
                 partition_info.partition,
                 trigger_store.clone(),
-                context.shutdown_rx.clone(),
+                context.assignment.clone(),
             )
         },
     )
@@ -192,9 +192,8 @@ where
         offsets,
         records,
         heartbeats,
-        shutdown_rx,
+        assignment,
     } = context;
-
     let mut highest_offset_seen = -1;
 
     let message_events = build_message_stream::<S, P, _>(
@@ -206,7 +205,7 @@ where
     );
 
     let (timer_stream, timer_manager) = retry_init(
-        &shutdown_rx,
+        &assignment,
         &partition_info,
         "start the timer manager",
         || {
@@ -219,34 +218,34 @@ where
             TimerManager::new(
                 config,
                 heartbeats.clone(),
-                shutdown_rx.clone(),
+                &assignment,
                 timer_semaphores.clone(),
             )
         },
     )
     .await?;
 
-    let stop = Stop::new(partition_info.topic, partition_info.partition);
-    let services = Services {
-        shutdown_rx: &shutdown_rx,
-        timer_manager: &timer_manager,
-        state_manager: &state_manager,
-        stop: &stop,
-    };
-
     // The pending batch of an earlier owner finishes before the first
     // admission. A revoke stops recovery, and the next owner recovers again.
     // The heartbeat starts first, so the stall detection reports a recovery
     // that does not end.
     let heartbeat = heartbeats.register("event processor");
-    let mut drain = shutdown_rx.clone();
     tokio::select! {
-        recovered = services.recover() => {
-            if !recovered {
+        () = assignment.revoked() => return None,
+        recovered = state_manager.recover(&timer_manager) => {
+            if let Err(error) = recovered {
+                // A revoke that stops recovery is routine.
+                if assignment.relinquish() {
+                    error!(
+                        topic = %partition_info.topic,
+                        partition = partition_info.partition,
+                        "Prosody will restart the partition and recover its pending batch. \
+                         {error:#}"
+                    );
+                }
                 return None;
             }
         }
-        _ = drain.wait_for(|phase| *phase >= ShutdownPhase::Draining) => return None,
     }
 
     spawn(metrics::run(
@@ -254,7 +253,7 @@ where
         group_id.clone(),
         partition_info.topic,
         partition_info.partition,
-        shutdown_rx.clone(),
+        assignment.subscribe(),
     ));
 
     let timer_events = stream! {
@@ -270,17 +269,18 @@ where
         topic: partition_info.topic.as_ref(),
         partition: partition_info.partition,
     };
-    // The first recovery creates the coordinator. Share its stop so a
-    // failed commit wakes an idle stream as well as blocking admission.
-    let stop = state_manager.stop().unwrap_or(&stop);
-    let services = Services { stop, ..services };
+    let services = Services {
+        timer_manager: &timer_manager,
+        state_manager: &state_manager,
+        assignment: &assignment,
+    };
     strategy
         .process(
             handler,
             services,
             identity,
             timer_spans,
-            select(message_events, timer_events).take_until(stop.wait()),
+            select(message_events, timer_events),
             heartbeat,
         )
         .await;

@@ -19,10 +19,12 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::super::{COUNT, IDENTITY, registry};
+use super::super::{Adapter, COUNT, IDENTITY, registry};
 use super::{KEY, SENDS};
 use crate::Topic;
 use crate::consumer::middleware::deduplication::DeduplicationStore;
+use crate::consumer::partition::Assignment;
+use crate::consumer::partition::dispatch::Services;
 use crate::coordinator::Settings;
 use crate::decision::limits::Limits;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
@@ -38,7 +40,8 @@ use crate::state::production::sending;
 use crate::state::session::{EventSession, MessageMarker};
 use crate::state::tests::cell_suite::{FailingCellStore, Poison};
 use crate::state::tests::support::CountingCellStore;
-use crate::tests::transactional::broker::{Broker, Owner};
+use crate::tests::transactional::broker::Broker;
+use crate::timers::TimerManager;
 
 /// The cell store of each owner of a selected partition: the shared cells,
 /// with a poison and a count of promotions.
@@ -55,6 +58,33 @@ pub(super) enum Stall {
     Clearing,
     /// After the store clears the decision, before it returns.
     Cleared,
+}
+
+/// The timers that each owner of the partition shares, and the assignment of
+/// the current owner.
+pub(super) struct Shared {
+    pub(super) timers: TimerManager<Adapter>,
+    pub(super) assignment: Assignment,
+}
+
+impl Shared {
+    /// The same timers for the next owner, which has an assignment
+    /// of its own.
+    pub(super) fn next(self) -> Self {
+        Self {
+            assignment: Assignment::default(),
+            ..self
+        }
+    }
+
+    /// The services of an owner whose state manager is `manager`.
+    pub(super) fn services<'a, M>(&'a self, manager: &'a M) -> Services<'a, Adapter, M> {
+        Services {
+            timer_manager: &self.timers,
+            state_manager: manager,
+            assignment: &self.assignment,
+        }
+    }
 }
 
 /// A decision that the coordinator saved.
@@ -121,6 +151,74 @@ impl Decisions {
             .then(|| Decision::decode(bytes, self.limits))
             .transpose()?)
     }
+
+    /// The state manager of one owner of the partition `segment`. It recovers
+    /// the batch of an earlier owner before its first admission, and then
+    /// sends transactionally over `broker`. A batch that cannot finish ends
+    /// `assignment`.
+    pub(super) fn owner<D: DeduplicationStore>(
+        &self,
+        dedup: D,
+        segment: Uuid,
+        broker: &Broker,
+        assignment: &Assignment,
+    ) -> Result<
+        impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>
+        + use<D>,
+    > {
+        self.partition(
+            dedup,
+            segment,
+            broker,
+            Some(IDENTITY.topic.into()),
+            assignment,
+        )
+    }
+
+    /// Runs the production selection rule for the source topic. Every case
+    /// has a pool with one lease, including a client with no selected topics.
+    pub(super) fn partition<D: DeduplicationStore>(
+        &self,
+        dedup: D,
+        segment: Uuid,
+        broker: &Broker,
+        inputs: Option<Topic>,
+        assignment: &Assignment,
+    ) -> Result<
+        impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>
+        + use<D>,
+    > {
+        let limits = self.limits;
+        let config = TransactionConfiguration {
+            max_concurrent_transactions: NonZeroU16::MIN,
+            timeout: Duration::from_secs(10),
+            capacity: limits.queue(),
+        };
+        let settings = Settings {
+            version: Arc::from("v1"),
+            limits,
+        };
+        let registry = registry()?;
+        let pool = Arc::new(Transactions::new(broker.clone(), config)?);
+        let recovering = Recovering::new(
+            sending(Some(&pool), inputs.as_slice(), IDENTITY.topic.into()),
+            assignment.clone(),
+            broker.clone(),
+            self.clone(),
+            row(),
+            settings,
+            registry.clone(),
+        );
+        Ok(transactional_test_manager(
+            self.cells.clone(),
+            dedup,
+            registry,
+            segment,
+            (),
+            MemoryLoader::<Value>::new(),
+            recovering,
+        ))
+    }
 }
 
 impl DecisionStore for Decisions {
@@ -131,8 +229,11 @@ impl DecisionStore for Decisions {
     }
 
     async fn write(&self, key: SegmentKey, bytes: Bytes) -> Result<(), Self::Error> {
-        let stall = (self.stalls.as_ref()).filter(|(stall, _)| {
-            matches!(stall, Stall::Clearing | Stall::Cleared) == bytes.is_empty()
+        // Recovery clears an idle row before the first decision.
+        let retires = bytes.is_empty() && !self.log.lock().is_empty();
+        let stall = (self.stalls.as_ref()).filter(|(stall, _)| match stall {
+            Stall::Clearing | Stall::Cleared => retires,
+            Stall::Deciding | Stall::Decided => !bytes.is_empty(),
         });
         if let Some((Stall::Deciding | Stall::Clearing, crashed)) = stall {
             crashed.notify_one();
@@ -167,71 +268,6 @@ pub(super) fn cells(raw: &MemoryCellStore, rejects: bool) -> Result<Cells> {
     let poison = rejects.then(|| Poison::Limited(Box::new(stage), 1));
     let failing = FailingCellStore::with_handle(raw.clone(), Arc::new(Mutex::new(poison)));
     Ok(CountingCellStore::new(failing))
-}
-
-/// The state manager of one owner of the partition `segment`, over `cells`
-/// and the decisions of `decisions`. It recovers the batch of an earlier
-/// owner before its first admission, and then sends transactionally over
-/// `broker`.
-pub(super) fn owner<D: DeduplicationStore>(
-    cells: &Cells,
-    dedup: D,
-    segment: Uuid,
-    broker: &Broker,
-    decisions: Decisions,
-) -> Result<impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>>
-{
-    partition(
-        cells,
-        dedup,
-        segment,
-        broker,
-        decisions,
-        Some(IDENTITY.topic.into()),
-    )
-}
-
-/// Runs the production selection rule for the source topic. Every case
-/// has a pool with one lease, including a client with no selected topics.
-pub(super) fn partition<D: DeduplicationStore>(
-    cells: &Cells,
-    dedup: D,
-    segment: Uuid,
-    broker: &Broker,
-    decisions: Decisions,
-    inputs: Option<Topic>,
-) -> Result<impl PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = Value>>>>
-{
-    let limits = decisions.limits;
-    let config = TransactionConfiguration {
-        max_concurrent_transactions: NonZeroU16::MIN,
-        timeout: Duration::from_secs(10),
-        capacity: limits.queue(),
-    };
-    let settings = Settings {
-        version: Arc::from("v1"),
-        limits,
-    };
-    let registry = registry()?;
-    let pool = Arc::new(Transactions::new(broker.clone(), config)?);
-    let recovering = Recovering::new(
-        sending(Some(&pool), inputs.as_slice(), IDENTITY.topic.into()),
-        Owner::default(),
-        broker.clone(),
-        decisions,
-        row(),
-        settings,
-        registry.clone(),
-    );
-    Ok(transactional_test_manager(
-        cells.clone(),
-        dedup,
-        registry,
-        segment,
-        (),
-        MemoryLoader::<Value>::new(),
-        recovering,
-    ))
 }
 
 /// Checks the log of a partition over `broker`. Each Kafka transaction holds

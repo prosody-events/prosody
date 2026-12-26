@@ -29,19 +29,19 @@ pub(crate) use producer::Producer;
 pub(crate) use coordinator::{client, coordinator};
 
 use crate::loader::RawRecord;
-use crate::producer::transaction::{Factory, Ownership};
+use crate::producer::transaction::Factory;
 use crate::record::{RECORD_ID_HEADER, RecordId};
 use crate::state::tests::support::Hold;
 use crate::{Key, Offset, Partition, Topic};
 use parking_lot::Mutex;
 use rdkafka::error::{KafkaError, KafkaResult};
-use std::future::Future;
 use std::str::from_utf8;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, Semaphore, watch};
+use tokio_util::sync::CancellationToken;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// The partitions of each topic.
@@ -162,11 +162,6 @@ enum State {
     Committed,
     Aborted,
 }
-
-/// The owner of the source partition. Clones share it. It holds the
-/// partition until a test revokes it.
-#[derive(Clone, Default)]
-pub(crate) struct Owner(Arc<watch::Sender<bool>>);
 
 impl Default for Broker {
     fn default() -> Self {
@@ -425,7 +420,7 @@ impl Broker {
 impl Factory for Broker {
     type Member = Producer;
 
-    fn create(&self, _n: usize) -> KafkaResult<Producer> {
+    fn create(&self, _n: usize, _stop: &CancellationToken) -> KafkaResult<Producer> {
         Ok(Producer {
             broker: self.clone(),
             open: Mutex::default(),
@@ -434,26 +429,5 @@ impl Factory for Broker {
 
     fn source_system(&self) -> &str {
         &self.source
-    }
-}
-
-impl Owner {
-    /// Revokes the partition.
-    pub(super) fn revoke(&self) {
-        self.0.send_replace(true);
-    }
-}
-
-impl Ownership for Owner {
-    fn owned(&self) -> bool {
-        !*self.0.borrow()
-    }
-
-    fn revoked(&self) -> impl Future<Output = ()> + Send {
-        let mut revoked = self.0.subscribe();
-        async move {
-            // The wait also ends when every owner dropped.
-            let _ = revoked.wait_for(|revoked| *revoked).await;
-        }
     }
 }

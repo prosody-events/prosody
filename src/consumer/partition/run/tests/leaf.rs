@@ -193,7 +193,7 @@ impl Leaf {
         if let Some(signal) = &self.signal
             && signal.at == calls
         {
-            signal.shutdown.send_replace(signal.phase);
+            signal.shutdown.advance(signal.phase);
         }
         let attempt = self.attempts[index].fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(handle) = &self.handle {

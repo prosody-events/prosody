@@ -14,7 +14,6 @@
 //! After recovery, the source message comes again to the new owner. Its dedup
 //! filter skips the message, and the source commits only then.
 
-use super::super::broker::Owner;
 use super::super::fixture::{Fixture, GUARD};
 use super::super::oracle::{State, expect};
 use super::counted::Counted;
@@ -28,6 +27,7 @@ use super::reader::{EXPIRED, ORDINARY, Ordinary, Reader, Seen, WARM, delay, join
 use super::tests::outputs;
 use super::{Case, REQUIRED, TRANSACTION, emit};
 use crate::Topic;
+use crate::consumer::partition::Assignment;
 use crate::decision::store::{
     CassandraDecisionStore, DecisionStore, DecisionWriter, MemoryDecisionStore, Pending,
 };
@@ -252,9 +252,9 @@ where
     let restarted = fixture.restarted(&format!("tx_resend_{}", Uuid::new_v4().simple()))?;
     let (_timers, timers, _shutdown) = setup_timer_manager().await?;
     let recovered_store = Counted::new(store.clone());
-    let recovering: Recovering<Timed<Factory>, Owner, P, Counted<S>> = Recovering::new(
+    let recovering: Recovering<Timed<Factory>, Assignment, P, Counted<S>> = Recovering::new(
         Sending::Selected(transactions.clone()),
-        Owner::default(),
+        Assignment::default(),
         prover,
         recovered_store.clone(),
         segment,

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
 /// A factory whose producers report to one [`Probe`].
@@ -147,9 +148,9 @@ impl<M> TimedMember<M> {
 impl<F: Factory> Factory for Timed<F> {
     type Member = TimedMember<F::Member>;
 
-    fn create(&self, n: usize) -> KafkaResult<Self::Member> {
+    fn create(&self, n: usize, stop: &CancellationToken) -> KafkaResult<Self::Member> {
         Ok(TimedMember {
-            member: self.factory.create(n)?,
+            member: self.factory.create(n, stop)?,
             probe: self.probe.clone(),
             source_system: self.factory.source_system().into(),
             aborted: AtomicBool::new(false),
@@ -171,9 +172,9 @@ impl<M: Member> Member for TimedMember<M> {
 
     /// Commits, or aborts on the broker when the probe asks for it. The
     /// injected abort returns an abortable failure, as a broker abort does.
-    fn commit(&self) -> Result<(), Failure> {
+    fn commit(&self, wait: Duration) -> Result<(), Failure> {
         if self.probe.abort_next.swap(false, Ordering::SeqCst) {
-            self.member.abort()?;
+            self.member.abort(wait)?;
             self.aborted.store(true, Ordering::SeqCst);
             self.end(End::Injected);
             return Err(Failure::Abortable(KafkaError::Canceled));
@@ -184,7 +185,7 @@ impl<M: Member> Member for TimedMember<M> {
             // A timeout lets the commit go on, and the caller's guard fails.
             let _released = held.recv_timeout(GUARD);
         }
-        let committed = self.member.commit();
+        let committed = self.member.commit(wait);
         let end = if committed.is_ok() {
             End::Committed
         } else {
@@ -194,11 +195,11 @@ impl<M: Member> Member for TimedMember<M> {
         committed
     }
 
-    fn abort(&self) -> Result<(), Failure> {
+    fn abort(&self, wait: Duration) -> Result<(), Failure> {
         if self.aborted.swap(false, Ordering::SeqCst) {
             return Ok(());
         }
-        self.member.abort()?;
+        self.member.abort(wait)?;
         self.end(End::Aborted);
         Ok(())
     }

@@ -14,6 +14,8 @@ use rdkafka::util::Timeout;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tracing::{debug, error, warn};
@@ -23,6 +25,12 @@ use crate::consumer::sweep::drain_managers;
 use crate::consumer::{Managers, WatermarkVersion};
 use crate::heartbeat::Heartbeat;
 use crate::kafka::log_error;
+
+#[cfg(test)]
+mod tests;
+
+/// The longest wait for the consumer to leave its group.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Runs the Kafka poll loop until `shutdown` is set, then closes the client.
 ///
@@ -69,13 +77,35 @@ pub(super) fn poll<F: MakeManager>(
 ///
 /// Each partition task holds a strong reference to the client through its
 /// queue. When the sweep ends, every task has stopped, so this loop holds the
-/// last reference. The drop closes the client on this thread. It blocks until
-/// the client leaves the group, and the final revoke finds no partition left.
-fn close<Ctx: ConsumerContext>(consumer: Arc<BaseConsumer<Ctx>>, managers: &Managers) {
-    Handle::current().block_on(drain_managers(managers));
+/// last reference. The final revoke finds no partition left.
+///
+/// The drop of the client commits its offsets and leaves the group. It has no
+/// time limit, and a broker that does not answer can block it for minutes. So
+/// it runs on a thread of its own, and this function waits at most
+/// [`CLOSE_LIMIT`] for it. Do not use `spawn_blocking`: a runtime drop waits
+/// for each blocking task.
+fn close<Ctx: ConsumerContext + 'static>(consumer: Arc<BaseConsumer<Ctx>>, managers: &Managers) {
+    let runtime = Handle::current();
+    runtime.block_on(drain_managers(managers));
 
     if let Some(consumer) = Arc::into_inner(consumer) {
-        drop(consumer);
+        let (closed, close) = channel::<()>();
+        let closing = thread::Builder::new()
+            .name("prosody-close".to_owned())
+            .spawn(move || {
+                // The callbacks of the client need the runtime.
+                let _runtime = runtime.enter();
+                drop(consumer);
+                drop(closed);
+            });
+        if let Err(error) = closing {
+            error!("Prosody cannot start the thread that closes the Kafka consumer: {error:#}");
+        } else if close.recv_timeout(CLOSE_LIMIT) == Err(RecvTimeoutError::Timeout) {
+            warn!(
+                "Kafka did not confirm the close of the consumer, so the shutdown continues \
+                 without it. Events whose offsets did not commit run again."
+            );
+        }
     } else {
         error!("a partition queue outlived its partition; the client closes elsewhere");
     }

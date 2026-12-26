@@ -8,7 +8,6 @@
 
 use super::{Command, Inserted, Start, Ticket};
 use crate::Key;
-use crate::consumer::partition::ShutdownPhase;
 use crate::heartbeat::Heartbeat;
 use crate::timers::active::{Change, Outcome, Timers};
 use crate::timers::datetime::CompactDateTime;
@@ -20,11 +19,10 @@ use ahash::HashMap;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, VecDeque};
 use tokio::select;
+use tokio::sync::mpsc;
 use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
-use tracing::debug;
 
 use load::{calculate_preload, load_step};
 
@@ -91,7 +89,6 @@ pub(super) async fn run_actor<T>(
     mut commands: mpsc::UnboundedReceiver<Command<T::Error>>,
     trigger_tx: mpsc::Sender<Trigger>,
     heartbeat: Heartbeat,
-    mut shutdown_rx: watch::Receiver<ShutdownPhase>,
 ) where
     T: TriggerStore,
 {
@@ -106,59 +103,35 @@ pub(super) async fn run_actor<T>(
     loop {
         heartbeat.beat();
 
-        // Serve commands through Draining. Handler contexts permit timer
-        // operations until Cancelling. Exit when Cancelling is visible. This
-        // gate owns the exit decision; the `changed()` arms below merely wake
-        // a parked actor and route back here. It also bounds the transition
-        // race: `select!` is unbiased, so with commands continuously ready the
-        // wake arm only eventually wins — this loop-boundary check caps that at
-        // one extra command served after `Cancelling`.
-        if *shutdown_rx.borrow() >= ShutdownPhase::Cancelling {
-            debug!("Scheduler actor shutting down");
-            return;
-        }
-
         let load_deadline = state.next_load_at;
 
         // A trigger that the full channel refused waits for space before the
-        // queue releases the next one.
+        // queue releases the next one. A drain drops the timer stream, which
+        // closes the channel. No trigger fires then, and the actor still
+        // serves the commands of the handlers in flight.
+        let delivering = !trigger_tx.is_closed();
         let waiting = trigger_to_send.is_some();
         select! {
             result = commands.recv() => {
                 let Some(command) = result else { break; };
                 process_command(&mut state, &mut timers, &mut lanes, &tickets, command).await;
             }
-            result = trigger_tx.reserve(), if waiting => {
-                let Ok(permit) = result else { break; };
-                if let Some(trigger) = trigger_to_send.take() {
+            result = trigger_tx.reserve(), if delivering && waiting => {
+                if let Ok(permit) = result
+                    && let Some(trigger) = trigger_to_send.take()
+                {
                     permit.send(trigger);
                 }
             }
-            Some(trigger) = timers.next(), if !waiting => {
-                if let Err(err) = trigger_tx.try_send(trigger) {
-                    match err {
-                        TrySendError::Full(t) => trigger_to_send = Some(t),
-                        TrySendError::Closed(_) => break,
-                    }
+            Some(trigger) = timers.next(), if delivering && !waiting => {
+                if let Err(TrySendError::Full(trigger)) = trigger_tx.try_send(trigger) {
+                    trigger_to_send = Some(trigger);
                 }
             }
             () = sleep_until(load_deadline) => {
                 load_step(&mut state, &mut timers).await;
             }
             () = heartbeat.next() => {},
-            // Wake a parked actor on any phase change: an `Ok` falls
-            // through to the loop-top gate, which exits iff the phase is
-            // now `>= Cancelling` (and re-parks otherwise, without
-            // spinning — `changed()` consumes the notification). An `Err`
-            // means every sender dropped below `Cancelling`, so exit.
-            // (`changed()` yields `Result<(), _>`, not a `!Send` `Ref`
-            // like `wait_for`, keeping this spawned future `Send`.)
-            result = shutdown_rx.changed() => {
-                if result.is_err() {
-                    debug!("Scheduler actor shutting down");
-                    return;
-                }
-            }
         }
     }
 }

@@ -130,7 +130,7 @@ async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
     )
     .await?;
     ensure!(cell.marker_state(collection.id()).await?.staged.is_none());
-    shutdown.send_replace(ShutdownPhase::Cancelling);
+    shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
 
@@ -295,8 +295,8 @@ async fn redeliver<
     let context = MockEventContext::new().with_session(scope.handle());
     ensure!(context.state(Registered::new(cart()))?.get().await? == Some(json!(expected)));
     if kind != 1 {
-        // Dedup expiry permits a new delivery while an older certificate can still
-        // exist.
+        // Dedup expiry permits a new delivery while an older certificate can
+        // still exist.
         dedup.expire(id).await;
         let scope = manager.session(
             key.clone(),

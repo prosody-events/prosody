@@ -138,7 +138,7 @@ async fn firing_timer_commit_returns_after_shutdown() -> Result<()> {
         .ok_or_else(|| eyre!("Expected fire() to return Some"))?;
 
     // Let the scheduler actor see the phase and stop.
-    shutdown_tx.send_replace(ShutdownPhase::Cancelling);
+    shutdown_tx.advance(ShutdownPhase::Cancelling);
     for _ in 0_u32..8 {
         task::yield_now().await;
     }

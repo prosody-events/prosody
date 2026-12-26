@@ -92,9 +92,9 @@ enum FaultError<E> {
 }
 
 impl Arbitrary for Trace {
-    /// Writes only through a writer that exists. After an interruption the owner often
-    /// repeats its update. A damaged row stays damaged, so each later
-    /// operation on it opens it.
+    /// Writes only through a writer that exists. After an interruption the
+    /// owner often repeats its update. A damaged row stays damaged, so each
+    /// later operation on it opens it.
     fn arbitrary(g: &mut Gen) -> Self {
         let mut damaged = [false; KEYS];
         let mut owned = [false; KEYS];
@@ -221,7 +221,7 @@ where
                     bail!("op {index}: the trace writes with no writer");
                 };
                 let bytes = match &update {
-                    Pending::Idle => Update::CLEAR,
+                    Pending::Absent | Pending::Idle => Update::CLEAR,
                     Pending::Decided(decision) => Update::decide(decision),
                 };
                 let applied = faults.iter().any(|fault| matches!(fault, Fault::Lost));
@@ -274,7 +274,7 @@ async fn open<S: DecisionStore + Clone + Debug>(
 ) -> Result<Option<DecisionWriter<S>>> {
     let result = DecisionWriter::open(store.clone(), key, Limits::DEFAULT).await;
     match (result, expected) {
-        (Ok((writer, Pending::Idle)), None) => Ok(Some(writer)),
+        (Ok((writer, Pending::Absent)), None) => Ok(Some(writer)),
         (Ok((writer, pending)), Some(Row::Valid(expected))) => {
             ensure!(
                 pending == *expected,

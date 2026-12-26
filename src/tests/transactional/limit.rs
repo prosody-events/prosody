@@ -1,6 +1,6 @@
 //! Limits on the work of one coordinator and on groups across coordinators.
 
-use super::broker::{Broker, Owner, client, coordinator};
+use super::broker::{Broker, client, coordinator};
 use super::dispatch::{Setup, TOPIC};
 use super::fixture::{Fixture, GUARD};
 use super::probes::Decisions;
@@ -10,6 +10,7 @@ use crate::batch::tests::probe::{Call, Fault, Log, Make, PLAIN, Script};
 use crate::batch::{BatchAccessError, BatchSettings, attempt, batch, register};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::tests::test_support::MockEventContext;
+use crate::consumer::partition::Assignment;
 use crate::coordinator::{Completes, Coordinator, Transactional};
 use crate::decision::SegmentKey;
 use crate::decision::limits::{Budget, Limits, TRANSACTION};
@@ -61,8 +62,8 @@ async fn build(
     pool: Arc<Transactions<Broker>>,
     partition: i32,
     limits: Limits,
-) -> Result<Coordinator<Broker, Owner, Decisions>> {
-    let owner = Owner::default();
+) -> Result<Coordinator<Broker, Assignment, Decisions>> {
+    let owner = Assignment::default();
     let decisions = Decisions::new(owner.clone());
     let segment = SegmentKey::new(TOPIC.into(), partition, "test");
     decisions.write(segment, Bytes::new()).await?;
@@ -91,39 +92,40 @@ async fn a_group_never_crosses_transactions() -> Result<()> {
         };
         let definition = batch(Make::new(0, script, &log)).max_wait(Duration::from_millis(10));
         let (handle, tables, mergers) = register(definition, settings)?;
-        let run = async |record: usize,
-                         key: &str,
-                         sends: bool,
-                         coordinator: &Coordinator<Broker, Owner, Decisions>| {
-            let session = fixture.session(key, 1, coordinator.clone());
-            let context = MockEventContext::new().with_session(session.clone());
-            let outbox = Model::default();
-            let handle = &handle;
-            let result = attempt(
-                &tables,
-                &outbox,
-                GUARD,
-                true,
-                context,
-                |holding| async move {
-                    holding.batch(handle, |probe| probe.hold(record, Fault::default()))?;
-                    if sends {
-                        holding.excise(TOPIC.into(), key)?;
-                    }
-                    Ok::<_, BatchAccessError>(())
-                },
-            )
-            .await;
-            let permit = session.close_state().await;
-            let prepared = session.take_prepared(&permit);
-            let opened = prepared.is_some();
-            coordinator.abort_open(prepared).await;
-            ensure!(
-                result.is_ok() && opened == sends,
-                "the attempt of {key} failed"
-            );
-            Ok::<_, Report>(())
-        };
+        let run =
+            async |record: usize,
+                   key: &str,
+                   sends: bool,
+                   coordinator: &Coordinator<Broker, Assignment, Decisions>| {
+                let session = fixture.session(key, 1, coordinator.clone());
+                let context = MockEventContext::new().with_session(session.clone());
+                let outbox = Model::default();
+                let handle = &handle;
+                let result = attempt(
+                    &tables,
+                    &outbox,
+                    GUARD,
+                    true,
+                    context,
+                    |holding| async move {
+                        holding.batch(handle, |probe| probe.hold(record, Fault::default()))?;
+                        if sends {
+                            holding.excise(TOPIC.into(), key)?;
+                        }
+                        Ok::<_, BatchAccessError>(())
+                    },
+                )
+                .await;
+                let permit = session.close_state().await;
+                let prepared = session.take_prepared(&permit);
+                let opened = prepared.is_some();
+                coordinator.abort_open(prepared).await;
+                ensure!(
+                    result.is_ok() && opened == sends,
+                    "the attempt of {key} failed"
+                );
+                Ok::<_, Report>(())
+            };
         let ended = timeout(
             GUARD,
             join(
