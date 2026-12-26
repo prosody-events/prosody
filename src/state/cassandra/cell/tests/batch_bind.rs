@@ -1,5 +1,6 @@
 use super::*;
 use crate::state::cell::Values;
+use crate::state::marker::MarkerRow;
 use crate::state::store::CellRead;
 use crate::state::tests::support::evidence;
 use crate::state::tests::support::listed;
@@ -130,7 +131,11 @@ async fn mixed_statement_batch_binds_each_statement_to_its_own_columns() -> Resu
 
     // Follow-up batch: `marker_delete` removes the fixed-address marker row —
     // a second fresh store's cold recovery then finds no marker at all.
-    let delete = [marker_delete_unit(Pk::of(&id), &fx.queries)];
+    let delete = [marker_delete_unit(
+        Pk::of(&id),
+        &fx.queries,
+        MarkerRow::Staged,
+    )];
     fx.cassandra
         .execute_unlogged_batches(&delete, 1 << 20, 4_096, SHARD_FANOUT_CONCURRENCY)
         .await?;

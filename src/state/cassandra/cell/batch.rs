@@ -1,8 +1,10 @@
 use super::{
-    BatchUnit, CellAddr, CellBatchRow, CellKind, CellQueries, GapBetweenRow, GapEdgeRow,
-    GapSectionRow, KeyRow, PER_STATEMENT_OVERHEAD, Pk, RowShape, SectionClear, smallvec,
+    BatchUnit, CellAddr, CellBatchRow, CellKind, CellQueries, EventMarker, GapBetweenRow,
+    GapEdgeRow, GapSectionRow, KeyRow, MarkerWriteRow, PER_STATEMENT_OVERHEAD, Pk, RowShape,
+    SectionClear, bind_ttl, smallvec,
 };
 use crate::cassandra::chunk_boundaries;
+use crate::cassandra::encoding::EncodedBlob;
 use crate::state::marker::MarkerRow;
 use std::iter;
 use std::ops::Range;
@@ -74,12 +76,30 @@ pub(super) fn extend_gap_units<'u>(
     }
 }
 
-/// Deletes Staged at its fixed address in one batch unit.
-/// [`super::CassandraStore::issue_markers`] appends this unit last for both
-/// settle operations.
+/// Writes the evidence of `marker`, encoded as `payload`, to the Committed row
+/// in one batch unit.
+pub(super) fn evidence_unit<'u>(
+    pk: Pk<'u>,
+    queries: &'u CellQueries,
+    marker: &'u EventMarker,
+    payload: &'u EncodedBlob,
+) -> BatchUnit<CellBatchRow<'u>> {
+    MarkerWriteRow {
+        ttl: bind_ttl(Some(marker.evidence_ttl())),
+        payload: payload.as_ref(),
+        encoding: payload.encoding(),
+        event: marker.event(),
+        run: marker.run(),
+        addr: CellAddr::marker(pk, MarkerRow::Committed),
+    }
+    .unit(&queries.cells.marker_write)
+}
+
+/// Deletes the marker `row` at its fixed address in one batch unit.
 pub(super) fn marker_delete_unit<'u>(
     pk: Pk<'u>,
     queries: &'u CellQueries,
+    row: MarkerRow,
 ) -> BatchUnit<CellBatchRow<'u>> {
     BatchUnit::new(
         PER_STATEMENT_OVERHEAD,
@@ -87,7 +107,7 @@ pub(super) fn marker_delete_unit<'u>(
             statement: &queries.cells.marker_delete,
             row: RowShape::Key(KeyRow {
                 kind: CellKind::Marker,
-                addr: CellAddr::marker(pk, MarkerRow::Staged),
+                addr: CellAddr::marker(pk, row),
             }),
         }],
     )

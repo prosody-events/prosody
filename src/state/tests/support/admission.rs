@@ -67,7 +67,6 @@ pub(crate) async fn run_admit_soundness<S: CellStore>(
     use crate::state::cell::{Committed, ProvisionalWrite};
     use crate::state::marker::EventMarker;
     use crate::state::tests::cell_suite::{bytes, value_cell};
-    use color_eyre::eyre::ensure;
     let key = StateKey::new(Uuid::new_v4(), Arc::from("admit"));
     let collections = collection_pair(&key)?;
     let touched: Arc<[_]> = collections
@@ -134,6 +133,12 @@ pub(crate) async fn run_admit_soundness<S: CellStore>(
     }
     let counted = CountingCellStore::new(store.clone());
     ensure!(admit_registered(&counted, &dedup, &collections).await? == Admission::Fresh);
+    // A batch that is not cleared can still need the evidence of its stage.
+    let kept = store.marker_state(collections[0].id()).await?.committed;
+    ensure!(
+        kept.is_some_and(|kept| kept.event == if committed { e } else { c }),
+        "a restore lost the evidence of an earlier stage"
+    );
     let expected = if committed { replay } else { newer };
     ensure!(
         CellRead::<Values>::read(&store, collections[0].id(), cell.as_ref())

@@ -23,6 +23,7 @@ pub(crate) struct OpCounts {
     mark_resolved: AtomicUsize,
     commit_provisional: AtomicUsize,
     abort_provisional: AtomicUsize,
+    replace_evidence: AtomicUsize,
     marker_state: AtomicUsize,
     value_reads: AtomicUsize,
     value_batches: AtomicUsize,
@@ -101,12 +102,18 @@ impl<S> CountingCellStore<S> {
         self.counts.commit_provisional.load(Ordering::Relaxed)
     }
 
+    /// The replacements of commit evidence so far.
+    pub(crate) fn evidence_writes(&self) -> usize {
+        self.counts.replace_evidence.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn durable_writes(&self) -> usize {
         self.counts.write_provisional.load(Ordering::Relaxed)
             + self.counts.write_resolved.load(Ordering::Relaxed)
             + self.counts.mark_resolved.load(Ordering::Relaxed)
             + self.counts.commit_provisional.load(Ordering::Relaxed)
             + self.counts.abort_provisional.load(Ordering::Relaxed)
+            + self.counts.replace_evidence.load(Ordering::Relaxed)
     }
 
     /// Every durable read of any kind: point, batch, scan, marker, and raw
@@ -193,6 +200,7 @@ impl<S> CountingCellStore<S> {
         self.counts.mark_resolved.store(0, Ordering::Relaxed);
         self.counts.commit_provisional.store(0, Ordering::Relaxed);
         self.counts.abort_provisional.store(0, Ordering::Relaxed);
+        self.counts.replace_evidence.store(0, Ordering::Relaxed);
         self.counts.marker_state.store(0, Ordering::Relaxed);
         self.counts.value_reads.store(0, Ordering::Relaxed);
         self.counts.value_batches.store(0, Ordering::Relaxed);
@@ -351,6 +359,15 @@ impl<S: CellStore> CellStore for CountingCellStore<S> {
             .abort_provisional
             .fetch_add(1, Ordering::Relaxed);
         self.inner.abort_provisional(collection, writes).await
+    }
+
+    async fn replace_evidence<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        evidence: Option<&'a EventMarker>,
+    ) -> Result<(), Self::Error> {
+        self.counts.replace_evidence.fetch_add(1, Ordering::Relaxed);
+        self.inner.replace_evidence(collection, evidence).await
     }
 }
 

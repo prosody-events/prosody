@@ -203,4 +203,12 @@ impl<L: CellStore> CellStore for Cached<L> {
     ) -> Result<MarkerState, Self::Error> {
         self.lower.marker_state(collection).await
     }
+
+    async fn replace_evidence<'a>(
+        &'a self,
+        collection: &'a CollectionId,
+        evidence: Option<&'a EventMarker>,
+    ) -> Result<(), Self::Error> {
+        self.lower.replace_evidence(collection, evidence).await
+    }
 }

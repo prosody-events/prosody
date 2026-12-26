@@ -110,4 +110,12 @@ impl CellStore for TtlStub {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a> {
         ready(Ok(()))
     }
+
+    fn replace_evidence<'a>(
+        &'a self,
+        _collection: &'a CollectionId,
+        _evidence: Option<&'a EventMarker>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + use<'a> {
+        ready(Ok(()))
+    }
 }
