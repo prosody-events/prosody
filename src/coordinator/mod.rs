@@ -34,7 +34,7 @@
 
 use crate::batch::{CancelSignal, EarlierCalls, Sends, Weight};
 use crate::consumer::middleware::Recorded;
-use crate::error::ClassifyError;
+use crate::error::{ClassifyError, Release};
 use crate::state::fanout::CollectionBudget;
 use crate::state::session::StageResult;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
@@ -127,6 +127,10 @@ pub trait Transactional: Clone + Send + Sync + 'static {
     /// The records and bytes that one handler call of the source partition
     /// can hold. `None` when its handlers do not send transactionally.
     fn call_limit(&self) -> Option<Weight>;
+
+    /// The release that ended the assignment of the source partition. `None`
+    /// while the client owns the partition, and after a failure.
+    fn released(&self) -> Option<Release>;
 
     /// Whether the handlers of the source partition send transactionally.
     fn selected(&self) -> bool {
@@ -223,6 +227,10 @@ impl Transactional for () {
     }
 
     fn call_limit(&self) -> Option<Weight> {
+        None
+    }
+
+    fn released(&self) -> Option<Release> {
         None
     }
 

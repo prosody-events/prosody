@@ -14,6 +14,7 @@ use crate::consumer::middleware::providers::{FallibleCloneProvider, LeafHandler}
 use crate::consumer::middleware::retry::{RetryConfiguration, RetryMiddleware};
 use crate::consumer::middleware::tests::test_support::TestError;
 use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider, HandlerMiddleware};
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{EventHandler, Partition, Topic};
 use crate::peer::response::RequestId;
@@ -255,7 +256,14 @@ fn create_message_with_payload<P: Default + Send + Sync + 'static>(
 /// An offset tracker one dispatch can take its uncommitted offset from.
 fn offset_tracker() -> OffsetTracker {
     let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
-    OffsetTracker::new(TOPIC.into(), PARTITION, 10, Duration::from_secs(5), version)
+    OffsetTracker::new(
+        TOPIC.into(),
+        PARTITION,
+        10,
+        Duration::from_secs(5),
+        version,
+        Assignment::default(),
+    )
 }
 
 /// How many payloads the probe codecs have serialized on this thread.

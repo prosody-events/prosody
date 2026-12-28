@@ -25,7 +25,7 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
-    Settlement, SettlementHandler,
+    Release, Settlement, SettlementHandler,
 };
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
@@ -74,8 +74,7 @@ pub struct MonopolizationConfiguration {
     #[validate(range(min = 0.0_f64, max = 1.0_f64))]
     pub monopolization_threshold: f64,
 
-    /// Rolling window duration for monopolization detection. The value must
-    /// be above zero.
+    /// Rolling window of monopolization detection. It must be above zero.
     ///
     /// Environment variable: `PROSODY_MONOPOLIZATION_WINDOW`
     /// Default: 5 minutes
@@ -440,7 +439,7 @@ where
     }
 }
 
-/// Errors that can occur during monopolization detection.
+/// Errors of monopolization detection.
 #[derive(Debug, Error)]
 pub enum MonopolizationError<E> {
     /// The inner handler returned an error.
@@ -478,6 +477,13 @@ where
         match self {
             Self::Handler(e) => e.classify_error(),
             Self::Monopolization { .. } => ErrorCategory::Transient,
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Handler(error) => error.released(),
+            Self::Monopolization { .. } => None,
         }
     }
 }

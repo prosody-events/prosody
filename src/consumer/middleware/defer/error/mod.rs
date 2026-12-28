@@ -2,7 +2,7 @@
 
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::event_context::BoxEventContextError;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::loader::KafkaLoaderError;
 use crate::timers::datetime::CompactDateTimeError;
 use std::error::Error as StdError;
@@ -44,7 +44,7 @@ where
     Store(S),
 
     /// Error from the inner handler.
-    #[error("handler error: {0:#}")]
+    #[error("{0:#}")]
     Handler(H),
 
     /// Error from the timer system.
@@ -115,6 +115,13 @@ where
             Self::Timer(error) => error.classify_error(),
             Self::Loader(error) => error.classify_error(),
             Self::CompactTime(error) => error.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Handler(error) => error.released(),
+            Self::Store(_) | Self::Timer(_) | Self::Loader(_) | Self::CompactTime(_) => None,
         }
     }
 }

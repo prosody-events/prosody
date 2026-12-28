@@ -2,10 +2,10 @@
 //! category of its failure. The module also records the duration of the
 //! phases of each attempt.
 
-use super::error::{BatchFailure, Method, PhaseFailure};
+use super::error::{BatchFailure, FlushCause, Method, PhaseFailure};
 use super::{Batch, CancelSignal};
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::otel::mark_failed;
+use crate::otel::mark_error;
 use futures::FutureExt;
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
@@ -69,6 +69,7 @@ where
         result.err().map(|failure| PhaseFailure::HeldWork {
             batch,
             category: failure.category,
+            cause: FlushCause::new(&failure.cause),
         })
     })
 }
@@ -107,7 +108,7 @@ where
     let started = Instant::now();
     step.instrument(span.clone()).map(move |result| {
         let result = result.map_err(|cause| {
-            mark_failed(&span, &cause);
+            mark_error(&span, &cause);
             BatchFailure {
                 batch: Arc::from(batch),
                 method,

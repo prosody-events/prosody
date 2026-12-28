@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 use super::{ClassifyError, ErrorCategory, ProducerError};
+use crate::error::Release;
 
 /// An error from failure topic handling.
 #[derive(Debug, Error)]
@@ -34,6 +35,13 @@ where
             // Outer retry reacts to the producer failure. The inner error is
             // retained only for its apply hook.
             Self::DlqSendFailed { producer, .. } => producer.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Handler(error) => error.released(),
+            Self::DlqSendFailed { .. } => None,
         }
     }
 }

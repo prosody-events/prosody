@@ -2,8 +2,8 @@
 
 use crate::batch::CallLimitError;
 use crate::decision::InvalidDecision;
-use crate::error::{ClassifyError, ErrorCategory};
-use crate::producer::transaction::{CapacityError, LeaseError, SendError};
+use crate::error::{ClassifyError, ErrorCategory, Release};
+use crate::producer::transaction::{CapacityError, LeaseError, SendError, TransactionError};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -41,10 +41,15 @@ pub(crate) enum PartitionError {
     #[error("the attempt stopped before every record arrived")]
     Cancelled,
 
-    /// The coordinator stopped the partition, so the partition publishes
+    /// The consumer gave up the partition, so the partition publishes nothing
+    /// more in this assignment. Nothing failed.
+    #[error("{0}")]
+    Released(Release),
+
+    /// An earlier failure stopped the partition, so the partition publishes
     /// nothing more in this assignment. See [`Coordinator`](super::Coordinator).
-    #[error("a transactional batch of this assignment stopped before it finished")]
-    Stopped,
+    #[error(transparent)]
+    Stopped(StopCause),
 
     /// The run exceeds the limits of one call. The held work refuses such a
     /// call first, so this shows a defect.
@@ -57,13 +62,42 @@ pub(crate) enum PartitionError {
     Shared(Arc<PartitionError>),
 }
 
+/// The failure that stopped a partition. Every later error of the assignment
+/// carries it, so no log hides it.
+#[derive(Clone, Debug, Error)]
+pub(crate) enum StopCause {
+    /// A transactional send failed.
+    #[error("an earlier failure stopped this partition: {0}")]
+    Send(Arc<PartitionError>),
+
+    /// Kafka did not commit a decided transaction.
+    #[error("Kafka did not commit an earlier transaction of this partition: {0}")]
+    Commit(Arc<TransactionError>),
+
+    /// The coordinator recorded no failure.
+    #[error(
+        "a transactional batch of this partition stopped before it finished. Look for earlier \
+         errors of this partition"
+    )]
+    Unknown,
+}
+
 impl PartitionError {
+    /// The error behind an `Arc`, for each member that gets it.
+    pub(super) fn shared(self) -> Arc<Self> {
+        match self {
+            Self::Shared(error) => error,
+            error => Arc::new(error),
+        }
+    }
+
     /// Whether the error reports that the partition stopped, that the client
-    /// lost it, or that the client closed. Another failure or a shutdown
+    /// lost it, or that the client closed. Another failure or a release
     /// caused it.
     pub(super) fn reports_stop(&self) -> bool {
         match self {
-            Self::Stopped
+            Self::Released(_)
+            | Self::Stopped(_)
             | Self::Lease(LeaseError::Revoked)
             | Self::Capacity(CapacityError::Closed(_)) => true,
             Self::Shared(error) => error.reports_stop(),
@@ -79,7 +113,8 @@ impl ClassifyError for PartitionError {
             // that the client stopped.
             Self::Unchecked(_)
             | Self::Capacity(CapacityError::Exceeded | CapacityError::Closed(_))
-            | Self::Stopped
+            | Self::Released(_)
+            | Self::Stopped(_)
             | Self::Unplaced
             | Self::Lease(LeaseError::Revoked) => ErrorCategory::Terminal,
             Self::Send(SendError::Unreserved) => ErrorCategory::Permanent,
@@ -94,6 +129,14 @@ impl ClassifyError for PartitionError {
             }
             Self::Send(SendError::Kafka(error)) => error.classify_error(),
             Self::Shared(error) => error.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Released(release) => Some(*release),
+            Self::Shared(error) => error.released(),
+            _ => None,
         }
     }
 }

@@ -363,7 +363,7 @@ fn repeats(ids: &RunIds) -> bool {
 /// the partition assignment logs at error, and a later one at warn. A retry
 /// layer's `aborts` alert, if any, counts the aborts, per
 /// [`RunHandler::abort_alert`]. In a stack with no retry layer, `fallback`
-/// counts them.
+/// counts them. A release of the partition logs at debug and uses no alert.
 fn log_abandoned<P, O, E: ClassifyError + Error>(
     fallback: &RetryAlert,
     aborts: Option<&RetryAlert>,
@@ -380,6 +380,17 @@ fn log_abandoned<P, O, E: ClassifyError + Error>(
         return;
     };
     let record = source.record();
+    if let Some(release) = error.released() {
+        debug!(
+            topic = %record.topic(),
+            partition = record.partition(),
+            key = %record.key(),
+            offset = record.offset(),
+            "Prosody dropped this run, because {release}. The next owner of the partition \
+             processes its messages again. No action is needed. Error: {error:#}"
+        );
+        return;
+    }
     log_at!(
         aborts.unwrap_or(fallback).once(),
         topic = %record.topic(),

@@ -14,6 +14,7 @@
 //!   waiting, configuration changes, or code changes.
 
 use serde::Serialize;
+use std::fmt::{self, Display, Formatter};
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tracing::Level;
@@ -71,6 +72,18 @@ impl ErrorCategory {
     }
 }
 
+/// Why a consumer gave up a partition although nothing failed.
+///
+/// The next owner of the partition continues from the last committed offset,
+/// so an operator has nothing to fix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Release {
+    /// Kafka moved the partition to another consumer.
+    Rebalance,
+    /// The consumer shuts down.
+    Shutdown,
+}
+
 /// Defines methods for classifying errors.
 pub trait ClassifyError {
     /// Classifies the error into a specific `ErrorCategory`.
@@ -79,6 +92,15 @@ pub trait ClassifyError {
     /// Returns `true` if the error is classified as `ErrorCategory::Transient`.
     fn is_recoverable(&self) -> bool {
         matches!(self.classify_error(), ErrorCategory::Transient)
+    }
+
+    /// Returns the release of the partition that caused this error. `None`
+    /// means a real failure or an unknown cause, and Prosody then alerts.
+    ///
+    /// An error that wraps another error must return the result of that
+    /// error. The method changes only logs, never how Prosody treats an error.
+    fn released(&self) -> Option<Release> {
+        None
     }
 }
 
@@ -120,6 +142,23 @@ impl TryFrom<i32> for ErrorCategory {
             3 => Ok(Self::Terminal),
             other => Err(UnknownErrorCategory(other)),
         }
+    }
+}
+
+impl Release {
+    /// The level of a log about work that stopped: debug after a `release`,
+    /// which one warning already reports, or else `failure`.
+    pub(crate) fn level(release: Option<Self>, failure: Level) -> Level {
+        release.map_or(failure, |_| Level::DEBUG)
+    }
+}
+
+impl Display for Release {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rebalance => "Kafka moved this partition to another consumer",
+            Self::Shutdown => "this consumer is shutting down",
+        })
     }
 }
 

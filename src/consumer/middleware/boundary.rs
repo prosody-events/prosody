@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::fmt::Display;
 use std::io::Error as IoError;
 
 use super::{ClassifyError, ErrorCategory, FallibleHandler, One, SettlementHandler, settle};
@@ -6,6 +7,7 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::message::UncommittedMessage;
 use crate::consumer::{DemandType, EventHandler};
 use crate::timers::UncommittedTimer;
+use tracing::debug;
 
 /// Runs a fallible handler through the shared settlement boundary.
 /// Each invocation produces one result and one apply hook.
@@ -45,7 +47,7 @@ where
         let (inner_message, uncommitted_offset) = message.into_inner();
         let result =
             FallibleHandler::on_message(self, context.clone(), inner_message, demand_type).await;
-        if let Err(error) = &result {
+        if let Some(error) = reported(&context, &result) {
             self.on_message_error(error);
         }
         settle(self, context, One(uncommitted_offset, result)).await;
@@ -61,7 +63,7 @@ where
     {
         let (message, uncommitted_offset) = message.into_inner();
         let result = FallibleHandler::on_excise(self, context.clone(), message, demand_type).await;
-        if let Err(error) = &result {
+        if let Some(error) = reported(&context, &result) {
             self.on_message_error(error);
         }
         settle(self, context, One(uncommitted_offset, result)).await;
@@ -74,7 +76,7 @@ where
     {
         let (trigger, uncommitted_timer) = timer.into_inner();
         let result = FallibleHandler::on_timer(self, context.clone(), trigger, demand_type).await;
-        if let Err(error) = &result {
+        if let Some(error) = reported(&context, &result) {
             self.on_timer_error(error);
         }
         settle(self, context, One(uncommitted_timer, result)).await;
@@ -83,6 +85,22 @@ where
     async fn shutdown(self) {
         FallibleHandler::shutdown(self).await;
     }
+}
+
+/// The error of `result` that the handler must report. A `Terminal` abort
+/// during a shutdown is routine: the source does not commit, and the next owner
+/// processes the event again. So it logs at debug here.
+fn reported<'a, C, T, E>(context: &C, result: &'a Result<T, E>) -> Option<&'a E>
+where
+    C: EventContext,
+    E: ClassifyError + Display,
+{
+    let error = result.as_ref().err()?;
+    if context.is_shutdown() && error.classify_error() == ErrorCategory::Terminal {
+        debug!("Prosody dropped an event, because the partition is shutting down: {error:#}");
+        return None;
+    }
+    Some(error)
 }
 
 impl ClassifyError for Infallible {

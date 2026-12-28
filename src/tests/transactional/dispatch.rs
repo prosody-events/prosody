@@ -231,6 +231,7 @@ impl Dispatch {
             10,
             Duration::from_secs(60),
             Arc::new(CachePadded::new(AtomicUsize::new(0))),
+            owner.clone(),
         );
         let failures = setup.timer.map(|category| (1, category));
         let outbox = Model::default();

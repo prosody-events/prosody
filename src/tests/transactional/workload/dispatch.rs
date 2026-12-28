@@ -359,6 +359,7 @@ pub(super) async fn start<S: DecisionStore + Clone>(
         10,
         Duration::from_mins(1),
         Arc::new(CachePadded::new(AtomicUsize::new(0))),
+        Assignment::default(),
     );
     let offset = tracker.take(input.offset).await?;
     let message = create_test_message_from(input)?.into_uncommitted(offset);

@@ -13,6 +13,7 @@ use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFau
 use crate::consumer::middleware::tests::test_support::faults::{retry, verify_passes};
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::loader::MessageLoader;
 use crate::timers::{TimerType, Trigger};
@@ -218,6 +219,7 @@ async fn message_source(
         1,
         Duration::from_secs(5),
         Arc::default(),
+        Assignment::default(),
     );
     let source = message.into_uncommitted(offsets.take(event.offset).await?);
     Ok((source, offsets))

@@ -3,7 +3,7 @@
 //! write, the Kafka commit, and the return of the writer.
 
 use super::batch::{Batch, End, INLINE, Member, Progress, Step, departed};
-use super::error::PartitionError;
+use super::error::{PartitionError, StopCause};
 use super::join::Open;
 use super::{Idle, Inner, Row, Settings, Slot, confirm};
 use crate::batch::{Record, Sends};
@@ -11,8 +11,10 @@ use crate::consumer::startup::TRANSACTION_TIMEOUT;
 use crate::coordinator::Undecided;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint};
-use crate::error::RetryAlert;
-use crate::producer::transaction::{Coordinates, Factory, Lease, Ownership, Reservation};
+use crate::error::{Release, RetryAlert, log_at};
+use crate::producer::transaction::{
+    Coordinates, Factory, Lease, LeaseError, Ownership, Reservation,
+};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -21,7 +23,7 @@ use std::{ptr, slice};
 use tokio::select;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use tracing::{error, warn};
+use tracing::{Level, error, warn};
 
 /// The age at which a transaction takes no decision. Kafka starts its clock at
 /// the first record, which is later. So a decided batch has at least half of
@@ -86,7 +88,13 @@ where
         } = self.freeze(batch);
         let mut lease = match lease {
             Ok(lease) => lease,
-            Err(error) => return fail(batch, progress, &members, None, error.into()),
+            Err(error) => {
+                let error = match error {
+                    LeaseError::Revoked => self.ended(),
+                    error => error.into(),
+                };
+                return fail(batch, progress, &members, None, error);
+            }
         };
         for reservation in reservations {
             lease.join(reservation);
@@ -138,7 +146,9 @@ where
         let alert = RetryAlert::default();
         let decide = writer.write(update, &alert, || self.stopped());
         let Ok(writer) = self.owner.track(decide).await else {
-            warn!(
+            let level = Release::level(self.owner.released(), Level::WARN);
+            log_at!(
+                level,
                 segment = ?self.segment,
                 "The client lost the partition during the decision write of a transactional \
                  batch. Prosody stops the batch. The next owner of the partition finishes it."
@@ -320,6 +330,7 @@ where
             "Kafka did not commit a decided transaction. The partition processes no more events \
              in this assignment. The next owner publishes the batch."
         );
+        self.fail(StopCause::Commit(Arc::new(failure)));
         false
     }
 

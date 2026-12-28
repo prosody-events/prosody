@@ -4,6 +4,7 @@
 //! The stream waits for a permit and ends if the semaphore closes.
 
 use crate::consumer::partition::Assignment;
+use crate::error::Release;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
@@ -48,8 +49,7 @@ pub struct TimerManager<T: TriggerStore>(#[educe(Debug(ignore))] Arc<TimerManage
 
 /// Internal shared state for the [`TimerManager`].
 ///
-/// The bound `T: TriggerStore` is required because `scheduler` is typed on
-/// the store's error variant.
+/// `scheduler` is typed on the error of the store, so `T` needs its bound.
 pub struct TimerManagerInner<T: TriggerStore> {
     /// Persistent trigger store. The manager writes trigger rows, and the
     /// scheduler actor writes slab metadata with its own clone.
@@ -61,6 +61,8 @@ pub struct TimerManagerInner<T: TriggerStore> {
     telemetry: TelemetryPartitionSender,
     /// Consumer group ID used as the `source` field in telemetry events.
     source: Arc<str>,
+    /// The assignment that delivers these timers.
+    assignment: Assignment,
     /// Recovery uses the version from acquisition to avoid another read.
     acquired_version: SegmentVersion,
 }
@@ -100,7 +102,7 @@ where
         // keeps its own `store` clone for row writes.
         let (trigger_rx, scheduler) =
             TriggerScheduler::new(config.store.clone(), segment, &heartbeats, assignment);
-        let manager = Self::assemble(config, scheduler, version);
+        let manager = Self::assemble(config, scheduler, version, assignment.clone());
         let cloned_manager = manager.clone();
 
         // Wrap the scheduler receiver into a PendingTimer stream, acquiring a
@@ -126,12 +128,14 @@ where
         config: TimerManagerConfig<T>,
         scheduler: TriggerScheduler<T::Error>,
         version: SegmentVersion,
+        assignment: Assignment,
     ) -> Self {
         Self(Arc::new(TimerManagerInner {
             store: config.store,
             scheduler,
             telemetry: config.telemetry,
             source: config.source,
+            assignment,
             acquired_version: version,
         }))
     }
@@ -378,6 +382,12 @@ where
     /// Returns the topic and partition that own these timers.
     pub(crate) fn partition(&self) -> (Topic, Partition) {
         self.0.telemetry.source()
+    }
+
+    /// Reports a dropped timer, as [`Assignment::announce_release`] does.
+    pub(crate) fn announce_release(&self) -> Option<Release> {
+        let (topic, partition) = self.partition();
+        self.0.assignment.announce_release(topic, partition)
     }
 
     pub(crate) fn acquired_version(&self) -> SegmentVersion {

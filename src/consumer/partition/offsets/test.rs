@@ -20,6 +20,7 @@ use tokio::time::{Instant, advance};
 
 use crate::Offset;
 use crate::consumer::Uncommitted;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::{Action, OffsetTracker, Operation, UncommittedOffset};
 use crate::test_util::TEST_RUNTIME;
 
@@ -53,6 +54,7 @@ async fn tracks_commit_watermark_impl(Actions(actions): Actions) -> TestResult {
         actions.len() + 1,
         Duration::from_mins(5),
         version,
+        Assignment::default(),
     );
 
     let mut test_offsets = BTreeMap::default();
@@ -160,6 +162,7 @@ fn detects_stalls(test_case: StallTestCase) -> TestResult {
             actions.len() + 1,
             stall_threshold,
             version,
+            Assignment::default(),
         );
 
         let mut uncommitted_offsets: BTreeMap<Offset, (UncommittedOffset, Instant)> =

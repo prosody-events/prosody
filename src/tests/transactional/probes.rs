@@ -13,7 +13,7 @@ use crate::consumer::partition::Assignment;
 use crate::coordinator::{Completes, Plan, Publishable, SessionStage, Transactional, Undecided};
 use crate::decision::SegmentKey;
 use crate::decision::store::{DecisionStore, MemoryDecisionStore, Stored};
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::producer::transaction::Ownership;
 use crate::state::fanout::CollectionBudget;
 use crate::state::manager::Recover;
@@ -254,6 +254,10 @@ impl<T: Transactional> Transactional for Watched<T> {
 
     fn call_limit(&self) -> Option<Weight> {
         self.inner.call_limit()
+    }
+
+    fn released(&self) -> Option<Release> {
+        self.inner.released()
     }
 
     fn prepare<'a, L: StateLifecycle>(

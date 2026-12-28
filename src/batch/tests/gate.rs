@@ -414,7 +414,7 @@ async fn an_abort_after_the_call_returns_cannot_skip_the_message() -> Result<()>
     ] {
         let (gate, scope) = AttemptGate::with_scope();
         let live = gate.start_call(&(), Uuid::nil()).await;
-        let abort = || gate.attempt_view(scope).abort_commit(cause);
+        let abort = || gate.attempt_view(scope).abort_commit(cause, None);
         if before_return {
             abort();
             drop(live);
@@ -422,9 +422,9 @@ async fn an_abort_after_the_call_returns_cannot_skip_the_message() -> Result<()>
             drop(live);
             abort();
         }
-        let failed = gate.serve_view().left(Some(Transient));
+        let failed = gate.serve_view().left(Some(Transient), None);
         ensure!(
-            failed == Some(unpublished(expected)),
+            failed == Some(unpublished(expected, None)),
             "abort with {cause:?} gave {failed:?}, expected {expected:?}"
         );
     }

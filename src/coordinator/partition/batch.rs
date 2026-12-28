@@ -5,7 +5,7 @@
 //! member reports its steps in its own entry. The task of the batch reports
 //! the progress of the batch to every member.
 
-use super::error::PartitionError;
+use super::error::{PartitionError, StopCause};
 use crate::batch::Sends;
 use crate::coordinator::Undecided;
 use crate::decision::Run;
@@ -234,7 +234,9 @@ impl Link {
             (_, Some(End::Again)) => Ok(false),
             (_, Some(End::Failed(error))) => Err(PartitionError::Shared(error)),
             (Some(_), None) => Ok(true),
-            (None, _) | (_, Some(End::Undecided(_))) => Err(PartitionError::Stopped),
+            (None, _) | (_, Some(End::Undecided(_))) => {
+                Err(PartitionError::Stopped(StopCause::Unknown))
+            }
         }
     }
 

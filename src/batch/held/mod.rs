@@ -18,7 +18,7 @@ pub(crate) use call::Weight;
 pub(crate) use send::Sends;
 pub use send::{EnqueueError, Outbox, Record};
 
-use super::error::PhaseFailure;
+use super::error::{FlushCause, PhaseFailure};
 use super::method::flush_held;
 use super::{BatchAccessError, CancelSignal};
 use crate::Topic;
@@ -176,6 +176,7 @@ impl HeldWork {
         self.call.refused.map(|error| PhaseFailure::HeldWork {
             batch: SEND,
             category: BatchAccessError::from(error).classify_error(),
+            cause: FlushCause::new(&BatchAccessError::from(error)),
         })
     }
 

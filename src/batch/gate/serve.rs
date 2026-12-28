@@ -3,13 +3,13 @@
 //! objects and the held work of the ticket, flushes them, and answers it.
 //! The commit then holds an [`Emptied`] proof.
 
-use super::super::FlushError;
 use super::super::held::SEND;
 use super::super::held::Unflushed;
 use super::super::table::Used;
+use super::super::{FlushCause, FlushError};
 use super::scope::Lifecycle;
 use super::{Accesses, AttemptGate, AttemptStatus, EarlierCalls};
-use crate::error::ErrorCategory;
+use crate::error::{ErrorCategory, Release};
 use std::marker::PhantomData;
 use std::mem::take;
 use std::pin::pin;
@@ -128,22 +128,30 @@ impl ServeView<'_> {
 
     /// Record a commit that the caller left before its decision or that
     /// recovery must finish. A failed commit prevents discard of this call.
-    pub(in crate::batch) fn left(self, failure: Option<ErrorCategory>) -> Option<FlushError> {
+    /// `release` is the release of the partition that caused it, if any.
+    pub(in crate::batch) fn left(
+        self,
+        failure: Option<ErrorCategory>,
+        release: Option<Release>,
+    ) -> Option<FlushError> {
         let mut state = self.0.state.lock();
         let AttemptStatus::Open(open) = &mut state.status else {
             return None;
         };
         if let Some(category) = failure {
-            open.failed.get_or_insert_with(|| unpublished(category));
+            open.failed
+                .get_or_insert_with(|| unpublished(category, release));
         }
         open.failed.clone()
     }
 }
 
-/// The error of a commit that cannot publish its held sends.
-pub(crate) fn unpublished(category: ErrorCategory) -> FlushError {
+/// The error of a commit that cannot publish its held sends. `release` is the
+/// release of the partition that caused it, if any.
+pub(crate) fn unpublished(category: ErrorCategory, release: Option<Release>) -> FlushError {
     FlushError::Batch {
         batch: Arc::from(SEND),
         category,
+        cause: release.map_or(FlushCause::Unpublished, FlushCause::Released),
     }
 }

@@ -3,7 +3,7 @@
 
 use super::CallLimitError;
 use super::set::{MAX_DEFINITIONS, MAX_GROUP_CAPACITY};
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use humantime::format_duration;
 use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
@@ -170,14 +170,34 @@ pub enum FlushError {
     Reentered,
 
     /// A phase of the batch failed. It keeps the failure's category.
-    #[error("batch {batch} failed to flush before the commit")]
+    #[error("batch {batch} failed to flush before the commit: {cause}")]
     Batch {
         /// The name of the batch.
         batch: Arc<str>,
 
         /// The category of the failure.
         category: ErrorCategory,
+
+        /// Why the batch did not flush.
+        cause: FlushCause,
     },
+}
+
+/// Why held work did not flush.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum FlushCause {
+    /// The consumer gave up the partition, and nothing failed.
+    #[error("{0}")]
+    Released(Release),
+
+    /// A commit did not publish the held sends. An earlier log has the reason.
+    #[error("a commit of the handler did not publish the held sends")]
+    Unpublished,
+
+    /// The text of the error that failed the flush. Its type depends on the
+    /// context and the outbox of the call.
+    #[error("{0}")]
+    Failed(Arc<str>),
 }
 
 /// The batch method of a failed step.
@@ -208,13 +228,15 @@ pub enum PhaseFailure<F> {
 
     /// A flush of the held sends or the held timers failed. It keeps the
     /// failure's category.
-    #[error("the held work of {batch} failed to flush")]
+    #[error("the held work of {batch} failed to flush: {cause}")]
     HeldWork {
         /// The name of Prosody's batch.
         batch: &'static str,
 
         /// The category of the failure.
         category: ErrorCategory,
+        /// Why the work did not flush.
+        cause: FlushCause,
     },
 }
 
@@ -245,6 +267,15 @@ pub enum AttemptError<E, O, F> {
     /// The handler failed. The end of the attempt staged and flushed
     /// nothing.
     Handler(E),
+
+    /// The handler failed after a release of the partition failed a commit of
+    /// the call. `error` need not carry the release.
+    Released {
+        /// The handler's error.
+        error: E,
+        /// Why the consumer gave up the partition.
+        release: Release,
+    },
 
     /// The handler succeeded, and the end of the attempt failed.
     Phase {
@@ -299,6 +330,33 @@ impl ClassifyError for FlushError {
             Self::Batch { category, .. } => *category,
         }
     }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Reentered => None,
+            Self::Batch { cause, .. } => cause.released(),
+        }
+    }
+}
+
+impl FlushCause {
+    /// The cause that `error` gives.
+    pub(crate) fn new<E: ClassifyError + Display>(error: &E) -> Self {
+        (error.released()).map_or_else(|| Self::failed(error), Self::Released)
+    }
+
+    /// The failure `error`, as text.
+    fn failed(error: &impl Display) -> Self {
+        Self::Failed(format!("{error:#}").into())
+    }
+
+    /// The release that caused it, if any.
+    fn released(&self) -> Option<Release> {
+        let Self::Released(release) = self else {
+            return None;
+        };
+        Some(*release)
+    }
 }
 
 impl Method {
@@ -338,26 +396,53 @@ impl<F> ClassifyError for PhaseFailure<F> {
             Self::StageAbandoned => ErrorCategory::Terminal,
         }
     }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::HeldWork { cause, .. } => cause.released(),
+            Self::Batch(_) | Self::StageRejected | Self::StageAbandoned => None,
+        }
+    }
 }
 
-impl<F> PhaseFailure<F> {
+impl<F: Display> PhaseFailure<F> {
     /// The failure of a commit, which names the failed batch. The stage of a
     /// commit returns `Ready`, so only a flush fails it.
     pub(crate) fn applied(&self) -> FlushError {
-        let category = self.classify_error();
-        let batch = match self {
-            Self::Batch(BatchFailure { batch, .. }) => Arc::clone(batch),
-            Self::HeldWork { batch, .. } => Arc::from(*batch),
-            Self::StageRejected | Self::StageAbandoned => Arc::from("keyed state"),
+        let (batch, cause) = match self {
+            Self::Batch(BatchFailure { batch, cause, .. }) => {
+                (Arc::clone(batch), FlushCause::failed(cause))
+            }
+            Self::HeldWork { batch, cause, .. } => (Arc::from(*batch), cause.clone()),
+            Self::StageRejected | Self::StageAbandoned => {
+                (Arc::from("keyed state"), FlushCause::Unpublished)
+            }
         };
-        FlushError::Batch { batch, category }
+        FlushError::Batch {
+            batch,
+            category: self.classify_error(),
+            cause,
+        }
+    }
+}
+
+impl<E, O, F> AttemptError<E, O, F> {
+    /// The failure of a handler that returned `error`. `failed` is the failed
+    /// commit of the call, if any.
+    pub(super) fn handler(error: E, failed: Option<&PhaseFailure<F>>) -> Self {
+        match failed.and_then(ClassifyError::released) {
+            Some(release) => Self::Released { error, release },
+            None => Self::Handler(error),
+        }
     }
 }
 
 impl<E: Debug, O, F: Debug> Debug for AttemptError<E, O, F> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Handler(error) => f.debug_tuple("Handler").field(error).finish(),
+            Self::Handler(error) | Self::Released { error, .. } => {
+                f.debug_tuple("Handler").field(error).finish()
+            }
             Self::Phase { failure, .. } => f
                 .debug_struct("Phase")
                 .field("failure", failure)
@@ -369,7 +454,7 @@ impl<E: Debug, O, F: Debug> Debug for AttemptError<E, O, F> {
 impl<E: Display, O, F: Display> Display for AttemptError<E, O, F> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Handler(error) => Display::fmt(error, f),
+            Self::Handler(error) | Self::Released { error, .. } => Display::fmt(error, f),
             Self::Phase { failure, .. } => Display::fmt(failure, f),
         }
     }
@@ -378,7 +463,7 @@ impl<E: Display, O, F: Display> Display for AttemptError<E, O, F> {
 impl<E: Error, O, F: Error + 'static> Error for AttemptError<E, O, F> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Handler(error) => error.source(),
+            Self::Handler(error) | Self::Released { error, .. } => error.source(),
             Self::Phase { failure, .. } => failure.source(),
         }
     }
@@ -387,8 +472,20 @@ impl<E: Error, O, F: Error + 'static> Error for AttemptError<E, O, F> {
 impl<E: ClassifyError, O, F> ClassifyError for AttemptError<E, O, F> {
     fn classify_error(&self) -> ErrorCategory {
         match self {
-            Self::Handler(error) => error.classify_error(),
+            Self::Handler(error) | Self::Released { error, .. } => error.classify_error(),
             Self::Phase { failure, .. } => failure.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Handler(error) => error.released(),
+            // Prosody discards an event that fails `Permanent`, so its log
+            // must stay loud.
+            Self::Released { error, release } => {
+                (error.classify_error() != ErrorCategory::Permanent).then_some(*release)
+            }
+            Self::Phase { failure, .. } => failure.released(),
         }
     }
 }

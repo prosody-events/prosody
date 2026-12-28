@@ -187,7 +187,7 @@ where
     /// # Errors
     ///
     /// Returns an access error from the session.
-    #[instrument(name = "value.commit", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
+    #[instrument(name = "value.commit", skip_all, fields(collection = self.cells.name().as_str()))]
     pub async fn commit(&self) -> Result<StoreOutcome, CellStateError<CellCodecError<T>>>
     where
         S: WritableStateSession,

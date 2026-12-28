@@ -10,7 +10,7 @@ use crate::coordinator::{
 };
 use crate::decision::SegmentKey;
 use crate::decision::store::DecisionStore;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::producer::transaction::{Factory, Ownership, Transactions};
 use crate::state::fanout::CollectionBudget;
 use crate::state::manager::Recover;
@@ -192,6 +192,10 @@ where
         self.coordinator()?.call_limit()
     }
 
+    fn released(&self) -> Option<Release> {
+        self.coordinator()?.released()
+    }
+
     fn prepare<'a, L: StateLifecycle>(
         &'a self,
         sends: Sends,
@@ -264,6 +268,13 @@ impl<E: ClassifyError + Error + 'static> ClassifyError for Unrecovered<E> {
         match self {
             Self::Pending => ErrorCategory::Terminal,
             Self::Coordinator(error) => error.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Pending => None,
+            Self::Coordinator(error) => error.released(),
         }
     }
 }

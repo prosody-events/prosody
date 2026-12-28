@@ -60,6 +60,7 @@ use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
 };
+use crate::error::Release;
 use crate::timers::Trigger;
 use crate::{Partition, Topic};
 
@@ -361,7 +362,7 @@ pub enum CancellationError<T> {
     MessageCancelled,
 
     /// Inner ran and returned an error that was not promoted.
-    #[error("handler error: {0:#}")]
+    #[error("{0:#}")]
     Handler(T),
 }
 
@@ -376,6 +377,15 @@ where
             }
             CancellationError::MessageCancelled => ErrorCategory::Transient,
             CancellationError::Handler(error) => error.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            CancellationError::ShutdownAfterInner(error) | CancellationError::Handler(error) => {
+                error.released()
+            }
+            CancellationError::Shutdown | CancellationError::MessageCancelled => None,
         }
     }
 }

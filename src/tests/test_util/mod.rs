@@ -230,12 +230,19 @@ pub(crate) fn init_global_test_tracing() -> Result<()> {
     Ok(())
 }
 
-/// Accumulates every captured tracing event, rendered field-by-field, into a
+/// Accumulates every captured tracing event, its level and its fields, in a
 /// shared buffer. Cloning shares the buffer.
 #[derive(Clone, Default)]
-pub(crate) struct CapturedEvents(Arc<Mutex<Vec<String>>>);
+pub(crate) struct CapturedEvents(Arc<Mutex<Vec<(Level, String)>>>);
 
 impl CapturedEvents {
+    /// The rendering of each captured event of exactly `level`, in order.
+    pub(crate) fn at(&self, level: Level) -> Vec<String> {
+        let events = self.0.lock();
+        let matching = events.iter().filter(|(at, _)| *at == level);
+        matching.map(|(_, event)| event.clone()).collect()
+    }
+
     /// Whether any captured event's rendering contains `needle` (matches its
     /// message or any field value).
     pub(crate) fn contains(&self, needle: &str) -> bool {
@@ -247,7 +254,7 @@ impl CapturedEvents {
         self.0
             .lock()
             .iter()
-            .filter(|event| event.contains(needle))
+            .filter(|(_, event)| event.contains(needle))
             .count()
     }
 }
@@ -270,7 +277,8 @@ where
         }
         let mut visitor = EventVisitor::default();
         event.record(&mut visitor);
-        self.events.0.lock().push(visitor.output);
+        let level = *event.metadata().level();
+        self.events.0.lock().push((level, visitor.output));
     }
 }
 

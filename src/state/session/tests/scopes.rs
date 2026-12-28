@@ -385,7 +385,9 @@ fn handler_failed<O, P, F>(result: Result<O, AttemptError<Option<Report>, P, F>>
     match result {
         Err(AttemptError::Handler(None)) => Ok(()),
         Err(AttemptError::Handler(Some(report))) => Err(report),
-        Ok(_) | Err(AttemptError::Phase { .. }) => bail!("the failed attempt ended another way"),
+        Ok(_) | Err(AttemptError::Phase { .. } | AttemptError::Released { .. }) => {
+            bail!("the failed attempt ended another way")
+        }
     }
 }
 

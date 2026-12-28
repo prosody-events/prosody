@@ -1,7 +1,7 @@
 //! The keyed-state capability error.
 
 use crate::batch::FlushError;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::state::descriptor::StructuralIdentity;
 use std::error::Error;
 use thiserror::Error;
@@ -132,6 +132,13 @@ impl ClassifyError for StateAccessError {
             Self::Terminated => ErrorCategory::Transient,
             Self::Store { category, .. } | Self::Load { category, .. } => *category,
             Self::Flush(error) => error.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Flush(error) => error.released(),
+            _ => None,
         }
     }
 }

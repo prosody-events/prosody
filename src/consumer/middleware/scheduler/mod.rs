@@ -36,7 +36,7 @@ use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
 use crate::consumer::middleware::scheduler::dispatch::{DispatchError, Dispatcher};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
-    Settlement, SettlementHandler,
+    Release, Settlement, SettlementHandler,
 };
 use crate::consumer::{DemandType, Keyed};
 use crate::telemetry::Telemetry;
@@ -303,6 +303,13 @@ where
         match self {
             SchedulerError::Handler(error) => error.classify_error(),
             SchedulerError::PermitAcquisition(error) => error.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            SchedulerError::Handler(error) => error.released(),
+            SchedulerError::PermitAcquisition(_) => None,
         }
     }
 }

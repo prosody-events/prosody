@@ -188,7 +188,9 @@ async fn run(attempts: Attempts) -> Result<()> {
         stored = match result {
             Ok(flushed) => flushed.into_parts().0,
             Err(AttemptError::Handler(error)) if error.to_string() == SCRIPTED => written,
-            Err(AttemptError::Handler(error)) => return Err(error),
+            Err(AttemptError::Handler(error) | AttemptError::Released { error, .. }) => {
+                return Err(error);
+            }
             Err(AttemptError::Phase { failure, .. }) => bail!("a phase failed: {failure}"),
         };
         if let Some(context) = leaked.take()

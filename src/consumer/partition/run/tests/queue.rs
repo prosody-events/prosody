@@ -18,6 +18,7 @@ use crate::consumer::message::{ConsumerMessageValue, UncommittedEvent, Uncommitt
 use crate::consumer::middleware::deduplication::dedup_uuid_for_message;
 use crate::consumer::middleware::run::RunRecords;
 use crate::consumer::middleware::tests::test_support::create_answering_message;
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::keyed::{Gather, Run, Runs, Unit};
 use crate::consumer::partition::offsets::OffsetTracker;
@@ -27,6 +28,11 @@ use crate::peer::router::loopback::peer;
 
 /// An offset tracker for `total` messages.
 pub(super) fn tracker(total: usize) -> OffsetTracker {
+    assigned_tracker(total, Assignment::default())
+}
+
+/// An offset tracker for `total` messages of `assignment`.
+pub(super) fn assigned_tracker(total: usize, assignment: Assignment) -> OffsetTracker {
     let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
     OffsetTracker::new(
         "test-topic".into(),
@@ -34,6 +40,7 @@ pub(super) fn tracker(total: usize) -> OffsetTracker {
         total + 1,
         Duration::from_secs(5),
         version,
+        assignment,
     )
 }
 

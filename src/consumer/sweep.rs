@@ -1,6 +1,7 @@
 //! The partition-manager sweep, and the proof that it ran.
 
 use super::Managers;
+use crate::error::Release;
 use futures::StreamExt;
 use futures::future::ready;
 use futures::stream::FuturesUnordered;
@@ -28,7 +29,10 @@ pub(in crate::consumer) async fn drain_managers(managers: &Managers) -> Swept {
     let draining: FuturesUnordered<_> = managers
         .write()
         .drain()
-        .map(|(_, manager)| manager.shutdown())
+        .map(|(_, manager)| {
+            manager.release(Release::Shutdown);
+            manager.shutdown()
+        })
         .collect();
     draining.for_each(|_| ready(())).await;
     Swept(())

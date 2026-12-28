@@ -1,7 +1,7 @@
 //! Cell key, codec, and resolver composition and operation errors.
 
 use crate::codec::Codec;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::state::StateAccessError;
 use crate::state::collection::StateSession;
 use crate::state::fanout::{Concurrent, Sequential};
@@ -272,6 +272,13 @@ where
             Self::Codec(_) => ErrorCategory::Permanent,
             // A key that fails its codec fails the same way on retry.
             Self::Key(e) => e.classify_error(),
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Access(error) => error.released(),
+            Self::Codec(_) | Self::Key(_) => None,
         }
     }
 }

@@ -15,6 +15,7 @@ mod tests;
 
 use crate::batch::Record;
 use crate::decision::limits::Budget;
+use crate::error::Release;
 use crate::loader::RawRecord;
 use crate::{Offset, Partition, Topic};
 use capacity::Capacity;
@@ -65,7 +66,11 @@ pub(crate) trait Ownership: Send + Sync {
     /// Completes when the client loses the partition.
     fn revoked(&self) -> impl Future<Output = ()> + Send;
 
-    /// Gives up the partition. Returns whether the client still owned it.
+    /// The release that ended the ownership. `None` while the client owns the
+    /// partition, and after a failure ended the ownership.
+    fn released(&self) -> Option<Release>;
+
+    /// Gives up the partition after a failure. Returns whether the client still owned it.
     fn relinquish(&self) -> bool;
 
     /// Keeps this client from starting its next assignment of the partition
