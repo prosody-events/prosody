@@ -63,7 +63,7 @@ where
         pin!(call(holding)),
     )
     .await;
-    let output = result.map_err(AttemptError::Handler)?;
+    let output = result.map_err(|error| AttemptError::handler(error, failed.as_ref()))?;
     if let Some(failure) = failed.or_else(|| view.gate().refusal()) {
         return Err(AttemptError::Phase { output, failure });
     }

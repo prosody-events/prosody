@@ -11,7 +11,7 @@ use crate::consumer::startup::TRANSACTION_TIMEOUT;
 use crate::coordinator::Undecided;
 use crate::decision::store::{DecisionStore, DecisionWriter, Update};
 use crate::decision::{BatchId, Decision, Destination, Output, RecordFingerprint};
-use crate::error::{RetryAlert, log_at};
+use crate::error::{Release, RetryAlert, log_at};
 use crate::producer::transaction::{
     Coordinates, Factory, Lease, LeaseError, Ownership, Reservation,
 };
@@ -146,10 +146,7 @@ where
         let alert = RetryAlert::default();
         let decide = writer.write(update, &alert, || self.stopped());
         let Ok(writer) = self.owner.track(decide).await else {
-            let level = match self.owner.released() {
-                Some(_) => Level::DEBUG,
-                None => Level::WARN,
-            };
+            let level = Release::level(self.owner.released(), Level::WARN);
             log_at!(
                 level,
                 segment = ?self.segment,

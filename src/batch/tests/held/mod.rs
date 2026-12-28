@@ -438,7 +438,7 @@ impl Harness<'_> {
                 ensure!(calls.ends_with(aborted), "the probe ran {calls:?}");
                 Ok(false)
             }
-            Err(AttemptError::Handler(error)) => Err(error),
+            Err(AttemptError::Handler(error) | AttemptError::Released { error, .. }) => Err(error),
         }
     }
 }

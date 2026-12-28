@@ -771,7 +771,8 @@ fields. Choose a level at runtime with `error::log_at!`.
 
 **Log level is the owner's decision.** An instrumented function returns its
 error to a caller that decides what it means, so its `err` event logs at warn.
-Mark a hand-built span failed with `otel::mark_failed`. The OTel layer marks a
+Mark a hand-built span failed with `otel::mark_failed`. Use `otel::mark_error`
+where a rebalance or a shutdown can cause the error. The OTel layer marks a
 span failed from a warn event only when the event has an `error` field and no
 message (`warn_failures_mark_their_span_failed`). A `Transient` failure that
 Prosody retries also logs at warn, however long it lasts. The stall detector

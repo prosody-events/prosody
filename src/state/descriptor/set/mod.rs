@@ -217,7 +217,7 @@ where
     /// # Errors
     ///
     /// Returns a session access error.
-    #[instrument(name = "set.commit", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
+    #[instrument(name = "set.commit", skip_all, fields(collection = self.cells.name().as_str()))]
     pub async fn commit(&self) -> Result<StoreOutcome, SetStateError>
     where
         S: WritableStateSession,

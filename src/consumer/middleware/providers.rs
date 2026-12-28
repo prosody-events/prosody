@@ -213,7 +213,7 @@ where
                 self.tables.post_flush(objects).await;
                 self.handler.after_commit(context, Ok(output)).await;
             }
-            Err(AttemptError::Handler(error)) => {
+            Err(AttemptError::Handler(error) | AttemptError::Released { error, .. }) => {
                 self.handler.after_commit(context, Err(error)).await;
             }
             Err(AttemptError::Phase { output, .. }) => {
@@ -229,7 +229,7 @@ where
         let result = match result {
             Ok(flushed) => Ok(flushed.into_parts().0),
             Err(AttemptError::Phase { output, .. }) => Ok(output),
-            Err(AttemptError::Handler(error)) => Err(error),
+            Err(AttemptError::Handler(error) | AttemptError::Released { error, .. }) => Err(error),
         };
         let context = HoldingContext::new(context, self.outbox.clone(), None);
         self.handler.after_abort(context, result).await;

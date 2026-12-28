@@ -392,7 +392,9 @@ async fn attempt<S: Subject>(
             tables.post_flush(flushed.into_parts().1).await;
             Outcome::Ok
         }
-        Err(AttemptError::Handler(error)) => Outcome::Handler(error.0),
+        Err(AttemptError::Handler(error) | AttemptError::Released { error, .. }) => {
+            Outcome::Handler(error.0)
+        }
         Err(AttemptError::Phase { failure, .. }) => match failure {
             PhaseFailure::Batch(BatchFailure { category, .. })
             | PhaseFailure::HeldWork { category, .. } => Outcome::Batch(category),

@@ -35,7 +35,7 @@ use super::{
 #[cfg(test)]
 use crate::codec::Codec;
 use crate::codec::JsonCodec;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 #[cfg(test)]
 use crate::state::cell_key::{CellKey, Coordinate};
 #[cfg(test)]
@@ -359,8 +359,7 @@ where
     #[instrument(
         name = "map.commit",
         skip_all,
-        fields(collection = self.cells.name().as_str()),
-        err(level = "warn")
+        fields(collection = self.cells.name().as_str())
     )]
     pub async fn commit(&self) -> Result<StoreOutcome, MapStateError<CellCodecError<V>>>
     where
@@ -484,6 +483,13 @@ where
             Self::Cell(e) => e.classify_error(),
             // A corrupt keyset frame will not decode on retry.
             Self::KeysetFrame(_) => ErrorCategory::Permanent,
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Cell(error) => error.released(),
+            Self::KeysetFrame(_) => None,
         }
     }
 }

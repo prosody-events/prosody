@@ -27,7 +27,7 @@ use tracing::{Level, debug, error, info, instrument, warn};
 
 use crate::consumer::Uncommitted;
 use crate::consumer::partition::Assignment;
-use crate::error::log_at;
+use crate::error::{Release, log_at};
 use crate::{Offset, Partition, Topic};
 
 #[cfg(test)]
@@ -225,10 +225,8 @@ impl UncommittedOffset {
             partition,
             assignment,
         } = &*self.source;
-        let level = match assignment.announce_release(*topic, *partition) {
-            Some(_) => Level::DEBUG,
-            None => Level::WARN,
-        };
+        let release = assignment.announce_release(*topic, *partition);
+        let level = Release::level(release, Level::WARN);
         log_at!(level, %topic, partition, offset = self.offset, "{message}");
     }
 }

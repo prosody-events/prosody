@@ -29,7 +29,6 @@ use nohash_hasher::{IntMap, IntSet};
 use tokio::select;
 use tokio::sync::watch;
 use tokio::task::coop::{Coop, cooperative};
-use tracing::warn;
 use tracing::{debug, instrument};
 
 mod gather;
@@ -173,7 +172,8 @@ where
             select! {
                 _ = shutdown_rx.wait_for(|v| *v >= ShutdownPhase::Terminating) => {
                     let count = self.executing.len();
-                    warn!("shutdown timeout reached with {count} tasks in progress");
+                    // Each event that this drops logs its own line.
+                    debug!("shutdown timeout reached with {count} tasks in progress");
                     break;
                 }
 

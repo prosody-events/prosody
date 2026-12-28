@@ -422,7 +422,7 @@ where
     /// # Errors
     ///
     /// Returns an access error from the session.
-    #[instrument(name = "deque.commit", skip_all, fields(collection = self.cells.name().as_str()), err(level = "warn"))]
+    #[instrument(name = "deque.commit", skip_all, fields(collection = self.cells.name().as_str()))]
     pub async fn commit(&self) -> Result<StoreOutcome, DequeStateError<CellCodecError<T>>>
     where
         S: WritableStateSession,

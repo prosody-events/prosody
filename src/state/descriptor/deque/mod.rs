@@ -76,7 +76,7 @@ use super::{
     Keyed, ResolvedOf, WriteOf,
 };
 use crate::codec::{I64Codec, I64CodecError, JsonCodec, PairCodecError};
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::state::DequeQuery;
 use crate::state::cell_key::Direction;
 #[cfg(test)]
@@ -469,6 +469,13 @@ where
             Self::Meta(e) => e.classify_error(),
             // A corrupt bounds frame will not decode on retry.
             Self::MetaFrame(_) => ErrorCategory::Permanent,
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Cell(error) => error.released(),
+            Self::Meta(_) | Self::MetaFrame(_) => None,
         }
     }
 }

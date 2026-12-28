@@ -33,7 +33,7 @@ pub struct Assignment {
     /// task.
     tasks: TaskTracker,
     /// Why the assignment ended. The first cause stays, so a later revoke
-    /// never hides a failure. A failure is `None`.
+    /// never replaces a failure that ended it. Such a failure is `None`.
     cause: Arc<OnceLock<Option<Release>>>,
     /// Whether [`Self::announce_release`] logged its warning.
     announced: Arc<AtomicBool>,

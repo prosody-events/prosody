@@ -5,7 +5,7 @@
 use super::error::{BatchFailure, FlushCause, Method, PhaseFailure};
 use super::{Batch, CancelSignal};
 use crate::error::{ClassifyError, ErrorCategory};
-use crate::otel::{mark_failed, mark_released};
+use crate::otel::mark_error;
 use futures::FutureExt;
 use opentelemetry::KeyValue;
 use opentelemetry::global::meter;
@@ -108,10 +108,7 @@ where
     let started = Instant::now();
     step.instrument(span.clone()).map(move |result| {
         let result = result.map_err(|cause| {
-            match cause.released() {
-                Some(_) => mark_released(&span, &cause),
-                None => mark_failed(&span, &cause),
-            }
+            mark_error(&span, &cause);
             BatchFailure {
                 batch: Arc::from(batch),
                 method,

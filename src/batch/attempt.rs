@@ -137,7 +137,7 @@ where
             return finish(cleanup, output, join, &context, outbox, floor, list).await;
         }
         (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
-        (Err(error), _) => AttemptError::Handler(error),
+        (Err(error), failed) => AttemptError::handler(error, failed.as_ref()),
     };
     let (held, _, unflushed, _) = cleanup.take_attempt().await;
     if let AttemptError::Phase { .. } = error {

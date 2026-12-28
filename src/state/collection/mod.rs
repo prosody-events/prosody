@@ -66,6 +66,7 @@
 //! provisional cells. That framework step runs after the handler returns.
 
 use crate::codec::Codec;
+use crate::otel::mark_error;
 use crate::state::access::StateAccessError;
 use crate::state::cell_key::Section;
 use crate::state::descriptor::{
@@ -82,6 +83,7 @@ use futures::stream::{StreamExt, TryStreamExt, iter};
 use std::future::{Future, ready};
 use std::marker::PhantomData;
 use tokio::task::coop::cooperative;
+use tracing::Span;
 
 mod address;
 mod operation;
@@ -366,10 +368,13 @@ impl<S: WritableStateSession, L> Collection<S, L> {
     ///
     /// An admission refusal, a failed flush of the held work, or the store's
     /// rejection of the stage. `Terminated` when shutdown, the end of the
-    /// event, or the end of the call stops a step.
+    /// event, or the end of the call stops a step. The error marks the current
+    /// span, which is the commit span of the caller.
     pub(crate) async fn commit(&self) -> Result<StoreOutcome, StateAccessError> {
-        <S::Engine as sealed::WriteEngine<S>>::commit(&self.session, self.state_type, &self.name)
+        let (session, name) = (&self.session, &self.name);
+        <S::Engine as sealed::WriteEngine<S>>::commit(session, self.state_type, name)
             .await
+            .inspect_err(|error| mark_error(&Span::current(), error))
     }
 
     /// Discards this collection's buffered uncommitted ops of the current

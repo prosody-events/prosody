@@ -145,6 +145,14 @@ impl TryFrom<i32> for ErrorCategory {
     }
 }
 
+impl Release {
+    /// The level of a log about work that stopped: debug after a `release`,
+    /// which one warning already reports, or else `failure`.
+    pub(crate) fn level(release: Option<Self>, failure: Level) -> Level {
+        release.map_or(failure, |_| Level::DEBUG)
+    }
+}
+
 impl Display for Release {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

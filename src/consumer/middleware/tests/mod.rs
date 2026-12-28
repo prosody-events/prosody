@@ -478,6 +478,7 @@ mod hook_visibility;
 mod marker_record_must_succeed;
 mod settled_view;
 mod settlement_classification;
+mod shutdown_log;
 
 mod attempts;
 mod boundary_crash;

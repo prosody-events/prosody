@@ -60,8 +60,13 @@ const ALARM: &str = "Prosody cannot process";
 enum Input {
     /// Messages that dispatch one at a time for each key.
     Messages,
+    /// The same messages. The call of the first one commits, and then returns
+    /// an error of its own type in its first attempt.
+    Commits,
     /// The same messages, as one run for each key.
     Runs,
+    /// The runs, with the commit of `Commits`.
+    CommitRuns,
     /// One timer for each key.
     Timers,
 }
@@ -91,7 +96,13 @@ struct Partition {
 /// nobody must act. It logs no error, commits no offset, and loses no event.
 #[test]
 fn a_release_logs_one_calm_warning() -> Result<()> {
-    for input in [Input::Messages, Input::Runs, Input::Timers] {
+    for input in [
+        Input::Messages,
+        Input::Commits,
+        Input::Runs,
+        Input::CommitRuns,
+        Input::Timers,
+    ] {
         for (release, text) in [
             (Release::Rebalance, "Kafka moved this partition"),
             (Release::Shutdown, "This consumer shut down"),
@@ -117,8 +128,11 @@ fn a_release_logs_one_calm_warning() -> Result<()> {
                     .any(|event| event.contains("because") && event.contains(&release.to_string())),
                 "{input:?}, {release:?}: no detail names the release: {details:#?}"
             );
-            let warnings = settled.at(Level::WARN);
-            ensure!(warnings.is_empty(), "the next owner logged {warnings:#?}");
+            let errors = settled.at(Level::ERROR);
+            ensure!(
+                errors.is_empty() && !settled.contains("No action is needed"),
+                "{input:?}, {release:?}: the next owner logged a release or {errors:#?}"
+            );
         }
     }
     Ok(())
@@ -187,8 +201,8 @@ impl Partition {
             events(&script, &tracker).await?.0.into()
         };
         let runs = match self.input {
-            Input::Runs => Runs::new(MESSAGES.len()),
-            Input::Messages | Input::Timers => None,
+            Input::Runs | Input::CommitRuns => Runs::new(MESSAGES.len()),
+            Input::Messages | Input::Commits | Input::Timers => None,
         };
 
         let broker = self.tally.broker.restarted();
@@ -253,8 +267,7 @@ impl Partition {
 
 /// Runs one owner of a partition for each of `ends`, and returns the logs of
 /// each owner. The handler and its alerts stay the same for all owners. Only an
-/// owner that settles every event commits an offset, and it publishes one copy
-/// of each record.
+/// owner that settles every event commits an offset and publishes records.
 async fn owners(input: Input, ends: &[End]) -> Result<Vec<CapturedEvents>> {
     let cells: Cells = selected::cells(&MemoryCellStore::new(MemoryCells::new()), false)?;
     let timers = memory_store(test_segment("release", 300_u32));
@@ -280,12 +293,13 @@ async fn owners(input: Input, ends: &[End]) -> Result<Vec<CapturedEvents>> {
         assignment.advance(ShutdownPhase::Cancelling);
     }
 
-    // No call commits, so every record publishes at the end of an attempt.
+    // Without a commit, every record publishes at the end of an attempt.
+    let commits = matches!(input, Input::Commits | Input::CommitRuns);
     let publisher = Publisher {
         plan: Plan {
-            at: MESSAGES.len(),
+            at: if commits { 0 } else { MESSAGES.len() },
             commit: Commit::Whole,
-            heals: 1,
+            heals: 1 + usize::from(commits),
             crash: false,
             overflows: false,
         },
@@ -300,6 +314,8 @@ async fn owners(input: Input, ends: &[End]) -> Result<Vec<CapturedEvents>> {
 
     let mut logs = Vec::with_capacity(ends.len());
     for &end in ends {
+        // Each owner counts the attempts of a call from the start.
+        tally.calls.lock().clear();
         let (captured, _guard) = capture_events(Level::DEBUG);
         timeout(GUARD, partition.own(&handler, end)).await??;
         logs.push(captured);
@@ -307,6 +323,8 @@ async fn owners(input: Input, ends: &[End]) -> Result<Vec<CapturedEvents>> {
     let records = tally.broker.published().len();
     let expected = match input {
         Input::Messages | Input::Runs => MESSAGES.len(),
+        // The commit of the failed first attempt published one more copy.
+        Input::Commits | Input::CommitRuns => MESSAGES.len() + 1,
         Input::Timers => KEYS.len(),
     };
     ensure!(

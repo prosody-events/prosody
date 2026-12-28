@@ -24,7 +24,7 @@
 
 use crate::consumer::middleware::Recorded;
 use crate::consumer::{Keyed, Uncommitted};
-use crate::error::{ClassifyError, RetryAlert, log_at};
+use crate::error::{ClassifyError, Release, RetryAlert, log_at};
 use crate::otel::SpanRelation;
 use crate::related_span;
 use crate::timers::TimerType;
@@ -411,10 +411,7 @@ where
     /// keeps no delivery that nothing ends.
     fn drop(&mut self) {
         if !self.completed {
-            let level = match self.manager.announce_release() {
-                Some(_) => Level::DEBUG,
-                None => Level::WARN,
-            };
+            let level = Release::level(self.manager.announce_release(), Level::WARN);
             log_at!(
                 level,
                 "timer was dropped without committing or aborting; aborting it"

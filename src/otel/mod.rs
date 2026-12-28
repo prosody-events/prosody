@@ -3,6 +3,7 @@
 //! Shared across both the consumer and timer subsystems so neither has to
 //! depend on the other's module for a common configuration type.
 
+use crate::error::ClassifyError;
 use opentelemetry::Context;
 use opentelemetry::trace::Status;
 use serde::{Deserialize, Serialize};
@@ -151,12 +152,15 @@ pub(crate) fn mark_failed(span: &Span, error: impl Display) {
     warn!(parent: span, error = %error);
 }
 
-/// Marks `span` failed, as [`mark_failed`] does, and logs `error` at debug.
+/// Marks `span` failed, as [`mark_failed`] does. When the consumer gave up the
+/// partition, `error` logs at debug, because one warning reports the release.
 ///
-/// Use it when the consumer gave up the partition. One warning for the whole
-/// partition reports that. The function sets the status itself, because a log
-/// filter can drop the debug event.
-pub(crate) fn mark_released(span: &Span, error: impl Display) {
+/// Use it, not `#[instrument(err)]`, where a release can cause the error. A
+/// log filter can drop the debug event, so the function sets the status.
+pub(crate) fn mark_error<E: ClassifyError + Display>(span: &Span, error: &E) {
+    if error.released().is_none() {
+        return mark_failed(span, error);
+    }
     span.set_status(Status::error(error.to_string()));
     debug!(parent: span, error = %error);
 }

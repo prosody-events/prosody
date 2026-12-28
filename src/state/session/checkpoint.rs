@@ -267,8 +267,8 @@ fn drain<B: StateBackend, L>(inner: &SessionInner<B, L>, names: TouchedCollectio
 /// Fails the attempt of `session` after a whole commit aborted its Kafka
 /// transaction before the decision, for a cause of `category`. `release` is the
 /// release of the partition that caused it, if any. The abort and the restore
-/// ran first. A handler that ignores the error of the commit
-/// still fails its attempt, so no call settles without its sends.
+/// ran first. A handler that ignores the error of the commit still fails its
+/// attempt, so no call settles without its sends.
 ///
 /// The failure is recorded before the slot ends. A call that returns between
 /// the two sees the slot, and a later call sees the failure.
@@ -292,10 +292,8 @@ where
     L: Clone + Send + Sync + 'static,
 {
     // The next owner of a released partition finishes the batch. Nothing failed.
-    let level = match session.inner.transactional.released() {
-        Some(_) => Level::DEBUG,
-        None => Level::ERROR,
-    };
+    let release = session.inner.transactional.released();
+    let level = Release::level(release, Level::ERROR);
     log_at!(
         level,
         key = %session.inner.state_key.key,
@@ -304,7 +302,9 @@ where
     );
     session.give_to_recovery();
     let _ = session.inner.prepared.lock().end();
-    StateAccessError::Terminated
+    release.map_or(StateAccessError::Terminated, |release| {
+        batch::unpublished(ErrorCategory::Transient, Some(release)).into()
+    })
 }
 
 /// Refuses a commit of `session` after recovery took its event. The batch of

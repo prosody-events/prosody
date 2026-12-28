@@ -19,12 +19,13 @@
 //! A whole checkpoint in a run also records the dedup ids of the messages
 //! that it completed, through [`checkpoint`].
 
-use tracing::{error, instrument};
+use tracing::{Span, error, instrument};
 
 use super::FallibleHandler;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::otel::mark_error;
 use crate::state::access::StateAccessError;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
@@ -155,8 +156,13 @@ pub(crate) async fn next_call<C: EventContext>(context: &C) {
 ///
 /// The error of the checkpoint, or `Terminated` when the event ends or
 /// shutdown stops a record.
-#[instrument(name = "context.commit", skip_all, err(level = "warn"))]
+#[instrument(name = "context.commit", skip_all)]
 pub(crate) async fn checkpoint<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
+    let result = checkpoint_steps(context).await;
+    result.inspect_err(|error| mark_error(&Span::current(), error))
+}
+
+async fn checkpoint_steps<C: EventContext>(context: &C) -> Result<(), StateAccessError> {
     let session = context.state(Registered::new(LifecycleAccess))?;
     let (steps, context) = (session.clone(), context.clone());
     run_to_end(&session, async move {

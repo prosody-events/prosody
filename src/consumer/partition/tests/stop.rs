@@ -201,7 +201,7 @@ async fn a_sweep_logs_one_calm_warning() -> Result<()> {
     ensure!(errors.is_empty(), "the sweep logged {errors:#?}");
     let warnings = logs.at(Level::WARN);
     ensure!(
-        logs.count("This consumer shut down") == 1 && logs.count("commit") == 0,
+        matches!(warnings.as_slice(), [one] if one.contains("This consumer shut down")),
         "the sweep logged {warnings:#?}"
     );
     Ok(())

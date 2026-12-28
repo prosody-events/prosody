@@ -45,7 +45,7 @@ where
         let (inner_message, uncommitted_offset) = message.into_inner();
         let result =
             FallibleHandler::on_message(self, context.clone(), inner_message, demand_type).await;
-        if let Err(error) = &result {
+        if let Some(error) = reported(&context, &result) {
             self.on_message_error(error);
         }
         settle(self, context, One(uncommitted_offset, result)).await;
@@ -61,7 +61,7 @@ where
     {
         let (message, uncommitted_offset) = message.into_inner();
         let result = FallibleHandler::on_excise(self, context.clone(), message, demand_type).await;
-        if let Err(error) = &result {
+        if let Some(error) = reported(&context, &result) {
             self.on_message_error(error);
         }
         settle(self, context, One(uncommitted_offset, result)).await;
@@ -74,7 +74,7 @@ where
     {
         let (trigger, uncommitted_timer) = timer.into_inner();
         let result = FallibleHandler::on_timer(self, context.clone(), trigger, demand_type).await;
-        if let Err(error) = &result {
+        if let Some(error) = reported(&context, &result) {
             self.on_timer_error(error);
         }
         settle(self, context, One(uncommitted_timer, result)).await;
@@ -83,6 +83,18 @@ where
     async fn shutdown(self) {
         FallibleHandler::shutdown(self).await;
     }
+}
+
+/// The error of `result` that the handler must report. A `Terminal` abort
+/// during a shutdown is routine, and the source logs it when it aborts.
+fn reported<'a, C, T, E>(context: &C, result: &'a Result<T, E>) -> Option<&'a E>
+where
+    C: EventContext,
+    E: ClassifyError,
+{
+    let error = result.as_ref().err()?;
+    let routine = context.is_shutdown() && error.classify_error() == ErrorCategory::Terminal;
+    (!routine).then_some(error)
 }
 
 impl ClassifyError for Infallible {
