@@ -9,6 +9,7 @@ use crate::consumer::middleware::tests::test_support::{
     StagingTransientHandler, committed_json_value, recording_session,
 };
 use crate::consumer::middleware::{FallibleEventHandler, Settlement, SettlementHandler};
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::state::manager::EventStateScope;
 use crate::state::registry::{CollectionDef, CollectionDefRegistry};
@@ -41,7 +42,14 @@ fn session_fixture() -> color_eyre::Result<(RecordingParts, StateKey)> {
 async fn uncommitted_message()
 -> color_eyre::Result<(UncommittedMessage<serde_json::Value>, OffsetTracker)> {
     let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
-    let tracker = OffsetTracker::new("test-topic".into(), 0, 10, Duration::from_secs(5), version);
+    let tracker = OffsetTracker::new(
+        "test-topic".into(),
+        0,
+        10,
+        Duration::from_secs(5),
+        version,
+        Assignment::default(),
+    );
     let uncommitted_offset = tracker.take(0).await?;
     let semaphore = Arc::new(Semaphore::new(1));
     let permit = semaphore.try_acquire_owned()?;

@@ -14,6 +14,7 @@ use super::*;
 // - Method: on_message vs on_timer
 // - Signal: shutdown vs cancellation
 
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{Keyed, Uncommitted};
 use crate::timers::UncommittedTimer;
@@ -99,7 +100,8 @@ impl UncommittedTimer for MockUncommittedTimer {
 
 pub(super) fn create_offset_tracker() -> OffsetTracker {
     let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
-    OffsetTracker::new("test-topic".into(), 0, 10, Duration::from_mins(5), version)
+    let (threshold, owner) = (Duration::from_mins(5), Assignment::default());
+    OffsetTracker::new("test-topic".into(), 0, 10, threshold, version, owner)
 }
 
 // === Shutdown Tests (should pass - abort is correct behavior) ===

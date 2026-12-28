@@ -55,6 +55,7 @@ use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleHandler, FallibleHandlerProvider, HandlerMiddleware,
     Settlement, SettlementHandler,
 };
+use crate::error::Release;
 use crate::record::RecordId;
 use crate::state::session::MarkerAccessExt;
 use crate::timers::Trigger;
@@ -455,6 +456,13 @@ impl<E: ClassifyError> ClassifyError for DeduplicationError<E> {
         match self {
             Self::Inner(e) => e.classify_error(),
             Self::Store(_) => ErrorCategory::Transient,
+        }
+    }
+
+    fn released(&self) -> Option<Release> {
+        match self {
+            Self::Inner(error) => error.released(),
+            Self::Store(_) => None,
         }
     }
 }

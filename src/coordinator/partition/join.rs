@@ -108,11 +108,14 @@ where
         let destinations = self.destinations(records, planned)?;
         let reservation = select! {
             biased;
-            () = self.owner.revoked() => return Err(PartitionError::Stopped),
+            () = self.owner.revoked() => return Err(self.ended()),
             reservation = self.transactions.reserve(records) => reservation,
         };
-        let reservation = reservation.inspect_err(|error| {
-            if matches!(error, CapacityError::Exceeded) {
+        let reservation = reservation.map_err(|error| match error {
+            CapacityError::Closed(_) => {
+                (self.owner.released()).map_or_else(|| error.into(), PartitionError::Released)
+            }
+            CapacityError::Exceeded => {
                 error!(
                     segment = ?self.segment,
                     %error,
@@ -120,6 +123,7 @@ where
                      capacity holds. Each send checks the call limit, which the capacity holds, \
                      so this is a defect. Prosody abandons the event. Report this defect."
                 );
+                error.into()
             }
         })?;
 

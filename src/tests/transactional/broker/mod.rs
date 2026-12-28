@@ -359,12 +359,12 @@ impl Broker {
     }
 
     /// Stops each begin of a transaction until the guard drops.
-    pub(super) async fn hold_begins(&self) -> OwnedRwLockWriteGuard<()> {
+    pub(crate) async fn hold_begins(&self) -> OwnedRwLockWriteGuard<()> {
         self.log.hold_begins.clone().write_owned().await
     }
 
     /// Completes when a begin starts.
-    pub(super) async fn beginning(&self) {
+    pub(crate) async fn beginning(&self) {
         self.log.beginning.notified().await;
     }
 

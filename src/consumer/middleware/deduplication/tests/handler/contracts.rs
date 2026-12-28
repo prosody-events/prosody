@@ -1,4 +1,5 @@
 use super::*;
+use crate::consumer::partition::Assignment;
 use std::future::ready;
 
 #[tokio::test]
@@ -19,7 +20,14 @@ async fn dedup_skip_records_no_second_marker() -> color_eyre::Result<()> {
     handler.store.insert(id).await?;
 
     let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
-    let tracker = OffsetTracker::new("test-topic".into(), 0, 10, Duration::from_secs(5), version);
+    let tracker = OffsetTracker::new(
+        "test-topic".into(),
+        0,
+        10,
+        Duration::from_secs(5),
+        version,
+        Assignment::default(),
+    );
     let uncommitted = tracker.take(0).await?;
     let message = msg.into_uncommitted(uncommitted);
 

@@ -3,7 +3,10 @@
 
 use super::recover::{GUARD, start_gated};
 use super::*;
+use crate::consumer::Managers;
+use crate::consumer::sweep::drain_managers;
 use crate::producer::transaction::Ownership;
+use crate::test_util::capture_events;
 use crate::timers::TimerType;
 use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Result, WrapErr, ensure};
@@ -14,6 +17,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+use tracing::Level;
 
 /// A handler whose events do not end by themselves. The key selects what the
 /// event waits for.
@@ -164,6 +168,41 @@ async fn end(cause: Cause) -> Result<()> {
     ensure!(
         refused == 0,
         "the scheduler refused {refused} timer calls before the cancel signal"
+    );
+    Ok(())
+}
+
+/// The sweep of a closing consumer logs one warning for the events that a
+/// partition drops, and no error.
+///
+/// Falsify: sweep a partition without its release.
+#[tokio::test(start_paused = true)]
+async fn a_sweep_logs_one_calm_warning() -> Result<()> {
+    let (logs, _guard) = capture_events(Level::WARN);
+    let (handler, mut events) = Busy::new();
+    // The limit ends before the stall threshold, which logs an error of its own.
+    let limit = Duration::from_millis(500);
+    let (partition, records, gate) = start_gated(handler, limit);
+    gate.outcome.send_replace(Some(Ok(())));
+    for (offset, key) in ["store", "flush"].into_iter().enumerate() {
+        let message = create_test_message(offset as Offset, key)?;
+        records.send(ConsumerRecord::Message(message)).await?;
+        timeout(GUARD, events.recv()).await?;
+    }
+
+    let managers = Managers::default();
+    let topic = "test-topic".into();
+    managers
+        .write()
+        .insert((topic, partition.partition), partition);
+    timeout(GUARD, drain_managers(&managers)).await?;
+
+    let errors = logs.at(Level::ERROR);
+    ensure!(errors.is_empty(), "the sweep logged {errors:#?}");
+    let warnings = logs.at(Level::WARN);
+    ensure!(
+        logs.count("This consumer shut down") == 1 && logs.count("commit") == 0,
+        "the sweep logged {warnings:#?}"
     );
     Ok(())
 }

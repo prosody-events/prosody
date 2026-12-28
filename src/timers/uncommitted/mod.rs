@@ -43,7 +43,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::sleep;
-use tracing::{Level, Span, warn};
+use tracing::{Level, Span};
 
 /// Delay between retry attempts when commits fail.
 const RETRY_DURATION: Duration = Duration::from_secs(1);
@@ -325,6 +325,7 @@ impl<T: TriggerStore> Uncommitted for UncommittedTriggerGuard<T> {
 
     fn abort(mut self) -> impl Future<Output = ()> + Send {
         if !self.completed {
+            self.manager.announce_release();
             self.deactivate();
         }
         ready(())
@@ -410,7 +411,14 @@ where
     /// keeps no delivery that nothing ends.
     fn drop(&mut self) {
         if !self.completed {
-            warn!("timer was dropped without committing or aborting; aborting it");
+            let level = match self.manager.announce_release() {
+                Some(_) => Level::DEBUG,
+                None => Level::WARN,
+            };
+            log_at!(
+                level,
+                "timer was dropped without committing or aborting; aborting it"
+            );
             self.deactivate();
         }
     }

@@ -2,7 +2,7 @@
 //! it asks for, and the two phases at its end.
 
 use super::context::HoldingContext;
-use super::error::{AttemptError, PhaseFailure};
+use super::error::{AttemptError, FlushCause, FlushError, PhaseFailure};
 use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt, ServeView};
 use super::held::{Outbox, SEND, Unflushed};
 use super::method::phases_ended;
@@ -12,7 +12,7 @@ use super::{CommitKind, Flushed};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::end_attempt;
-use crate::coordinator::Plan;
+use crate::coordinator::{Plan, Transactional};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
@@ -289,16 +289,23 @@ async fn left<F>(
     // Record a return before the decision while the abort can still wait.
     // A later stage rejection must not turn this retry into a permanent error.
     let early = session.publishing().then_some(ErrorCategory::Transient);
-    let failure = serves.left(early);
+    let failure = serves.left(early, None);
     session.wait_for_checkpoint().await;
     let error = if session.recovery_owns() {
-        serves.left(Some(ErrorCategory::Terminal))
+        serves.left(
+            Some(ErrorCategory::Terminal),
+            session.transactional().released(),
+        )
     } else {
         failure
     }?;
     Some(PhaseFailure::HeldWork {
         batch: SEND,
         category: error.classify_error(),
+        cause: match error {
+            FlushError::Batch { cause, .. } => cause,
+            FlushError::Reentered => FlushCause::Unpublished,
+        },
     })
 }
 

@@ -15,7 +15,7 @@ use crate::decision::store::{DecisionStore, DecisionWriter};
 use crate::decision::{
     Decision, Destination, InvalidDecision, OverLimit, SegmentKey, check_destinations,
 };
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::producer::transaction::{Factory, Ownership, Requester, TransactionError, Transactions};
 use crate::state::fanout::CollectionBudget;
 use crate::state::retry::DURABILITY_RETRY_DELAY;
@@ -24,8 +24,8 @@ use batch::{Link, Outcome};
 use join::{Open, Planned};
 use smallvec::SmallVec;
 use std::future::{Future, pending};
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -39,7 +39,7 @@ mod task;
 #[cfg(test)]
 pub(crate) use task::DECISION_LIMIT;
 
-use error::PartitionError;
+use error::{PartitionError, StopCause};
 
 /// The coordinator of the transactional sends of one source partition.
 ///
@@ -83,6 +83,9 @@ struct Inner<F: Factory, O, S> {
     /// The ownership of the partition. A batch that cannot finish gives it up.
     /// A decision write stops retrying when it ends.
     owner: O,
+    /// The failure that stopped the partition, if any. A step records it
+    /// before it gives up the partition.
+    failure: OnceLock<StopCause>,
     /// The batch that later members can join. The `join` module owns it.
     open: parking_lot::Mutex<Option<Open>>,
     /// The count of the batch tasks that run. A batch that retires while
@@ -168,6 +171,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                 requester,
                 budget: CollectionBudget::shared(),
                 owner,
+                failure: OnceLock::new(),
                 open: parking_lot::Mutex::new(None),
                 batches: AtomicUsize::new(0),
                 writer: Arc::new(Mutex::new(Some(Idle {
@@ -224,6 +228,7 @@ impl<F: Factory, O: Ownership + Clone + 'static, S: DecisionStore> Coordinator<F
                          The event runs again when the partition resumes. Check the error, the \
                          destination topics and their access rights."
                     );
+                    self.inner.fail(StopCause::Send(error.shared()));
                     return Err(Undecided::Aborted);
                 }
             }
@@ -279,6 +284,20 @@ impl<F: Factory, O: Ownership, S> Inner<F, O, S> {
     /// Whether the assignment ended. See [`Coordinator`].
     fn stopped(&self) -> bool {
         !self.owner.owned()
+    }
+
+    /// Records `cause` as the failure that stops the partition. The first
+    /// failure stays.
+    fn fail(&self, cause: StopCause) {
+        let _ = self.failure.set(cause);
+    }
+
+    /// The error of a step that the end of the assignment refused.
+    fn ended(&self) -> PartitionError {
+        self.owner.released().map_or_else(
+            || PartitionError::Stopped(self.failure.get().cloned().unwrap_or(StopCause::Unknown)),
+            PartitionError::Released,
+        )
     }
 
     /// Checks the decision before any reservation. Returns the distinct
@@ -351,6 +370,10 @@ where
         Some(self.inner.settings.limits.call().into())
     }
 
+    fn released(&self) -> Option<Release> {
+        self.inner.owner.released()
+    }
+
     fn prepare<'a, L: StateLifecycle>(
         &'a self,
         sends: Sends,
@@ -364,10 +387,18 @@ where
                 .inner
                 .join_until_sent(Arc::new(sends), planned, cancel.on_cancel())
                 .await
-                .inspect_err(|error| {
-                    if error.classify_error() == ErrorCategory::Terminal {
-                        self.inner.owner.relinquish();
+                .map_err(|error| {
+                    if error.classify_error() != ErrorCategory::Terminal {
+                        return error;
                     }
+                    if error.reports_stop() {
+                        self.inner.owner.relinquish();
+                        return error;
+                    }
+                    let error = error.shared();
+                    self.inner.fail(StopCause::Send(error.clone()));
+                    self.inner.owner.relinquish();
+                    PartitionError::Shared(error)
                 })?;
             if cancel.should_cancel() {
                 self.abort(prepared).await;

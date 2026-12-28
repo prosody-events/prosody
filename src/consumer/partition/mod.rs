@@ -15,6 +15,7 @@
 use crate::consumer::EventHandler;
 use crate::consumer::message::ConsumerRecord;
 use crate::consumer::partition::offsets::{OffsetTracker, Progress};
+use crate::error::Release;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
@@ -228,6 +229,7 @@ impl PartitionManager {
             EventSession<Loader: MessageLoader<Payload = P>>,
         P: Send + Sync + 'static + EventType + EventIdentity,
     {
+        let assignment = Assignment::default();
         // Initialize offset tracker to manage offset state
         let offsets = OffsetTracker::new(
             topic,
@@ -235,12 +237,12 @@ impl PartitionManager {
             config.max_uncommitted,
             config.stall_threshold,
             config.watermark_version.clone(),
+            assignment.clone(),
         );
 
-        // Initialize heartbeats and the lifecycle
+        // Initialize heartbeats and start the lifecycle
         let heartbeats =
             HeartbeatRegistry::new(format!("{topic}:{partition}"), config.stall_threshold);
-        let assignment = Assignment::default();
         let wind_down =
             AbortOnDropHandle::new(spawn(assignment.clone().wind_down(config.shutdown_timeout)));
 
@@ -311,6 +313,13 @@ impl PartitionManager {
         self.watermark()
             .map(|offset| offset + 1)
             .or_else(|| self.first.get().copied())
+    }
+
+    /// Records that `release` ends the assignment, and starts the drain. Call
+    /// it before [`Self::shutdown`]. Otherwise the logs treat the dropped work
+    /// as a failure.
+    pub(super) fn release(&self, release: Release) {
+        self.assignment.release(release);
     }
 
     /// Initiates an orderly partition shutdown.

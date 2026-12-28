@@ -141,7 +141,7 @@ use entry::Entry;
 pub(crate) use erased::{handles as erased_handles, set as erased_set};
 pub use error::{
     AttemptError, BatchAccessError, BatchAsyncError, BatchConfigurationError, BatchFailure, Cause,
-    FlushError, Method, MissingMethod, PhaseFailure, SendError,
+    FlushCause, FlushError, Method, MissingMethod, PhaseFailure, SendError,
 };
 pub(crate) use gate::{
     Access, AttemptGate, AttemptView, CallScope, CommitKind, EarlierCalls, Emptied, HandleScope,

@@ -5,6 +5,7 @@ use super::super::actor::load::load_step;
 use super::super::actor::{ActorState, Lanes, process_command};
 use super::super::{Command, TriggerScheduler};
 use crate::Topic;
+use crate::consumer::partition::Assignment;
 use crate::state::TimerEventRef;
 use crate::telemetry::Telemetry;
 use crate::telemetry::event::{Data, TelemetryEvent, TimerEventType, TimerTelemetryEvent};
@@ -68,7 +69,12 @@ impl Actor {
             telemetry: telemetry.partition_sender(Topic::from("actor"), 0),
             source: Arc::from("actor"),
         };
-        TimerManager::assemble(config, self.scheduler(), SegmentVersion::V5)
+        TimerManager::assemble(
+            config,
+            self.scheduler(),
+            SegmentVersion::V5,
+            Assignment::default(),
+        )
     }
 
     /// Serves commands until `call` ends, and then the commands that remain.

@@ -35,6 +35,7 @@ use crate::consumer::message::{ConsumerMessage, ConsumerMessageValue};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_message, create_test_message_from,
 };
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::ShutdownPhase;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::error::ErrorCategory;
@@ -207,7 +208,14 @@ impl Uncommitted for RecordingGuard {
 
 fn make_offset_tracker() -> OffsetTracker {
     let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
-    OffsetTracker::new("test-topic".into(), 0, 10, Duration::from_secs(5), version)
+    OffsetTracker::new(
+        "test-topic".into(),
+        0,
+        10,
+        Duration::from_secs(5),
+        version,
+        Assignment::default(),
+    )
 }
 
 #[tokio::test]

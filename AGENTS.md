@@ -758,7 +758,11 @@ err(level = "warn"))]` for internal plumbing.
 - `info`: most users want to know the information.
 - `debug`: the information helps to debug a problem.
 
-A `Terminal` abort during shutdown is routine. Do not log it above debug.
+A partition that a rebalance or a shutdown takes away is routine. Prosody logs
+one warning for the assignment (`Assignment::announce_release`), and each
+dropped event logs at debug. `ClassifyError::released` carries this cause as a
+type. An error that wraps another error must forward it. An error without it
+counts as a real failure.
 
 **Write each log message for an operator who does not know Prosody's
 internals.** Use STE sentences. Say what failed, what Prosody does next, and
@@ -774,7 +778,7 @@ Prosody retries also logs at warn, however long it lasts. The stall detector
 alerts on a partition that stops. An operator must act where work is lost, a
 retry ends, or a retry cannot succeed. Log these cases at error: a discarded
 message or timer, exhausted attempts, a skipped durability step, the first
-`Terminal` abort of a partition outside shutdown, a non-`Transient` error in a
+`Terminal` abort of a partition that no release caused, a non-`Transient` error in a
 retry loop, a partition stall, or a broken invariant. `error::RetryAlert`
 makes the abort and retry loop alerts fire once, and a repeat of the alert
 logs at warn. An inner retry layer logs a failure

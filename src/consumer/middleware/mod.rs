@@ -153,7 +153,7 @@
 //! - [`ErrorCategory::Permanent`] - Don't retry, may route to dead letter queue
 //! - [`ErrorCategory::Terminal`] - System failure, abort processing
 
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 #[cfg(test)]
 use crate::{consumer::DemandType, consumer::event_context::EventContext};
 

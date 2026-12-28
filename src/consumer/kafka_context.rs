@@ -44,6 +44,7 @@ use crate::consumer::{
     ConsumerConfiguration, ConsumerError, EventHandler, HandlerProvider, Managers,
     WatermarkVersion, get_assigned_partition_count,
 };
+use crate::error::Release;
 use crate::kafka::{log_error, log_line};
 use crate::loader::MessageLoader;
 use crate::state::fjall::OwnedPartitions;
@@ -435,6 +436,7 @@ impl<F: MakeManager> ConsumerContext for Context<F> {
                     };
 
                     // Queue shutdown task
+                    manager.release(Release::Rebalance);
                     shutdown_futures.push(manager.shutdown());
 
                     self.telemetry.partition_revoked(topic, partition);

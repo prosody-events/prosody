@@ -6,7 +6,7 @@ use super::stage::{new_evidence, stage};
 use super::{KeyedStateSession, SessionInner};
 use crate::batch::{self, EarlierCalls, Emptied, FlushError, holds_object};
 use crate::coordinator::{Completes, Transactional, Unpublished, decide_and_promote};
-use crate::error::{ErrorCategory, RetryAlert};
+use crate::error::{ErrorCategory, Release, RetryAlert, log_at};
 use crate::state::StateBackend;
 use crate::state::access::StateAccessError;
 use crate::state::dirty::TouchedCollectionNames;
@@ -16,7 +16,7 @@ use futures::future::join;
 use std::mem::replace;
 use std::panic::resume_unwind;
 use tokio::{select, spawn};
-use tracing::{Instrument, error};
+use tracing::{Instrument, Level};
 
 /// The stage step of a checkpoint.
 const STAGE: Step<'static> = Step {
@@ -195,12 +195,12 @@ where
         StageResult::Rejected(rejection) => {
             let restore = rejection.restore(&alert, shutdown);
             let ((), error) = join(transactional.abort(prepared), restore).await;
-            fail_attempt(session, ErrorCategory::Permanent);
+            fail_attempt(session, ErrorCategory::Permanent, None);
             return Err(error.unwrap_or(StateAccessError::Terminated));
         }
         StageResult::Abandoned => {
             transactional.abort(prepared).await;
-            fail_attempt(session, ErrorCategory::Terminal);
+            fail_attempt(session, ErrorCategory::Terminal, transactional.released());
             return Err(StateAccessError::Terminated);
         }
     };
@@ -218,8 +218,10 @@ where
     let (publishable, persisted) = match decided.await {
         Ok(decided) => decided,
         Err(Unpublished::Restored) => {
-            fail_attempt(session, ErrorCategory::Transient);
-            return Err(batch::unpublished(ErrorCategory::Transient).into());
+            fail_attempt(session, ErrorCategory::Transient, transactional.released());
+            return Err(
+                batch::unpublished(ErrorCategory::Transient, transactional.released()).into(),
+            );
         }
         Err(Unpublished::Stopped) => return Err(to_recovery(session)),
     };
@@ -263,18 +265,22 @@ fn drain<B: StateBackend, L>(inner: &SessionInner<B, L>, names: TouchedCollectio
 }
 
 /// Fails the attempt of `session` after a whole commit aborted its Kafka
-/// transaction before the decision, for a cause of `category`. The abort and
-/// the restore ran first. A handler that ignores the error of the commit
+/// transaction before the decision, for a cause of `category`. `release` is the
+/// release of the partition that caused it, if any. The abort and the restore
+/// ran first. A handler that ignores the error of the commit
 /// still fails its attempt, so no call settles without its sends.
 ///
 /// The failure is recorded before the slot ends. A call that returns between
 /// the two sees the slot, and a later call sees the failure.
-fn fail_attempt<B, L>(session: &KeyedStateSession<B, L>, category: ErrorCategory)
-where
+fn fail_attempt<B, L>(
+    session: &KeyedStateSession<B, L>,
+    category: ErrorCategory,
+    release: Option<Release>,
+) where
     B: StateBackend,
     L: Clone + Send + Sync + 'static,
 {
-    session.attempt_view().abort_commit(category);
+    session.attempt_view().abort_commit(category, release);
     let _ = session.inner.prepared.lock().end();
 }
 
@@ -285,7 +291,13 @@ where
     B: StateBackend,
     L: Clone + Send + Sync + 'static,
 {
-    error!(
+    // The next owner of a released partition finishes the batch. Nothing failed.
+    let level = match session.inner.transactional.released() {
+        Some(_) => Level::DEBUG,
+        None => Level::ERROR,
+    };
+    log_at!(
+        level,
         key = %session.inner.state_key.key,
         "A context commit stopped after its decision. Prosody abandons the event and publishes no \
          other transactional batch until recovery finishes the batch."

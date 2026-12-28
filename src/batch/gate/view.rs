@@ -10,7 +10,7 @@ use super::serve::unpublished;
 use super::{
     Access, Accesses, AttemptGate, AttemptStatus, CommitKind, Emptied, HandleScope, RunView,
 };
-use crate::error::ErrorCategory;
+use crate::error::{ErrorCategory, Release};
 use crate::state::access::StateAccessError;
 use crate::state::session::OpPermit;
 use std::marker::PhantomData;
@@ -136,14 +136,16 @@ impl<'a> AttemptView<'a> {
     /// Keep the first failure of the attempt. A stage rejection is permanent
     /// only if it precedes the end of the call under this lock. Otherwise the
     /// handler left an unpublished message that needs a retry.
-    pub(crate) fn abort_commit(&self, category: ErrorCategory) {
+    /// `release` is the release of the partition that caused it, if any.
+    pub(crate) fn abort_commit(&self, category: ErrorCategory, release: Option<Release>) {
         let mut state = self.gate.state.lock();
         let category = match (&state.lifecycle, category) {
             (Lifecycle::Idle, ErrorCategory::Permanent) => ErrorCategory::Transient,
             _ => category,
         };
         if let AttemptStatus::Open(open) = &mut state.status {
-            open.failed.get_or_insert_with(|| unpublished(category));
+            open.failed
+                .get_or_insert_with(|| unpublished(category, release));
         }
     }
 
@@ -207,7 +209,7 @@ impl<'a> AttemptView<'a> {
                 });
                 if tickets.done >= ticket {
                     if tickets.kind.is_none() {
-                        return Err(unpublished(ErrorCategory::Transient).into());
+                        return Err(unpublished(ErrorCategory::Transient, None).into());
                     }
                     return Ok(emptied());
                 }

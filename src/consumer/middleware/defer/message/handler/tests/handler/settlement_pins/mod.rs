@@ -22,6 +22,7 @@ use crate::consumer::middleware::tests::test_support::{
 use crate::consumer::middleware::{
     ErrorCategory, FallibleEventHandler, Settlement, SettlementHandler,
 };
+use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::loader::{MemoryLoader, MemoryLoaderError};
 use crate::state::descriptor::{Registered, ValueDescriptor, value_state};
@@ -279,7 +280,14 @@ fn timer_event() -> EventRef {
 /// An uncommitted message for `offset` plus its offset tracker.
 async fn uncommitted_message(offset: Offset) -> Result<(UncommittedMessage<Value>, OffsetTracker)> {
     let version = Arc::new(CachePadded::new(AtomicUsize::new(0)));
-    let tracker = OffsetTracker::new(TOPIC.into(), PARTITION, 10, Duration::from_secs(5), version);
+    let tracker = OffsetTracker::new(
+        TOPIC.into(),
+        PARTITION,
+        10,
+        Duration::from_secs(5),
+        version,
+        Assignment::default(),
+    );
     let uncommitted_offset = tracker.take(offset).await?;
     let semaphore = Arc::new(Semaphore::new(1));
     let permit = semaphore.try_acquire_owned()?;

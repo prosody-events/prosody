@@ -39,7 +39,7 @@ use crate::codec::Codec;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::peer::response::headers::ResultRequest;
 use crate::peer::response::sender::{DropReason, PeerMetricSource, ResponseRoute, stage};
 use crate::record::Sender;
@@ -171,6 +171,10 @@ impl<E: ClassifyError> ClassifyError for Failed<E> {
     /// decision exactly what it was without the layer.
     fn classify_error(&self) -> ErrorCategory {
         self.inner.classify_error()
+    }
+
+    fn released(&self) -> Option<Release> {
+        self.inner.released()
     }
 }
 

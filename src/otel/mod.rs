@@ -4,6 +4,7 @@
 //! depend on the other's module for a common configuration type.
 
 use opentelemetry::Context;
+use opentelemetry::trace::Status;
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use std::str::FromStr;
@@ -148,6 +149,16 @@ pub(crate) fn context_with_parent(span: &Span, context: Context) -> Context {
 /// message, so this event has no message. A disabled span gets no status.
 pub(crate) fn mark_failed(span: &Span, error: impl Display) {
     warn!(parent: span, error = %error);
+}
+
+/// Marks `span` failed, as [`mark_failed`] does, and logs `error` at debug.
+///
+/// Use it when the consumer gave up the partition. One warning for the whole
+/// partition reports that. The function sets the status itself, because a log
+/// filter can drop the debug event.
+pub(crate) fn mark_released(span: &Span, error: impl Display) {
+    span.set_status(Status::error(error.to_string()));
+    debug!(parent: span, error = %error);
 }
 
 /// Error returned when parsing a [`SpanRelation`] from a string fails.

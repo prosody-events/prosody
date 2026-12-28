@@ -73,9 +73,14 @@ pub(super) enum Layer<'a> {
     Outermost(&'a RetryAlert),
 }
 
-impl<E> Failure<'_, E> {
-    /// Returns the level for this failure.
+impl<E: ClassifyError> Failure<'_, E> {
+    /// Returns the level for this failure. A release of the partition is no
+    /// failure, and one warning reports it for the whole assignment. So it logs
+    /// at debug, and the alert stays unused for a real failure.
     fn level(&self) -> Level {
+        if self.error.released().is_some() {
+            return Level::DEBUG;
+        }
         match (self.next, self.layer) {
             (Next::Retry(_), _) => Level::WARN,
             // The outer layer owns the outcome and logs it.
@@ -95,7 +100,7 @@ impl Display for Event {
     }
 }
 
-impl<E: Display> Failure<'_, E> {
+impl<E: ClassifyError + Display> Failure<'_, E> {
     /// Writes the error, then what Prosody does next.
     fn describe(&self, event: Event) -> impl Display {
         fmt::from_fn(move |f| {
@@ -105,6 +110,13 @@ impl<E: Display> Failure<'_, E> {
                 next,
                 layer,
             } = self;
+            if let (Next::Abort, Some(release)) = (next, error.released()) {
+                return write!(
+                    f,
+                    "Prosody dropped this {event}, because {release}. The next owner of the \
+                     partition processes the {event} again. No action is needed."
+                );
+            }
             write!(f, "Prosody cannot process this {event}: {error:#}. ")?;
             match (next, layer, event) {
                 (Next::Retry(delay), ..) => {
@@ -286,7 +298,7 @@ impl<T> RetryHandler<T> {
     }
 
     /// Logs a failed message attempt.
-    pub(super) fn log_message<E: Display>(
+    pub(super) fn log_message<E: ClassifyError + Display>(
         &self,
         key: &str,
         offset: Offset,
@@ -305,7 +317,11 @@ impl<T> RetryHandler<T> {
     }
 
     /// Logs a failed timer attempt.
-    pub(super) fn log_timer<E: Display>(&self, trigger: &Trigger, failure: &Failure<'_, E>) {
+    pub(super) fn log_timer<E: ClassifyError + Display>(
+        &self,
+        trigger: &Trigger,
+        failure: &Failure<'_, E>,
+    ) {
         log_at!(
             failure.level(),
             topic = %self.topic,

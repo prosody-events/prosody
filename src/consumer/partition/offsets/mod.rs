@@ -23,9 +23,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use tokio::{select, spawn};
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{Level, debug, error, info, instrument, warn};
 
 use crate::consumer::Uncommitted;
+use crate::consumer::partition::Assignment;
+use crate::error::log_at;
 use crate::{Offset, Partition, Topic};
 
 #[cfg(test)]
@@ -43,11 +45,22 @@ pub struct OffsetTracker {
     #[educe(Debug(ignore))]
     action_tx: Sender<Action>,
 
+    /// The partition assignment of the offsets
+    #[educe(Debug(ignore))]
+    source: Arc<Source>,
+
     pub(super) progress: Progress,
 
     /// Background task handle for watermark updates
     #[educe(Debug(ignore))]
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+/// The partition assignment that each reserved offset belongs to.
+struct Source {
+    topic: Topic,
+    partition: Partition,
+    assignment: Assignment,
 }
 
 /// The poll loop reads progress without holding the action channel open.
@@ -100,6 +113,7 @@ impl OffsetTracker {
         max_uncommitted: usize,
         stall_threshold: Duration,
         watermark_version: Arc<CachePadded<AtomicUsize>>,
+        assignment: Assignment,
     ) -> Self {
         // Create channel with space for all uncommitted offsets plus one
         let (action_tx, action_rx) = channel(max_uncommitted + 1);
@@ -118,6 +132,11 @@ impl OffsetTracker {
 
         Self {
             action_tx,
+            source: Arc::new(Source {
+                topic,
+                partition,
+                assignment,
+            }),
             progress: Progress { watermark, stalled },
             handle,
         }
@@ -143,7 +162,11 @@ impl OffsetTracker {
             .await
             .map_err(|_| OffsetTrackerError::Shutdown)?;
 
-        Ok(UncommittedOffset { offset, permit })
+        Ok(UncommittedOffset {
+            offset,
+            source: self.source.clone(),
+            permit,
+        })
     }
 
     #[cfg(test)]
@@ -184,9 +207,30 @@ pub struct UncommittedOffset {
     /// The reserved offset value
     offset: Offset,
 
+    /// The assignment of the offset
+    #[educe(Debug(ignore))]
+    source: Arc<Source>,
+
     /// Channel permit for sending the commit action
     #[educe(Debug(ignore))]
     permit: Option<OwnedPermit<Action>>,
+}
+
+impl UncommittedOffset {
+    /// Logs that this offset does not commit. After a release, one warning
+    /// covers the whole assignment, so the offset itself logs at debug.
+    fn log_drop(&self, message: &str) {
+        let Source {
+            topic,
+            partition,
+            assignment,
+        } = &*self.source;
+        let level = match assignment.announce_release(*topic, *partition) {
+            Some(_) => Level::DEBUG,
+            None => Level::WARN,
+        };
+        log_at!(level, %topic, partition, offset = self.offset, "{message}");
+    }
 }
 
 impl Uncommitted for UncommittedOffset {
@@ -206,7 +250,7 @@ impl Uncommitted for UncommittedOffset {
             return;
         };
 
-        warn!(self.offset, "commit aborted");
+        self.log_drop("commit aborted");
     }
 }
 
@@ -216,7 +260,7 @@ impl Drop for UncommittedOffset {
             return;
         };
 
-        warn!(self.offset, "offset was dropped without committing");
+        self.log_drop("offset was dropped without committing");
     }
 }
 

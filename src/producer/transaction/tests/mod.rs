@@ -9,6 +9,7 @@ use super::{
 };
 use crate::batch::{EnqueueError, Record};
 use crate::decision::limits::{Budget, CLIENT};
+use crate::error::Release;
 use crate::loader::RawRecord;
 use crate::record::RecordId;
 use crate::test_util::captured_spans;
@@ -276,6 +277,10 @@ impl Ownership for Owner {
 
     fn revoked(&self) -> impl Future<Output = ()> + Send {
         self.revoked.clone().cancelled_owned()
+    }
+
+    fn released(&self) -> Option<Release> {
+        None
     }
 
     fn relinquish(&self) -> bool {

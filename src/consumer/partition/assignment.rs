@@ -1,13 +1,17 @@
 //! The lifecycle of one partition assignment.
 
 use super::ShutdownPhase;
+use crate::error::Release;
 use crate::producer::transaction::Ownership;
+use crate::{Partition, Topic};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::task::TaskTracker;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// The part of the shutdown timeout, in fifths, that passes before the cancel
 /// signal.
@@ -16,8 +20,9 @@ const GRACE_FIFTHS: u32 = 4;
 /// One assignment of a partition to this client. Clones share it.
 ///
 /// A revoke, a client shutdown and a batch that cannot finish all end the
-/// assignment in the same way: [`Ownership::relinquish`] starts the drain, and
-/// [`Self::wind_down`] then runs the later phases on one clock.
+/// assignment in the same way: [`Self::release`] or [`Ownership::relinquish`]
+/// starts the drain, and [`Self::wind_down`] then runs the later phases on one
+/// clock. The two differ only in the cause that the logs report.
 ///
 /// **Invariant:** the phase only advances, so an ended assignment never admits
 /// an event again. Every wait of the partition observes this one phase.
@@ -27,12 +32,50 @@ pub struct Assignment {
     /// The decision writes and the timer actor. They can outlive the partition
     /// task.
     tasks: TaskTracker,
+    /// Why the assignment ended. The first cause stays, so a later revoke
+    /// never hides a failure. A failure is `None`.
+    cause: Arc<OnceLock<Option<Release>>>,
+    /// Whether [`Self::announce_release`] logged its warning.
+    announced: Arc<AtomicBool>,
 }
 
 impl Assignment {
     /// A receiver of the phase of the assignment.
     pub(crate) fn subscribe(&self) -> watch::Receiver<ShutdownPhase> {
         self.phase.subscribe()
+    }
+
+    /// Starts the drain because of `release`. Nothing failed.
+    pub(crate) fn release(&self, release: Release) {
+        self.cause.get_or_init(|| Some(release));
+        self.advance(ShutdownPhase::Draining);
+    }
+
+    /// Reports that this partition dropped an unfinished event. If a release
+    /// ended the assignment, the first call logs one warning for all the
+    /// dropped events. Returns the release. `None` means that the caller must
+    /// log the event itself.
+    pub(crate) fn announce_release(&self, topic: Topic, partition: Partition) -> Option<Release> {
+        let release = self.released()?;
+        if !self.announced.swap(true, Ordering::Relaxed) {
+            match release {
+                Release::Rebalance => warn!(
+                    %topic,
+                    partition,
+                    "Kafka moved this partition to another consumer while messages or timers \
+                     were in progress. This consumer dropped its unfinished work. The new owner \
+                     processes those messages and timers again. No action is needed."
+                ),
+                Release::Shutdown => warn!(
+                    %topic,
+                    partition,
+                    "This consumer shut down while messages or timers were in progress. It \
+                     dropped its unfinished work. The next owner of this partition processes \
+                     those messages and timers again. No action is needed."
+                ),
+            }
+        }
+        Some(release)
     }
 
     /// Terminates, and waits until each tracked task ended. The next
@@ -85,7 +128,12 @@ impl Ownership for Assignment {
         );
     }
 
+    fn released(&self) -> Option<Release> {
+        self.cause.get().copied().flatten()
+    }
+
     fn relinquish(&self) -> bool {
+        self.cause.get_or_init(|| None);
         self.advance(ShutdownPhase::Draining)
     }
 
