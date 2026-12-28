@@ -387,7 +387,7 @@ fn log_abandoned<P, O, E: ClassifyError + Error>(
             key = %record.key(),
             offset = record.offset(),
             "Prosody dropped this run, because {release}. The next owner of the partition \
-             processes its messages again. No action is needed."
+             processes its messages again. No action is needed. Error: {error:#}"
         );
         return;
     }

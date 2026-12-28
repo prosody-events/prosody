@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::fmt::Display;
 use std::io::Error as IoError;
 
 use super::{ClassifyError, ErrorCategory, FallibleHandler, One, SettlementHandler, settle};
@@ -6,6 +7,7 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::message::UncommittedMessage;
 use crate::consumer::{DemandType, EventHandler};
 use crate::timers::UncommittedTimer;
+use tracing::debug;
 
 /// Runs a fallible handler through the shared settlement boundary.
 /// Each invocation produces one result and one apply hook.
@@ -86,15 +88,19 @@ where
 }
 
 /// The error of `result` that the handler must report. A `Terminal` abort
-/// during a shutdown is routine, and the source logs it when it aborts.
+/// during a shutdown is routine: the source does not commit, and the next owner
+/// processes the event again. So it logs at debug here.
 fn reported<'a, C, T, E>(context: &C, result: &'a Result<T, E>) -> Option<&'a E>
 where
     C: EventContext,
-    E: ClassifyError,
+    E: ClassifyError + Display,
 {
     let error = result.as_ref().err()?;
-    let routine = context.is_shutdown() && error.classify_error() == ErrorCategory::Terminal;
-    (!routine).then_some(error)
+    if context.is_shutdown() && error.classify_error() == ErrorCategory::Terminal {
+        debug!("Prosody dropped an event, because the partition is shutting down: {error:#}");
+        return None;
+    }
+    Some(error)
 }
 
 impl ClassifyError for Infallible {

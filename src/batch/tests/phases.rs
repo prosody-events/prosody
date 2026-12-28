@@ -8,6 +8,7 @@ use super::{
     Call, Context, Fault, Log, OBJECTS, PLAIN, ProbeError, Script, context, drain, no_failed_end,
     paused, status, within,
 };
+use crate::batch::FlushCause;
 use crate::batch::tables::Tables;
 use crate::batch::{
     AttemptError, BatchFailure, Flushed, HoldingContext, PhaseFailure, abort_run, end_run, run_call,
@@ -15,7 +16,8 @@ use crate::batch::{
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::next_call;
 use crate::consumer::middleware::run::RunIds;
-use crate::error::{ClassifyError, ErrorCategory};
+use crate::consumer::middleware::tests::test_support::TestError;
+use crate::error::{ClassifyError, ErrorCategory, Release};
 use crate::state::descriptor::Registered;
 use crate::state::session::sealed::StateLifecycle;
 use crate::state::session::{LifecycleAccess, StageStatus};
@@ -451,5 +453,26 @@ fn category(outcome: Outcome) -> Option<ErrorCategory> {
         Outcome::Handler(category) | Outcome::Batch(category) => Some(category),
         Outcome::StageRejected => Some(ErrorCategory::Permanent),
         Outcome::StageAbandoned => Some(ErrorCategory::Terminal),
+    }
+}
+
+/// A release that failed a commit explains the handler's error. A `Permanent`
+/// error discards the event, so it stays a real failure.
+#[test]
+fn a_permanent_handler_error_hides_behind_no_release() {
+    let release = Release::Rebalance;
+    let failed = PhaseFailure::<TestError>::HeldWork {
+        batch: "prosody::send",
+        category: ErrorCategory::Terminal,
+        cause: FlushCause::Released(release),
+    };
+    for (category, expected) in [
+        (ErrorCategory::Transient, Some(release)),
+        (ErrorCategory::Permanent, None),
+        (ErrorCategory::Terminal, Some(release)),
+    ] {
+        let error = AttemptError::<_, (), _>::handler(TestError(category), Some(&failed));
+        assert_eq!(error.released(), expected, "{category:?}");
+        assert_eq!(error.classify_error(), category);
     }
 }

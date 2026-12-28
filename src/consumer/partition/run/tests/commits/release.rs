@@ -133,6 +133,13 @@ fn a_release_logs_one_calm_warning() -> Result<()> {
                 errors.is_empty() && !settled.contains("No action is needed"),
                 "{input:?}, {release:?}: the next owner logged a release or {errors:#?}"
             );
+            // The scripted error of a commit input warns.
+            let warnings = settled.at(Level::WARN);
+            let scripted = matches!(input, Input::Commits | Input::CommitRuns);
+            ensure!(
+                scripted || warnings.is_empty(),
+                "{input:?}, {release:?}: the next owner logged {warnings:#?}"
+            );
         }
     }
     Ok(())

@@ -114,7 +114,7 @@ impl<E: ClassifyError + Display> Failure<'_, E> {
                 return write!(
                     f,
                     "Prosody dropped this {event}, because {release}. The next owner of the \
-                     partition processes the {event} again. No action is needed."
+                     partition processes the {event} again. No action is needed. Error: {error:#}"
                 );
             }
             write!(f, "Prosody cannot process this {event}: {error:#}. ")?;

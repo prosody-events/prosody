@@ -168,7 +168,8 @@ pub(super) async fn checkpoint<B: StateBackend, L: Send + Sync>(
 /// - [`FlushError`] when the decision fails before its write.
 ///
 /// `Terminated` when a step after the decision write fails, which gives the
-/// event to recovery.
+/// event to recovery. After a release of the partition, a [`FlushError`] that
+/// carries the release replaces each `Terminated`.
 pub(super) async fn publish<B, L>(
     session: &KeyedStateSession<B, L>,
     prepared: <B::Transactional as Transactional>::Prepared,
@@ -201,7 +202,7 @@ where
         StageResult::Abandoned => {
             transactional.abort(prepared).await;
             fail_attempt(session, ErrorCategory::Terminal, transactional.released());
-            return Err(StateAccessError::Terminated);
+            return Err(terminated(transactional.released()));
         }
     };
 
@@ -302,6 +303,12 @@ where
     );
     session.give_to_recovery();
     let _ = session.inner.prepared.lock().end();
+    terminated(release)
+}
+
+/// The error of a commit that stopped: `Terminated`, or an error of the same
+/// category that carries the `release` of the partition.
+fn terminated(release: Option<Release>) -> StateAccessError {
     release.map_or(StateAccessError::Terminated, |release| {
         batch::unpublished(ErrorCategory::Transient, Some(release)).into()
     })
