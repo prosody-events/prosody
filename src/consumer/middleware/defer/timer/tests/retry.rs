@@ -407,26 +407,31 @@ impl Model {
         (seen, state)
     }
 
-    /// Makes `calls` in a dispatch that retries the entry at `retried`.
+    /// Makes `calls` in a dispatch that retries the entry at `retried`. The
+    /// queue sees only the last call at each time.
     fn call(&mut self, instants: &Instants, retried: Option<CompactDateTime>, calls: &[Call]) {
+        let mut unscheduled = BTreeSet::new();
         for call in calls {
-            let (removed, added) = match *call {
-                Call::Schedule(index) => (None, Some(index)),
-                Call::Unschedule(index) => (Some(Some(index)), None),
-                Call::Clear => (Some(None), None),
-                Call::Replace(index) => (Some(None), Some(index)),
-            };
-            if let Some(index) = removed {
-                let stays = |time: &CompactDateTime| {
-                    index.is_some_and(|index| *time != instants[usize::from(index)])
-                };
-                self.timers.retain(stays);
-                self.queue
-                    .retain(|time| stays(time) || Some(*time) == retried);
+            if let Call::Clear | Call::Replace(_) = call {
+                self.timers.clear();
+                self.queue.retain(|time| Some(*time) == retried);
             }
-            self.timers
-                .extend(added.map(|index| instants[usize::from(index)]));
+            match *call {
+                Call::Schedule(index) | Call::Replace(index) => {
+                    let time = instants[usize::from(index)];
+                    self.timers.insert(time);
+                    unscheduled.remove(&time);
+                }
+                Call::Unschedule(index) => {
+                    let time = instants[usize::from(index)];
+                    self.timers.remove(&time);
+                    unscheduled.insert(time);
+                }
+                Call::Clear => {}
+            }
         }
+        self.queue
+            .retain(|time| Some(*time) == retried || !unscheduled.contains(time));
     }
 
     /// The timers that the handler reads. A running timer is not one of them.

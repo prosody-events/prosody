@@ -260,6 +260,9 @@ where
     /// Applies the change as the calls above would, with no check of the
     /// message cancel. The timeout cancels an attempt whose handler call
     /// overran, and the held timers of that call must still apply.
+    ///
+    /// The change holds only the last call at each time. So a schedule keeps
+    /// the queue entry at its time, also after an unschedule of that time.
     async fn apply_timers(&self, change: &TimerChange) -> Result<(), Self::Error> {
         self.inner
             .apply_timers(change)

@@ -1,10 +1,15 @@
-//! A deferred message stays in the queue until its event commits.
+//! A deferred message or timer stays in the queue until its event commits.
 //!
 //! The reload runs the real defer handler outside the dedup filter, on a
 //! selected or ordinary partition. A crash before the decision runs the
-//! reload again. A crash after the decision lets recovery record the dedup id
-//! of the reload, so the next retry skips the handler. In each case the event
-//! publishes each held record once. The commit hook empties the queue.
+//! reload again. After a crash that follows the decision, the two differ:
+//!
+//! - Recovery records the dedup id of a message, so the next retry skips the
+//!   handler, and the event publishes each held record once.
+//! - A timer has no dedup id, so the next retry runs the handler again. It
+//!   publishes each record again, with the same identity.
+//!
+//! In each case the commit hook empties the queue.
 //!
 //! A handler that writes keyed state leaves a stage whose evidence also
 //! names the dedup id, and admission records it. A handler that writes no
@@ -35,12 +40,17 @@ use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::message::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::defer::message::store::memory::MemoryMessageDeferStore;
+use crate::consumer::middleware::defer::timer::handler::TimerDeferHandler;
+use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
+use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::faults::retry;
 use crate::consumer::middleware::tests::test_support::paused;
 use crate::consumer::partition::dispatch::{Services, process_event};
 use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::loader::{MemoryLoader, MessageLoader};
 use crate::otel::SpanRelation;
+use crate::record::timer_source;
+use crate::state::TimerEventRef;
 use crate::state::manager::PartitionStateManager;
 use crate::state::memory::{MemoryCellStore, MemoryCells};
 use crate::state::session::EventSession;
@@ -62,12 +72,17 @@ enum Traffic {
     Selected(Option<Stall>),
 }
 
-/// A retry after the decision skips the committed handler. A retry
-/// before the decision repeats it. Both publish one copy with the
-/// original source ID.
+/// A retry before the decision repeats the handler. A retry after the
+/// decision skips the handler of a message and repeats the handler of a timer.
+/// Each copy has the original source ID.
 #[test]
 fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
-    for writes in [true, false] {
+    for (retries, writes) in [
+        (TimerType::DeferredMessage, true),
+        (TimerType::DeferredMessage, false),
+        (TimerType::DeferredTimer, true),
+        (TimerType::DeferredTimer, false),
+    ] {
         for traffic in [
             Traffic::Ordinary,
             Traffic::Commit,
@@ -76,8 +91,8 @@ fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
             Traffic::Selected(Some(Stall::Deciding)),
             Traffic::Selected(Some(Stall::Decided)),
         ] {
-            paused(reload(writes, traffic))
-                .wrap_err_with(|| format!("writes {writes}, {traffic:?}"))?;
+            paused(reload(retries, writes, traffic))
+                .wrap_err_with(|| format!("{retries:?}, writes {writes}, {traffic:?}"))?;
         }
     }
     Ok(())
@@ -85,6 +100,8 @@ fn a_reload_keeps_its_queue_entry_until_its_commit() -> Result<()> {
 
 /// What one reload fixture shares.
 struct Fixture<S: TriggerStore> {
+    /// The type of the retry timer, which tells a message from a timer.
+    retries: TimerType,
     traffic: Traffic,
     key: Key,
     /// The time of the queued entry and of its retry timer.
@@ -96,13 +113,14 @@ struct Fixture<S: TriggerStore> {
     tally: Tally,
 }
 
-async fn reload(writes: bool, traffic: Traffic) -> Result<()> {
+async fn reload(retries: TimerType, writes: bool, traffic: Traffic) -> Result<()> {
     let store = memory_store(test_segment("deferred", 300_u32));
     let past = own_past_slabs(&store).await?;
     let (stream, timers, shutdown) =
         setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new()).await?;
     let stream = pin!(stream);
     let fixture = Fixture {
+        retries,
         traffic,
         key: Key::from(KEY),
         past,
@@ -121,7 +139,7 @@ async fn reload(writes: bool, traffic: Traffic) -> Result<()> {
             overflows: false,
         },
         writes,
-        reschedule: true,
+        reschedule: false,
         ids: Arc::from([]),
         shapes: if matches!(traffic, Traffic::Empty) {
             Arc::from([Shape::Zero])
@@ -132,7 +150,11 @@ async fn reload(writes: bool, traffic: Traffic) -> Result<()> {
         tally: fixture.tally.clone(),
     };
     let inner = filter(publisher, fixture.dedup.clone());
-    fixture.reload_message(inner, stream).await?;
+    if retries == TimerType::DeferredMessage {
+        fixture.reload_message(inner, stream).await?;
+    } else {
+        fixture.reload_timer(inner, stream).await?;
+    }
     shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
 }
@@ -174,14 +196,46 @@ impl<S: TriggerStore> Fixture<S> {
             None,
             0,
         );
-        self.run(&handler, &queue, source, stream).await
+        let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
+        self.run(&handler, queued, source, stream).await
+    }
+
+    /// Queues an application timer and reloads it through the timer defer
+    /// handler over `inner`.
+    async fn reload_timer<St>(
+        &self,
+        inner: Filter<MemoryDeduplicationStore>,
+        stream: Pin<&mut St>,
+    ) -> Result<()>
+    where
+        St: Stream<Item = PendingTimer<S>>,
+    {
+        let (topic, partition) = (Topic::from(IDENTITY.topic), IDENTITY.partition);
+        let queue = MemoryTimerDeferStore::new(SpanRelation::default());
+        let timer = Trigger::for_testing(self.key.clone(), self.past, TimerType::Application);
+        queue.defer_first_timer(&timer).await?;
+        let handler = retry(TimerDeferHandler {
+            handler: inner,
+            store: queue.clone(),
+            decider: AlwaysDefer,
+            config: config()?,
+            topic,
+            partition,
+            sender: Telemetry::new().partition_sender(topic, partition),
+            source: Arc::from(IDENTITY.group_id),
+        })?;
+        let fired = TimerEventRef::new(timer.timer_type, timer.time, timer.tag);
+        let source = timer_source(self.segment, KEY, fired);
+        let queued = async || Ok(queue.is_deferred(&self.key).await?.is_some());
+        self.run(&handler, queued, source, stream).await
     }
 
     /// A crash must preserve the queue entry until the next owner commits it.
+    /// `queued` tells whether the queue has an entry.
     async fn run<H, St>(
         &self,
         handler: &H,
-        queue: &MemoryMessageDeferStore,
+        queued: impl AsyncFn() -> Result<bool>,
         source: Uuid,
         mut stream: Pin<&mut St>,
     ) -> Result<()>
@@ -190,12 +244,7 @@ impl<S: TriggerStore> Fixture<S> {
         St: Stream<Item = PendingTimer<S>>,
     {
         let Self { tally, dedup, .. } = self;
-        let trigger = Trigger::new(
-            self.key.clone(),
-            self.past,
-            TimerType::DeferredMessage,
-            Span::current(),
-        );
+        let trigger = Trigger::new(self.key.clone(), self.past, self.retries, Span::current());
         self.timers.schedule_trigger(trigger).await?;
 
         let raw = MemoryCellStore::new(MemoryCells::new());
@@ -219,14 +268,14 @@ impl<S: TriggerStore> Fixture<S> {
             &self.assignment,
         )?;
         owner.recover(&self.timers).await?;
-        let event = fired(stream.as_mut()).await?;
+        let event = fired(self.retries, stream.as_mut()).await?;
         let crashed = self.dispatch(event, handler, &owner).await?;
         ensure!(
             crashed == stall.is_some(),
             "the first owner ended with {crashed:?}, expected a stop at {stall:?}"
         );
         ensure!(
-            stall.is_none() || queue.is_deferred(&self.key).await?.is_some(),
+            stall.is_none() || queued().await?,
             "the queue lost its entry before the event committed"
         );
 
@@ -235,17 +284,27 @@ impl<S: TriggerStore> Fixture<S> {
             broker.expire();
             let next = decisions.owner(dedup.clone(), self.segment, &broker, &self.assignment)?;
             next.recover(&self.timers).await?;
-            let event = fired(stream).await?;
+            let event = fired(self.retries, stream).await?;
             let ended = self.dispatch(event, handler, &next).await?;
             ensure!(!ended, "the retry stopped before completion");
         }
 
-        let expected = if stall == Some(Stall::Deciding) { 2 } else { 1 };
-        let copies = usize::from(!matches!(self.traffic, Traffic::Empty));
-        tally.check(1, |_| (expected, copies), |_| source)?;
+        let is_message = self.retries == TimerType::DeferredMessage;
+        let repeats = stall == Some(Stall::Decided) && !is_message;
+        let calls = if repeats || stall == Some(Stall::Deciding) {
+            2
+        } else {
+            1
+        };
+        let copies = match self.traffic {
+            Traffic::Empty => 0,
+            _ if repeats => 2,
+            _ => 1,
+        };
+        tally.check(1, |_| (calls, copies), |_| source)?;
         let transactional = matches!(self.traffic, Traffic::Selected(_));
         ensure!(
-            tally.broker.commits() == usize::from(transactional),
+            tally.broker.commits() == if transactional { copies } else { 0 },
             "the reload used the wrong producer for {:?}",
             self.traffic
         );
@@ -258,11 +317,12 @@ impl<S: TriggerStore> Fixture<S> {
         }
         check_log(&tally.decisions, &tally.broker)?;
         ensure!(
-            dedup.exists(source).await?,
-            "the reload committed without its dedup record"
+            dedup.exists(source).await? == is_message,
+            "the reload of a {:?} timer committed with the wrong dedup record",
+            self.retries
         );
         ensure!(
-            queue.is_deferred(&self.key).await?.is_none(),
+            !queued().await?,
             "the queue kept the entry of a committed reload"
         );
         Ok(())
@@ -303,8 +363,8 @@ fn config() -> Result<DeferConfiguration> {
         .build()?)
 }
 
-/// The next timer must retry a deferred message.
-async fn fired<S, St>(mut stream: Pin<&mut St>) -> Result<PendingTimer<S>>
+/// The next timer must have the type `retries`.
+async fn fired<S, St>(retries: TimerType, mut stream: Pin<&mut St>) -> Result<PendingTimer<S>>
 where
     S: TriggerStore,
     St: Stream<Item = PendingTimer<S>>,
@@ -312,7 +372,7 @@ where
     let next = timeout(GUARD, stream.next()).await?;
     let pending = next.ok_or_eyre("the retry timer never fired")?;
     ensure!(
-        pending.timer_type() == TimerType::DeferredMessage,
+        pending.timer_type() == retries,
         "a {:?} timer fired, expected the retry timer",
         pending.timer_type()
     );
