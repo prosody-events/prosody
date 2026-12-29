@@ -46,7 +46,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         key: &Key,
         offset: Offset,
     ) -> Result<MessageRetryCompletionResult, Self::Error> {
-        self.complete_through(key, offset, offset).await
+        self.complete_through(key, offset, offset, None).await
     }
 
     async fn offsets_after(
@@ -85,6 +85,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         key: &Key,
         offset: Offset,
         last: Offset,
+        retry: Option<Offset>,
     ) -> Result<MessageRetryCompletionResult, Self::Error> {
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
         let ttl = self.store.base_ttl();
@@ -102,7 +103,8 @@ impl MessageDeferStore for CassandraMessageDeferStore {
             // FIFO hot path: probe for the successor before deleting
             let found_next = self.offsets_after(key, last, 1).await?.first().copied();
             if let Some(next_offset) = found_next {
-                let next = cached.then(Some((next_offset, 0)), ttl.into());
+                let retry = retry == Some(next_offset);
+                let next = cached.then(Some((next_offset, u32::from(retry))), ttl.into());
                 let write = self.session().execute_unpaged(
                     &self.queries.batch_complete_retry,
                     (
@@ -112,6 +114,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                         last,
                         ttl,
                         next_offset,
+                        i32::from(retry),
                         &segment_id,
                         key.as_ref(),
                     ),

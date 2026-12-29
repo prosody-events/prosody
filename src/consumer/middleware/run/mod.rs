@@ -28,7 +28,7 @@ use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::marker::LaterIds;
 use crate::timers::UncommittedTimer;
-use crate::{EventIdentity, Key};
+use crate::{EventIdentity, Key, Offset};
 
 /// The shared calls of a key. The dispatcher keeps the offset guards or the
 /// retry timer until the calls finish.
@@ -149,6 +149,28 @@ pub(crate) enum SplitCause {
     RepeatedId,
 }
 
+/// A timer retries a shorter prefix only when the last call could not
+/// discard its batch work. The failed offset strictly decreases.
+pub(crate) enum Replay<U> {
+    Single(U),
+    Shorter(U, FailedCall),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FailedCall {
+    pub(crate) offset: Offset,
+    pub(crate) transient: bool,
+    pub(crate) after: Offset,
+}
+
+/// The limit and retry history of one firing.
+pub(crate) struct ReloadRun<'a> {
+    pub(crate) limit: usize,
+    pub(crate) before: Option<FailedCall>,
+    pub(crate) shutdown: watch::Receiver<ShutdownPhase>,
+    pub(crate) alert: &'a RetryAlert,
+}
+
 /// A layer at or above the dedup filter on the run path.
 ///
 /// Each layer must decide whether to continue the run.
@@ -169,14 +191,13 @@ pub(crate) trait RunHandler: SettlementHandler {
         &self,
         _context: C,
         timer: U,
-        _limit: usize,
-        _shutdown: watch::Receiver<ShutdownPhase>,
-    ) -> impl Future<Output = Option<U>> + Send
+        _attempt: &ReloadRun<'_>,
+    ) -> impl Future<Output = Option<Replay<U>>> + Send
     where
         C: EventContext<Payload = Self::Payload>,
         U: UncommittedTimer,
     {
-        async move { Some(timer) }
+        async move { Some(Replay::Single(timer)) }
     }
 
     /// The partition's alert for a message that a terminal error aborts. The

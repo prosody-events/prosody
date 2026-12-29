@@ -59,11 +59,11 @@ pub struct AttemptGate {
 /// Whether the objects of the phases of one attempt may join a group, and the
 /// count of messages of the attempt.
 ///
-/// Only the end of an attempt may join. A successful run can join even
-/// on a retry. Single retries and explicit commits flush alone. An answer never
-/// waits for another key, because it flushes beside the group wait. Do not
-/// exclude a key with a backlog. Under load most keys have one, and their
-/// attempts gain most from a group flush.
+/// Only the end of an attempt may join. An attempt with failure demand never
+/// joins, and neither does a commit. A failing key then does not fail each
+/// group. An answer never waits for another key, because it flushes beside
+/// the group wait. Do not exclude a key with a backlog. Under load most keys
+/// have one, and their attempts gain most from a group flush.
 ///
 /// The default never joins. Only [`AttemptGate::take_attempt`] makes a
 /// `JoinFacts` that may join. A wait for a group then occurs only in the

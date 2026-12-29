@@ -221,7 +221,7 @@ where
                     RunHandler::on_run(handler, context.clone(), &mut calls, ready(Tail::new()))
                         .await;
                 if !context.is_shutdown() {
-                    log_abandoned(alert, handler.abort_alert(), &run, &ran);
+                    log_abandoned(handler.abort_alert().unwrap_or(alert), &calls, &ran);
                 }
                 resolve(handler, context, run, ran).await
             }
@@ -346,29 +346,23 @@ fn repeats(ids: &RunIds) -> bool {
         .any(|(index, id)| ids.iter().skip(index + 1).any(|other| other == id))
 }
 
-/// Logs the terminal error that abandoned a run. The first message abort of
-/// the partition assignment logs at error, and a later one at warn. A retry
-/// layer's `aborts` alert, if any, counts the aborts, per
-/// [`RunHandler::abort_alert`]. In a stack with no retry layer, `fallback`
-/// counts them. A release of the partition logs at debug and uses no alert.
-fn log_abandoned<P, O, E: ClassifyError + Error>(
-    fallback: &RetryAlert,
-    aborts: Option<&RetryAlert>,
-    run: &Run<UncommittedRecord<P>>,
+/// Report the terminal failure against the record whose call failed.
+pub(crate) fn log_abandoned<P, O, E: ClassifyError + Error>(
+    alert: &RetryAlert,
+    run: &RunRecords<P>,
     ran: &RunOutcome<O, E>,
 ) {
     let RunOutcome::Abandoned(results) = ran else {
         return;
     };
-    let Some((source, Err(error))) = run
-        .records()
+    let Some((record, Err(error))) = run
+        .records
         .iter()
         .zip(results)
         .find(|(_, result)| abandons(result))
     else {
         return;
     };
-    let record = source.record();
     if let Some(release) = error.released() {
         debug!(
             topic = %record.topic(),
@@ -381,7 +375,7 @@ fn log_abandoned<P, O, E: ClassifyError + Error>(
         return;
     }
     log_at!(
-        aborts.unwrap_or(fallback).once(),
+        alert.once(),
         topic = %record.topic(),
         partition = record.partition(),
         key = %record.key(),

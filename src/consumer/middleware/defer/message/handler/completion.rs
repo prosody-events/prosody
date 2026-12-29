@@ -22,6 +22,7 @@ pub struct Completion {
     key: Key,
     offset: Offset,
     pub(super) last: Offset,
+    pub(super) retry: Option<Offset>,
 }
 
 impl Completion {
@@ -31,6 +32,7 @@ impl Completion {
             key,
             offset,
             last: offset,
+            retry: None,
         }
     }
 
@@ -48,8 +50,13 @@ impl Completion {
         D: DeferralDecider,
         C: EventContext<Payload = T::Payload>,
     {
-        let Self { key, offset, last } = self;
-        if let Err(error) = handler.dequeue(context, &key, offset, last).await {
+        let Self {
+            key,
+            offset,
+            last,
+            retry,
+        } = self;
+        if let Err(error) = handler.dequeue(context, &key, offset, last, retry).await {
             warn!(
                 key = %key,
                 offset = offset,

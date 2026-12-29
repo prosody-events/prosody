@@ -13,9 +13,10 @@ use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
 };
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
-use crate::consumer::middleware::run::RunHandler;
+use crate::consumer::middleware::run::{ReloadRun, Replay, RunHandler};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
+use crate::error::RetryAlert;
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::producer::transaction::Ownership;
@@ -242,18 +243,37 @@ pub(super) async fn process_reload<T, S, M, P>(
         trigger.tag,
     ));
     let span = trigger.span();
-    let retry = services
-        .dispatch(key.clone(), event, |context| {
-            handler
-                .reload(context, firing, limit, services.assignment.subscribe())
-                .instrument(span)
-        })
-        .await;
-    if let Some(firing) = retry {
-        if services.admit_run(&key).await {
-            dispatch_firing(firing, handler, services).await;
-        } else {
-            firing.abort().await;
+    let fallback = RetryAlert::default();
+    let mut attempt = ReloadRun {
+        limit,
+        before: None,
+        shutdown: services.assignment.subscribe(),
+        alert: handler.abort_alert().unwrap_or(&fallback),
+    };
+    let mut timer = firing;
+    loop {
+        let replay = services
+            .dispatch(key.clone(), event, |context| {
+                handler
+                    .reload(context, timer, &attempt)
+                    .instrument(span.clone())
+            })
+            .await;
+        let single;
+        (timer, single) = match replay {
+            None => return,
+            Some(Replay::Single(timer)) => (timer, true),
+            Some(Replay::Shorter(timer, failed)) => {
+                attempt.before = Some(failed);
+                (timer, false)
+            }
+        };
+        if !services.admit_run(&key).await {
+            timer.abort().await;
+            return;
+        }
+        if single {
+            return dispatch_firing(timer, handler, services).await;
         }
     }
 }

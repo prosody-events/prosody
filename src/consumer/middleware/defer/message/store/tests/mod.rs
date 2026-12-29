@@ -39,10 +39,10 @@ macro_rules! defer_store_tests {
                 store.defer_additional_message(&key, offset).await?;
             }
             assert_eq!(store.offsets_after(&key, 7, 2).await?.as_slice(), [19, 42]);
-            store.complete_through(&key, 7, 42).await?;
-            assert_eq!(store.get_next_deferred_message(&key).await?, Some((91, 0)));
+            store.complete_through(&key, 7, 42, Some(91)).await?;
+            assert_eq!(store.get_next_deferred_message(&key).await?, Some((91, 1)));
             assert_eq!(store.offsets_after(&key, 0, 4).await?.as_slice(), [91]);
-            store.complete_through(&key, 91, 91).await?;
+            store.complete_through(&key, 91, 91, None).await?;
             assert_eq!(store.get_next_deferred_message(&key).await?, None);
             Ok(())
         }

@@ -1,13 +1,13 @@
-use crate::consumer::partition::ShutdownPhase;
 use std::future::Future;
-use tokio::sync::watch;
 
 use super::{
     ConsumerMessage, DemandType, EventContext, EventHandler, Keyed, Layer, Resolution,
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, Tail};
+use crate::consumer::middleware::run::{
+    ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, Tail,
+};
 use crate::consumer::middleware::{One, abort};
 use crate::error::RetryAlert;
 
@@ -90,14 +90,13 @@ where
         &self,
         context: C,
         timer: U,
-        limit: usize,
-        shutdown: watch::Receiver<ShutdownPhase>,
-    ) -> impl Future<Output = Option<U>> + Send
+        attempt: &ReloadRun<'_>,
+    ) -> impl Future<Output = Option<Replay<U>>> + Send
     where
         C: EventContext<Payload = T::Payload>,
         U: UncommittedTimer,
     {
-        self.handler.reload(context, timer, limit, shutdown)
+        self.handler.reload(context, timer, attempt)
     }
 
     fn abort_alert(&self) -> Option<&RetryAlert> {

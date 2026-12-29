@@ -8,19 +8,20 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::{decider::DeferralDecider, error::DeferError};
 use crate::consumer::middleware::run::{
-    Outputs, RunHandler, RunOutcome, RunRecords, SplitCause, Tail,
+    FailedCall, Outputs, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, SplitCause, Tail,
 };
-use crate::consumer::middleware::{Many, One, abandon, abort, settle, split};
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::middleware::{Many, One, Settled, abandon, abort, settle, split};
+use crate::consumer::partition::log_abandoned;
 use crate::coordinator::Transactional;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
 use crate::state::descriptor::Registered;
 use crate::state::session::{LifecycleAccess, sealed::StateLifecycle};
+use crate::telemetry::event::TimerEventType;
 use crate::timers::UncommittedTimer;
 use crate::{EventIdentity, Key, Offset};
 use futures::{StreamExt, stream};
-use tokio::sync::watch;
+
 use tracing::{error, warn};
 
 /// A run of a deferred key splits, so each message queues behind the key's
@@ -51,13 +52,7 @@ where
         }
     }
 
-    async fn reload<C, U>(
-        &self,
-        context: C,
-        timer: U,
-        limit: usize,
-        shutdown: watch::Receiver<ShutdownPhase>,
-    ) -> Option<U>
+    async fn reload<C, U>(&self, context: C, timer: U, attempt: &ReloadRun<'_>) -> Option<Replay<U>>
     where
         C: EventContext<Payload = T::Payload>,
         U: UncommittedTimer,
@@ -65,7 +60,7 @@ where
         // The transaction decision for a timer can store only one reload id.
         let session = context.state(Registered::new(LifecycleAccess));
         if !session.is_ok_and(|session| !session.transactional().selected()) {
-            return Some(timer);
+            return Some(Replay::Single(timer));
         }
 
         let key = timer.key().clone();
@@ -73,7 +68,7 @@ where
             Ok(Some(head)) => head,
             Err(error) if error.classify_error() == ErrorCategory::Transient => {
                 warn!(%key,"Prosody retries the head alone after a load error. {error:#}");
-                return Some(timer);
+                return Some(Replay::Single(timer));
             }
             Err(error) => {
                 error!(%key,"Prosody could not load the deferred head. {error:#}");
@@ -87,66 +82,159 @@ where
             }
         };
         let offset = head.offset();
-        let mut run = RunRecords::deferred(head, id, count.saturating_add(1), limit, shutdown);
-        let tail = tail(self, &key, offset, limit - 1, self.identity());
-        let result = self.handler.on_run(context.clone(), &mut run, tail).await;
-
-        context.uncancel();
-        let results = match result {
-            RunOutcome::Ended(outputs, _) => {
-                let last = run.records[outputs.calls() - 1].offset();
-                match self.schedule_retry_timer(&context, 0).await {
-                    Ok(()) => {
-                        let mut completion = Completion::new(key, offset);
-                        completion.last = last;
-                        let outputs = Outputs {
-                            first: MessageDeferOutput::Reloaded(outputs.first, completion),
-                            rest: outputs
-                                .rest
-                                .into_iter()
-                                .map(MessageDeferOutput::Inner)
-                                .collect(),
-                            discarded: outputs.discarded.map(DeferError::Handler),
-                        };
-                        let (_, guard) = timer.into_inner();
-                        settle(self, context, Many(guard, outputs)).await;
-                        return None;
-                    }
-                    Err(error) => {
-                        warn!(%key,offset,"Prosody cannot replace the retry timer: {error}. Prosody retries the head alone.");
-                        outputs.results()
-                    }
-                }
-            }
-            RunOutcome::Split(SplitCause::CallFailed, mut calls) => {
-                if let Some(Err(error)) = calls.pop() {
-                    let result = self
-                        .handle_retry_failure(&context, &key, offset, count, run.demand(0), error)
-                        .await;
-                    if matches!(result, Ok(_) | Err(DeferError::Handler(_))) {
-                        let (_, guard) = timer.into_inner();
-                        settle(self, context, One(guard, result)).await;
-                        return None;
-                    }
-                }
-                calls
-            }
-            RunOutcome::Split(_, calls) | RunOutcome::Rerun(calls) => calls,
-            RunOutcome::Abandoned(calls) => {
-                if let Some(Err(error)) = calls.last() {
-                    error!(%key,offset,"Prosody abandoned a deferred run. {error:#}");
-                }
-                abandon(&self.handler, context, abort([timer], calls)).await;
-                return None;
-            }
+        let mut run = RunRecords::deferred(
+            head,
+            id,
+            count.saturating_add(1),
+            attempt.limit,
+            attempt.shutdown.clone(),
+        );
+        let tail = tail(self, &key, offset, attempt, self.identity());
+        let demand_type = run.demand(0);
+        let time = timer.time();
+        let kind = timer.timer_type();
+        let emit = |event| {
+            self.sender
+                .emit_timer(event, key.clone(), time, kind, self.source.clone());
         };
-        let [timer] = split(&self.handler, context, [timer], results).await?;
-        Some(timer)
+        emit(TimerEventType::Dispatched { demand_type });
+        let result = self.handler.on_run(context.clone(), &mut run, tail).await;
+        context.uncancel();
+        log_abandoned(attempt.alert, &run, &result);
+        let error = match &result {
+            RunOutcome::Ended(outputs, _) => outputs.discarded.as_ref(),
+            RunOutcome::Split(_, calls)
+            | RunOutcome::Rerun(calls)
+            | RunOutcome::Abandoned(calls) => calls.iter().find_map(|call| call.as_ref().err()),
+        };
+        if let Some(error) = error {
+            emit(TimerEventType::Failed {
+                demand_type,
+                error_category: error.classify_error(),
+                exception: format!("{error:?}").into_boxed_str(),
+            });
+        } else if matches!(result, RunOutcome::Ended(..)) {
+            emit(TimerEventType::Succeeded { demand_type });
+        }
+
+        finish(self, context, timer, &run, attempt.before, count, result).await
     }
 
     fn abort_alert(&self) -> Option<&RetryAlert> {
         self.handler.abort_alert()
     }
+}
+
+/// Retire the trigger only after its replacement exists. A split gives
+/// the same trigger back to the partition for a fresh session.
+async fn finish<T, M, L, D, C, U>(
+    handler: &MessageDeferHandler<T, M, L, D>,
+    context: C,
+    timer: U,
+    run: &RunRecords<L::Payload>,
+    before: Option<FailedCall>,
+    count: u32,
+    result: RunOutcome<T::Output, T::Error>,
+) -> Option<Replay<U>>
+where
+    T: RunHandler<Payload = L::Payload>,
+    M: MessageDeferStore,
+    L: MessageLoader + 'static,
+    D: DeferralDecider,
+    L::Payload: EventIdentity,
+    C: EventContext<Payload = L::Payload>,
+    U: UncommittedTimer,
+{
+    let key = timer.key().clone();
+    let offset = run.records[0].offset();
+    let demand_type = run.demand(0);
+    let (calls, shorter) = match result {
+        RunOutcome::Ended(outputs, _) => {
+            let ran = outputs.calls();
+            let mut completion = Completion::new(key.clone(), offset);
+            completion.last = run.records[ran - 1].offset();
+            completion.retry = match &outputs.discarded {
+                Some(error) if error.classify_error() == ErrorCategory::Transient => {
+                    Some(run.records[ran].offset())
+                }
+                Some(_) => None,
+                None => before
+                    .filter(|failed| failed.transient && failed.after == completion.last)
+                    .map(|failed| failed.offset),
+            };
+            let delay = u32::from(completion.retry.is_some());
+            if let Err(error) = handler.schedule_retry_timer(&context, delay).await {
+                error!(%key,offset,"Prosody cannot replace the retry timer. {error:#}");
+                abandon(&handler.handler, context, abort([timer], outputs.results())).await;
+                return None;
+            }
+            let outputs = Outputs {
+                first: MessageDeferOutput::Reloaded(outputs.first, completion),
+                rest: outputs
+                    .rest
+                    .into_iter()
+                    .map(MessageDeferOutput::Inner)
+                    .collect(),
+                discarded: outputs.discarded.map(DeferError::Handler),
+            };
+            let (_, guard) = timer.into_inner();
+            settle(handler, context, Many(guard, outputs)).await;
+            return None;
+        }
+        RunOutcome::Split(SplitCause::CallFailed, mut calls) => {
+            if let Some(Err(error)) = calls.pop() {
+                let permanent = error.classify_error() == ErrorCategory::Permanent;
+                let result = if permanent {
+                    if let Err(cause) = handler.schedule_retry_timer(&context, 0).await {
+                        error!(%key,offset,"Prosody cannot replace the retry timer. {cause:#}");
+                        abandon(&handler.handler, context, abort([timer], [Err(error)])).await;
+                        return None;
+                    }
+                    error!(%key,offset,"Prosody rejected a deferred message. {error:#}");
+                    Err(DeferError::Handler(error))
+                } else {
+                    handler
+                        .handle_retry_failure(&context, &key, offset, count, demand_type, error)
+                        .await
+                };
+                if !matches!(result, Ok(_) | Err(DeferError::Handler(_))) {
+                    abandon(handler, context, abort([timer], [result])).await;
+                    return None;
+                }
+                let (_, guard) = timer.into_inner();
+                let settled = settle(handler, context.clone(), One(guard, result)).await;
+                if permanent && matches!(settled, Settled::Committed) {
+                    Completion::new(key, offset).finish(handler, &context).await;
+                }
+                return None;
+            }
+            (calls, None)
+        }
+        RunOutcome::Rerun(calls) => {
+            let i = calls.len() - 1;
+            let transient = calls[i]
+                .as_ref()
+                .is_err_and(|e| e.classify_error() == ErrorCategory::Transient);
+            (
+                calls,
+                Some(FailedCall {
+                    offset: run.records[i].offset(),
+                    after: run.records[i - 1].offset(),
+                    transient,
+                }),
+            )
+        }
+        RunOutcome::Split(_, calls) => (calls, None),
+        RunOutcome::Abandoned(calls) => {
+            abandon(&handler.handler, context, abort([timer], calls)).await;
+            return None;
+        }
+    };
+    let [timer] = split(&handler.handler, context, [timer], calls).await?;
+    Some(match shorter {
+        Some(failed) => Replay::Shorter(timer, failed),
+        None => Replay::Single(timer),
+    })
 }
 
 /// A later load never waits for capacity. The first unavailable entry
@@ -155,7 +243,7 @@ async fn tail<T, M, L, D>(
     handler: &MessageDeferHandler<T, M, L, D>,
     key: &Key,
     head: Offset,
-    limit: usize,
+    attempt: &ReloadRun<'_>,
     identity: DedupIdentity<'_>,
 ) -> Tail<L::Payload>
 where
@@ -164,6 +252,7 @@ where
     D: DeferralDecider,
     L::Payload: EventIdentity,
 {
+    let limit = attempt.limit - 1;
     let mut records = Tail::new();
     let offsets = match handler.store.offsets_after(key, head, limit).await {
         Ok(offsets) => offsets,
@@ -173,13 +262,19 @@ where
         }
     };
     records.reserve_exact(offsets.len().min(limit));
-    let mut loads = stream::iter(offsets.iter().copied().take(limit))
-        .map(|offset| {
-            handler
-                .loader
-                .try_load_message(handler.topic, handler.partition, offset)
-        })
-        .buffered(limit);
+    let mut loads = stream::iter(
+        offsets
+            .iter()
+            .copied()
+            .take(limit)
+            .take_while(|&offset| attempt.before.is_none_or(|failed| offset < failed.offset)),
+    )
+    .map(|offset| {
+        handler
+            .loader
+            .try_load_message(handler.topic, handler.partition, offset)
+    })
+    .buffered(limit);
     while let Some(Ok(record)) = loads.next().await {
         if record.key() != key || record.offset() != offsets[records.len()] {
             break;

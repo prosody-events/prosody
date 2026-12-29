@@ -115,22 +115,29 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
 
     /// Removes a committed prefix. The caller holds the key from the read
     /// of the head through this write. No uncommitted offset may intervene.
+    /// Set the next count to one only if `retry` names the new head.
     fn complete_through(
         &self,
         key: &Key,
         first: Offset,
         last: Offset,
+        retry: Option<Offset>,
     ) -> impl Future<Output = Result<MessageRetryCompletionResult, Self::Error>> + Send {
         async move {
             let mut offset = first;
             loop {
                 let result = self.complete_retry_success(key, offset).await?;
-                if offset == last || result == MessageRetryCompletionResult::Completed {
+                if result == MessageRetryCompletionResult::Completed
+                    || (offset == last && retry.is_none())
+                {
                     return Ok(result);
                 }
                 let Some((next, _)) = self.get_next_deferred_message(key).await? else {
                     return Ok(MessageRetryCompletionResult::Completed);
                 };
+                if offset == last && retry == Some(next) {
+                    self.set_retry_count(key, 1).await?;
+                }
                 if next <= offset || next > last {
                     return Ok(result);
                 }

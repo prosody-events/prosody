@@ -286,7 +286,7 @@ where
             &self.tables,
             &self.outbox,
             self.floor,
-            true,
+            may_join(run.demand(0)),
             context,
             list,
             output,
