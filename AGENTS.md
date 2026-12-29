@@ -5,7 +5,8 @@ Distributed Kafka consumer framework with a timer system and pluggable storage b
 ## Reviews and delivery
 
 For maintainer delivery, [assign the owner](DELIVERY.md#ownership) when work starts.
-Verify the GitHub assignee on both the issue and the PR before review.
+Follow the [issue policy](DELIVERY.md#issue-policy) before you open an issue.
+Verify the GitHub assignee on the PR and any linked issue before review.
 
 Keep the PR in draft during [Automated review](DELIVERY.md#automated-review).
 Complete [Decomplect](DELIVERY.md#decomplect-review) for nontrivial code, including fixes.

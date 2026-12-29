@@ -1,14 +1,14 @@
 use tracing::{Instrument, debug, error, info};
 
 use super::super::store::{TimerDeferStore, TimerRetryCompletionResult};
-use super::{TimerDeferContext, TimerDeferHandler, TimerDeferOutput};
+use super::{Completion, TimerDeferContext, TimerDeferHandler, TimerDeferOutput};
 use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::defer::calculate_backoff;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
+use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::TimerEventRef;
 use crate::state::session::{MarkerAccessExt, Reload};
@@ -66,7 +66,7 @@ where
             Err(error) => error,
         };
 
-        if !matches!(error.classify_error(), ErrorCategory::Transient) {
+        if !matches!(error.classify_error(), ErrorCategory::Transient) || recovery_owns(&context) {
             return Err(DeferError::Handler(error));
         }
 
@@ -90,7 +90,9 @@ where
         Err(DeferError::Handler(error))
     }
 
-    /// Handles a `DeferredTimer` retry event.
+    /// Handles a `DeferredTimer` retry event. On success, the timer stays in
+    /// the queue until `after_commit` consumes its [`Completion`]. The retry
+    /// timer that this method arms first covers the queue until then.
     pub(super) async fn handle_deferred_timer<C>(
         &self,
         mut context: TimerDeferContext<C, S>,
@@ -151,7 +153,8 @@ where
             marker.set_reload(Reload::Timer(event));
         }
 
-        // A handler commit can replace the queue entry. Arm its retry first.
+        // Arm the next retry first, so no write of this layer comes between a
+        // successful handler call and its commit.
         self.schedule_retry_timer(&context, 0).await?;
         context.begin_retry(stored_trigger.time);
         let demand = demand.retried(retry_count.saturating_add(1));
@@ -196,8 +199,6 @@ where
             self.source.clone(),
         );
 
-        self.finish_retry(&context, stored_trigger.time).await?;
-
         info!(
             key = %key,
             original_time = %stored_trigger.time,
@@ -207,7 +208,8 @@ where
             "A deferred timer succeeded on retry"
         );
 
-        Ok(TimerDeferOutput::Inner(output))
+        let completion = Completion::new(key.clone(), stored_trigger.time, retry_count);
+        Ok(TimerDeferOutput::Reloaded(output, completion))
     }
 
     /// Defers a timer for the first time after the inner handler returned a
@@ -335,7 +337,23 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         let error_category = error.classify_error();
-        let exception = format!("{error:?}").into_boxed_str();
+        self.sender.emit_timer(
+            TimerEventType::Failed {
+                demand_type: demand,
+                error_category,
+                exception: format!("{error:?}").into_boxed_str(),
+            },
+            deferred_trigger.key.clone(),
+            deferred_trigger.time,
+            deferred_trigger.timer_type,
+            self.source.clone(),
+        );
+
+        // The saved decision of a commit does not complete this retry, so its
+        // entry stays in the queue.
+        if recovery_owns(context) {
+            return Err(DeferError::Handler(error));
+        }
 
         match error_category {
             ErrorCategory::Transient => {
@@ -343,18 +361,6 @@ where
                 let new_retry_count = self
                     .re_defer(context, &deferred_trigger.key, retry_count)
                     .await?;
-
-                self.sender.emit_timer(
-                    TimerEventType::Failed {
-                        demand_type: demand,
-                        error_category,
-                        exception,
-                    },
-                    deferred_trigger.key.clone(),
-                    deferred_trigger.time,
-                    deferred_trigger.timer_type,
-                    self.source.clone(),
-                );
 
                 info!(
                     key = %deferred_trigger.key,
@@ -379,49 +385,31 @@ where
                      Prosody removes the timer from the deferral queue."
                 );
 
-                self.finish_retry(context, stored_trigger.time).await?;
-
-                self.sender.emit_timer(
-                    TimerEventType::Failed {
-                        demand_type: demand,
-                        error_category,
-                        exception,
-                    },
-                    deferred_trigger.key.clone(),
-                    deferred_trigger.time,
-                    deferred_trigger.timer_type,
-                    self.source.clone(),
-                );
+                self.dequeue(context, &stored_trigger.key, stored_trigger.time)
+                    .await?;
 
                 Err(DeferError::Handler(error))
             }
-            ErrorCategory::Terminal => {
-                self.sender.emit_timer(
-                    TimerEventType::Failed {
-                        demand_type: demand,
-                        error_category,
-                        exception,
-                    },
-                    deferred_trigger.key.clone(),
-                    deferred_trigger.time,
-                    deferred_trigger.timer_type,
-                    self.source.clone(),
-                );
-
-                Err(DeferError::Handler(error))
-            }
+            ErrorCategory::Terminal => Err(DeferError::Handler(error)),
         }
     }
 
-    async fn finish_retry<C>(
+    /// Removes the timer at `time` from the queue of `key`. A covering retry
+    /// timer exists already. An empty queue clears that retry timer.
+    pub(super) async fn dequeue<C>(
         &self,
-        context: &TimerDeferContext<C, S>,
+        context: &C,
+        key: &Key,
         time: CompactDateTime,
     ) -> Result<(), DeferError<S::Error, T::Error>>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let result = context.complete(time).await.map_err(DeferError::Store)?;
+        let result = self
+            .store
+            .complete_retry_success(key, time)
+            .await
+            .map_err(DeferError::Store)?;
         if matches!(result, TimerRetryCompletionResult::Completed) {
             context
                 .clear_scheduled(TimerType::DeferredTimer)

@@ -17,12 +17,25 @@ Use the linked instructions directly or invoke a skill in a trusted checkout.
 The review skill can also run during a code review. The other two skills
 require explicit invocation. No skill grants permission to publish changes.
 
+## Issue policy
+
+Create a GitHub issue only for a defect that affects a released version.
+Verify the defect in a published artifact or its exact release source first.
+Name the affected version and include the evidence in the issue.
+Reuse an existing issue for the same defect.
+
+Do not create issues to track branches or unreleased work.
+Track changes and review findings on the PR.
+Use the PR for ownership, project status, acceptance criteria and review evidence.
+For a stack, record shared verification on the final integration PR.
+
 ## Ownership
 
-For maintainer delivery, assign the issue on GitHub when work starts.
-Assign the same owner to each PR as soon as you open or resume it.
-Assign standalone PRs directly. Use the designated owner or the authenticated
-maintainer for work that you perform on their behalf. Preserve existing
+For maintainer delivery, follow the [issue policy](#issue-policy).
+Assign an existing issue when work starts. Assign the same owner to each
+PR as soon as you open or resume it. Assign standalone PRs directly.
+Use the designated owner or the authenticated maintainer for work that
+you perform on their behalf. Preserve existing
 assignments. Report conflicting ownership or missing permissions.
 
 Read back the assignees on each issue and PR after assignment and before
@@ -98,7 +111,8 @@ Update the original checklist before you close the issue.
 
 During **Automated review**, ask one reviewer independent of the authors
 to challenge the complete feature. Start alongside final CI. Keep component
-PRs on their usual schedule. Use the existing verification issue.
+PRs on their usual schedule. Use the final integration PR or an existing
+verification issue.
 
 Give the reviewer the design, the complete change and the integration commit.
 Include earlier PRs that already reached `main`. Ask for a concrete sequence
@@ -116,7 +130,7 @@ Route confirmed defects through the usual fix and regression checks.
 Escalate only a material question that remains open. On a new commit,
 check the diff and repeat only affected traces. Record which evidence still applies.
 Require **PASS** on the current commit before **Human review**.
-Keep the verification issue open for the separate checks on `main`.
+If a verification issue exists, keep it open for the separate checks on `main`.
 
 ## Human review
 
@@ -140,7 +154,7 @@ Include this rule in each handoff.
    Leave approval and final resolution to the maintainer.
 5. Repeat Automated review, including Decomplect on nontrivial fixes.
    Request another human review only after the new head passes.
-   Keep the issue open until its completion criteria hold.
+   If an issue exists, keep it open until its completion criteria hold.
 
 Use **Integrated** for reviewed work on a held branch. Keep it out of
 both review queues. Confirm inclusion on `main` before you mark code **Done**.
