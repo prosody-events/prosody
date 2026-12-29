@@ -110,7 +110,7 @@ impl TimerChange {
     }
 
     /// Adds the calls of `later` after the calls of this change. The result
-    /// equals the change of both call sequences in order.
+    /// does the same as the change of both call sequences in order.
     pub(crate) fn merge(&mut self, later: &Self) {
         match &later.0 {
             Change::NoClear(entries) => {
