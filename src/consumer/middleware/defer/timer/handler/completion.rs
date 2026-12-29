@@ -54,17 +54,12 @@ impl Completion {
         D: DeferralDecider,
         C: EventContext<Payload = T::Payload>,
     {
-        let Self {
-            key,
-            time,
-            retry_count,
-        } = self;
-        let Err(error) = handler.dequeue(context, &key, time).await else {
+        let Err(error) = handler.dequeue(context, &self.key, self.time).await else {
             return;
         };
         warn!(
-            key = %key,
-            time = %time,
+            key = %self.key,
+            time = %self.time,
             topic = %handler.topic,
             partition = handler.partition,
             "Prosody cannot finish the removal of a completed deferred timer: {error:#}. The \
@@ -74,12 +69,12 @@ impl Completion {
         // Any other error left an empty queue. Its retry timer deletes the key.
         if matches!(error, DeferError::Store(_))
             && let Err(error) = handler
-                .schedule_retry_timer(context, retry_count.saturating_add(1))
+                .schedule_retry_timer(context, self.retry_count.saturating_add(1))
                 .await
         {
             warn!(
-                key = %key,
-                time = %time,
+                key = %self.key,
+                time = %self.time,
                 topic = %handler.topic,
                 partition = handler.partition,
                 "Prosody cannot delay the retry timer of a deferred timer: {error:#}. The timer \
