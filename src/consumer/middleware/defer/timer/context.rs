@@ -22,7 +22,6 @@ use crate::consumer::event_context::{EventContext, StateAccessError, Termination
 use crate::consumer::middleware::DispatchProof;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::{Registered, StateDescriptor};
-use crate::timers::change::Entry;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType};
 use futures::TryFutureExt;
@@ -98,11 +97,11 @@ where
     /// after the retry removed its own entry. Another entry is then the head,
     /// and its removal writes the next head, which must still exist.
     async fn clear_deferred(&self) -> Result<(), S::Error> {
-        if self.store.is_deferred(&self.key).await?.is_none() {
-            return Ok(());
-        }
         let Some(retried) = self.retry else {
-            return self.store.delete_key(&self.key).await;
+            if self.store.is_deferred(&self.key).await?.is_some() {
+                self.store.delete_key(&self.key).await?;
+            }
+            return Ok(());
         };
 
         for time in self.store.deferred_times(&self.key).await? {
@@ -268,19 +267,17 @@ where
             .apply_timers(change)
             .await
             .map_err(TimerDeferContextError::Context)?;
-        let Some(entries) = change.entries() else {
+        let Some(unscheduled) = change.unscheduled() else {
             return self
                 .clear_deferred()
                 .await
                 .map_err(TimerDeferContextError::Store);
         };
 
-        for (time, entry) in entries {
-            if matches!(entry, Entry::Unschedule) {
-                self.unschedule_deferred(*time)
-                    .await
-                    .map_err(TimerDeferContextError::Store)?;
-            }
+        for time in unscheduled {
+            self.unschedule_deferred(time)
+                .await
+                .map_err(TimerDeferContextError::Store)?;
         }
         Ok(())
     }

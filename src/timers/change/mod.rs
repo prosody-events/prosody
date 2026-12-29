@@ -53,7 +53,7 @@ enum Change {
 
 /// The last call at one time, without a clear after it.
 #[derive(Debug)]
-pub(crate) enum Entry {
+enum Entry {
     Schedule(Context),
     Unschedule,
 }
@@ -164,12 +164,14 @@ impl TimerChange {
         }
     }
 
-    /// The calls at each time, or `None` when the change clears the timers.
-    pub(crate) fn entries(&self) -> Option<&[(CompactDateTime, Entry)]> {
-        match &self.0 {
-            Change::NoClear(entries) => Some(entries),
-            Change::ClearScheduled(_) | Change::ClearAndSchedule { .. } => None,
-        }
+    /// The times whose last call is an unschedule, or `None` when the change
+    /// clears the timers.
+    pub(crate) fn unscheduled(&self) -> Option<impl Iterator<Item = CompactDateTime>> {
+        let Change::NoClear(entries) = &self.0 else {
+            return None;
+        };
+        let unscheduled = |(_, entry): &&(_, Entry)| matches!(entry, Entry::Unschedule);
+        Some(entries.iter().filter(unscheduled).map(|(time, _)| *time))
     }
 
     /// Applies the change to `times`, a read of the scheduled times before

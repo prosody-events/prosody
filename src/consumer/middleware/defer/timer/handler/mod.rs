@@ -10,8 +10,8 @@
 //!    `Application` type
 //! 2. **Timer Deferred**: Store trigger in `deferred_timers`, schedule
 //!    `DeferredTimer`
-//! 3. **New Timers Queue**: Subsequent timers for same key queue behind failed
-//!    one
+//! 3. **Fired Timers Queue**: A timer that fires while its key is deferred
+//!    queues behind the failed one
 //! 4. **Retry Fires**: `DeferredTimer` fires, load from store, retry inner
 //!    handler
 //! 5. **Success/Failure**: On success advance queue, on transient re-defer, on

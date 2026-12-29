@@ -17,7 +17,6 @@ use crate::consumer::partition::ShutdownPhase;
 use crate::otel::SpanRelation;
 use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
-use crate::timers::change::Entry;
 use crate::timers::change::tests::{Call, hold, instants, issue};
 use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{setup_timer_manager_with_store, test_segment};
@@ -92,9 +91,8 @@ async fn held_apply_after_cancel(deferred: bool, retries: bool, calls: Vec<Call>
     // The change holds only the last call at a time, so a schedule keeps the
     // queue entry that an earlier unschedule removes when it runs at once.
     let keeps = deferred
-        && change.entries().is_some_and(|entries| {
-            (entries.iter()).any(|(at, entry)| *at == time && matches!(entry, Entry::Schedule(_)))
-        });
+        && (change.unscheduled())
+            .is_some_and(|mut times| !times.any(|unscheduled| unscheduled == time));
 
     let mut ends = Vec::with_capacity(keys.len());
     for key in &keys {

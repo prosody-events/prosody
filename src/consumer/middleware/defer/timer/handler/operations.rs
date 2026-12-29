@@ -153,8 +153,8 @@ where
             marker.set_reload(Reload::Timer(event));
         }
 
-        // Arm the next retry first, so no write of this layer follows a
-        // successful handler call.
+        // Arm the next retry first, so no write of this layer comes between a
+        // successful handler call and its commit.
         self.schedule_retry_timer(&context, 0).await?;
         context.begin_retry(stored_trigger.time);
         let demand = demand.retried(retry_count.saturating_add(1));
