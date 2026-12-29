@@ -14,8 +14,8 @@ use educe::Educe;
 use humantime::format_duration;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc::{OwnedPermit, Receiver, Sender, channel};
@@ -68,6 +68,8 @@ struct Source {
 pub(super) struct Progress {
     watermark: Arc<CachePadded<AtomicI64>>,
     stalled: watch::Receiver<bool>,
+    /// The first record can wait for a permit before the tracker reserves it.
+    pub(super) first: Arc<OnceLock<Offset>>,
 }
 
 impl Progress {
@@ -137,9 +139,25 @@ impl OffsetTracker {
                 partition,
                 assignment,
             }),
-            progress: Progress { watermark, stalled },
+            progress: Progress {
+                watermark,
+                stalled,
+                first: Arc::default(),
+            },
             handle,
         }
+    }
+
+    pub(crate) fn polled(&self, offset: Offset) {
+        self.progress.first.get_or_init(|| offset);
+    }
+
+    /// Record the next read position after Kafka consumes control records.
+    pub(crate) async fn eof(&self, next: Offset) -> Result<(), OffsetTrackerError> {
+        self.action_tx
+            .send(Action::Eof(next))
+            .await
+            .map_err(|_| OffsetTrackerError::Shutdown)
     }
 
     /// Reserves an offset for future commitment.
@@ -158,7 +176,7 @@ impl OffsetTracker {
         );
 
         self.action_tx
-            .send(Action::take(offset))
+            .send(Action::Take(offset, Instant::now()))
             .await
             .map_err(|_| OffsetTrackerError::Shutdown)?;
 
@@ -238,7 +256,7 @@ impl Uncommitted for UncommittedOffset {
             error!("offset {} already committed", self.offset);
             return;
         };
-        permit.send(Action::commit(self.offset));
+        permit.send(Action::Commit(self.offset));
     }
 
     /// Aborts committing this offset.
@@ -262,38 +280,20 @@ impl Drop for UncommittedOffset {
     }
 }
 
-/// An offset management action.
-#[derive(Clone, Debug)]
-struct Action {
-    offset: Offset,
-    operation: Operation,
+/// The reader reserves offsets in strictly increasing order. It sends
+/// each EOF after all reservations through that position.
+/// Handlers can finish in any order.
+enum Action {
+    Take(Offset, Instant),
+    Commit(Offset),
+    Eof(Offset),
 }
 
-impl Action {
-    /// Creates a new Take action.
-    fn take(offset: Offset) -> Self {
-        Self {
-            offset,
-            operation: Operation::Take(Instant::now()),
-        }
-    }
-
-    /// Creates a new Commit action.
-    fn commit(offset: Offset) -> Self {
-        Self {
-            offset,
-            operation: Operation::Commit,
-        }
-    }
-}
-
-/// Available offset operations.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Operation {
-    /// Reserve an offset with timestamp
-    Take(Instant),
-    /// Commit a previously reserved offset
-    Commit,
+/// The watermark stops at the last observed offset before the oldest
+/// reservation. A later EOF cannot change that boundary.
+struct Pending {
+    before: Option<Offset>,
+    since: Instant,
 }
 
 /// Errors that may occur during offset tracking.
@@ -327,11 +327,11 @@ async fn track_watermark(
 ) {
     let topic = topic.as_ref();
 
-    // Track offset operations in order
-    let mut watermarks = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    let mut last = None;
 
     loop {
-        let stall_future = wait_for_stall(stall_threshold, &stalled, &watermarks);
+        let stall_future = wait_for_stall(stall_threshold, &stalled, &pending);
 
         select! {
             // Handle stalled processing detection
@@ -359,22 +359,23 @@ async fn track_watermark(
                     break;
                 };
 
-                watermarks.insert(action.offset, action.operation);
-
-                let mut new_watermark = None;
-
-                // Update watermark by finding contiguous committed offsets
-                while let Some(entry) = watermarks.first_entry() {
-                    if *entry.get() == Operation::Commit {
-                        let (offset, _) = entry.remove_entry();
-                        new_watermark = Some(offset);
-                    } else {
-                        break;
+                match action {
+                    Action::Take(offset, since) => {
+                        pending.insert(offset, Pending { before: last, since });
+                        last = Some(offset);
+                        continue;
+                    }
+                    Action::Commit(offset) => {
+                        pending.remove(&offset);
+                    }
+                    Action::Eof(next) => {
+                        if next <= 0 { continue; }
+                        last = last.max(Some(next - 1));
                     }
                 }
 
-                // Apply watermark update if found
-                if let Some(new_offset) = new_watermark {
+                let through = pending.first_key_value().map_or(last, |(_, first)| first.before);
+                if let Some(new_offset) = through && through > fetch_watermark(&watermark) {
                     watermark.store(new_offset, Ordering::Release);
                     watermark_version.fetch_add(1, Ordering::AcqRel);
 
@@ -401,20 +402,15 @@ async fn track_watermark(
 async fn wait_for_stall(
     stall_threshold: Duration,
     stalled: &watch::Sender<bool>,
-    watermarks: &BTreeMap<Offset, Operation>,
+    pending: &BTreeMap<Offset, Pending>,
 ) -> Option<(Offset, Instant)> {
     // Skip if already stalled
     if *stalled.borrow() {
         return None;
     }
 
-    // Find oldest uncommitted offset
-    let (offset, take_time) = watermarks.iter().find_map(|(offset, operation)| {
-        let Operation::Take(take_time) = operation else {
-            return None;
-        };
-        Some((*offset, *take_time))
-    })?;
+    let (&offset, first) = pending.first_key_value()?;
+    let take_time = first.since;
 
     // Wait until stall threshold is exceeded
     let expiration = take_time + stall_threshold;

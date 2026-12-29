@@ -3,7 +3,8 @@
 //! changes the behavior fails them.
 
 use crate::codec::JsonCodec;
-use crate::consumer::source::Reader;
+use crate::consumer::partition::{Assignment, offsets::OffsetTracker};
+use crate::consumer::source::{Input, Reader};
 use crate::kafka::base_config;
 use crate::otel::SpanRelation;
 use crate::test_util::TEST_RUNTIME;
@@ -66,14 +67,20 @@ fn split_before_assign_survives_reassignment() -> Result<()> {
 fn reader_wakes_for_each_arrival() -> Result<()> {
     TEST_RUNTIME.block_on(with_topic(&topic_name("wake"), 1, async |topic| {
         let consumer = consumer()?;
-        let queue = consumer
-            .split_partition_queue(topic, 0)
-            .ok_or_eyre("no partition queue")?;
+        let queue = Input::split(&consumer, topic.into(), 0).ok_or_eyre("no partition queue")?;
         consumer.incremental_assign(&assignment(topic)?)?;
 
         let reader = Reader::<JsonCodec>::new(1, None, SpanRelation::default());
+        let tracker = OffsetTracker::new(
+            topic.into(),
+            0,
+            1,
+            DEADLINE,
+            Arc::default(),
+            Assignment::default(),
+        );
         let offsets = reader
-            .read(queue, Arc::default())
+            .read(queue, tracker.clone())
             .map(|record| record.offset())
             .take(usize::try_from(RECORDS)?)
             .collect::<Vec<_>>();
@@ -81,6 +88,7 @@ fn reader_wakes_for_each_arrival() -> Result<()> {
 
         // The client blocks in its close, so it drops off the runtime workers.
         spawn_blocking(move || drop(consumer)).await?;
+        tracker.shutdown().await;
         produced?;
         let Ok(offsets) = offsets else {
             bail!("the reader stopped before it read every record");
