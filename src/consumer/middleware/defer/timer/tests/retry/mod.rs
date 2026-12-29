@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 mod model;
 
-use model::{End, Instants, Model, Seen, Step, Trace};
+use model::{End, Instants, Model, Seen, Start, Step, Trace};
 
 const APPLICATION: TimerType = TimerType::Application;
 
@@ -99,18 +99,23 @@ async fn run(trace: Trace) -> Result<()> {
         timers: BTreeSet::new(),
         retry_count: 0,
     };
-    for (time, _) in instants
-        .into_iter()
-        .zip(trace.queued)
-        .filter(|(_, queued)| *queued)
-    {
-        let trigger = Trigger::for_testing(fixture.key.clone(), time, APPLICATION);
-        fixture.queue.append_deferred_timer(&trigger).await?;
-        fixture
-            .timers
-            .clear_and_schedule(time, TimerType::DeferredTimer)
-            .await?;
-        model.queue.insert(time);
+    for (time, start) in instants.into_iter().zip(trace.start) {
+        match start {
+            Start::Absent => {}
+            Start::Scheduled => {
+                fixture.timers.schedule(time, APPLICATION).await?;
+                model.timers.insert(time);
+            }
+            Start::Queued => {
+                let trigger = Trigger::for_testing(fixture.key.clone(), time, APPLICATION);
+                fixture.queue.append_deferred_timer(&trigger).await?;
+                fixture
+                    .timers
+                    .clear_and_schedule(time, TimerType::DeferredTimer)
+                    .await?;
+                model.queue.insert(time);
+            }
+        }
     }
 
     for (index, step) in trace.steps.into_iter().enumerate() {

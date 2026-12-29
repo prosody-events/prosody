@@ -7,13 +7,21 @@ use quickcheck::{Arbitrary, Gen};
 /// The times of the application timers. The indices of a trace name them.
 pub(super) type Instants = [CompactDateTime; TIMES];
 
-/// The timers of a key before its first step, and the steps. `queued` marks
-/// the times that are already deferred. All times are in the future, as an
-/// entry that an earlier release added before the timer fired.
+/// The timers of a key before its first step, and the steps. All times are in
+/// the future, as an entry that an earlier release added before its timer
+/// fired.
 #[derive(Clone, Debug)]
 pub(super) struct Trace {
-    pub(super) queued: [bool; TIMES],
+    pub(super) start: [Start; TIMES],
     pub(super) steps: Vec<Step>,
+}
+
+/// Where the timer at one time is before the first step.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Start {
+    Absent,
+    Scheduled,
+    Queued,
 }
 
 /// One timer that fires, and the handler call that it can cause.
@@ -187,15 +195,18 @@ impl Arbitrary for Trace {
     fn arbitrary(g: &mut Gen) -> Self {
         let steps = 1 + usize::arbitrary(g) % 6;
         Self {
-            queued: [(); TIMES].map(|()| bool::arbitrary(g)),
+            start: [(); TIMES].map(|()| {
+                let starts = [Start::Absent, Start::Scheduled, Start::Queued];
+                starts[usize::arbitrary(g) % starts.len()]
+            }),
             steps: (0..steps).map(|_| Step::arbitrary(g)).collect(),
         }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        let queued = self.queued;
+        let start = self.start;
         let steps = self.steps.shrink();
-        Box::new(steps.map(move |steps| Self { queued, steps }))
+        Box::new(steps.map(move |steps| Self { start, steps }))
     }
 }
 
