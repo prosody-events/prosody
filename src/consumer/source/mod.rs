@@ -163,9 +163,9 @@ impl<C: Codec> Reader<C> {
             let admitted = admit(poll, &ready, &permits);
             pin_mut!(admitted);
 
-            while let Some((polled, permit)) = admitted.next().await {
-                let mut message = match polled {
-                    Ok(message) => message,
+            while let Some(polled) = admitted.next().await {
+                let (mut message, permit) = match polled {
+                    Ok(record) => record,
                     Err(KafkaError::PartitionEOF(_)) => {
                         match position(&consumer, &mut list) {
                             Ok(next) if next > next_data => {
@@ -198,7 +198,8 @@ impl<C: Codec> Reader<C> {
     }
 }
 
-/// Pairs each item that `poll` returns with an in-flight permit, in order.
+/// Only data records need a permit. A partition can reach EOF while
+/// other partitions hold all permits.
 ///
 /// `poll` must not block. It returns `None` when the queue is empty. `ready`
 /// must get a `notify_one` each time the queue changes from empty to not
@@ -215,22 +216,22 @@ impl<C: Codec> Reader<C> {
 ///   stream polls again after each permit, so a queue that filled while the
 ///   stream waited for a permit gets read without a new notification.
 fn admit<'a, M: 'a>(
-    mut poll: impl FnMut() -> Option<M> + 'a,
+    mut poll: impl FnMut() -> Option<KafkaResult<M>> + 'a,
     ready: &'a Notify,
     permits: &'a Arc<Semaphore>,
-) -> impl Stream<Item = (M, OwnedSemaphorePermit)> + 'a {
+) -> impl Stream<Item = KafkaResult<(M, OwnedSemaphorePermit)>> + 'a {
     stream! {
         loop {
-            let Some(item) = poll() else {
-                ready.notified().await;
-                continue;
-            };
-
-            // Nothing closes the semaphore.
-            let Ok(permit) = Arc::clone(permits).acquire_owned().await else {
-                break;
-            };
-            yield (item, permit);
+            match poll() {
+                Some(Ok(record)) => {
+                    let Ok(permit) = Arc::clone(permits).acquire_owned().await else {
+                        break;
+                    };
+                    yield Ok((record, permit));
+                }
+                Some(Err(event)) => yield Err(event),
+                None => ready.notified().await,
+            }
         }
     }
 }
