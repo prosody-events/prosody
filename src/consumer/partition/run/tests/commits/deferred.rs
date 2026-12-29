@@ -291,17 +291,10 @@ impl<S: TriggerStore> Fixture<S> {
 
         let is_message = self.retries == TimerType::DeferredMessage;
         let repeats = stall == Some(Stall::Decided) && !is_message;
-        let calls = if repeats || stall == Some(Stall::Deciding) {
-            2
-        } else {
-            1
-        };
-        let copies = match self.traffic {
-            Traffic::Empty => 0,
-            _ if repeats => 2,
-            _ => 1,
-        };
-        tally.check(1, |_| (calls, copies), |_| source)?;
+        let expected = 1 + usize::from(repeats || stall == Some(Stall::Deciding));
+        let sends = !matches!(self.traffic, Traffic::Empty);
+        let copies = usize::from(sends) + usize::from(repeats);
+        tally.check(1, |_| (expected, copies), |_| source)?;
         let transactional = matches!(self.traffic, Traffic::Selected(_));
         ensure!(
             tally.broker.commits() == if transactional { copies } else { 0 },

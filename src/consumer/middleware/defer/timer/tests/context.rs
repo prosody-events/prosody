@@ -74,54 +74,31 @@ impl ContextTestHarness {
     }
 }
 
-/// `schedule()` when NOT deferred delegates to inner context.
+/// `schedule()` writes the timer store, also on a deferred key. The queue holds
+/// only timers that fired, so a retry cannot run the new timer early.
 #[test]
-fn schedule_when_not_deferred_adds_to_active() -> color_eyre::Result<()> {
+fn schedule_adds_to_active() -> color_eyre::Result<()> {
     init_test_logging();
 
     TEST_RUNTIME.block_on(async {
-        let harness = ContextTestHarness::new("test-key");
-        let context = harness.create_wrapped_context();
+        let time = CompactDateTime::from(2000_u32);
+        for deferred in [None, Some(1000_u32)] {
+            let harness = ContextTestHarness::new("test-key");
+            if let Some(fired) = deferred {
+                harness.defer_timer(fired).await?;
+            }
+            let queue: Vec<_> = deferred.map(CompactDateTime::from).into_iter().collect();
 
-        // Key is not deferred
-        assert!(!harness.is_deferred().await?);
+            let context = harness.create_wrapped_context();
+            context.schedule(time, TimerType::Application).await?;
 
-        // Schedule via wrapped context
-        let time = CompactDateTime::from(1000_u32);
-        context.schedule(time, TimerType::Application).await?;
-
-        // Should have been added to inner context's active timers
-        let active = harness.inner_context.active_application_timers();
-        assert!(active.contains(&time), "Timer should be in active store");
-
-        // Should NOT be in defer store
-        let deferred = harness.store.get_next_deferred_timer(harness.key()).await?;
-        assert!(deferred.is_none(), "Timer should not be in defer store");
-
-        Ok(())
-    })
-}
-
-/// `schedule()` on a deferred key writes the timer store. The queue holds only
-/// timers that fired, so a retry cannot run the new timer early.
-#[test]
-fn schedule_when_deferred_adds_to_active() -> color_eyre::Result<()> {
-    init_test_logging();
-
-    TEST_RUNTIME.block_on(async {
-        let harness = ContextTestHarness::new("test-key");
-        let [fired, time] = [1000_u32, 2000].map(CompactDateTime::from);
-        harness.defer_timer(1000).await?;
-
-        let context = harness.create_wrapped_context();
-        context.schedule(time, TimerType::Application).await?;
-
-        assert_eq!(harness.deferred_times().await?, [fired]);
-        assert_eq!(harness.inner_context.active_application_timers(), [time]);
-        assert_eq!(
-            context.scheduled(TimerType::Application).await?,
-            [fired, time]
-        );
+            assert_eq!(harness.deferred_times().await?, queue);
+            assert_eq!(harness.inner_context.active_application_timers(), [time]);
+            assert_eq!(
+                context.scheduled(TimerType::Application).await?,
+                [queue, vec![time]].concat()
+            );
+        }
         Ok(())
     })
 }
@@ -193,60 +170,35 @@ fn unschedule_removes_from_both_stores() -> color_eyre::Result<()> {
     })
 }
 
-/// `clear_scheduled()` clears both stores and leaves the retry timer. When that
-/// timer fires, it finds an empty queue and deletes the key.
+/// A clear empties both stores and leaves the retry timer. When that timer
+/// fires, it finds an empty queue and deletes the key.
 #[test]
-fn clear_scheduled_clears_both_stores_and_keeps_the_retry_timer() -> color_eyre::Result<()> {
+fn a_clear_empties_both_stores_and_keeps_the_retry_timer() -> color_eyre::Result<()> {
     init_test_logging();
 
     TEST_RUNTIME.block_on(async {
-        let harness = ContextTestHarness::new("test-key");
+        let [fired, retry, active, time] = [500_u32, 600, 1000, 2000].map(CompactDateTime::from);
+        for replaces in [false, true] {
+            let harness = ContextTestHarness::new("test-key");
+            harness.defer_timer(fired.epoch_seconds()).await?;
+            let inner = &harness.inner_context;
+            inner.schedule(active, TimerType::Application).await?;
+            inner.schedule(retry, TimerType::DeferredTimer).await?;
 
-        // Add timer to active store
-        harness
-            .inner_context
-            .schedule(CompactDateTime::from(1000_u32), TimerType::Application)
-            .await?;
+            let context = harness.create_wrapped_context();
+            if replaces {
+                context
+                    .clear_and_schedule(time, TimerType::Application)
+                    .await?;
+                assert_eq!(inner.active_application_timers(), [time]);
+            } else {
+                context.clear_scheduled(TimerType::Application).await?;
+                assert_eq!(inner.active_application_timers(), []);
+            }
 
-        // Defer a timer
-        harness.defer_timer(500).await?;
-
-        // Schedule a DeferredTimer (simulates the retry timer)
-        harness
-            .inner_context
-            .schedule(CompactDateTime::from(600_u32), TimerType::DeferredTimer)
-            .await?;
-
-        let context = harness.create_wrapped_context();
-
-        // Clear all Application timers
-        context.clear_scheduled(TimerType::Application).await?;
-
-        // Active store should have no Application timers
-        let active = harness.inner_context.active_application_timers();
-        assert!(
-            active.is_empty(),
-            "Active Application timers should be cleared"
-        );
-
-        // Defer store should be cleared (key deleted)
-        let deferred = harness.deferred_times().await?;
-        assert!(
-            deferred.is_empty(),
-            "Defer store should be cleared; got: {deferred:?}"
-        );
-
-        // Key should no longer be deferred
-        assert!(
-            !harness.is_deferred().await?,
-            "Key should not be deferred after clear_scheduled"
-        );
-
-        assert_eq!(
-            harness.inner_context.active_deferred_timers(),
-            [CompactDateTime::from(600_u32)]
-        );
-
+            assert!(!harness.is_deferred().await?, "the key is still deferred");
+            assert_eq!(inner.active_deferred_timers(), [retry]);
+        }
         Ok(())
     })
 }
@@ -319,51 +271,6 @@ fn scheduled_deduplicates_when_same_time_in_both_stores() -> color_eyre::Result<
         // Should have only ONE entry at 1000
         assert_eq!(times.len(), 1, "Duplicate time should appear only once");
         assert_eq!(times[0], CompactDateTime::from(1000_u32));
-
-        Ok(())
-    })
-}
-
-/// `clear_and_schedule()` makes key not deferred after completion.
-#[test]
-fn clear_and_schedule_makes_key_not_deferred() -> color_eyre::Result<()> {
-    init_test_logging();
-
-    TEST_RUNTIME.block_on(async {
-        let harness = ContextTestHarness::new("test-key");
-
-        // Defer a timer
-        harness.defer_timer(1000).await?;
-        assert!(harness.is_deferred().await?, "Key should be deferred");
-        let retry_time = CompactDateTime::from(1100_u32);
-        harness
-            .inner_context
-            .schedule(retry_time, TimerType::DeferredTimer)
-            .await?;
-
-        let context = harness.create_wrapped_context();
-
-        // Clear and schedule a new timer
-        let new_time = CompactDateTime::from(2000_u32);
-        context
-            .clear_and_schedule(new_time, TimerType::Application)
-            .await?;
-
-        // Key should no longer be deferred
-        assert!(
-            !harness.is_deferred().await?,
-            "Key should not be deferred after clear_and_schedule"
-        );
-
-        // New timer should be in active store
-        let active = harness.inner_context.active_application_timers();
-        assert!(
-            active.contains(&new_time),
-            "New timer should be in active store"
-        );
-
-        // The retry timer stays, and deletes the key when it fires
-        assert_eq!(harness.inner_context.active_deferred_timers(), [retry_time]);
 
         Ok(())
     })

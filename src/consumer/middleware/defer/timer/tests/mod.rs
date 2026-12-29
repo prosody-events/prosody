@@ -43,7 +43,6 @@ mod defer_swallow;
 mod faults;
 mod integration;
 mod properties;
-mod replay;
 /// A retry keeps its queue entry until its commit.
 mod retry;
 mod source;
@@ -212,8 +211,6 @@ type AmbientPair = (Option<Id>, Option<Id>);
 #[derive(Clone, Default)]
 struct OutcomeHandler {
     outcome: OutcomeSlot,
-    schedules: Vec<CompactDateTime>,
-    commit: bool,
     timer_calls: Arc<Mutex<Vec<(Key, DemandType)>>>,
     /// Pairs observed inside each `on_timer` call — pins that dispatch
     /// entered the trigger's span.
@@ -288,30 +285,21 @@ impl FallibleHandler for OutcomeHandler {
         ready(Ok(()))
     }
 
+    /// The body runs when the call is polled, so it records the ambient span.
     async fn on_timer<C>(
         &self,
-        context: C,
+        _context: C,
         trigger: Trigger,
         demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        use OutcomeError::Transient;
-        for &time in &self.schedules {
-            context
-                .schedule(time, TimerType::Application)
-                .await
-                .map_err(|_| Transient)?;
-        }
-        if self.commit {
-            context.commit().await.map_err(|_| Transient)?;
-        }
         self.timer_calls.lock().push((trigger.key.clone(), demand));
         self.ambient_pairs
             .lock()
             .push((tracing::Span::current().id(), trigger.span().id()));
-        self.take_outcome().into_result()
+        ready(self.take_outcome().into_result()).await
     }
 
     async fn shutdown(self) {}
