@@ -226,6 +226,8 @@ async fn check_open_transactions(
             End::Abort => producer.abort_transaction(HANG_GUARD),
         })
         .await??;
+        // No later data record can advance the group past the marker.
+        await_committed(committed, topic, later + 2).await?;
         let last = after_marker(ordinary, committed, topic, later + 1).await?;
         let readable: &[Offset] = match end {
             End::Commit => &[inside, later, last],

@@ -289,6 +289,7 @@ pub(super) fn client_config(
             consumer_config.statistics_interval.as_millis().to_string(),
         )
         .set("enable.auto.offset.store", "false")
+        .set("enable.partition.eof", "true")
         .set("auto.offset.reset", "earliest")
         .set("group.protocol", "consumer")
         .set(
