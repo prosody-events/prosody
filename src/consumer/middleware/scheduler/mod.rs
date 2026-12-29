@@ -211,6 +211,10 @@ pub struct SchedulerConfiguration {
     /// value of 32 and 80 messages queued for one key, Prosody processes runs
     /// of 32, 32, and 16. The value 1 turns runs off.
     ///
+    /// The same limit applies to deferred messages. After the first retry
+    /// succeeds, one timer can process more messages for that key. Inputs
+    /// with transactional sends retry one message at a time.
+    ///
     /// If you do not set it, the run length is half of `max_uncommitted`, and
     /// at least 1. With the default settings, this is 32. If you set it,
     /// `max_uncommitted` must be at least two times this value, or the

@@ -10,6 +10,7 @@ use crate::consumer::middleware::defer::message::store::{
     MessageDeferStore, MessageRetryCompletionResult,
 };
 use crate::{Key, Offset};
+use smallvec::SmallVec;
 use tracing::{debug, instrument};
 
 impl MessageDeferStore for CassandraMessageDeferStore {
@@ -45,6 +46,46 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         key: &Key,
         offset: Offset,
     ) -> Result<MessageRetryCompletionResult, Self::Error> {
+        self.complete_through(key, offset, offset).await
+    }
+
+    async fn offsets_after(
+        &self,
+        key: &Key,
+        head: Offset,
+        limit: usize,
+    ) -> Result<SmallVec<[Offset; 16]>, Self::Error> {
+        if limit == 0 {
+            return Ok(SmallVec::new());
+        }
+        let limit = i32::try_from(limit).unwrap_or(i32::MAX);
+        let rows = self
+            .session()
+            .execute_unpaged(
+                &self.queries.offsets_after,
+                (self.segment_id().await?, key.as_ref(), head, limit),
+            )
+            .await
+            .map_err(CassandraStoreError::from)?
+            .into_rows_result()
+            .map_err(CassandraStoreError::from)?;
+        let mut offsets = SmallVec::with_capacity(rows.rows_num());
+        for row in rows
+            .rows::<(Option<Offset>,)>()
+            .map_err(CassandraStoreError::from)?
+        {
+            let (offset,) = row.map_err(CassandraStoreError::from)?;
+            offsets.extend(offset);
+        }
+        Ok(offsets)
+    }
+
+    async fn complete_through(
+        &self,
+        key: &Key,
+        offset: Offset,
+        last: Offset,
+    ) -> Result<MessageRetryCompletionResult, Self::Error> {
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
         let ttl = self.store.base_ttl();
 
@@ -59,7 +100,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
 
         if cur_next == offset {
             // FIFO hot path: probe for the successor before deleting
-            let found_next = self.probe_next(&segment_id, key, offset).await?;
+            let found_next = self.offsets_after(key, last, 1).await?.first().copied();
             if let Some(next_offset) = found_next {
                 let next = cached.then(Some((next_offset, 0)), ttl.into());
                 let write = self.session().execute_unpaged(
@@ -68,6 +109,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                         &segment_id,
                         key.as_ref(),
                         offset,
+                        last,
                         ttl,
                         next_offset,
                         &segment_id,
@@ -120,7 +162,8 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                     .await?;
             }
             Some((cur_next, cur_rc)) if offset < cur_next => {
-                // Out-of-order: lower next_offset in the same BATCH as the INSERT
+                // Out-of-order: lower next_offset in the same BATCH as the
+                // INSERT
                 let next = cached.then(Some((offset, cur_rc)), ttl.into());
                 let write = self.session().execute_unpaged(
                     &self.queries.batch_append_with_next,
@@ -163,7 +206,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         let cur_next = cached.value.map(|(o, _)| o);
 
         if cur_next == Some(offset) {
-            let found_next = self.probe_next(&segment_id, key, offset).await?;
+            let found_next = self.offsets_after(key, offset, 1).await?.first().copied();
             match found_next {
                 Some(next_offset) => {
                     let cur_rc = cached.value.map_or(0, |(_, rc)| rc);

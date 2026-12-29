@@ -206,12 +206,12 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand_type: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         let key = record.key().clone();
-        let demand_type = DemandType::Normal;
         self.sender.handler_invoked(key.clone(), demand_type);
         self.sender.message_dispatched(
             key.clone(),
@@ -219,7 +219,10 @@ where
             demand_type,
             self.source.clone(),
         );
-        let result = self.handler.call(context.clone(), record).await;
+        let result = self
+            .handler
+            .call(context.clone(), record, demand_type)
+            .await;
         self.handler_ended(key, demand_type, &context, &result);
         result
     }
@@ -234,15 +237,15 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let demand_type = DemandType::Normal;
+        let demand_type = run.demand(0);
         let key = run.key().clone();
         self.sender.handler_invoked(key.clone(), demand_type);
         let result = self.handler.end(context.clone(), run, ran, first).await;
-        for source in &run.records()[..ran] {
+        for (index, source) in run.records[..ran].iter().enumerate() {
             self.message_ended(
                 source.key().clone(),
-                source.record().offset(),
-                demand_type,
+                source.offset(),
+                run.demand(index),
                 &result,
             );
         }

@@ -55,7 +55,7 @@ pub(super) struct Attempt {
     /// Whether the handler fails.
     pub(super) fails: bool,
     /// The handler calls: one for a single event, and two or more for a run.
-    /// A run never has failure demand.
+    /// This script generates only live runs.
     pub(super) calls: usize,
     /// The time of each handler call. The calls of a run stay within the run
     /// timeout, so the dedup middleware admits each call.

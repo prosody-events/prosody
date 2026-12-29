@@ -1,17 +1,19 @@
 use tracing::debug;
 
 use super::{MessageDeferHandler, MessageDeferOutput};
+use crate::Key;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::decider::DeferralDecider;
-use crate::consumer::middleware::defer::error::DeferError;
+use crate::consumer::middleware::defer::error::{DeferError, DeferResult};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
+use uuid::Uuid;
+
 use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::consumer::{DemandType, Keyed};
-use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::MessageLoader;
 use crate::state::session::{MarkerAccessExt, MessageMarker, Reload};
 use crate::timers::{TimerType, Trigger};
@@ -24,6 +26,50 @@ where
     D: DeferralDecider,
     L::Payload: crate::EventIdentity,
 {
+    pub(super) fn identity(&self) -> DedupIdentity<'_> {
+        DedupIdentity {
+            version: &self.dedup_version,
+            group_id: &self.source,
+            topic: self.topic.as_ref(),
+            partition: self.partition,
+        }
+    }
+
+    /// Select the head again on each attempt. A previous attempt can
+    /// advance the queue before the timer commits.
+    pub(super) async fn load_head<C>(
+        &self,
+        context: &C,
+        key: &Key,
+    ) -> DeferResult<Option<(ConsumerRecord<L::Payload>, u32, Uuid)>, M::Error, T::Error, L::Error>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        let Some((offset, count)) = self
+            .store
+            .get_next_deferred_message(key)
+            .await
+            .map_err(DeferError::Store)?
+        else {
+            self.store
+                .delete_key(key)
+                .await
+                .map_err(DeferError::Store)?;
+            return Ok(None);
+        };
+        let Some(record) = self
+            .load_deferred_message(context, key, offset, count)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let id = dedup_uuid_for_record(self.identity(), &record);
+        if let Ok(marker) = context.marker_identity() {
+            marker.set_reload(Reload::Message(MessageMarker::new(id)));
+        }
+        Ok(Some((record, count, id)))
+    }
+
     async fn handle<H, C>(
         &self,
         context: C,
@@ -47,7 +93,8 @@ where
                 .await;
         }
 
-        // Not deferred: call the handler. Defer a transient failure when enabled.
+        // Not deferred: call the handler. Defer a transient failure when
+        // enabled.
         let record = H::decoded(&message);
         let error = match H::call(&self.handler, context.clone(), message, demand_type).await {
             Ok(output) => return Ok(MessageDeferOutput::Inner(output)),
@@ -58,7 +105,8 @@ where
             return Err(DeferError::Handler(error));
         }
 
-        // Gate only the initial deferral. Always defer later transient failures again.
+        // Gate only the initial deferral. Always defer later transient failures
+        // again.
         if !self.config.enabled {
             debug!(
                 key = %record.meta().key,
@@ -148,73 +196,10 @@ where
                 .map_err(DeferError::Handler);
         }
 
-        let message_key = &trigger.key;
-
-        debug!(
-            key = %message_key,
-            scheduled_time = %trigger.time,
-            topic = %self.topic,
-            partition = self.partition,
-            "The retry timer of a deferred message fired"
-        );
-
-        let Some((offset, retry_count)) = self
-            .store
-            .get_next_deferred_message(message_key)
-            .await
-            .map_err(DeferError::Store)?
-        else {
-            // Orphan timer for an empty queue — inner did not run.
-            debug!(
-                key = %message_key,
-                topic = %self.topic,
-                partition = self.partition,
-                "Prosody deletes a retry timer that has no deferred message"
-            );
-            self.store
-                .delete_key(message_key)
-                .await
-                .map_err(DeferError::Store)?;
+        let Some((message, retry_count, _)) = self.load_head(&context, &trigger.key).await? else {
             return Ok(MessageDeferOutput::NoInner);
         };
-
-        let Some(message) = self
-            .load_deferred_message(&context, message_key, offset, retry_count)
-            .await?
-        else {
-            // Loader handled the failure (retry rescheduled, queue advanced
-            // past a permanent skip, or key-mismatch skip) — inner did not
-            // run for this dispatch.
-            return Ok(MessageDeferOutput::NoInner);
-        };
-
-        // The exactly-one set site of the reload identity override:
-        // immediately after the load succeeds and before the inner dispatch,
-        // so the dedup filter inside this dispatch and the settle boundary's
-        // marker record both read the RELOADED message's id while the
-        // session stages under the timer's EventRef. Last-wins by design: a
-        // retry re-dispatch of this same timer after a durable queue advance
-        // loads the next head and re-points the override at it.
-        if let Ok(marker) = context.marker_identity() {
-            let identity = DedupIdentity {
-                version: &self.dedup_version,
-                group_id: &self.source,
-                topic: self.topic.as_ref(),
-                partition: self.partition,
-            };
-            let dedup_id = dedup_uuid_for_record(identity, &message);
-            marker.set_reload(Reload::Message(MessageMarker::new(dedup_id)));
-        }
-
-        debug!(
-            key = %message_key,
-            offset = offset,
-            retry_count = retry_count,
-            topic = %self.topic,
-            partition = self.partition,
-            "Prosody loaded a deferred message and retries it"
-        );
-
+        let offset = message.offset();
         let demand = demand_type.retried(retry_count.saturating_add(1));
 
         match message {
@@ -249,17 +234,18 @@ where
     {
         // Apply-hook routing (see module docs):
         // - Inner(o):    inner ran and succeeded           -> after_commit(Ok)
-        // - Reloaded(o): a reload succeeded                -> dequeue, after_commit(Ok)
+        // - Reloaded(o): a reload succeeded                -> dequeue,
+        //   after_commit(Ok)
         // - NoInner:     no inner dispatch happened        -> suppress
-        // - Deferred(e): inner ran, transient err deferred -> after_abort(Err(e))
-        //   (retry coming)
+        // - Deferred(e): inner ran, transient err deferred ->
+        //   after_abort(Err(e)) (retry coming)
         // - Handler(e):  inner ran and surfaced an error   -> after_commit(Err)
-        // - Store/Timer/Loader: defer-layer rescue failed. Suppress the inner hook
-        //   regardless of whether the inner ran on this dispatch. These errors classify
-        //   as Transient (see `DeferError::classify_error`) so the outer retry layer
-        //   will redrive the whole stack; consistency lives in the failed Result, not
-        //   in the hook. Apply hooks are best-effort — see
-        //   `FallibleHandler::after_commit` docs.
+        // - Store/Timer/Loader: defer-layer rescue failed. Suppress the inner
+        //   hook regardless of whether the inner ran on this dispatch. These
+        //   errors classify as Transient (see `DeferError::classify_error`) so
+        //   the outer retry layer will redrive the whole stack; consistency
+        //   lives in the failed Result, not in the hook. Apply hooks are
+        //   best-effort — see `FallibleHandler::after_commit` docs.
         match result {
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
@@ -285,10 +271,11 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         // Symmetric to after_commit. Three notes:
-        //   - Deferred(e) still routes to after_abort(Err(e)) regardless of the outer
-        //     commit/abort decision (a retry is coming via the deferred timer).
-        //   - Store/Timer/Loader rescue-failure paths suppress the inner hook on
-        //     purpose; the outer retry redrives the stack. See after_commit.
+        //   - Deferred(e) still routes to after_abort(Err(e)) regardless of the
+        //     outer commit/abort decision (a retry is coming via the deferred
+        //     timer).
+        //   - Store/Timer/Loader rescue-failure paths suppress the inner hook
+        //     on purpose; the outer retry redrives the stack. See after_commit.
         //   - Reloaded drops its completion, so the entry runs again.
         match result {
             Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, _)) => {
@@ -303,37 +290,5 @@ where
 
     async fn shutdown(self) {
         self.handler.shutdown().await;
-    }
-}
-
-/// A run of a deferred key splits, so each message queues behind the key's
-/// deferred messages alone.
-impl<T, M, L, D> RunHandler for MessageDeferHandler<T, M, L, D>
-where
-    T: RunHandler<Payload = L::Payload>,
-    M: MessageDeferStore,
-    L: MessageLoader + 'static,
-    D: DeferralDecider,
-    L::Payload: crate::EventIdentity,
-{
-    async fn on_run<C>(
-        &self,
-        context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
-    where
-        C: EventContext<Payload = Self::Payload>,
-    {
-        match self.store.is_deferred(run.key()).await {
-            Ok(None) => {
-                let ran = self.handler.on_run(context, run).await;
-                ran.map(MessageDeferOutput::Inner, DeferError::Handler)
-            }
-            _ => RunOutcome::split(SplitCause::Deferred, run),
-        }
-    }
-
-    fn abort_alert(&self) -> Option<&RetryAlert> {
-        self.handler.abort_alert()
     }
 }

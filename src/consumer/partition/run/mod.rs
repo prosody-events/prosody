@@ -11,6 +11,7 @@
 //! run and the replays of a split, as the key manager drops its queue.
 
 use std::error::Error;
+use std::future::ready;
 use std::sync::LazyLock;
 
 use opentelemetry::KeyValue;
@@ -26,16 +27,16 @@ use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent, UncommittedRecord};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
-    RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, Stop, abandons,
+    RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, Stop, Tail, abandons,
 };
-use crate::consumer::middleware::{Settled, abandon, abort, settle, split};
+use crate::consumer::middleware::{Many, Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
 use crate::error::{ClassifyError, RetryAlert, log_at};
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::producer::transaction::Ownership;
 use crate::state::EventRef;
-use crate::state::manager::{Admission, PartitionStateManager};
+use crate::state::manager::PartitionStateManager;
 use crate::state::session::EventSession;
 use crate::timers::store::TriggerStore;
 
@@ -70,18 +71,16 @@ enum Next<P> {
     Replay(RunBuf<UncommittedRecord<P>>),
 }
 
-/// The records of a run attempt. When it drops, it releases the span and the
-/// buffer permit of its first `released` records, as the process scope of a
-/// single record does. So an unwind or a dropped future releases them too.
-struct Release<P> {
-    records: RunBuf<ConsumerRecord<P>>,
-    released: usize,
-}
+impl<P: Send + Sync + 'static> Uncommitted for RunBuf<UncommittedRecord<P>> {
+    async fn commit(self) {
+        for source in self {
+            source.commit().await;
+        }
+    }
 
-impl<P> Drop for Release<P> {
-    fn drop(&mut self) {
-        for record in self.records.iter().take(self.released) {
-            record.release();
+    async fn abort(self) {
+        for source in self {
+            source.abort().await;
         }
     }
 }
@@ -190,57 +189,41 @@ where
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventIdentity,
 {
-    let calls = RunRecords::new(run, calls, identity, services.assignment.subscribe());
+    let mut calls = RunRecords::new(&run, calls, identity, services.assignment.subscribe());
     let key = calls.key().clone();
-    if repeats(calls.ids()) {
+    if repeats(&calls.ids) {
         let end = <&str>::from(SplitCause::RepeatedId);
-        LENGTH.record(calls.records().len() as u64, &[KeyValue::new("end", end)]);
-        log_split(SplitCause::RepeatedId, calls.head().record());
-        return Some(Next::Replay(calls.into_sources()));
+        LENGTH.record(calls.records.len() as u64, &[KeyValue::new("end", end)]);
+        log_split(SplitCause::RepeatedId, &calls.records[0]);
+        return Some(Next::Replay(run.into_records()));
     }
     // An ended assignment and an abandoned admission release each record.
-    let admitted = services.assignment.owned()
-        && services
-            .state_manager
-            .admit(
-                key.clone(),
-                services.timer_manager,
-                &services.assignment.subscribe(),
-            )
-            .await
-            == Admission::Fresh;
-    if !admitted {
-        for source in calls.into_sources() {
-            source.abort().await;
-        }
+    if !services.admit_run(&key).await {
+        run.into_records().abort().await;
         return None;
     }
 
-    // The stack takes the sources, so this function keeps each record. An
-    // abandoned run releases every record.
-    let length = calls.records().len();
-    let records = calls.records().iter().map(|source| source.record().clone());
-    let mut kept = Release {
-        records: records.collect(),
-        released: length,
-    };
+    let length = calls.records.len();
+    calls.released = length;
     // A hand-built span links the run to each record span, which
     // `#[instrument]` cannot express.
     let span = debug_span!("message.run", run.length = length as i64);
-    for record in &kept.records {
+    for record in &calls.records {
         span.follows_from(record.span().id());
     }
     let event = EventRef::Message {
-        dedup_id: calls.ids().head(),
+        dedup_id: calls.ids.head(),
     };
     let resolved = services
         .dispatch(key.clone(), event, |context| {
             async {
-                let ran = RunHandler::on_run(handler, context.clone(), calls).await;
+                let ran =
+                    RunHandler::on_run(handler, context.clone(), &mut calls, ready(Tail::new()))
+                        .await;
                 if !context.is_shutdown() {
-                    log_abandoned(alert, handler.abort_alert(), &ran);
+                    log_abandoned(alert, handler.abort_alert(), &run, &ran);
                 }
-                resolve(handler, context, ran).await
+                resolve(handler, context, run, ran).await
             }
             .instrument(span)
         })
@@ -253,10 +236,10 @@ where
         Resolved::Rerun(..) => (0, "rerun"),
         Resolved::Abandoned(_) => (length, "abandoned"),
     };
-    kept.released = released;
+    calls.released = released;
     LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
     debug!(length, released, "Prosody processed a run of records");
-    let head = &kept.records[0];
+    let head = &calls.records[0];
     match resolved {
         Resolved::Committed(_, rest) => {
             let (stop, rest) = rest?;
@@ -301,7 +284,8 @@ where
 async fn resolve<T, C, P>(
     handler: &T,
     context: C,
-    ran: RunOutcome<P, T::Output, T::Error>,
+    run: Run<UncommittedRecord<P>>,
+    ran: RunOutcome<T::Output, T::Error>,
 ) -> Resolved<P>
 where
     T: RunHandler<Payload = P>,
@@ -313,30 +297,33 @@ where
     match ran {
         // A run that ended settles one source for each call. The records
         // after the calls start a new attempt.
-        RunOutcome::Ended(sources, rest) => {
-            let ended = sources.calls();
+        RunOutcome::Ended(outputs, stop) => {
+            let ended = outputs.calls();
+            let (records, rest) = run.cut(ended);
+            let rest = stop.zip(rest);
+            let sources = Many(records, outputs);
             match settle(handler, context, sources).await {
                 Settled::Committed => Resolved::Committed(ended, rest),
                 Settled::Abandoned => Resolved::Abandoned(rest),
             }
         }
-        RunOutcome::Split(cause, sources, results) => {
-            match split(handler, context, sources, results).await {
+        RunOutcome::Split(cause, results) => {
+            match split(handler, context, run.into_records(), results).await {
                 Some(sources) => Resolved::Split(cause, sources),
                 None => Resolved::Abandoned(None),
             }
         }
         // The last call failed. Its record processes alone after the records
         // before it run again.
-        RunOutcome::Rerun(run, results) => {
+        RunOutcome::Rerun(results) => {
             let failed = run.records()[results.len() - 1].record().offset();
             match split(handler, context, run, results).await {
                 Some(run) => Resolved::Rerun(run, failed),
                 None => Resolved::Abandoned(None),
             }
         }
-        RunOutcome::Abandoned(sources, results) => {
-            abandon(handler, context, abort(sources, results)).await;
+        RunOutcome::Abandoned(results) => {
+            abandon(handler, context, abort(run, results)).await;
             Resolved::Abandoned(None)
         }
     }
@@ -367,12 +354,14 @@ fn repeats(ids: &RunIds) -> bool {
 fn log_abandoned<P, O, E: ClassifyError + Error>(
     fallback: &RetryAlert,
     aborts: Option<&RetryAlert>,
-    ran: &RunOutcome<P, O, E>,
+    run: &Run<UncommittedRecord<P>>,
+    ran: &RunOutcome<O, E>,
 ) {
-    let RunOutcome::Abandoned(sources, results) = ran else {
+    let RunOutcome::Abandoned(results) = ran else {
         return;
     };
-    let Some((source, Err(error))) = sources
+    let Some((source, Err(error))) = run
+        .records()
         .iter()
         .zip(results)
         .find(|(_, result)| abandons(result))

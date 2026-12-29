@@ -79,6 +79,11 @@ impl RunView<'_> {
         });
     }
 
+    /// Keep the first call's limits and commit history when the tail arrives.
+    pub(crate) fn extend_run(self, ids: &RunIds) {
+        self.with_run(|run| run.ids = ids.clone());
+    }
+
     /// Whether the session writes the call layer of the buffer: in a run,
     /// after its first call.
     pub(crate) fn writes_call_layer(self) -> bool {

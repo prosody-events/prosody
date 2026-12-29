@@ -21,9 +21,9 @@ cassandra_queries! {
             TABLE_DEFERRED_OFFSETS
         ),
 
-        /// Successor probe: first clustering row with `offset > ?`.
-        probe_next: (
-            "SELECT offset FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset > ? LIMIT 1",
+        /// The successor of a completed prefix or the next records of a run.
+        offsets_after: (
+            "SELECT offset FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset > ? LIMIT ?",
             TABLE_DEFERRED_OFFSETS
         ),
 
@@ -60,7 +60,7 @@ cassandra_queries! {
         /// UNLOGGED BATCH — FIFO `complete_retry_success`: DELETE + advance `next_offset` + reset `retry_count = 0`.
         batch_complete_retry: (
             "BEGIN UNLOGGED BATCH \
-             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset = ?; \
+             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset >= ? AND offset <= ?; \
              UPDATE $keyspace.{} USING TTL ? SET next_offset = ?, retry_count = 0 WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS

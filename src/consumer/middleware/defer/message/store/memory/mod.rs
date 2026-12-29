@@ -5,6 +5,7 @@
 use super::MessageDeferStore;
 use super::provider::MessageDeferStoreProvider;
 use crate::{Key, Offset, Partition, Topic};
+use smallvec::SmallVec;
 
 #[cfg(test)]
 use crate::defer_store_tests;
@@ -92,6 +93,30 @@ impl MessageDeferStore for MemoryMessageDeferStore {
             });
 
         Ok(result)
+    }
+
+    async fn offsets_after(
+        &self,
+        key: &Key,
+        head: Offset,
+        limit: usize,
+    ) -> Result<SmallVec<[Offset; 16]>, Self::Error> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        Ok(self
+            .inner
+            .deferred
+            .read_async(key.as_ref(), |_, (offsets, _)| {
+                let mut tail = SmallVec::with_capacity(limit.min(offsets.len().saturating_sub(1)));
+                tail.extend(
+                    offsets
+                        .range((Excluded(head), Unbounded))
+                        .take(limit)
+                        .copied(),
+                );
+                tail
+            })
+            .await
+            .unwrap_or_default())
     }
 
     async fn append_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {

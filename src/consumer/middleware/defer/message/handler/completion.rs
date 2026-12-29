@@ -21,12 +21,17 @@ use crate::{Key, Offset};
 pub struct Completion {
     key: Key,
     offset: Offset,
+    pub(super) last: Offset,
 }
 
 impl Completion {
     /// The entry at `offset` in the queue of `key`.
     pub(super) fn new(key: Key, offset: Offset) -> Self {
-        Self { key, offset }
+        Self {
+            key,
+            offset,
+            last: offset,
+        }
     }
 
     /// Removes the message from the queue after its source committed. It
@@ -43,8 +48,8 @@ impl Completion {
         D: DeferralDecider,
         C: EventContext<Payload = T::Payload>,
     {
-        let Self { key, offset } = self;
-        if let Err(error) = handler.dequeue(context, &key, offset).await {
+        let Self { key, offset, last } = self;
+        if let Err(error) = handler.dequeue(context, &key, offset, last).await {
             warn!(
                 key = %key,
                 offset = offset,

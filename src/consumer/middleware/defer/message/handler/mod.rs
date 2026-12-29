@@ -18,8 +18,7 @@
 //!
 //! # Apply hooks
 //!
-//! The inner is invoked at most once per dispatch; retries arrive as new
-//! `on_timer` dispatches, each with their own apply-hook pairing.
+//! Each call has one apply hook. A retry timer can settle several calls.
 //! [`MessageDeferOutput`] encodes the routing:
 //!
 //! * `Inner` — inner ran; forward the framework's chosen hook.
@@ -50,6 +49,7 @@ use std::sync::Arc;
 mod completion;
 mod dispatch;
 mod operations;
+mod reload;
 
 pub use completion::Completion;
 

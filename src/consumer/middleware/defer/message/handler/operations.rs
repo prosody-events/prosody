@@ -78,7 +78,7 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         self.schedule_retry_timer(context, 0).await?;
-        self.dequeue(context, message_key, offset).await
+        self.dequeue(context, message_key, offset, offset).await
     }
 
     /// Removes the message at `offset` from the queue of `message_key`. A
@@ -91,13 +91,14 @@ where
         context: &C,
         message_key: &Key,
         offset: Offset,
+        last: Offset,
     ) -> DeferResult<(), M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
         let result = self
             .store
-            .complete_retry_success(message_key, offset)
+            .complete_through(message_key, offset, last)
             .await
             .map_err(DeferError::Store)?;
 

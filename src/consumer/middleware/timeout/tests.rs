@@ -161,7 +161,12 @@ impl SettlementHandler for MockHandler {
 }
 
 impl CallHandler for MockHandler {
-    async fn call<C>(&self, context: C, _record: ConsumerRecord<Value>) -> Result<(), TestError>
+    async fn call<C>(
+        &self,
+        context: C,
+        _record: ConsumerRecord<Value>,
+        _: DemandType,
+    ) -> Result<(), TestError>
     where
         C: EventContext<Payload = Value>,
     {
@@ -216,6 +221,7 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
     call.call(
         context.clone(),
         ConsumerRecord::Message(create_test_message()?),
+        DemandType::Normal,
     )
     .await?;
 

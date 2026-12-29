@@ -4,7 +4,7 @@
 
 use futures::Stream;
 
-use super::dispatch::{Services, process_event};
+use super::dispatch::{Services, process_event, process_reload};
 use super::keyed::{KeyManager, Runs, Singles, Unit};
 use super::run::process_run;
 use crate::consumer::EventHandler;
@@ -18,6 +18,7 @@ use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::state::manager::PartitionStateManager;
 use crate::state::session::EventSession;
+use crate::timers::TimerType;
 use crate::timers::store::TriggerStore;
 use crate::{EventIdentity, EventType};
 
@@ -100,6 +101,11 @@ where
         let alert = &alert;
         let process = |unit| async move {
             match unit {
+                Unit::One(UncommittedEvent::Timer(timer))
+                    if timer.timer_type() == TimerType::DeferredMessage =>
+                {
+                    process_reload(timer, handler, services, timer_spans, runs.limit).await;
+                }
                 Unit::One(event) => {
                     process_event(event, handler, services, identity, timer_spans).await;
                 }

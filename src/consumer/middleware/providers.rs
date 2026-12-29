@@ -252,11 +252,11 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand_type: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let demand_type = DemandType::Normal;
         run_call(&self.tables, &self.outbox, context, |context| async move {
             match record {
                 ConsumerRecord::Message(message) => {
@@ -281,12 +281,12 @@ where
         C: EventContext<Payload = Self::Payload>,
     {
         let (output, _objects) = first.into_parts();
-        let list = run.ids().list(ran);
+        let list = run.ids.list(ran);
         end_run(
             &self.tables,
             &self.outbox,
             self.floor,
-            may_join(DemandType::Normal),
+            true,
             context,
             list,
             output,

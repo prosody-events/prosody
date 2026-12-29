@@ -28,6 +28,25 @@ macro_rules! defer_store_tests {
         use tracing::Instrument;
         use $crate::consumer::middleware::defer::message::store::tests::prop_defer_store::*;
 
+        #[tokio::test]
+        async fn deferred_prefix_preserves_the_suffix() -> color_eyre::Result<()> {
+            use $crate::consumer::middleware::defer::message::store::MessageDeferStore;
+            let store = ($store_constructor).await?;
+            let key = $crate::Key::from("sparse");
+            store.defer_first_message(&key, 7).await?;
+            store.set_retry_count(&key, 3).await?;
+            for offset in [42, 19, 91] {
+                store.defer_additional_message(&key, offset).await?;
+            }
+            assert_eq!(store.offsets_after(&key, 7, 2).await?.as_slice(), [19, 42]);
+            store.complete_through(&key, 7, 42).await?;
+            assert_eq!(store.get_next_deferred_message(&key).await?, Some((91, 0)));
+            assert_eq!(store.offsets_after(&key, 0, 4).await?.as_slice(), [91]);
+            store.complete_through(&key, 91, 91).await?;
+            assert_eq!(store.get_next_deferred_message(&key).await?, None);
+            Ok(())
+        }
+
         #[test]
         fn test_defer_store_model_equivalence() {
             // Initialize test logging

@@ -27,7 +27,7 @@ pub(crate) struct Singles;
 /// Up to `limit` queued records of one key for each attempt.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Runs {
-    limit: usize,
+    pub(in crate::consumer::partition) limit: usize,
 }
 
 /// A queue entry that can join a run: a record of a key, which is a message

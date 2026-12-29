@@ -38,9 +38,11 @@ use tracing::Instrument;
 
 use super::{DeduplicationError, DeduplicationHandler, DeduplicationStore};
 use crate::batch::RunView;
+use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
+use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::run::{
-    CallHandler, Cut, RunHandler, RunOutcome, RunRecords, Source, SplitCause, abandons,
+    CallHandler, Cut, RunHandler, RunOutcome, RunRecords, SplitCause, Tail, abandons,
 };
 use crate::consumer::middleware::{FallibleHandler, Settlement, next_call};
 use crate::error::RetryAlert;
@@ -89,66 +91,67 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: RunRecords<T::Payload>,
-    ) -> RunOutcome<T::Payload, Self::Output, Self::Error>
+        run: &mut RunRecords<T::Payload>,
+        tail: impl Future<Output = Tail<T::Payload>> + Send,
+    ) -> RunOutcome<Self::Output, Self::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let len = run.records().len();
-        let seen = stream::iter(run.ids().iter())
-            .map(|id| cooperative(self.store.exists(id)))
-            .buffer_unordered(len)
-            .any(|exists| ready(!matches!(exists, Ok(false))))
-            .await;
-        if seen {
-            return RunOutcome::split(SplitCause::Dedup, run);
+        if seen(run, &self.store).await {
+            return RunOutcome::Split(SplitCause::Dedup, Vec::new());
+        }
+        if run.draining() && matches!(run.demand(0), DemandType::Failure { .. }) {
+            return RunOutcome::Abandoned(Vec::new());
         }
         let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
-            return RunOutcome::split(SplitCause::NoSession, run);
+            return RunOutcome::Split(SplitCause::NoSession, Vec::new());
         };
         let gate = session.attempt_view().run_view();
-        gate.open_run(run.ids());
+        gate.open_run(&run.ids);
         let _clear = ClearOnDrop {
             handler: &self.inner,
             context: &context,
         };
 
-        let call = |source: &Source<T::Payload>| {
-            let record = source.record();
-            let call = self.inner.call(context.clone(), record.clone());
+        let call = |record: &ConsumerRecord<T::Payload>, demand| {
+            let call = self.inner.call(context.clone(), record.clone(), demand);
             call.instrument(record.span())
         };
-        let first = match step::<T>(call(run.head()).await) {
+        let first = match step::<T>(call(&run.records[0], run.demand(0)).await) {
             AfterCall::Next(output) => output,
             AfterCall::Abandon(result) => {
-                return halted(
-                    &self.inner,
-                    context.clone(),
-                    Halt::Abandon,
-                    run,
-                    vec![result],
-                )
-                .await;
+                return halted(&self.inner, context.clone(), Halt::Abandon, vec![result]).await;
             }
             AfterCall::Errored(error) => {
                 let halt = Halt::Split(SplitCause::CallFailed);
-                return halted(&self.inner, context.clone(), halt, run, vec![Err(error)]).await;
+                return halted(&self.inner, context.clone(), halt, vec![Err(error)]).await;
             }
             AfterCall::Unsettled(output) => {
                 let halt = Halt::Split(SplitCause::Bypassed);
-                return halted(&self.inner, context.clone(), halt, run, vec![Ok(output)]).await;
+                return halted(&self.inner, context.clone(), halt, vec![Ok(output)]).await;
             }
         };
-        let mut rest = Vec::with_capacity(run.calls() - 1);
+        if matches!(run.demand(0), DemandType::Failure { .. }) && cut_before(run, 1, gate).is_none()
+        {
+            extend(run, tail.await, &self.store).await;
+            gate.extend_run(&run.ids);
+        }
+        let len = run.records.len();
+        let mut rest = Vec::with_capacity(run.calls.min(len) - 1);
         let mut cut = None;
         let mut failed = None;
         for index in 1..len {
-            cut = cut_before(&run, index, gate);
+            cut = cut_before(run, index, gate);
             if cut.is_some() {
                 break;
             }
             next_call(&context).await;
-            let (halt, result) = match step::<T>(call(&run.records()[index]).await) {
+            if run.draining() {
+                cut = Some(Cut::Draining);
+                break;
+            }
+            let (halt, result) = match step::<T>(call(&run.records[index], run.demand(index)).await)
+            {
                 AfterCall::Next(output) => {
                     rest.push(output);
                     continue;
@@ -167,16 +170,13 @@ where
                 .chain(rest.into_iter().map(Ok))
                 .chain(once(result))
                 .collect();
-            return halted(&self.inner, context.clone(), halt, run, calls).await;
+            return halted(&self.inner, context.clone(), halt, calls).await;
         }
 
         let ran = rest.len() + 1;
-        match self.inner.end(context.clone(), &run, ran, first).await {
+        match self.inner.end(context.clone(), run, ran, first).await {
             Ok(first) => {
-                let ended = match failed {
-                    None => run.ended(first, rest, cut),
-                    Some((error, discarded)) => run.discarded(first, rest, error, discarded),
-                };
+                let ended = RunOutcome::ended(first, rest, cut, failed);
                 RunOutcome::map(ended, Some, DeduplicationError::Inner)
             }
             ended @ Err(_) => {
@@ -190,7 +190,7 @@ where
                     .chain(rest.into_iter().map(Ok))
                     .chain(failed)
                     .collect();
-                halted(&self.inner, context.clone(), halt, run, calls).await
+                halted(&self.inner, context.clone(), halt, calls).await
             }
         }
     }
@@ -199,6 +199,33 @@ where
     fn abort_alert(&self) -> Option<&RetryAlert> {
         None
     }
+}
+
+/// Check the live run or the head of a reload before the first call.
+async fn seen<P>(run: &RunRecords<P>, store: &impl DeduplicationStore) -> bool {
+    stream::iter(run.ids.iter())
+        .map(|id| cooperative(store.exists(id)))
+        .buffer_unordered(run.records.len())
+        .any(|exists| ready(!matches!(exists, Ok(false))))
+        .await
+}
+
+/// A repeated or unverified id ends the prefix. The next timer checks it alone.
+async fn extend<P>(run: &mut RunRecords<P>, mut later: Tail<P>, store: &impl DeduplicationStore) {
+    let mut reads = stream::iter(0..later.len())
+        .map(|i| cooperative(store.exists(later[i].1)))
+        .buffered(later.len().max(1));
+    let mut count = 0;
+    while let Some(Ok(false)) = reads.next().await {
+        let id = later[count].1;
+        if id == run.ids.head() || later[..count].iter().any(|(_, prior)| *prior == id) {
+            break;
+        }
+        count += 1;
+    }
+    drop(reads);
+    later.truncate(count);
+    run.extend(later);
 }
 
 impl<T: CallHandler, C: EventContext> Drop for ClearOnDrop<'_, T, C> {
@@ -213,25 +240,24 @@ async fn halted<T, C>(
     inner: &T,
     context: C,
     halt: Halt,
-    run: RunRecords<T::Payload>,
     calls: Calls<T>,
-) -> RunOutcome<T::Payload, Option<T::Output>, DeduplicationError<T::Error>>
+) -> RunOutcome<Option<T::Output>, DeduplicationError<T::Error>>
 where
     T: CallHandler,
     C: EventContext<Payload = T::Payload>,
 {
     inner.abort(context).await;
     let ran = match halt {
-        Halt::Abandon => RunOutcome::Abandoned(run.into_sources(), calls),
-        Halt::Split(cause) => RunOutcome::Split(cause, run.into_sources(), calls),
-        Halt::Rerun => run.rerun(calls),
+        Halt::Abandon => RunOutcome::Abandoned(calls),
+        Halt::Split(cause) => RunOutcome::Split(cause, calls),
+        Halt::Rerun => RunOutcome::Rerun(calls),
     };
     ran.map(Some, DeduplicationError::Inner)
 }
 
 /// The cut before call `index` of `run`, if any.
 fn cut_before<P>(run: &RunRecords<P>, index: usize, gate: RunView<'_>) -> Option<Cut> {
-    if index >= run.calls() {
+    if index >= run.calls {
         Some(Cut::Failed)
     } else if run.draining() {
         Some(Cut::Draining)

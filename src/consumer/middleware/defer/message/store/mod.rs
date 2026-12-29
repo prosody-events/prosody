@@ -20,6 +20,7 @@ pub mod tests;
 
 use crate::error::ClassifyError;
 use crate::{Key, Offset};
+use smallvec::SmallVec;
 use std::error::Error;
 use std::future::Future;
 
@@ -97,6 +98,43 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
             } else {
                 self.delete_key(key).await?;
                 Ok(MessageRetryCompletionResult::Completed)
+            }
+        }
+    }
+
+    /// Returns up to `limit` consecutive queue entries after the head, in
+    /// offset order. Stores without this optimization retry only the head.
+    fn offsets_after(
+        &self,
+        _key: &Key,
+        _head: Offset,
+        _limit: usize,
+    ) -> impl Future<Output = Result<SmallVec<[Offset; 16]>, Self::Error>> + Send {
+        async { Ok(SmallVec::new()) }
+    }
+
+    /// Removes a committed prefix. The caller holds the key from the read
+    /// of the head through this write. No uncommitted offset may intervene.
+    fn complete_through(
+        &self,
+        key: &Key,
+        first: Offset,
+        last: Offset,
+    ) -> impl Future<Output = Result<MessageRetryCompletionResult, Self::Error>> + Send {
+        async move {
+            let mut offset = first;
+            loop {
+                let result = self.complete_retry_success(key, offset).await?;
+                if offset == last || result == MessageRetryCompletionResult::Completed {
+                    return Ok(result);
+                }
+                let Some((next, _)) = self.get_next_deferred_message(key).await? else {
+                    return Ok(MessageRetryCompletionResult::Completed);
+                };
+                if next <= offset || next > last {
+                    return Ok(result);
+                }
+                offset = next;
             }
         }
     }
