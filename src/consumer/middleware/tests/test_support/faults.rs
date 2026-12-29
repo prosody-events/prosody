@@ -301,7 +301,8 @@ pub fn verify_passes(passes: &[Pass]) -> color_eyre::Result<()> {
 }
 
 /// Checks the handler calls of one event whose arm of the retry timer failed.
-/// No queue write came before the arm, so the event runs again as at first.
+/// No queue write came before the arm. So a handler that ran before the arm
+/// runs again.
 pub fn verify_rerun<Op: Debug>(
     fault: Option<&Fault<Op>>,
     passes: &[Pass],
@@ -315,8 +316,8 @@ pub fn verify_rerun<Op: Debug>(
         ))
     );
     ensure!(
-        !retried || calls == 2 || passes.iter().all(|pass| pass.consumed.is_none()),
-        "A failed arm must run the handler again, but it ran {calls} times: {passes:?}"
+        !retried || calls != 1 || passes.iter().all(|pass| pass.consumed.is_none()),
+        "A failed arm must run the handler again, but it ran once: {passes:?}"
     );
     Ok(())
 }

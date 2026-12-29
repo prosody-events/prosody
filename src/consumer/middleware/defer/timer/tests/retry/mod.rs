@@ -193,8 +193,10 @@ impl Fixture {
         context.reassign();
 
         let committed = committed.load(Ordering::SeqCst) == 1;
-        if !committed {
-            // The source fires again after redelivery.
+        let replaced = trigger.timer_type == TimerType::DeferredTimer
+            && !(self.timers.durable_scheduled(TimerType::DeferredTimer)).is_empty();
+        // The source fires again after redelivery, unless the retry replaced it.
+        if !committed && !replaced {
             context.schedule(trigger.time, trigger.timer_type).await?;
         }
         let (seen, value) = model.apply(&self.instants, &step, &trigger, index);
