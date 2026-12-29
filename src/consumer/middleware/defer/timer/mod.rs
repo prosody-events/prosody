@@ -9,7 +9,8 @@
 //! Timer defer follows the same pattern as message defer:
 //! - Failed timers are stored in `deferred_timers` table
 //! - `DeferredTimer` triggers retry without blocking the key
-//! - New timers queue behind failed ones (preserving order)
+//! - A timer that fires on a deferred key queues behind the failed ones, so the
+//!   order stays
 //! - Keys are unblocked between retry attempts
 //!
 //! # Key Differences from Message Defer

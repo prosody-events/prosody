@@ -11,7 +11,6 @@ use super::types::{
 use super::{HandlerOutcome, TEST_RUNTIME, TestHarness};
 use crate::Key;
 use crate::consumer::DemandType;
-use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::defer::calculate_backoff;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
@@ -294,13 +293,10 @@ async fn execute_application_timer(
         }
     }
 
-    let result = harness
-        .handler
-        .on_timer(harness.context().clone(), trigger, DemandType::Normal)
-        .await;
+    let succeeded = harness.fire(trigger, DemandType::Normal).await;
 
     // Verify result matches expectation
-    verify_application_timer_result(&event.outcome, result.is_ok())
+    verify_application_timer_result(&event.outcome, succeeded)
 }
 
 fn verify_application_timer_result(
@@ -370,13 +366,10 @@ async fn execute_deferred_timer(
         }
     }
 
-    let result = harness
-        .handler
-        .on_timer(harness.context().clone(), trigger, demand)
-        .await;
+    let succeeded = harness.fire(trigger, demand).await;
 
     // Verify result matches expectation
-    verify_deferred_timer_result(&event.outcome, result.is_ok())
+    verify_deferred_timer_result(&event.outcome, succeeded)
 }
 
 fn verify_deferred_timer_result(

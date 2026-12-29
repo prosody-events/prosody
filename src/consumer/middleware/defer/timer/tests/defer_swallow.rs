@@ -1,7 +1,7 @@
 use super::*;
 use crate::consumer::EventHandler;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::defer::timer::handler::TimerDeferOutput;
+use crate::consumer::middleware::defer::timer::handler::{Completion, TimerDeferOutput};
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::tests::test_support::{
     BypassedHandler, MockEventContext, RecordingTimer, ScriptedHandler, StagingHook,
@@ -192,6 +192,12 @@ impl TimerDeferStore for TableStore {
 type TableOut = TimerDeferOutput<(), TestError>;
 type TableErr = DeferError<TestError, TestError>;
 
+/// The output of a successful retry.
+fn reloaded() -> TableOut {
+    let time = CompactDateTime::from(1000_u32);
+    TimerDeferOutput::Reloaded((), Completion::new(Arc::from("key"), time, 0))
+}
+
 /// The settlement classification table for the timer-defer wrapper:
 /// every Output and error variant, over a `Final` leaf so delegation is
 /// observable against the `Bypassed` rows. The `Inner`/`Handler`
@@ -207,6 +213,11 @@ fn settlement_classification_table() {
         (
             "Inner delegates to the leaf's Final",
             Ok(TimerDeferOutput::Inner(())),
+            Settlement::Final,
+        ),
+        (
+            "Reloaded delegates to the leaf's Final",
+            Ok(reloaded()),
             Settlement::Final,
         ),
         (
@@ -256,15 +267,17 @@ fn settlement_classification_table() {
 
 /// Delegation proof for the timer-defer wrapper: over a
 /// `Bypassed`-classifying probe leaf, the delegating rows (`Inner`,
-/// `Handler`) stay `Bypassed` — a wrapper hardcoding `Final` on them
+/// `Reloaded`, `Handler`) stay `Bypassed` — a wrapper hardcoding `Final` on them
 /// fails this test.
 #[test]
 fn settlement_table_delegates() {
     type Probe = TimerDeferHandler<BypassedHandler, TableStore, AlwaysDefer>;
 
     let inner: Result<TableOut, TableErr> = Ok(TimerDeferOutput::Inner(()));
+    let retried: Result<TableOut, TableErr> = Ok(reloaded());
     let handler: Result<TableOut, TableErr> =
         Err(DeferError::Handler(TestError(ErrorCategory::Permanent)));
     assert_eq!(Probe::settlement(inner.as_ref()), Settlement::Bypassed);
+    assert_eq!(Probe::settlement(retried.as_ref()), Settlement::Bypassed);
     assert_eq!(Probe::settlement(handler.as_ref()), Settlement::Bypassed);
 }

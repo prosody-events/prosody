@@ -15,6 +15,7 @@ use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::{HandlerOutcome, OutcomeError, OutcomeSlot};
 use crate::consumer::middleware::{DispatchProof, FallibleHandler};
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::SpanRelation;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::tests::support::UnavailableState;
@@ -42,7 +43,8 @@ mod defer_swallow;
 mod faults;
 mod integration;
 mod properties;
-mod replay;
+/// A retry keeps its queue entry until its commit.
+mod retry;
 mod source;
 mod store;
 mod types;
@@ -209,8 +211,6 @@ type AmbientPair = (Option<Id>, Option<Id>);
 #[derive(Clone, Default)]
 struct OutcomeHandler {
     outcome: OutcomeSlot,
-    schedules: Vec<CompactDateTime>,
-    commit: bool,
     timer_calls: Arc<Mutex<Vec<(Key, DemandType)>>>,
     /// Pairs observed inside each `on_timer` call — pins that dispatch
     /// entered the trigger's span.
@@ -285,30 +285,21 @@ impl FallibleHandler for OutcomeHandler {
         ready(Ok(()))
     }
 
+    /// The body runs when the call is polled, so it records the ambient span.
     async fn on_timer<C>(
         &self,
-        context: C,
+        _context: C,
         trigger: Trigger,
         demand: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        use OutcomeError::Transient;
-        for &time in &self.schedules {
-            context
-                .schedule(time, TimerType::Application)
-                .await
-                .map_err(|_| Transient)?;
-        }
-        if self.commit {
-            context.commit().await.map_err(|_| Transient)?;
-        }
         self.timer_calls.lock().push((trigger.key.clone(), demand));
         self.ambient_pairs
             .lock()
             .push((tracing::Span::current().id(), trigger.span().id()));
-        self.take_outcome().into_result()
+        ready(self.take_outcome().into_result()).await
     }
 
     async fn shutdown(self) {}
@@ -408,6 +399,24 @@ impl TestHarness {
             contexts,
             failable_store,
         })
+    }
+
+    /// Fires `trigger`, and then calls the hook that settle calls: a success
+    /// or a permanent error commits the source. Returns whether the timer
+    /// succeeded.
+    async fn fire(&self, trigger: Trigger, demand_type: DemandType) -> bool {
+        let context = self.context.clone();
+        let result = self
+            .handler
+            .on_timer(context.clone(), trigger, demand_type)
+            .await;
+        let failure = result.as_ref().err().map(ClassifyError::classify_error);
+        if matches!(failure, None | Some(ErrorCategory::Permanent)) {
+            self.handler.after_commit(context, result).await;
+        } else {
+            self.handler.after_abort(context, result).await;
+        }
+        failure.is_none()
     }
 
     #[must_use]
