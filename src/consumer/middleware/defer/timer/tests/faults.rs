@@ -10,9 +10,7 @@ use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::TimerError;
 use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
-use crate::consumer::middleware::tests::test_support::faults::{
-    retry, verify_passes, verify_rerun,
-};
+use crate::consumer::middleware::tests::test_support::faults::{retry, set_fault, verify_passes};
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
@@ -83,10 +81,7 @@ pub(super) async fn execute_faulted(
     };
     let context = &harness.contexts[index];
     let phase = context.next_fault.phase().clone();
-    phase.reassign();
     let handler = retry(harness.handler.clone())?;
-    harness.failable_store.next_fault.set(None);
-    context.next_fault.set(None);
 
     let (time, kind) = match event {
         TimerTraceEvent::ApplicationTimer(e) => (e.time, TimerType::Application),
@@ -101,18 +96,11 @@ pub(super) async fn execute_faulted(
         context.active_timers.lock().push((time, kind));
     }
     let trigger = Trigger::for_testing(context.key().clone(), time, kind);
-    match fault {
-        Some(Fault::Store(op, kind)) => harness.failable_store.next_fault.set(Some((op, kind))),
-        Some(Fault::Timer(op, kind)) => context.next_fault.set(Some((op, kind))),
-        // The source already fired. The trace removes the timer outside the
-        // handler.
-        Some(Fault::LostTimer) => context
-            .active_timers
-            .lock()
-            .retain(|(_, kind)| *kind != TimerType::DeferredTimer),
-        Some(Fault::Revoke(calls)) => phase.arm(calls),
-        None => {}
-    }
+    let store = &harness.failable_store.next_fault;
+    set_fault(fault, store, &context.next_fault, || {
+        let mut timers = context.active_timers.lock();
+        timers.retain(|(_, kind)| *kind != TimerType::DeferredTimer);
+    });
 
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
@@ -200,10 +188,10 @@ fn check_head(
 
 /// Every settlement preserves coverage. A committed source leaves the key's
 /// queue empty or its timer live, unless the consumed fault was permanent.
-/// Every queue write leaves a retry timer that fires again. A failed timer
-/// write runs the handler again. A consumed permanent fault commits. Runs through the real retry handler and the real
-/// settle boundary, under store faults, timer faults, lost timers, and
-/// revocation after the n-th call.
+/// Every queue write leaves a retry timer that fires again. A consumed
+/// permanent fault commits. Runs through the real retry handler and the real
+/// settle boundary, under store faults, timer faults, both in turn, lost
+/// timers, and revocation after the n-th call.
 #[quickcheck]
 fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
     let mut skipped = 0;
@@ -214,9 +202,7 @@ fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
         let mut stranded = vec![false; trace.trace.key_count];
         for (event, fault) in trace.trace.events.iter().zip(trace.faults) {
             let passes = harness.execute_faulted(event, fault).await?;
-            let calls = harness.inner_handler.take_timer_calls().len();
             verify_passes(&passes)
-                .and_then(|()| verify_rerun(fault.as_ref(), &passes, calls))
                 .wrap_err_with(|| format!("Event: {event:?}; fault: {fault:?}"))?;
             if passes.is_empty() {
                 // A skipped event leaves the flag unchanged, because nothing

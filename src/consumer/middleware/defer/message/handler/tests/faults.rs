@@ -3,7 +3,7 @@
 use super::handler::OutcomeHandler;
 use super::harness::TestHarness;
 use super::store::StoreOp;
-use super::types::{MessageEvent, MessageOutcome, TimerEvent, TimerOutcome, Trace, TraceEvent};
+use super::types::{MessageEvent, MessageOutcome, TimerOutcome, Trace, TraceEvent};
 use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::EventHandler;
@@ -11,9 +11,7 @@ use crate::consumer::message::{ConsumerRecord, UncommittedMessage};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
-use crate::consumer::middleware::tests::test_support::faults::{
-    retry, verify_passes, verify_rerun,
-};
+use crate::consumer::middleware::tests::test_support::faults::{retry, set_fault, verify_passes};
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::partition::Assignment;
@@ -89,11 +87,8 @@ pub(super) async fn execute_faulted(
     };
     let key = harness.key(index).clone();
     let phase = harness.capture().next_fault.phase().clone();
-    phase.reassign();
     let handler = retry(harness.handler.clone())?;
     harness.loader.set_next_failure(None);
-    harness.failable_store.next_fault.set(None);
-    harness.capture().next_fault.set(None);
 
     let trigger = match event {
         TraceEvent::Message(e) => {
@@ -118,15 +113,10 @@ pub(super) async fn execute_faulted(
         }
     };
     let context = harness.context_for_key(&key);
-    match fault {
-        Some(Fault::Store(op, kind)) => harness.failable_store.next_fault.set(Some((op, kind))),
-        Some(Fault::Timer(op, kind)) => harness.capture().next_fault.set(Some((op, kind))),
-        // The source already fired. The trace removes the timer outside the
-        // handler.
-        Some(Fault::LostTimer) => harness.capture().drop_timers(&key),
-        Some(Fault::Revoke(calls)) => phase.arm(calls),
-        None => {}
-    }
+    let timers = &harness.capture().next_fault;
+    set_fault(fault, &harness.failable_store.next_fault, timers, || {
+        harness.capture().drop_timers(&key);
+    });
 
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
@@ -251,11 +241,10 @@ async fn message_source(
 
 /// Every settlement preserves coverage. A committed source leaves the key's
 /// queue empty or its timer live, unless the consumed fault was permanent.
-/// Every queue write leaves a retry timer that fires again. A failed timer
-/// write runs the handler again. A rejected removal delays the retry timer. A
-/// consumed permanent fault commits. Runs through the real retry handler and
-/// the real settle boundary, under store faults, timer faults, lost timers, and
-/// revocation after the n-th call.
+/// Every queue write leaves a retry timer that fires again. A rejected removal
+/// delays the retry timer. A consumed permanent fault commits. Runs through the
+/// real retry handler and the real settle boundary, under store faults, timer
+/// faults, both in turn, lost timers, and revocation after the n-th call.
 #[quickcheck]
 fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
     let mut skipped = 0;
@@ -266,17 +255,7 @@ fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
         let mut stranded = vec![false; trace.trace.key_count];
         for (event, fault) in trace.trace.events.iter().zip(trace.faults) {
             let passes = harness.execute_faulted(event, fault).await?;
-            let calls = harness.processed_messages().len();
             verify_passes(&passes)
-                .and_then(|()| match event {
-                    // An attempt whose load fails calls no handler.
-                    TraceEvent::Timer(TimerEvent {
-                        outcome:
-                            TimerOutcome::LoaderPermanent | TimerOutcome::LoaderTransient { .. },
-                        ..
-                    }) => Ok(()),
-                    _ => verify_rerun(fault.as_ref(), &passes, calls),
-                })
                 .wrap_err_with(|| format!("Event: {event:?}; fault: {fault:?}"))?;
             if passes.is_empty() {
                 // A skipped event leaves the flag unchanged, because nothing

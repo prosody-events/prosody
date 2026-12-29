@@ -16,8 +16,7 @@
 //!
 //! A key with a non-empty queue has a retry timer. A dispatch replaces its
 //! source timer only after it knows the outcome, so a retry with a terminal
-//! error leaves its source as the retry timer. A retry timer without a delay
-//! means a new head: a first deferral, or the end of an entry.
+//! error leaves its source as the retry timer.
 //!
 //! # Modules
 //!
