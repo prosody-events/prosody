@@ -16,6 +16,7 @@ use crate::consumer::middleware::tests::test_support::faults::{
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
+use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use color_eyre::eyre::WrapErr;
 use color_eyre::eyre::{bail, ensure};
@@ -134,6 +135,7 @@ pub(super) async fn execute_faulted(
             },
         };
         harness.inner_handler.set_outcome(outcome);
+        let before = harness.store.get_next_deferred_timer(context.key()).await?;
         let (timer, committed, _) = RecordingTimer::new(trigger.clone());
         EventHandler::on_timer(&handler, context.clone(), timer, DemandType::Normal).await;
         let consumed = phase.take_consumed();
@@ -148,6 +150,13 @@ pub(super) async fn execute_faulted(
                 .active_timers
                 .lock()
                 .retain(|entry| *entry != (time, TimerType::DeferredTimer));
+        }
+        if !committed && let Some((prior, _)) = before {
+            check_head(
+                event,
+                prior.time,
+                head.as_ref().map(|(trigger, _)| trigger.time),
+            )?;
         }
         passes.push(Pass {
             consumed,
@@ -167,6 +176,26 @@ pub(super) async fn execute_faulted(
         bail!("{op:?} left a non-empty queue without a retry timer that fires again");
     }
     Ok(passes)
+}
+
+/// An aborted attempt can defer an earlier timer. Only a permanent failure can
+/// discard the previous head.
+fn check_head(
+    event: &TimerTraceEvent,
+    prior: CompactDateTime,
+    head: Option<CompactDateTime>,
+) -> color_eyre::Result<()> {
+    let discards = match event {
+        TimerTraceEvent::ApplicationTimer(e) => {
+            matches!(e.outcome, ApplicationTimerOutcome::Permanent)
+        }
+        TimerTraceEvent::DeferredTimer(e) => matches!(e.outcome, DeferredTimerOutcome::Permanent),
+    };
+    ensure!(
+        discards || head.is_some_and(|time| time <= prior),
+        "An aborted source must keep its queue head"
+    );
+    Ok(())
 }
 
 /// Every settlement preserves coverage. A committed source leaves the key's

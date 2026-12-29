@@ -32,8 +32,8 @@ use crossbeam_utils::CachePadded;
 use educe::Educe;
 use futures::Stream;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::spawn;
 use tokio::task::JoinHandle;
@@ -186,9 +186,6 @@ pub struct PartitionManager {
     /// The partition number this manager handles
     partition: Partition,
 
-    /// First offset taken from the Kafka queue, before any permit wait.
-    first: Arc<OnceLock<Offset>>,
-
     /// Tracks offset commits and processing progress
     #[educe(Debug(ignore))]
     offsets: Progress,
@@ -219,7 +216,7 @@ impl PartitionManager {
         records: R,
     ) -> Self
     where
-        R: FnOnce(Arc<OnceLock<Offset>>) -> Q,
+        R: FnOnce(OffsetTracker) -> Q,
         Q: Stream<Item = ConsumerRecord<P>> + Send + 'static,
         T: EventHandler<Payload = P> + Send + Sync + 'static,
         D: Strategy<T>,
@@ -248,10 +245,9 @@ impl PartitionManager {
 
         // Spawn the background task for message handling
         let partition_info = PartitionInfo { topic, partition };
-        let first = Arc::default();
         let context = PartitionContext {
             offsets: offsets.clone(),
-            records: records(Arc::clone(&first)),
+            records: records(offsets.clone()),
             heartbeats: heartbeats.clone(),
             assignment: assignment.clone(),
         };
@@ -269,7 +265,6 @@ impl PartitionManager {
         Self {
             topic,
             partition,
-            first,
             offsets: progress,
             heartbeats,
             assignment,
@@ -312,7 +307,7 @@ impl PartitionManager {
     pub(super) fn resume_offset(&self) -> Option<Offset> {
         self.watermark()
             .map(|offset| offset + 1)
-            .or_else(|| self.first.get().copied())
+            .or_else(|| self.offsets.first.get().copied())
     }
 
     /// Records that `release` ends the assignment, and starts the drain. Call
