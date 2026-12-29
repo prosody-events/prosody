@@ -10,6 +10,7 @@ use color_eyre::eyre::{Result, bail, ensure};
 use futures::Stream;
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
+use rdkafka::error::{KafkaError, KafkaResult};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::iter::{empty, once};
@@ -91,11 +92,12 @@ impl Admitted {
     /// Polls the stream once and checks every invariant.
     fn read<S>(&mut self, stream: Pin<&mut S>, queue: &Queue, permits: usize) -> Result<()>
     where
-        S: Stream<Item = (u64, OwnedSemaphorePermit)>,
+        S: Stream<Item = KafkaResult<(u64, OwnedSemaphorePermit)>>,
     {
         let mut context = Context::from_waker(Waker::noop());
         match stream.poll_next(&mut context) {
-            Poll::Ready(Some((record, permit))) => {
+            Poll::Ready(Some(result)) => {
+                let (record, permit) = result?;
                 ensure!(
                     record == self.yielded,
                     "yielded {record}, expected {}",
@@ -128,10 +130,26 @@ impl Admitted {
 /// poll. The final drain then stalls behind a notification that never comes.
 #[quickcheck]
 fn prop_admit_reads_each_record_once_in_order(ops: Vec<Op>, permits: u8) -> Result<()> {
-    let permits = usize::from(permits % 4 + 1);
+    let capacity = permits % 4 + 1;
+    let permits = usize::from(capacity);
     let semaphore = Arc::new(Semaphore::new(permits));
     let queue = Queue::default();
-    let mut stream = pin!(admit(|| queue.poll(), &queue.ready, &semaphore));
+    let mut eof = Some(Err(KafkaError::PartitionEOF(0)));
+    let poll = || eof.take().or_else(|| queue.poll().map(Ok));
+    let mut stream = pin!(admit(poll, &queue.ready, &semaphore));
+
+    // Other partitions own all permits when the first EOF arrives.
+    let held = semaphore.try_acquire_many(u32::from(capacity))?;
+    let mut context = Context::from_waker(Waker::noop());
+    ensure!(
+        matches!(
+            stream.as_mut().poll_next(&mut context),
+            Poll::Ready(Some(Err(KafkaError::PartitionEOF(0_i32))))
+        ),
+        "EOF waited for a data permit"
+    );
+    drop(held);
+
     let mut admitted = Admitted::default();
 
     for op in ops {

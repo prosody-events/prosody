@@ -22,7 +22,6 @@ use futures::stream::FuturesUnordered;
 use opentelemetry::global::meter;
 use rdkafka::Offset;
 use rdkafka::config::RDKafkaLogLevel;
-use rdkafka::consumer::base_consumer::PartitionQueue;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, Rebalance};
 use rdkafka::error::{KafkaError, KafkaResult};
 use rdkafka::{ClientConfig, ClientContext, Statistics};
@@ -38,7 +37,7 @@ use tokio::sync::{Semaphore, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::consumer::partition::{PartitionConfiguration, PartitionManager, Strategy};
-use crate::consumer::source::Reader;
+use crate::consumer::source::{Input, Reader};
 use crate::consumer::statistics::KafkaMetrics;
 use crate::consumer::{
     ConsumerConfiguration, ConsumerError, EventHandler, HandlerProvider, Managers,
@@ -96,7 +95,7 @@ pub(super) trait MakeManager: Send + Sync + 'static {
         &self,
         topic: Topic,
         partition: Partition,
-        queue: PartitionQueue<Ctx>,
+        queue: Input<Ctx>,
     ) -> PartitionManager;
 }
 
@@ -129,13 +128,13 @@ where
         &self,
         topic: Topic,
         partition: Partition,
-        queue: PartitionQueue<Ctx>,
+        queue: Input<Ctx>,
     ) -> PartitionManager {
         let handler = self
             .handler_provider
             .handler_for_partition(topic, partition);
-        PartitionManager::new(self.config.clone(), handler, topic, partition, |first| {
-            self.reader.read(queue, first)
+        PartitionManager::new(self.config.clone(), handler, topic, partition, |offsets| {
+            self.reader.read(queue, offsets)
         })
     }
 }
@@ -320,7 +319,7 @@ impl<F: MakeManager> Context<F> {
                 warn!(%topic, partition, offset, "cannot rewind partition, will retry. {error:#}");
                 continue;
             }
-            let Some(queue) = consumer.split_partition_queue(&topic, partition) else {
+            let Some(queue) = Input::split(consumer, topic, partition) else {
                 error!(%topic, partition, "cannot split partition queue, will retry");
                 continue;
             };
@@ -405,7 +404,7 @@ impl<F: MakeManager> ConsumerContext for Context<F> {
                     // Split only a vacant partition. Two handles to one queue
                     // share its callback, and a drop of either handle disables
                     // it.
-                    let Some(queue) = consumer.split_partition_queue(&topic, partition) else {
+                    let Some(queue) = Input::split(&consumer, topic, partition) else {
                         error!("cannot split the queue of {topic}:{partition}");
                         continue;
                     };
