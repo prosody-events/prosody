@@ -211,6 +211,20 @@ where
         self.load(topic, partition, offset, PermitMode::Available)
     }
 
+    async fn prefetch(&self, topic: Topic, partition: Partition, offset: Offset) {
+        let coordinates = (topic, partition, offset);
+        if self.memory.contains_key(&coordinates) {
+            return;
+        }
+        let Ok(_permit) = self.semaphore.try_acquire() else {
+            return;
+        };
+        // A speculative miss must never start a Kafka fetch.
+        if let Some(record) = self.tier.get(coordinates).await {
+            self.memory.insert(coordinates, record);
+        }
+    }
+
     async fn cache_record(&self, record: DecodedRecord<B::Payload>) {
         let meta = record.meta();
         self.memory

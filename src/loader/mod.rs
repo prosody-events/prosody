@@ -24,7 +24,7 @@ use crate::error::ClassifyError;
 use crate::otel::SpanRelation;
 use crate::{Offset, Partition, Topic, related_span};
 use std::error::Error as StdError;
-use std::future::Future;
+use std::future::{Future, ready};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::Span;
@@ -109,6 +109,17 @@ pub trait MessageLoader: Send + Sync + Clone {
         partition: Partition,
         offset: Offset,
     ) -> impl Future<Output = Result<ConsumerRecord<Self::Payload>, Self::Error>> + Send;
+
+    /// Warms the memory cache if a permit is available. The caller can
+    /// cancel this hint at any time. A later load still checks the record.
+    fn prefetch(
+        &self,
+        _topic: Topic,
+        _partition: Partition,
+        _offset: Offset,
+    ) -> impl Future<Output = ()> + Send {
+        ready(())
+    }
 
     /// Writes a record through every cache tier, so that a later load of its
     /// coordinates does not need the source of truth.

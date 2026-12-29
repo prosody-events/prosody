@@ -10,6 +10,7 @@ use crate::consumer::middleware::defer::message::store::{
     MessageDeferStore, MessageRetryCompletionResult,
 };
 use crate::{Key, Offset};
+use std::future::ready;
 use tracing::{debug, instrument};
 
 impl MessageDeferStore for CassandraMessageDeferStore {
@@ -45,6 +46,17 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         key: &Key,
         offset: Offset,
     ) -> Result<MessageRetryCompletionResult, Self::Error> {
+        self.complete_with_prefetch(key, offset, |_| ready(()))
+            .await
+    }
+
+    #[instrument(level = "debug", skip(self, prefetch), err(level = "warn"))]
+    async fn complete_with_prefetch<F: Future<Output = ()> + Send>(
+        &self,
+        key: &Key,
+        offset: Offset,
+        prefetch: impl FnOnce(Offset) -> F + Send,
+    ) -> Result<MessageRetryCompletionResult, Self::Error> {
         let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
         let ttl = self.store.base_ttl();
 
@@ -74,10 +86,15 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                         key.as_ref(),
                     ),
                 );
-                self.cache
-                    .write(key, next, write)
-                    .await
-                    .map_err(CassandraStoreError::from)?;
+                // Cancel a slow read as soon as the write ends.
+                let update = self.cache.write(key, next, write);
+                tokio::pin!(update);
+                tokio::select! {
+                    biased;
+                    () = prefetch(next_offset) => update.await,
+                    result = &mut update => result,
+                }
+                .map_err(CassandraStoreError::from)?;
                 Ok(MessageRetryCompletionResult::MoreMessages)
             } else {
                 self.delete_key(key).await?;

@@ -1,4 +1,5 @@
 use super::*;
+use std::future::pending;
 
 /// Build a fresh store and seed a unique key into the pre-migration
 /// (legacy) shape: `clustering` offsets with `next_offset = NULL` and the
@@ -77,9 +78,15 @@ async fn test_legacy_append_on_legacy_partition() -> color_eyre::Result<()> {
 async fn test_legacy_complete_retry_at_min() -> color_eyre::Result<()> {
     let (store, k) = seeded_legacy(&[5, 10], Some(2)).await?;
 
+    let mut hinted = None;
+    let hint = &mut hinted;
     let result = store
-        .complete_retry_success(&k, Offset::from(5_i64))
+        .complete_with_prefetch(&k, 5, |next| async move {
+            *hint = Some(next);
+            pending::<()>().await;
+        })
         .await?;
+    assert_eq!(hinted, Some(10));
     assert_eq!(result, MessageRetryCompletionResult::MoreMessages);
 
     assert_next_offset(&store, &k, Some(10)).await?;

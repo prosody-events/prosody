@@ -101,6 +101,18 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
         }
     }
 
+    /// Completes a retry like [`Self::complete_retry_success`]. A store that
+    /// knows the next offset can start one cache read during the write.
+    /// The hint gives no guarantee that the write succeeds.
+    fn complete_with_prefetch<F: Future<Output = ()> + Send>(
+        &self,
+        key: &Key,
+        offset: Offset,
+        _prefetch: impl FnOnce(Offset) -> F + Send,
+    ) -> impl Future<Output = Result<MessageRetryCompletionResult, Self::Error>> + Send {
+        self.complete_retry_success(key, offset)
+    }
+
     /// Increments retry count after failed attempt; returns new count.
     fn increment_retry_count(
         &self,

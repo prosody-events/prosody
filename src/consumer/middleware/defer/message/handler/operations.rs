@@ -97,7 +97,9 @@ where
     {
         let result = self
             .store
-            .complete_retry_success(message_key, offset)
+            .complete_with_prefetch(message_key, offset, |next| {
+                self.loader.prefetch(self.topic, self.partition, next)
+            })
             .await
             .map_err(DeferError::Store)?;
 

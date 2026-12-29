@@ -252,3 +252,36 @@ fn load_span_connects_to_producer_context() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn prefetch_uses_only_spare_capacity_and_the_durable_tier() {
+    QuickCheck::new().quickcheck(ModelProperty(|record: ArbRecord| {
+        TEST_RUNTIME.block_on(async {
+            let topic = Topic::from("orders");
+            let record = record.decoded(topic, 0);
+            let tier = MemoryTier::new();
+            let source = OracleBackstop::new(vec![]);
+            let loader = TieredLoader::from_parts(
+                tier.clone(),
+                source.clone(),
+                MEMORY_CAPACITY,
+                1,
+                None,
+                SpanRelation::default(),
+            );
+            let held = loader.semaphore.acquire().await?;
+            loader.prefetch(topic, 0, 0).await;
+            assert_eq!(tier.reads.load(Ordering::Relaxed), 0);
+            drop(held);
+
+            loader.prefetch(topic, 0, 0).await;
+            tier.put(&record).await;
+            loader.prefetch(topic, 0, 0).await;
+            loader.prefetch(topic, 0, 0).await;
+            let answer = loader.try_load_message(topic, 0, 0).await?;
+            assert_eq!(tier.reads.load(Ordering::Relaxed), 2);
+            assert_eq!(source.fetches.load(Ordering::Relaxed), 0);
+            Ok(same(&answer, &record, None))
+        })
+    }));
+}
