@@ -12,6 +12,13 @@
 //! This maintains per-key ordering (critical for Kafka semantics) while
 //! allowing cross-key parallelism during retry delays.
 //!
+//! # Retry timers
+//!
+//! A key with a non-empty queue has a retry timer. A dispatch replaces its
+//! source timer only after it knows the outcome, so a retry with a terminal
+//! error leaves its source as the retry timer. A retry timer without a delay
+//! means a new head: a first deferral, or the end of an entry.
+//!
 //! # Modules
 //!
 //! - `segment`: Partition identity (`UUIDv5` of `topic/partition:group`)
@@ -44,6 +51,12 @@ pub use decider::{DeferralDecider, FailureTracker};
 pub use error::{CassandraDeferStoreError, DeferInitError};
 pub use message::MessageDeferMiddleware;
 pub use timer::{TimerDeferMiddleware, TimerDeferProvider};
+
+/// Proof that a dispatch stored a retry timer that covers the queue. Only
+/// `schedule_retry_timer` of each handler makes it, and the removal of a
+/// finished entry needs it.
+#[derive(Debug)]
+pub(super) struct Covered(());
 
 // ============================================================================
 // Utility Functions

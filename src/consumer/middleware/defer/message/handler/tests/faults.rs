@@ -3,19 +3,23 @@
 use super::handler::OutcomeHandler;
 use super::harness::TestHarness;
 use super::store::StoreOp;
-use super::types::{MessageEvent, MessageOutcome, TimerOutcome, Trace, TraceEvent};
+use super::types::{MessageEvent, MessageOutcome, TimerEvent, TimerOutcome, Trace, TraceEvent};
+use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedMessage};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
-use crate::consumer::middleware::tests::test_support::faults::{retry, verify_passes};
+use crate::consumer::middleware::tests::test_support::faults::{
+    retry, verify_passes, verify_rerun,
+};
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::loader::MessageLoader;
+use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use color_eyre::eyre::WrapErr;
 use color_eyre::eyre::{bail, ensure, eyre};
@@ -128,8 +132,8 @@ pub(super) async fn execute_faulted(
     for _ in 0_u8..2 {
         phase.fire(trigger.as_ref().map(|source| source.time));
         let before = harness.store().get_next_deferred_message(&key).await?;
-        let mut tracker = None;
-        let mut timer_commits = None;
+        let started = CompactDateTime::now()?;
+        let (mut tracker, mut timer_commits) = (None, None);
         match event {
             TraceEvent::Message(e) => {
                 let (source, offsets) = message_source(harness, e).await?;
@@ -162,6 +166,9 @@ pub(super) async fn execute_faulted(
         }
         if !committed && let Some((prior, _)) = before {
             check_head(event, prior, head)?;
+        }
+        if consumed.is_some() && matches!(fault, Some(Fault::Store(StoreOp::Remove, _))) {
+            check_delay(harness, &key, [before, head], started)?;
         }
         passes.push(Pass {
             consumed,
@@ -200,6 +207,23 @@ fn check_head(event: &TraceEvent, prior: i64, head: Option<(i64, u32)>) -> color
     Ok(())
 }
 
+/// A rejected removal that keeps the queue head delays its next run. `heads`
+/// is the head before and after a dispatch that began at `started`.
+fn check_delay(
+    harness: &TestHarness,
+    key: &Key,
+    heads: [Option<(i64, u32)>; 2],
+    started: CompactDateTime,
+) -> color_eyre::Result<()> {
+    let [before, after] = heads.map(|head| head.map(|(offset, _)| offset));
+    let due = harness.capture().get_timer_time(key);
+    ensure!(
+        before != after || due.is_some_and(|time| time > started),
+        "A rejected removal left the retry timer at {due:?}, with no delay"
+    );
+    Ok(())
+}
+
 /// Attaches a real offset guard to the message source.
 async fn message_source(
     harness: &TestHarness,
@@ -227,9 +251,10 @@ async fn message_source(
 
 /// Every settlement preserves coverage. A committed source leaves the key's
 /// queue empty or its timer live, unless the consumed fault was permanent.
-/// Every queue write leaves a retry timer that fires again. A consumed
-/// permanent fault commits. Runs through the real retry handler and the real
-/// settle boundary, under store faults, timer faults, lost timers, and
+/// Every queue write leaves a retry timer that fires again. A failed timer
+/// write runs the handler again. A rejected removal delays the retry timer. A
+/// consumed permanent fault commits. Runs through the real retry handler and
+/// the real settle boundary, under store faults, timer faults, lost timers, and
 /// revocation after the n-th call.
 #[quickcheck]
 fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
@@ -241,7 +266,17 @@ fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
         let mut stranded = vec![false; trace.trace.key_count];
         for (event, fault) in trace.trace.events.iter().zip(trace.faults) {
             let passes = harness.execute_faulted(event, fault).await?;
+            let calls = harness.processed_messages().len();
             verify_passes(&passes)
+                .and_then(|()| match event {
+                    // An attempt whose load fails calls no handler.
+                    TraceEvent::Timer(TimerEvent {
+                        outcome:
+                            TimerOutcome::LoaderPermanent | TimerOutcome::LoaderTransient { .. },
+                        ..
+                    }) => Ok(()),
+                    _ => verify_rerun(fault.as_ref(), &passes, calls),
+                })
                 .wrap_err_with(|| format!("Event: {event:?}; fault: {fault:?}"))?;
             if passes.is_empty() {
                 // A skipped event leaves the flag unchanged, because nothing

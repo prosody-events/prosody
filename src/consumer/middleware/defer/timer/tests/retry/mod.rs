@@ -76,7 +76,7 @@ struct Fixture {
 /// - A timer that the handler schedules stays in the timer store until it
 ///   fires. It never joins the queue early.
 /// - A queue with an entry always has a retry timer. A failed removal delays
-///   that timer.
+///   that timer. A retry that ends with no outcome leaves only its own timer.
 /// - A failed `dequeue` keeps the promoted state.
 #[test]
 fn prop_a_retry_keeps_its_entry_until_its_commit() {
@@ -205,7 +205,8 @@ impl Fixture {
         );
         ensure!(
             committed
-                == (seen.ran.is_none() || !matches!(step.end, End::Abandons | End::Recovers(_))),
+                == (seen.ran.is_none()
+                    || !matches!(step.end, End::Abandons | End::Stops | End::Recovers(_))),
             "the source has the wrong end: committed {committed}"
         );
         let state = committed_json_value(&cells, state_key, COUNT).await?;
@@ -221,6 +222,14 @@ impl Fixture {
         ensure!(
             !rejected || step.fires.is_some() || retries.iter().all(|time| *time > started),
             "a rejected removal left the retry timer at {retries:?}, with no delay"
+        );
+        // The source of a retry with no outcome stays the only retry timer.
+        ensure!(
+            committed
+                || step.fires.is_some()
+                || matches!(step.end, End::Abandons)
+                || retries == [trigger.time],
+            "a retry with no outcome left the retry timers {retries:?}"
         );
         Ok(())
     }
@@ -350,6 +359,7 @@ impl FallibleHandler for Script {
                 .send(Topic::from("out"), "key", json!({ "tag": 0_u8 }))
                 .map_err(terminal),
             End::Rejects => Err(TestError(ErrorCategory::Permanent)),
+            End::Stops => Err(TestError(ErrorCategory::Terminal)),
             End::Recovers(category) => {
                 let lifecycle = context
                     .state(Registered::new(LifecycleAccess))

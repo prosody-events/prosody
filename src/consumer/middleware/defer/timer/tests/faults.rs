@@ -10,7 +10,9 @@ use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::TimerError;
 use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
-use crate::consumer::middleware::tests::test_support::faults::{retry, verify_passes};
+use crate::consumer::middleware::tests::test_support::faults::{
+    retry, verify_passes, verify_rerun,
+};
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::{DemandType, Keyed};
@@ -169,8 +171,8 @@ pub(super) async fn execute_faulted(
 
 /// Every settlement preserves coverage. A committed source leaves the key's
 /// queue empty or its timer live, unless the consumed fault was permanent.
-/// Every queue write leaves a retry timer that fires again. A consumed
-/// permanent fault commits. Runs through the real retry handler and the real
+/// Every queue write leaves a retry timer that fires again. A failed timer
+/// write runs the handler again. A consumed permanent fault commits. Runs through the real retry handler and the real
 /// settle boundary, under store faults, timer faults, lost timers, and
 /// revocation after the n-th call.
 #[quickcheck]
@@ -183,7 +185,9 @@ fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
         let mut stranded = vec![false; trace.trace.key_count];
         for (event, fault) in trace.trace.events.iter().zip(trace.faults) {
             let passes = harness.execute_faulted(event, fault).await?;
+            let calls = harness.inner_handler.take_timer_calls().len();
             verify_passes(&passes)
+                .and_then(|()| verify_rerun(fault.as_ref(), &passes, calls))
                 .wrap_err_with(|| format!("Event: {event:?}; fault: {fault:?}"))?;
             if passes.is_empty() {
                 // A skipped event leaves the flag unchanged, because nothing

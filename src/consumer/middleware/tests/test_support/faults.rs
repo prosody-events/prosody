@@ -6,8 +6,10 @@ use crate::consumer::middleware::{
 };
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::datetime::CompactDateTime;
+use color_eyre::eyre::ensure;
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -279,7 +281,6 @@ pub struct Pass {
 /// exempts the key: the settle boundary commits the rejection, so the queue
 /// keeps its head with no timer.
 pub fn verify_passes(passes: &[Pass]) -> color_eyre::Result<()> {
-    use color_eyre::eyre::ensure;
     for (index, pass) in passes.iter().enumerate() {
         ensure!(
             !pass.committed
@@ -296,6 +297,27 @@ pub fn verify_passes(passes: &[Pass]) -> color_eyre::Result<()> {
             "An aborted source must commit on redelivery: {passes:?}"
         );
     }
+    Ok(())
+}
+
+/// Checks the handler calls of one event whose arm of the retry timer failed.
+/// No queue write came before the arm, so the event runs again as at first.
+pub fn verify_rerun<Op: Debug>(
+    fault: Option<&Fault<Op>>,
+    passes: &[Pass],
+    calls: usize,
+) -> color_eyre::Result<()> {
+    let retried = matches!(
+        fault,
+        Some(Fault::Timer(
+            TimerOp::ClearAndSchedule,
+            FaultKind::Transient | FaultKind::Terminal
+        ))
+    );
+    ensure!(
+        !retried || calls == 2 || passes.iter().all(|pass| pass.consumed.is_none()),
+        "A failed arm must run the handler again, but it ran {calls} times: {passes:?}"
+    );
     Ok(())
 }
 

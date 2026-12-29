@@ -46,6 +46,9 @@ pub(super) enum End {
     SendFails,
     /// The handler fails with a permanent error.
     Rejects,
+    /// The handler fails with a terminal error, and the partition stays
+    /// assigned.
+    Stops,
     /// The stack succeeds. Then shutdown stops the promote.
     Abandons,
     /// A commit of the handler gave the event to recovery, and the handler
@@ -116,7 +119,7 @@ impl Model {
 
         let checkpoint = step.commits.then_some(2 * index);
         let last = 2 * index + u32::from(step.commits);
-        if matches!(step.end, End::Rejects | End::Recovers(_)) {
+        if matches!(step.end, End::Rejects | End::Stops | End::Recovers(_)) {
             // A failed call discards what it held since its commit.
             (self.queue, self.timers) = kept;
         }
@@ -141,7 +144,7 @@ impl Model {
                 self.queue.insert(time);
                 checkpoint
             }
-            End::Abandons | End::Recovers(_) => {
+            End::Abandons | End::Stops | End::Recovers(_) => {
                 if retried.is_none() {
                     self.timers.insert(time);
                 }
@@ -240,10 +243,11 @@ impl Arbitrary for Step {
 
 impl Arbitrary for End {
     fn arbitrary(g: &mut Gen) -> Self {
-        match u8::arbitrary(g) % 7 {
+        match u8::arbitrary(g) % 8 {
             0 => Self::SendFails,
             1 => Self::Rejects,
             2 => Self::Abandons,
+            6 => Self::Stops,
             3 => Self::Recovers(ErrorCategory::Transient),
             4 => Self::Recovers(ErrorCategory::Permanent),
             5 => {
