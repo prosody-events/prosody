@@ -149,6 +149,12 @@ impl<P, S> MockEventContext<P, S> {
         self.shutdown_tx.send_replace(ShutdownPhase::Cancelling);
     }
 
+    /// Clear the shutdown signal, as a new assignment of the partition starts
+    /// without one.
+    pub fn reassign(&self) {
+        self.shutdown_tx.send_replace(ShutdownPhase::default());
+    }
+
     /// Trigger message-level cancellation signal.
     pub fn request_cancellation(&self) {
         self.cancel_tx.send_replace(true);

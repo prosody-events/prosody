@@ -30,8 +30,7 @@ const APPLICATION: TimerType = TimerType::Application;
 /// writes no such row. The timers of both paths are equal again when the
 /// delivery commits.
 ///
-/// Only the leaf builds a change, as the handler calls its context. A key
-/// with deferred timers also builds the change of its unschedules.
+/// Only the leaf builds a change, as the handler calls its context.
 #[derive(Debug, Default)]
 pub struct TimerChange(Change);
 

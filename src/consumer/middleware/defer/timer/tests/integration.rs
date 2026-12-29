@@ -63,13 +63,10 @@ fn simple_defer_and_retry_succeeds() -> color_eyre::Result<()> {
         harness.context().clear_operations();
 
         let retry_trigger = TestHarness::create_deferred_timer_trigger("test-key", 1001);
-        let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
-            .await;
+        let succeeded = harness.fire(retry_trigger, DemandType::Normal).await;
 
         // Should succeed
-        assert!(result.is_ok(), "Retry should succeed");
+        assert!(succeeded, "Retry should succeed");
 
         // Key should not be deferred anymore
         let retry_count = harness.get_retry_count("test-key").await?;
@@ -414,14 +411,11 @@ fn permanent_error_schedules_timer_for_next() -> color_eyre::Result<()> {
         // Retry fires with permanent failure
         harness.inner_handler.set_outcome(HandlerOutcome::Permanent);
         let retry_trigger = TestHarness::create_deferred_timer_trigger("perm-error-key", 1001);
-        let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
-            .await;
+        let succeeded = harness.fire(retry_trigger, DemandType::Normal).await;
 
         // Should fail (permanent errors propagate)
         assert!(
-            result.is_err(),
+            !succeeded,
             "Permanent error should propagate after queue advancement"
         );
 
@@ -442,20 +436,10 @@ fn permanent_error_schedules_timer_for_next() -> color_eyre::Result<()> {
         harness.context().clear_operations();
         harness.inner_handler.set_outcome(HandlerOutcome::Success);
         let retry_trigger2 = TestHarness::create_deferred_timer_trigger("perm-error-key", 2001);
-        let result = harness
-            .handler
-            .on_timer(
-                harness.context().clone(),
-                retry_trigger2,
-                DemandType::Normal,
-            )
-            .await;
+        let succeeded = harness.fire(retry_trigger2, DemandType::Normal).await;
 
         // Should succeed (second timer was next in queue)
-        assert!(
-            result.is_ok(),
-            "Second timer should succeed after advancement"
-        );
+        assert!(succeeded, "Second timer should succeed after advancement");
 
         // Key should no longer be deferred (queue is now empty)
         let retry_count = harness.get_retry_count("perm-error-key").await?;
@@ -584,12 +568,9 @@ fn span_restored_on_retry() -> color_eyre::Result<()> {
         harness.context().clear_operations();
 
         let retry_trigger = TestHarness::create_deferred_timer_trigger("span-test-key", 1001);
-        let result = harness
-            .handler
-            .on_timer(harness.context().clone(), retry_trigger, DemandType::Normal)
-            .await;
+        let succeeded = harness.fire(retry_trigger, DemandType::Normal).await;
 
-        assert!(result.is_ok(), "Retry should succeed");
+        assert!(succeeded, "Retry should succeed");
 
         // Verify the inner handler was called (it received the trigger with span)
         let calls = harness.inner_handler.timer_calls();

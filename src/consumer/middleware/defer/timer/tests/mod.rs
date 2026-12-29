@@ -15,6 +15,7 @@ use crate::consumer::middleware::defer::timer::store::TimerDeferStore;
 use crate::consumer::middleware::defer::timer::store::memory::MemoryTimerDeferStore;
 use crate::consumer::middleware::tests::test_support::{HandlerOutcome, OutcomeError, OutcomeSlot};
 use crate::consumer::middleware::{DispatchProof, FallibleHandler};
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::otel::SpanRelation;
 use crate::state::descriptor::{Registered, StateDescriptor};
 use crate::state::tests::support::UnavailableState;
@@ -43,6 +44,8 @@ mod faults;
 mod integration;
 mod properties;
 mod replay;
+/// A retry keeps its queue entry until its commit.
+mod retry;
 mod source;
 mod store;
 mod types;
@@ -408,6 +411,24 @@ impl TestHarness {
             contexts,
             failable_store,
         })
+    }
+
+    /// Fires `trigger`, and then calls the hook that settle calls: a success
+    /// or a permanent error commits the source. Returns whether the timer
+    /// succeeded.
+    async fn fire(&self, trigger: Trigger, demand_type: DemandType) -> bool {
+        let context = self.context.clone();
+        let result = self
+            .handler
+            .on_timer(context.clone(), trigger, demand_type)
+            .await;
+        let failure = result.as_ref().err().map(ClassifyError::classify_error);
+        if matches!(failure, None | Some(ErrorCategory::Permanent)) {
+            self.handler.after_commit(context, result).await;
+        } else {
+            self.handler.after_abort(context, result).await;
+        }
+        failure.is_none()
     }
 
     #[must_use]

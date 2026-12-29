@@ -32,7 +32,7 @@ use uuid::Uuid;
 /// The answer of the model producer to one enqueue. A delay is in
 /// milliseconds from the enqueue.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Reply {
+pub(crate) enum Reply {
     /// The broker confirms the record after the delay.
     Delivers(u8),
     /// The delivery fails after the delay.
@@ -65,7 +65,7 @@ struct Broker {
 }
 
 impl Model {
-    pub(super) fn new(replies: &[Reply], timeout: Option<Duration>) -> Self {
+    pub(crate) fn new(replies: &[Reply], timeout: Option<Duration>) -> Self {
         Self(Arc::new(Mutex::new(Broker {
             replies: replies.iter().copied().collect(),
             timeout,

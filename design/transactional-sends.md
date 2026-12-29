@@ -639,9 +639,10 @@ An incompatible timer layout needs a separate migration and a way to
 exclude readers that cannot interpret that layout.
 
 **Activation limit.** Keep transactional sends off inputs that can reload
-deferred application timers. A retry can remove the last queued timer
-before the owner records a decision. This includes existing queues and
-calls that schedule no replacement. See [the verification issue][verification].
+deferred application timers. The queue keeps a timer until its retry
+commits. After a saved decision and a crash, recovery does not remove that
+queue entry. So the timer can run again and publish its sends again. This
+includes existing queues. See [the verification issue][verification].
 
 **Rollback boundary.** A binary that cannot read V6 cannot acquire a V6
 segment, even if the application never selects an input. The last safe
