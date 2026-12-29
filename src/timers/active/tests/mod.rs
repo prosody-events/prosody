@@ -5,8 +5,9 @@
 //! every operation, memory must cover each row that may exist in an owned slab,
 //! hold nothing for a row that cannot exist, and keep the delay queue and the
 //! entries in step. A stored row must also wait, run, or stay after a delivery
-//! that ended without deleting it. A random property checks long traces, and
-//! a search checks every state that a small universe can reach.
+//! that ended without deleting it. No clear deletes the row of a delivery that
+//! runs. A random property checks long traces, and a search checks every state
+//! that a small universe can reach.
 
 use super::entry::Entry;
 use super::*;
@@ -76,7 +77,10 @@ type Grid<T> = [[T; TYPES.len()]; TIMES.len()];
 #[derive(Default)]
 struct Trace {
     timers: Timers,
+    /// The slab rows.
     rows: Grid<Stored>,
+    /// Whether the key row may exist. Without it, only the slab row can exist.
+    keyed: Grid<bool>,
     /// Whether a load read the unowned slab.
     loaded: bool,
     /// The rows that stay without an attempt because a delivery ended without
@@ -131,17 +135,14 @@ impl Trace {
         let mut ended = None;
         match op {
             Op::Insert(at, insert, tag, outcome, during) => {
-                let (trigger, change, _) = self.timers.start_insert(trigger(at, tag), insert);
+                let (trigger, change, clear, _) =
+                    self.timers.start_insert(trigger(at, tag), insert);
                 self.during(during);
-                let cleared = matches!(insert, Insert::Clear).then_some(at.1);
-                for (time, row) in self.rows.iter_mut().enumerate() {
-                    if let Some(ty) = cleared
-                        && time != at.0
-                    {
-                        delete(&mut row[ty], outcome);
-                    }
+                if matches!(insert, Insert::Clear) {
+                    self.clear_rows(at.1, Some(at.0), clear, outcome)?;
                 }
                 write(&mut self.rows[at.0][at.1], trigger.tag, outcome);
+                self.keyed[at.0][at.1] |= outcome != Outcome::Unchanged;
                 self.end(change, outcome);
                 if let Some(next) = self.entry(at).and_then(|entry| entry.next.as_ref())
                     && outcome != Outcome::Unchanged
@@ -158,7 +159,7 @@ impl Trace {
                 let before = self.waiting(at);
                 if let Some(change) = self.timers.start_unschedule(key, time_of(time), TYPES[ty]) {
                     self.during(during);
-                    delete(&mut self.rows[time][ty], outcome);
+                    self.delete(at, &change, outcome)?;
                     self.end(change, outcome);
                     self.kept_attempt(at, before, outcome)?;
                 }
@@ -178,7 +179,7 @@ impl Trace {
                     "a commit without its delivery changed memory"
                 );
                 if let Some(change) = change {
-                    delete(&mut self.rows[time][ty], outcome);
+                    self.delete(at, &change, outcome)?;
                     self.end(change, outcome);
                     self.kept_attempt(at, before, outcome)?;
                     ended = (outcome != Outcome::Done).then_some(at);
@@ -230,10 +231,7 @@ impl Trace {
             let covered = row == Stored::Absent || !owned || entry.is_some();
             ensure!(covered, "an owned row that may exist has no entry");
             ensure!(
-                entry
-                    .and_then(|entry| entry.firing)
-                    .map(|delivery| delivery.tag)
-                    == self.delivering[time][ty],
+                entry.and_then(|entry| entry.firing) == self.delivering[time][ty],
                 "memory runs another delivery than the model"
             );
             let Some(entry) = entry else {
@@ -244,11 +242,8 @@ impl Trace {
                 "an entry stands for no row and no delivery"
             );
             ensure!(
-                row == Stored::Absent
-                    || entry
-                        .firing
-                        .is_none_or(|delivery| delivery.row != Row::Deleted),
-                "a delivery marks its row deleted, but the row may exist"
+                row == Stored::Absent || entry.replaced != self.keyed[time][ty],
+                "memory is wrong about the key row"
             );
             if let Stored::Present(tag) = row {
                 ensure!(
@@ -289,17 +284,51 @@ impl Trace {
     ) -> Result<()> {
         let before: [_; TIMES.len()] = from_fn(|time| self.waiting(At(time, ty)));
         let kept = kept.map(time_of).into_iter().collect();
-        let (change, spared) = self.timers.start_unschedule_all(key(), TYPES[ty], kept);
+        let (change, clear) = self.timers.start_unschedule_all(key(), TYPES[ty], kept);
         self.during(during);
-        for (time, row) in self.rows.iter_mut().enumerate() {
-            if !spared.contains(&time_of(time)) {
-                delete(&mut row[ty], outcome);
-            }
-        }
+        self.clear_rows(ty, None, clear, outcome)?;
         self.end(change, outcome);
         for (time, before) in before.into_iter().enumerate() {
             self.kept_attempt(At(time, ty), before, outcome)?;
         }
+        Ok(())
+    }
+
+    /// Deletes the rows that `clear` picks. With a `new` time, the clear is a
+    /// replace, which also removes every key row of the type at another time.
+    fn clear_rows(
+        &mut self,
+        ty: usize,
+        new: Option<usize>,
+        clear: Clear,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let stored = (0..TIMES.len()).filter(|&time| self.keyed[time][ty] && Some(time) != new);
+        let picked = clear.deletes(stored.map(time_of));
+        for time in 0..TIMES.len() {
+            let deleted = picked.contains(&time_of(time));
+            if deleted {
+                ensure!(
+                    self.delivering[time][ty].is_none() && Some(time) != new,
+                    "a clear deleted the row of a running delivery or its own row"
+                );
+                delete(&mut self.rows[time][ty], outcome);
+            }
+            let unkeyed = outcome == Outcome::Done && (deleted || new.is_some());
+            self.keyed[time][ty] &= !unkeyed;
+        }
+        Ok(())
+    }
+
+    /// Deletes the rows of one timer, as `change` tells.
+    fn delete(&mut self, at: At, change: &Change, outcome: Outcome) -> Result<()> {
+        let keyed = &mut self.keyed[at.0][at.1];
+        ensure!(
+            !(*keyed && change.slab_only()),
+            "a delete of the slab row leaves a key row"
+        );
+        *keyed &= outcome != Outcome::Done;
+        delete(&mut self.rows[at.0][at.1], outcome);
         Ok(())
     }
 

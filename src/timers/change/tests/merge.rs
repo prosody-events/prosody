@@ -15,13 +15,12 @@ struct Tag(usize);
 type Tagged = (CompactDateTime, Option<Tag>);
 
 /// The times, flags, and trace tags of a change. A `NoClear` entry has a tag
-/// only for a schedule. A replace has a tag only when no later call
-/// unscheduled its time.
+/// only for a schedule.
 #[derive(Debug, PartialEq)]
 enum Shape {
     NoClear(Vec<(CompactDateTime, bool, Option<Tag>)>),
     ClearScheduled(Vec<Tagged>),
-    ClearAndSchedule(Tagged, bool, Vec<Tagged>),
+    ClearAndSchedule(Tagged, Vec<Tagged>),
 }
 
 /// The shape of `change`.
@@ -45,15 +44,8 @@ fn shape(change: &TimerChange) -> Shape {
         Change::ClearAndSchedule {
             time,
             context,
-            unscheduled,
             others,
-        } => {
-            // The apply deletes the row of an unscheduled replace, so its
-            // context does not count. A clear forgets the schedules before
-            // it, so a merge keeps the context of the replace call there.
-            let context = (!*unscheduled).then(|| tag(context)).flatten();
-            Shape::ClearAndSchedule((*time, context), *unscheduled, tagged(others))
-        }
+        } => Shape::ClearAndSchedule((*time, tag(context)), tagged(others)),
     }
 }
 
@@ -63,14 +55,6 @@ fn shape(change: &TimerChange) -> Shape {
 #[test]
 fn prop_merge_equals_the_calls_in_order() {
     QuickCheck::new().quickcheck(merge_equals_the_calls as fn(Vec<Call>, Vec<Call>) -> Result<()>);
-}
-
-/// A later change schedules the time of a replace, and then clears. Its
-/// change forgets the schedule, so the merge keeps the context of the
-/// replace. The apply deletes that row.
-#[test]
-fn a_cleared_replace_merges_as_the_calls_in_order() -> Result<()> {
-    merge_equals_the_calls(vec![Call::Replace(1)], vec![Call::Schedule(1), Call::Clear])
 }
 
 /// Checks that the merge of the changes of `first` and `second` has the

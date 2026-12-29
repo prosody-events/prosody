@@ -30,6 +30,8 @@ pub mod prop_segments;
 pub mod prop_slab_metadata;
 /// Property-based tests for slab trigger table operations.
 pub mod prop_slab_triggers;
+/// A memory store that records its operations and can fail its slab reads.
+pub(crate) mod recorded;
 /// Tests for segment management in the trigger store.
 // Removed segment.rs - redundant with prop_segments.rs property-based tests
 /// Tests for sequential interleavings of trigger operations.
