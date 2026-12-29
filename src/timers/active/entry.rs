@@ -24,9 +24,6 @@ pub(super) struct Entry {
     /// The tag of the attempt whose delivery a handler runs. Only a commit or
     /// an abort with this tag ends the delivery.
     pub(super) firing: Option<i32>,
-    /// Whether a replace removed the key row of this coordinate. Then only its
-    /// slab row stays, and a delete skips the key row.
-    pub(super) replaced: bool,
 }
 
 /// An attempt that fires next.

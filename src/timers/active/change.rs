@@ -53,11 +53,7 @@ pub(super) enum Rows {
     },
     /// Deletes the row at this time. Only a commit deletes the row of a
     /// delivery that runs, so a done delete also ends that delivery.
-    Remove {
-        time: CompactDateTime,
-        /// Whether the entry was [`replaced`](super::entry::Entry::replaced).
-        replaced: bool,
-    },
+    Remove(CompactDateTime),
     /// Deletes every row whose delivery does not run, except the rows at
     /// these times. A slab load during the change can add entries for the
     /// deleted rows, so the end of a done change drops each of them.
@@ -100,11 +96,5 @@ impl Change {
     /// at a time on them.
     pub(crate) fn lane(&self) -> (Key, TimerType) {
         (self.key.clone(), self.timer_type)
-    }
-
-    /// Whether the change deletes only a slab row, because a replace removed
-    /// the key row.
-    pub(crate) fn slab_only(&self) -> bool {
-        matches!(self.rows, Rows::Remove { replaced: true, .. })
     }
 }

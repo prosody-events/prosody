@@ -195,19 +195,6 @@ where
         Ok(())
     }
 
-    #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn remove_slab_trigger(
-        &self,
-        key: &Key,
-        time: CompactDateTime,
-        timer_type: TimerType,
-    ) -> Result<(), Self::Error> {
-        let slab = Slab::from_time(self.slab_size(), time);
-        self.operations
-            .delete_slab_trigger(&slab, timer_type, key, time)
-            .await
-    }
-
     async fn current_trigger(
         &self,
         key: &Key,

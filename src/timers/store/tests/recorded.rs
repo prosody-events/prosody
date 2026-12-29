@@ -38,13 +38,9 @@ impl Recorded {
         })
     }
 
-    /// Takes the sorted names of the trigger operations since the last call.
-    /// It skips the operations on segments and slab metadata.
+    /// Takes the names of the operations since the last call.
     pub(crate) fn take(&self) -> Vec<&'static str> {
-        let mut calls = take(&mut *self.calls.lock());
-        calls.retain(|call| call.contains("trigger") || call.contains("key"));
-        calls.sort_unstable();
-        calls
+        take(&mut *self.calls.lock())
     }
 
     fn record(&self, call: &'static str) {

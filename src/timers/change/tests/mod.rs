@@ -68,7 +68,9 @@ pub(crate) enum Call {
 }
 
 /// The timer calls of each attempt, in order. With `firing`, the first time
-/// is past, and its delivery runs on each key through all attempts.
+/// is past, and its delivery runs on each key through all attempts. Half of
+/// those cases end with a replace and one more schedule before the commit. That
+/// schedule often writes the firing time again.
 #[derive(Clone, Debug)]
 pub(crate) struct Attempts {
     firing: bool,
@@ -90,15 +92,18 @@ impl Arbitrary for Call {
 impl Arbitrary for Attempts {
     fn arbitrary(g: &mut Gen) -> Self {
         let attempts = 1 + usize::arbitrary(g) % 4;
-        Self {
-            firing: bool::arbitrary(g),
-            calls: (0..attempts)
-                .map(|_| {
-                    let calls = usize::arbitrary(g) % 7;
-                    (0..calls).map(|_| Call::arbitrary(g)).collect()
-                })
-                .collect(),
+        let mut calls: Vec<Vec<_>> = (0..attempts)
+            .map(|_| {
+                let calls = usize::arbitrary(g) % 7;
+                (0..calls).map(|_| Call::arbitrary(g)).collect()
+            })
+            .collect();
+        let firing = bool::arbitrary(g);
+        if firing && bool::arbitrary(g) {
+            let second = if bool::arbitrary(g) { 0 } else { 2 };
+            calls.push(vec![Call::Replace(1), Call::Schedule(second)]);
         }
+        Self { firing, calls }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
@@ -187,12 +192,22 @@ where
             .wrap_err_with(|| format!("after {change:?}"))?;
     }
 
+    let expected = scheduled(manager, &immediate).await?;
     for delivery in deliveries {
         delivery.commit().await;
     }
     equal_rows(store, keys, &instants, None)
         .await
-        .wrap_err("after the commits")
+        .wrap_err("after the commits")?;
+    let mut rows: Vec<_> = (store.get_key_times(APPLICATION, &immediate))
+        .try_collect()
+        .await?;
+    rows.sort_unstable();
+    ensure!(
+        rows == expected,
+        "the commits left {rows:?}, not {expected:?}"
+    );
+    Ok(())
 }
 
 /// Checks that each of `keys` stores equal key rows, except at the `firing`

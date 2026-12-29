@@ -348,11 +348,6 @@ impl<E> Ticket<E> {
         Ok(result)
     }
 
-    /// Whether the operation deletes only a slab row.
-    pub(crate) fn slab_only(&self) -> bool {
-        self.change.as_ref().is_some_and(Change::slab_only)
-    }
-
     /// Takes the change back, so that the ticket sends no end.
     fn into_change(mut self) -> Option<Change> {
         self.change.take()

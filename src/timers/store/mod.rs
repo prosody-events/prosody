@@ -456,23 +456,15 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Removes the slab row of a timer whose key row is gone.
-    fn remove_slab_trigger(
-        &self,
-        key: &Key,
-        time: CompactDateTime,
-        timer_type: TimerType,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
     /// Writes the slab row of `trigger`, and replaces every key row of its key
     /// and type with the row of `trigger` in one write.
     ///
     /// This is the core primitive for tombstone-free singleton timer
     /// overwrites. Returns the times of the replaced key rows, without the new
     /// time. Their slab rows stay. After this write, the caller deletes them
-    /// with [`remove_slab_trigger`](Self::remove_slab_trigger), except the slab
-    /// row of a timer whose delivery runs. A crash between the two can leave
-    /// both timers, but it never loses one.
+    /// with [`remove_trigger`](Self::remove_trigger), except the slab row of a
+    /// timer whose delivery runs. A crash between the two can leave both
+    /// timers, but it never loses one.
     fn replace(
         &self,
         trigger: Trigger,

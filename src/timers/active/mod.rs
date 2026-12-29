@@ -43,7 +43,7 @@ mod entry;
 
 use change::Rows;
 pub(crate) use change::{Change, Clear, Insert, Outcome};
-use entry::{Coordinates, Entry, Next, get_mut, get_or_insert, retain};
+use entry::{Coordinates, Next, get_mut, get_or_insert, retain};
 
 /// The in-memory timers of one partition.
 #[derive(Debug, Default)]
@@ -208,19 +208,16 @@ impl Timers {
                     trigger,
                     insert: Insert::Clear,
                     ..
-                } => self.drop_rows(&key, timer_type, |time, entry| {
-                    entry.replaced = true;
-                    time != trigger.time
-                }),
+                } => self.drop_rows(&key, timer_type, |time| time != trigger.time),
                 Rows::Write { .. } => {}
-                Rows::Remove { time: at, .. } => {
+                Rows::Remove(at) => {
                     if let Some(entry) = get_mut(&mut self.entries, &key, *at, timer_type) {
                         entry.firing = None;
                     }
-                    self.drop_rows(&key, timer_type, |time, _| time == *at);
+                    self.drop_rows(&key, timer_type, |time| time == *at);
                 }
                 Rows::RemoveAll(kept) => {
-                    self.drop_rows(&key, timer_type, |time, _| !kept.contains(&time));
+                    self.drop_rows(&key, timer_type, |time| !kept.contains(&time));
                 }
             }
         } else {
@@ -350,7 +347,6 @@ impl Timers {
     fn queue(&mut self, trigger: Trigger, owned: bool) {
         let Self { entries, queue } = self;
         let (_, entry) = get_or_insert(entries, &trigger.key, trigger.time, trigger.timer_type);
-        entry.replaced = false;
         match &entry.next {
             None if !owned && entry.firing.is_none() => {
                 self.forget(&trigger.key, trigger.time, trigger.timer_type);
@@ -374,17 +370,17 @@ impl Timers {
         }
     }
 
-    /// Forgets the deleted rows of a key and type that `deleted` picks. It can
-    /// also mark each entry. A running delivery keeps its entry.
+    /// Forgets the deleted rows of a key and type that `deleted` picks. A
+    /// running delivery keeps its entry.
     fn drop_rows(
         &mut self,
         key: &Key,
         timer_type: TimerType,
-        deleted: impl Fn(CompactDateTime, &mut Entry) -> bool,
+        deleted: impl Fn(CompactDateTime) -> bool,
     ) {
         let Self { entries, queue } = self;
         retain(entries, key, |(time, ty, entry)| {
-            let kept = *ty != timer_type || !deleted(*time, entry) || entry.firing.is_some();
+            let kept = *ty != timer_type || !deleted(*time) || entry.firing.is_some();
             if !kept {
                 entry.take_next(queue);
             }
@@ -403,16 +399,15 @@ impl Timers {
     /// and returns the change that deletes its row.
     fn removal(&mut self, key: Key, time: CompactDateTime, timer_type: TimerType) -> Change {
         let Self { entries, queue } = self;
-        let entry = get_mut(entries, &key, time, timer_type);
-        let replaced = entry.as_ref().is_some_and(|entry| entry.replaced);
+        let restore = get_mut(entries, &key, time, timer_type)
+            .and_then(|entry| entry.take_next(queue))
+            .into_iter()
+            .collect();
         Change {
-            restore: entry
-                .and_then(|entry| entry.take_next(queue))
-                .into_iter()
-                .collect(),
             key,
             timer_type,
-            rows: Rows::Remove { time, replaced },
+            rows: Rows::Remove(time),
+            restore,
         }
     }
 

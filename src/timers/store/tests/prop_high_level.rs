@@ -98,7 +98,7 @@ pub enum HighLevelOperation {
         /// The replacement trigger.
         new_trigger: Trigger,
         /// Whether to delete the slab rows of the replaced times
-        /// (`remove_slab_trigger`).
+        /// (`remove_trigger`).
         clean: bool,
     },
     /// Query the current tag for a trigger (`current_trigger`).
@@ -828,7 +828,7 @@ where
     );
     for time in replaced.into_iter().filter(|_| clean) {
         store
-            .remove_slab_trigger(&new_trigger.key, time, new_trigger.timer_type)
+            .remove_trigger(&new_trigger.key, time, new_trigger.timer_type)
             .await?;
     }
     Ok(())

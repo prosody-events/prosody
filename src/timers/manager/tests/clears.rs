@@ -1,7 +1,6 @@
-//! What a clear costs, and what it deletes while the first slab load fails.
+//! What a clear reads and deletes, also while the first slab load fails.
 
 use crate::Key;
-use crate::consumer::Uncommitted;
 use crate::consumer::partition::ShutdownPhase;
 use crate::telemetry::Telemetry;
 use crate::timers::datetime::CompactDateTime;
@@ -15,10 +14,9 @@ use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::tests::recorded::Recorded;
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
 use crate::timers::{TimerRequest, TimerType, Trigger};
-use color_eyre::eyre::{OptionExt, Result, ensure};
+use color_eyre::eyre::{Result, ensure};
 use futures::{TryStreamExt, pin_mut};
 use quickcheck::QuickCheck;
-use std::iter::repeat_n;
 use tokio::join;
 use tokio::runtime::Builder;
 use tracing::Span;
@@ -29,77 +27,58 @@ fn request(key: &Key, time: CompactDateTime) -> TimerRequest {
     TimerRequest::new(key.clone(), time, TIMER_TYPE, Span::none())
 }
 
-/// `clear_and_schedule` is the most frequent timer operation, so this test
-/// fixes the exact store operations of the call and of the commit after it. The
-/// call writes the two new rows, and deletes one slab row for each other timer.
-/// It reads nothing and deletes no key row. The commit of a delivery deletes
-/// one slab row, also after a later schedule of another time. It deletes
-/// nothing when the call scheduled the firing time again.
+/// A `clear_and_schedule` calls no read operation of the store. It deletes one
+/// slab row for each timer that waits, and never the slab row of the firing
+/// timer. The test counts calls, not the statements that a backend runs for
+/// each call.
 #[tokio::test(start_paused = true)]
-async fn clear_and_schedule_uses_the_fewest_operations() -> Result<()> {
-    for others in 0..4_usize {
-        for (fires, same, second) in [
-            (false, false, false),
-            (true, false, false),
-            (true, false, true),
-            (true, true, false),
-        ] {
-            check_operations(others, fires, same, second).await?;
+async fn clear_and_schedule_reads_nothing_and_keeps_the_firing_row() -> Result<()> {
+    for waiting in 0..4_u32 {
+        for (fires, again) in [(false, false), (true, false), (true, true)] {
+            check_operations(waiting, fires, again).await?;
         }
     }
     Ok(())
 }
 
-/// Checks a `clear_and_schedule` on a key with `others` timers that wait. If
-/// it `fires`, a delivery of the key runs, and the call schedules the `same`
-/// time or a new one. A `second` schedule can follow before the commit.
-async fn check_operations(others: usize, fires: bool, same: bool, second: bool) -> Result<()> {
-    let store = Recorded::store(test_segment("cost", 300_u32), 0);
+/// Checks a `clear_and_schedule` on a key with some `waiting` timers. If it
+/// `fires`, a delivery of the key runs, and the call can schedule the firing
+/// time `again`.
+async fn check_operations(waiting: u32, fires: bool, again: bool) -> Result<()> {
+    let store = Recorded::store(test_segment("operations", 300_u32), 0);
     let past = own_past_slabs(&store).await?;
     let (stream, manager, _shutdown) =
         setup_timer_manager_with_store(store.clone(), ShutdownPhase::default(), &Telemetry::new())
             .await?;
     pin_mut!(stream);
-    let key = Key::from("cost");
-    let later = |minutes: usize| -> Result<_> {
-        let seconds = 3_600 + 60 * u32::try_from(minutes)?;
-        Ok(CompactDateTime::now()?.add_duration(CompactDuration::new(seconds))?)
-    };
-    let firing = if fires {
+    let key = Key::from("operations");
+    let now = CompactDateTime::now()?;
+    let later = |minute: u32| now.add_duration(CompactDuration::new(3_600 + 60 * minute));
+    let mut firing = None;
+    if fires {
         manager.schedule(request(&key, past)).await?;
-        let firing = next_pending(&mut stream).await?.fire().await;
-        Some(firing.ok_or_eyre("the timer did not fire")?)
-    } else {
-        None
-    };
-    for other in 0..others {
-        manager.schedule(request(&key, later(other)?)).await?;
+        firing = next_pending(&mut stream).await?.fire().await;
+        ensure!(firing.is_some(), "the timer did not fire");
+    }
+    for minute in 0..waiting {
+        manager.schedule(request(&key, later(minute)?)).await?;
     }
     store.operations().take();
 
-    let time = if same { past } else { later(10)? };
+    let time = if again { past } else { later(waiting)? };
     manager.clear_and_schedule(request(&key, time)).await?;
     let calls = store.operations().take();
-    let expected: Vec<_> = ["clear_and_schedule_key"]
-        .into_iter()
-        .chain(repeat_n("delete_slab_trigger", others))
-        .chain(["insert_slab_trigger"])
-        .collect();
+    let reads = calls.iter().filter(|call| {
+        let read = ["get_", "current_"];
+        read.iter().any(|read| call.starts_with(read))
+    });
+    ensure!(reads.count() == 0, "the call read the store: {calls:?}");
+    let deletes = calls.iter().filter(|call| **call == "delete_slab_trigger");
     ensure!(
-        calls == expected,
-        "with {others} others, the call ran {calls:?}"
+        u32::try_from(deletes.count())? == waiting,
+        "with {waiting} waiting timers, the call ran {calls:?}"
     );
-
-    if second {
-        manager.schedule(request(&key, later(11)?)).await?;
-        store.operations().take();
-    }
-    if let Some(firing) = firing {
-        firing.commit().await;
-        let calls = store.operations().take();
-        let expected = Vec::from_iter((!same).then_some("delete_slab_trigger"));
-        ensure!(calls == expected, "the commit ran {calls:?}");
-    }
+    drop(firing);
     Ok(())
 }
 

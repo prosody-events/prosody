@@ -7,18 +7,12 @@ use std::num::NonZeroUsize;
 use std::thread::{available_parallelism, scope};
 
 /// What a trace holds: whether a load read the unowned slab, and for each
-/// coordinate its slab row, whether its key row may exist, whether a delivery
-/// kept it, and its entry. The entry is the tag of the waiting attempt and
-/// whether that attempt is queued, the tag of a running delivery, and whether a
-/// replace removed the key row.
+/// coordinate its row, whether a delivery kept it, and its entry. The entry
+/// is the tag of the waiting attempt and whether that attempt is queued, and
+/// the tag of a running delivery.
 type State = (
     bool,
-    Vec<(
-        Stored,
-        bool,
-        bool,
-        Option<(Option<(i32, bool)>, Option<i32>, bool)>,
-    )>,
+    Vec<(Stored, bool, Option<(Option<(i32, bool)>, Option<i32>)>)>,
 );
 
 /// Checks every operation from every state that operations on three
@@ -114,7 +108,7 @@ fn repeats(op: Op, (loaded, held): &State) -> bool {
         During::Load => *loaded,
         During::Pop => !held
             .iter()
-            .any(|&(.., entry)| matches!(entry, Some((Some((_, true)), ..)))),
+            .any(|&(.., entry)| matches!(entry, Some((Some((_, true)), _)))),
     }
 }
 
@@ -131,16 +125,16 @@ fn orbit(state: State, times: bool) -> State {
 /// `state` with the two tags swapped.
 fn swap_tags((loaded, held): &State) -> State {
     let swap = |tag: i32| 1_i32 - tag;
-    let held = held.iter().map(|&(row, keyed, kept, entry)| {
+    let held = held.iter().map(|&(row, kept, entry)| {
         let row = match row {
             Stored::Present(tag) => Stored::Present(swap(tag)),
             row => row,
         };
-        let entry = entry.map(|(next, firing, replaced)| {
+        let entry = entry.map(|(next, firing)| {
             let next = next.map(|(tag, queued)| (swap(tag), queued));
-            (next, firing.map(swap), replaced)
+            (next, firing.map(swap))
         });
-        (row, keyed, kept, entry)
+        (row, kept, entry)
     });
     (*loaded, held.collect())
 }
@@ -205,10 +199,9 @@ fn state(trace: &Trace) -> State {
         let entry = trace.entry(At(time, ty)).map(|entry| {
             let next = entry.next.as_ref();
             let next = next.map(|next| (next.trigger.tag, next.queued.is_some()));
-            (next, entry.firing, entry.replaced)
+            (next, entry.firing)
         });
-        let (row, keyed) = (trace.rows[time][ty], trace.keyed[time][ty]);
-        (row, keyed, trace.kept[time][ty], entry)
+        (trace.rows[time][ty], trace.kept[time][ty], entry)
     });
     (trace.loaded, held.collect())
 }
@@ -220,12 +213,11 @@ fn rebuild(trace: &mut Trace, (loaded, held): &State) {
     let Timers { entries, queue } = &mut trace.timers;
     entries.clear();
     queue.clear();
-    for ((time, ty), &(row, keyed, kept, entry)) in coordinates().zip(held) {
+    for ((time, ty), &(row, kept, entry)) in coordinates().zip(held) {
         trace.rows[time][ty] = row;
-        trace.keyed[time][ty] = keyed;
         trace.kept[time][ty] = kept;
         trace.delivering[time][ty] = None;
-        let Some((next, firing, replaced)) = entry else {
+        let Some((next, firing)) = entry else {
             continue;
         };
         let (_, slot) = get_or_insert(entries, &key(), time_of(time), TYPES[ty]);
@@ -238,6 +230,5 @@ fn rebuild(trace: &mut Trace, (loaded, held): &State) {
         });
         trace.delivering[time][ty] = firing;
         slot.firing = firing;
-        slot.replaced = replaced;
     }
 }
