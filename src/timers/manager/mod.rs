@@ -13,7 +13,7 @@ use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Partition, Topic};
 
 pub use crate::timers::error::TimerManagerError;
-use crate::timers::scheduler::{Inserted, TriggerScheduler};
+use crate::timers::scheduler::{Inserted, Ticket, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
 use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::{
@@ -200,6 +200,7 @@ where
             trigger,
             ticket,
             idle,
+            ..
         } = inner.scheduler.insert(trigger, Insert::Schedule).await?;
         ticket
             .run(inner.store.add_trigger(trigger.clone()))
@@ -267,43 +268,33 @@ where
         kept: SmallVec<[CompactDateTime; 1]>,
     ) -> Result<(), TimerManagerError<T::Error>> {
         let inner = &self.0;
-        let (ticket, spared) = inner
+        let (ticket, clear) = inner
             .scheduler
             .unschedule_all(key.clone(), timer_type, kept)
             .await?;
-
         // The read runs in the operation, so it sees the rows of the
         // operations before it on the key and type.
-        let deletes = async {
-            let mut times: Vec<_> = inner
+        let rows = async {
+            let stored: SmallVec<[_; 1]> = inner
                 .store
                 .get_key_times(timer_type, key)
                 .try_collect()
                 .await?;
-            times.retain(|time| !spared.contains(time));
-            stream::iter(times.iter().copied())
-                .map(|time| cooperative(inner.store.remove_trigger(key, time, timer_type)))
-                .buffer_unordered(DELETE_CONCURRENCY)
-                .try_collect::<()>()
-                .await?;
-            Ok(times)
-        };
-        let times = ticket
-            .run(deletes)
+            delete_all(clear.deletes(stored), |time| {
+                inner.store.remove_trigger(key, time, timer_type)
+            })
             .await
-            .map_err(TimerManagerError::Store)?;
-        for time in times {
-            inner.cancelled(key, time, timer_type);
-        }
-        Ok(())
+        };
+        inner.clear(key, timer_type, ticket, rows).await
     }
 
     /// Clears the key's other timers of the type and schedules a new one.
     ///
     /// This is the path for singleton timer overwrites. The store writes the
-    /// new row first, then deletes the rows of the key's other timers of the
-    /// type. A crash between the two can leave both timers. It always
-    /// leaves at least one timer. Memory follows the same change.
+    /// new row first, and the rows of the key's other timers of the type go
+    /// after it. A crash between the two can leave both timers. It always
+    /// leaves at least one timer. A delivery in progress keeps its slab row
+    /// until its commit, so a crash before the commit runs it again.
     ///
     /// # Errors
     ///
@@ -315,18 +306,24 @@ where
     ) -> Result<(), TimerManagerError<T::Error>> {
         let inner = &self.0;
         let Inserted {
-            trigger, ticket, ..
+            trigger,
+            ticket,
+            clear,
+            ..
         } = inner
             .scheduler
             .insert(request.into_trigger(), Insert::Clear)
             .await?;
-        let replaced = ticket
-            .run(inner.store.clear_and_schedule(trigger.clone()))
+        let (key, timer_type) = (&trigger.key, trigger.timer_type);
+        // The replace removed every other key row of the key and type.
+        let rows = async {
+            let replaced = inner.store.replace(trigger.clone()).await?;
+            delete_all(clear.deletes(replaced), |time| {
+                inner.store.remove_slab_trigger(key, time, timer_type)
+            })
             .await
-            .map_err(TimerManagerError::Store)?;
-        for time in replaced {
-            inner.cancelled(&trigger.key, time, trigger.timer_type);
-        }
+        };
+        inner.clear(key, timer_type, ticket, rows).await?;
         inner.scheduled(&trigger);
         Ok(())
     }
@@ -360,10 +357,7 @@ where
     ) -> Result<(), TimerManagerError<T::Error>> {
         let id = TriggerId::new(key, time, timer_type);
         if let Some(ticket) = self.0.scheduler.complete(id, tag).await? {
-            ticket
-                .run(self.0.store.remove_trigger(key, time, timer_type))
-                .await
-                .map_err(TimerManagerError::Store)?;
+            self.0.delete(ticket, key, time, timer_type).await?;
         }
         Ok(())
     }
@@ -472,11 +466,42 @@ impl<T: TriggerStore> TimerManagerInner<T> {
         let Some(ticket) = self.scheduler.unschedule(id).await? else {
             return Ok(false);
         };
-        ticket
-            .run(self.store.remove_trigger(key, time, timer_type))
-            .await
-            .map_err(TimerManagerError::Store)?;
+        self.delete(ticket, key, time, timer_type).await?;
         Ok(true)
+    }
+
+    /// Runs the row delete of `ticket`, an operation on the timer at `time`.
+    async fn delete(
+        &self,
+        ticket: Ticket<T::Error>,
+        key: &Key,
+        time: CompactDateTime,
+        timer_type: TimerType,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        let deleted = if ticket.slab_only() {
+            let delete = self.store.remove_slab_trigger(key, time, timer_type);
+            ticket.run(delete).await
+        } else {
+            let delete = self.store.remove_trigger(key, time, timer_type);
+            ticket.run(delete).await
+        };
+        deleted.map_err(TimerManagerError::Store)
+    }
+
+    /// Runs `rows`, the row change of a clear, and reports a cancel for each
+    /// time that it returns.
+    async fn clear(
+        &self,
+        key: &Key,
+        timer_type: TimerType,
+        ticket: Ticket<T::Error>,
+        rows: impl Future<Output = Result<SmallVec<[CompactDateTime; 2]>, T::Error>>,
+    ) -> Result<(), TimerManagerError<T::Error>> {
+        let times = ticket.run(rows).await.map_err(TimerManagerError::Store)?;
+        for time in times {
+            self.cancelled(key, time, timer_type);
+        }
+        Ok(())
     }
 
     /// Reports a scheduled timer to telemetry.
@@ -494,6 +519,23 @@ impl<T: TriggerStore> TimerManagerInner<T> {
         self.telemetry
             .timer_cancelled(key.clone(), time, timer_type, self.source.clone());
     }
+}
+
+/// Runs `delete` for each of `times`, up to [`DELETE_CONCURRENCY`] at once, and
+/// returns the times.
+async fn delete_all<D, E>(
+    times: SmallVec<[CompactDateTime; 2]>,
+    delete: impl Fn(CompactDateTime) -> D,
+) -> Result<SmallVec<[CompactDateTime; 2]>, E>
+where
+    D: Future<Output = Result<(), E>>,
+{
+    stream::iter(times.iter().copied())
+        .map(|time| cooperative(delete(time)))
+        .buffer_unordered(DELETE_CONCURRENCY)
+        .try_collect::<()>()
+        .await?;
+    Ok(times)
 }
 
 #[cfg(test)]

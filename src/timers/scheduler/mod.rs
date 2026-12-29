@@ -19,13 +19,17 @@
 //! caller runs, and an end command. The start returns a [`Ticket`], which sends
 //! the end when it drops. A caller that stops early thus ends its operation at
 //! once, before it or anyone else on the key can start another operation.
+//!
+//! The actor serves commands only after its first slab load succeeds. From then
+//! on, memory holds every timer that is due, also a timer whose only row is its
+//! slab row. A clear can thus delete that row.
 
 use crate::Key;
 use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::producer::transaction::Ownership;
-use crate::timers::active::{Change, Insert, Listed, Outcome, TimerSnapshot};
+use crate::timers::active::{Change, Clear, Insert, Listed, Outcome, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::{StoredSegment, TriggerStore};
 use crate::timers::{TimerType, Trigger, TriggerId};
@@ -99,7 +103,7 @@ pub(super) enum Start<E> {
         key: Key,
         timer_type: TimerType,
         kept: SmallVec<[CompactDateTime; 1]>,
-        reply: oneshot::Sender<(Ticket<E>, SmallVec<[CompactDateTime; 1]>)>,
+        reply: oneshot::Sender<(Ticket<E>, Clear)>,
     },
     /// Starts the commit of the delivery of the attempt with `tag`.
     Complete {
@@ -123,6 +127,8 @@ pub(crate) struct Inserted<E> {
     /// The attempt to write. It keeps the tag of an attempt that waits.
     pub(crate) trigger: Trigger,
     pub(crate) ticket: Ticket<E>,
+    /// The rows that the insert replaces. Only an [`Insert::Clear`] has any.
+    pub(crate) clear: Clear,
     /// Whether the timer held no attempt and no delivery.
     pub(crate) idle: bool,
 }
@@ -220,14 +226,13 @@ where
     }
 
     /// Starts the removal of every timer of a key and type, except the timers
-    /// at `kept`. Also returns the times that keep their rows: `kept` and each
-    /// time whose delivery runs.
+    /// at `kept`. Also returns the rows that it deletes.
     pub(crate) async fn unschedule_all(
         &self,
         key: Key,
         timer_type: TimerType,
         kept: SmallVec<[CompactDateTime; 1]>,
-    ) -> Result<(Ticket<E>, SmallVec<[CompactDateTime; 1]>), TimerSchedulerError<E>> {
+    ) -> Result<(Ticket<E>, Clear), TimerSchedulerError<E>> {
         self.request(|reply| {
             Command::Start(Start::UnscheduleAll {
                 key,
@@ -341,6 +346,11 @@ impl<E> Ticket<E> {
         let result = change.await?;
         self.outcome = Outcome::Done;
         Ok(result)
+    }
+
+    /// Whether the operation deletes only a slab row.
+    pub(crate) fn slab_only(&self) -> bool {
+        self.change.as_ref().is_some_and(Change::slab_only)
     }
 
     /// Takes the change back, so that the ticket sends no end.

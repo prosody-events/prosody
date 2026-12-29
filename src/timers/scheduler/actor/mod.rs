@@ -104,6 +104,8 @@ pub(super) async fn run_actor<T>(
         heartbeat.beat();
 
         let load_deadline = state.next_load_at;
+        // Only a load sets the high-water before the first command.
+        let loaded = state.highest_loaded_slab_id.is_some();
 
         // A trigger that the full channel refused waits for space before the
         // queue releases the next one. A drain drops the timer stream, which
@@ -112,7 +114,7 @@ pub(super) async fn run_actor<T>(
         let delivering = !trigger_tx.is_closed();
         let waiting = trigger_to_send.is_some();
         select! {
-            result = commands.recv() => {
+            result = commands.recv(), if loaded => {
                 let Some(command) = result else { break; };
                 process_command(&mut state, &mut timers, &mut lanes, &tickets, command).await;
             }
@@ -209,9 +211,10 @@ where
             let started = register_slab(state, trigger.time)
                 .await
                 .map(|()| timers.start_insert(trigger, insert))
-                .map(|(trigger, change, idle)| Inserted {
+                .map(|(trigger, change, clear, idle)| Inserted {
                     trigger,
                     ticket: ticket(change),
+                    clear,
                     idle,
                 });
             match reply.send(started) {
@@ -229,8 +232,8 @@ where
             kept,
             reply,
         } => {
-            let (change, spared) = timers.start_unschedule_all(key, timer_type, kept);
-            reply.send((ticket(change), spared)).err().map(|(t, _)| t)
+            let (change, clear) = timers.start_unschedule_all(key, timer_type, kept);
+            reply.send((ticket(change), clear)).err().map(|(t, _)| t)
         }
         Start::Complete { id, tag, reply } => {
             let change = timers.start_complete(id, tag);

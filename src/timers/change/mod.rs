@@ -10,6 +10,7 @@ use crate::timers::{TimerManager, TimerRequest, TimerType};
 use opentelemetry::Context;
 use smallvec::SmallVec;
 use std::fmt::Display;
+use std::mem::take;
 use tracing::{Instrument, Span, info_span};
 
 /// The timer type that a change holds.
@@ -24,11 +25,10 @@ const APPLICATION: TimerType = TimerType::Application;
 /// calls. A flush gives the same timers over a store that a flush of the
 /// first calls already changed.
 ///
-/// One difference stays until a running delivery commits. After a
-/// `clear_and_schedule`, a schedule and an unschedule of the firing time
-/// leave that time's row in place when the calls run one by one. The change
-/// writes no such row. The timers of both paths are equal again when the
-/// delivery commits.
+/// One difference stays until a running delivery commits: the key row of the
+/// firing time. A `clear_and_schedule` removes it, and a later schedule of that
+/// time writes it again. The change can skip either write. The slab row of the
+/// firing time stays on both paths, and the commit deletes both rows.
 ///
 /// Only the leaf builds a change, as the handler calls its context. A key
 /// with deferred timers also builds the change of its unschedules.
@@ -39,15 +39,12 @@ pub struct TimerChange(Change);
 enum Change {
     /// No clear.
     NoClear(Entries<Entry>),
-    /// `clear_scheduled`, then these schedules. A firing timer keeps its row.
+    /// `clear_scheduled`, then these schedules.
     ClearScheduled(Entries<Context>),
-    /// `clear_and_schedule(time)`, then the other schedules. A firing timer
-    /// loses its row. `unscheduled` marks a later unschedule of `time`. It is
-    /// a flag, because `apply` writes the replace row before it deletes it.
+    /// `clear_and_schedule(time)`, then the other schedules.
     ClearAndSchedule {
         time: CompactDateTime,
         context: Context,
-        unscheduled: bool,
         others: Entries<Context>,
     },
 }
@@ -77,12 +74,8 @@ impl TimerChange {
             Change::ClearAndSchedule {
                 time: replaced,
                 context: current,
-                unscheduled,
                 ..
-            } if *replaced == time => {
-                *current = context;
-                *unscheduled = false;
-            }
+            } if *replaced == time => *current = context,
             Change::ClearAndSchedule { others, .. } => set(others, time, context),
         }
     }
@@ -93,31 +86,18 @@ impl TimerChange {
             Change::NoClear(entries) => set(entries, time, Entry::Unschedule),
             Change::ClearAndSchedule {
                 time: replaced,
-                unscheduled,
+                others,
                 ..
-            } if *replaced == time => *unscheduled = true,
+            } if *replaced == time => self.0 = Change::ClearScheduled(take(others)),
             Change::ClearScheduled(others) | Change::ClearAndSchedule { others, .. } => {
                 remove(others, time);
             }
         }
     }
 
-    /// Adds a `clear_scheduled`. A clear after a `clear_and_schedule` keeps
-    /// the stronger clear.
+    /// Adds a `clear_scheduled`.
     pub(crate) fn clear(&mut self) {
-        match &mut self.0 {
-            Change::NoClear(_) | Change::ClearScheduled(_) => {
-                self.0 = Change::ClearScheduled(Entries::new());
-            }
-            Change::ClearAndSchedule {
-                unscheduled,
-                others,
-                ..
-            } => {
-                *unscheduled = true;
-                others.clear();
-            }
-        }
+        self.0 = Change::ClearScheduled(Entries::new());
     }
 
     /// Adds a `clear_and_schedule` at `time` with the call's trace context.
@@ -125,7 +105,6 @@ impl TimerChange {
         self.0 = Change::ClearAndSchedule {
             time,
             context,
-            unscheduled: false,
             others: Entries::new(),
         };
     }
@@ -151,15 +130,11 @@ impl TimerChange {
             Change::ClearAndSchedule {
                 time,
                 context,
-                unscheduled,
                 others,
             } => {
                 self.clear_and_schedule(*time, context.clone());
                 for (time, context) in others {
                     self.schedule(*time, context.clone());
-                }
-                if *unscheduled {
-                    self.unschedule(*time);
                 }
             }
         }
@@ -190,12 +165,7 @@ impl TimerChange {
                 times.extend(others.iter().map(|(time, _)| *time));
             }
         }
-        if let Change::ClearAndSchedule {
-            time,
-            unscheduled: false,
-            ..
-        } = &self.0
-        {
+        if let Change::ClearAndSchedule { time, .. } = &self.0 {
             times.push(*time);
         }
         times.sort_unstable();
@@ -204,9 +174,8 @@ impl TimerChange {
 }
 
 /// Applies `change` to the timers of `key`. It writes new rows before it
-/// deletes old ones. The one exception is a change whose only deleting call
-/// is `clear_and_schedule`. That call writes its own timer first, and the
-/// other schedules follow it.
+/// deletes old ones. The one exception is a `clear_and_schedule`: its own
+/// timer replaces the old ones first, and the other schedules follow it.
 ///
 /// # Errors
 ///
@@ -240,7 +209,6 @@ pub(crate) async fn apply<T: TriggerStore>(
         Change::ClearAndSchedule {
             time,
             context,
-            unscheduled,
             others,
         } => {
             let span = info_span!(
@@ -253,9 +221,6 @@ pub(crate) async fn apply<T: TriggerStore>(
             traced(&span, timers.clear_and_schedule(request)).await?;
             for (time, context) in others {
                 schedule(timers, key, *time, context).await?;
-            }
-            if *unscheduled {
-                timers.unschedule(key, *time, APPLICATION).await?;
             }
         }
     }
@@ -293,18 +258,10 @@ pub(crate) async fn apply_by_calls<C: EventContext>(
                 context.schedule(*time, APPLICATION).await?;
             }
         }
-        Change::ClearAndSchedule {
-            time,
-            unscheduled,
-            others,
-            ..
-        } => {
+        Change::ClearAndSchedule { time, others, .. } => {
             context.clear_and_schedule(*time, APPLICATION).await?;
             for (time, _) in others {
                 context.schedule(*time, APPLICATION).await?;
-            }
-            if *unscheduled {
-                context.unschedule(*time, APPLICATION).await?;
             }
         }
     }

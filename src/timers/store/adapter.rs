@@ -5,7 +5,6 @@
 //! interface with coordinated dual-table operations.
 
 use crate::Key;
-use crate::timers::DELETE_CONCURRENCY;
 use crate::timers::TimerType;
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
@@ -13,13 +12,13 @@ use crate::timers::duration::CompactDuration;
 use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, SegmentId, SegmentVersion, StoredSegment, TriggerStore};
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use futures::Stream;
 use smallvec::SmallVec;
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use tokio::try_join;
-use tracing::{debug, instrument};
+use tracing::instrument;
 
 /// Adapts `TriggerOperations` to implement `TriggerStore`.
 ///
@@ -196,6 +195,19 @@ where
         Ok(())
     }
 
+    #[instrument(level = "debug", skip(self), err(level = "warn"))]
+    async fn remove_slab_trigger(
+        &self,
+        key: &Key,
+        time: CompactDateTime,
+        timer_type: TimerType,
+    ) -> Result<(), Self::Error> {
+        let slab = Slab::from_time(self.slab_size(), time);
+        self.operations
+            .delete_slab_trigger(&slab, timer_type, key, time)
+            .await
+    }
+
     async fn current_trigger(
         &self,
         key: &Key,
@@ -206,76 +218,15 @@ where
     }
 
     #[instrument(level = "debug", skip(self, trigger), err(level = "warn"))]
-    async fn clear_and_schedule(
+    async fn replace(
         &self,
         trigger: Trigger,
     ) -> Result<SmallVec<[CompactDateTime; 1]>, Self::Error> {
-        // INVARIANT (at-least-once delivery): Write new timer FIRST, then
-        // delete old entries. If crash occurs after writing new but before
-        // deleting old, both timers exist (may fire twice). If we deleted
-        // first and crashed, timer would be lost (never fires). The ordering
-        // below enforces: Step 1 (write new) completes before Step 2 (delete
-        // old).
-
-        let slab_size = self.slab_size();
-        let new_slab = Slab::from_time(slab_size, trigger.time);
-        let key = trigger.key.clone();
-        let timer_type = trigger.timer_type;
-
-        // Step 1 (DUAL-INDEX WRITE): write the new timer to both indices in
-        // parallel. `clear_and_schedule_key` atomically clears the key index
-        // entry and returns the old trigger times it replaced — no separate
-        // pre-read needed. The key index uses the Cassandra singleton-slot
-        // optimisation: a single atomic op DELETEs all clustering rows and
-        // UPDATEs the static slot, so singleton→singleton replacement
-        // creates zero tombstones.
-        let ((), old_times) = try_join!(
-            self.operations
-                .insert_slab_trigger(new_slab, trigger.clone()),
+        let slab = Slab::from_time(self.slab_size(), trigger.time);
+        let ((), replaced) = try_join!(
+            self.operations.insert_slab_trigger(slab, trigger.clone()),
             self.operations.clear_and_schedule_key(trigger),
         )?;
-
-        debug!(
-            key = %key,
-            timer_type = ?timer_type,
-            old_entry_count = old_times.len(),
-            "clear_and_schedule: new timer written to slab + key indices; proceeding to delete old slab entries"
-        );
-
-        // Step 2: Delete old entries from slab index only.
-        // Key index was already cleared atomically in Step 1.
-        // INVARIANT (at-least-once): This runs AFTER Step 1 completes, so
-        // the new timer is guaranteed to exist before old entries are removed.
-        // Each delete targets a different clustering row, so concurrent deletes
-        // to the same partition are safe.
-        stream::iter(old_times.iter().copied())
-            .map(|old_time| {
-                let old_slab = Slab::from_time(slab_size, old_time);
-                let ops = &self.operations;
-                let key = &key;
-                async move {
-                    debug!(
-                        key = %key,
-                        timer_type = ?timer_type,
-                        old_time = ?old_time,
-                        old_slab_id = ?old_slab.id(),
-                        "clear_and_schedule: deleting old slab entry"
-                    );
-                    ops.delete_slab_trigger(&old_slab, timer_type, key, old_time)
-                        .await
-                }
-            })
-            .buffer_unordered(DELETE_CONCURRENCY)
-            .try_collect::<()>()
-            .await?;
-
-        debug!(
-            key = %key,
-            timer_type = ?timer_type,
-            deleted_count = old_times.len(),
-            "clear_and_schedule: complete"
-        );
-
-        Ok(old_times)
+        Ok(replaced)
     }
 }
