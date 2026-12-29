@@ -148,8 +148,8 @@ impl<C: Codec> RecordTier<C::Payload> for CassandraTier<C> {
                 topic = %topic,
                 partition = partition,
                 offset = offset,
-                "Prosody cannot read a cached message: {error:#}. Prosody loads the message \
-                 from Kafka instead."
+                "Prosody cannot read a cached message: {error:#}. Prosody treats this read as a \
+                 cache miss. Check Cassandra if the error continues."
             );
             None
         })
