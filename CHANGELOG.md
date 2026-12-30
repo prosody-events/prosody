@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.11.0](https://github.com/prosody-events/prosody/compare/prosody-v0.10.0...prosody-v0.11.0) (2026-12-30)
+
+
+### Features
+
+* publish Kafka records after keyed state commits ([#250](https://github.com/prosody-events/prosody/issues/250)) ([4614acb](https://github.com/prosody-events/prosody/commit/4614acb27c801f3422b283d0c7270a9ea986e197))
+
+
+### Bug Fixes
+
+* commit past transaction markers at partition EOF ([#261](https://github.com/prosody-events/prosody/issues/261)) ([8f9c802](https://github.com/prosody-events/prosody/commit/8f9c80262acf880d0991bbadb50ac39d62a7308c))
+* **consumer:** release loader permits after deferred retries ([#251](https://github.com/prosody-events/prosody/issues/251)) ([df4a8a1](https://github.com/prosody-events/prosody/commit/df4a8a1d06f4221247a82ab6bf473b81aa51d70d))
+* **defer:** delay failed retries and show deferred timers to hooks ([#265](https://github.com/prosody-events/prosody/issues/265)) ([6c83b49](https://github.com/prosody-events/prosody/commit/6c83b490a173400fa86094e2d29b56ddcd51b18c))
+* **defer:** keep a deferred timer until its retry commits ([#263](https://github.com/prosody-events/prosody/issues/263)) ([45b4649](https://github.com/prosody-events/prosody/commit/45b464936e0056850752a237e00248afbdd8db51))
+* keep a deferred timer that reschedules itself ([#248](https://github.com/prosody-events/prosody/issues/248)) ([12a3441](https://github.com/prosody-events/prosody/commit/12a34411e531fa7af99ab8dad8634f137be39b37))
+* log one calm warning when a rebalance or shutdown drops work ([#259](https://github.com/prosody-events/prosody/issues/259)) ([28be48f](https://github.com/prosody-events/prosody/commit/28be48fc6c769918a9603a3798e07c7c28181744))
+* pass Clippy 1.101 without moving the batch flush onto the stack ([#252](https://github.com/prosody-events/prosody/issues/252)) ([cfdff02](https://github.com/prosody-events/prosody/commit/cfdff0223d4a276a234a88bb57ba8a80c98a8853))
+* recover a partition and end a process after a stalled transaction ([#255](https://github.com/prosody-events/prosody/issues/255)) ([18d90b1](https://github.com/prosody-events/prosody/commit/18d90b1c21ded09c96559c5f24c550f28811e630))
+* resume partition processing after a transactional send failure ([#253](https://github.com/prosody-events/prosody/issues/253)) ([bb40659](https://github.com/prosody-events/prosody/commit/bb406595e38b1f29e37b0562c048b47766f5f5ce))
+* run an event again when its restored state was promoted late ([#257](https://github.com/prosody-events/prosody/issues/257)) ([61bb6ac](https://github.com/prosody-events/prosody/commit/61bb6ac43f33db6b699b0a24a4319bb5f2bb9a17))
+* **timers:** clear the rows that a failed timer call left ([#270](https://github.com/prosody-events/prosody/issues/270)) ([a2de35a](https://github.com/prosody-events/prosody/commit/a2de35a57a40979d38a3f3215be524c5bcf6b68c))
+* **timers:** keep a firing timer until its event commits ([#264](https://github.com/prosody-events/prosody/issues/264)) ([adc8dc7](https://github.com/prosody-events/prosody/commit/adc8dc7759bdbd037647afe9ecff0e9d7179aba8))
+* **timers:** read the timer state again after a failed write ([#272](https://github.com/prosody-events/prosody/issues/272)) ([4dad5e2](https://github.com/prosody-events/prosody/commit/4dad5e2d5e8f731c7185d46e2d2da683979a13f3))
+
+
+### Performance Improvements
+
+* **consumer:** choose the partition assignor from the topic count ([#160](https://github.com/prosody-events/prosody/issues/160)) ([e9fafb9](https://github.com/prosody-events/prosody/commit/e9fafb966cd5f475b7493ba90e7a5a172fff0857))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * prosody-macros bumped from 0.10.0 to 0.11.0
+
 ## [0.10.0](https://github.com/prosody-events/prosody/compare/prosody-v0.9.0...prosody-v0.10.0) (2026-12-15)
 
 
