@@ -34,7 +34,8 @@ pub(crate) enum Fault {
     Stalled,
 }
 
-/// A memory store that takes one fault from `faults` for each call.
+/// A memory store that takes one fault from `faults` for each write or point
+/// read. The stream reads never fail.
 #[derive(Clone, Debug)]
 pub(crate) struct FaultyStore {
     pub(crate) inner: InMemoryTriggerStore,

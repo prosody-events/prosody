@@ -140,7 +140,7 @@ impl Trace {
                     self.clear_rows(at.1, Some(at.0), &change, outcome)?;
                 }
                 write(&mut self.rows[at.0][at.1], trigger.tag, outcome);
-                self.end(change, outcome);
+                self.end(change, outcome)?;
                 if let Some(next) = self.entry(at).and_then(|entry| entry.next.as_ref())
                     && outcome != Outcome::Unchanged
                     && next.trigger.tag == trigger.tag
@@ -157,7 +157,7 @@ impl Trace {
                 if let Some(change) = self.timers.start_unschedule(key, time_of(time), TYPES[ty]) {
                     self.during(during);
                     delete(&mut self.rows[time][ty], outcome);
-                    self.end(change, outcome);
+                    self.end(change, outcome)?;
                     self.kept_attempt(at, before, outcome)?;
                 }
             }
@@ -177,7 +177,7 @@ impl Trace {
                 );
                 if let Some(change) = change {
                     delete(&mut self.rows[time][ty], outcome);
-                    self.end(change, outcome);
+                    self.end(change, outcome)?;
                     self.kept_attempt(at, before, outcome)?;
                     ended = (outcome != Outcome::Done).then_some(at);
                 }
@@ -285,12 +285,7 @@ impl Trace {
         self.during(during);
         change.extend(stored);
         self.clear_rows(ty, kept, &change, outcome)?;
-        self.end(change, outcome);
-        let mut noted = self.timers.unread.iter().filter(|row| row.1 == TYPES[ty]);
-        ensure!(
-            outcome != Outcome::Done || noted.all(|row| Some(row.2) == kept.map(time_of)),
-            "memory still notes a row that a clear deleted"
-        );
+        self.end(change, outcome)?;
         for (time, before) in before.into_iter().enumerate() {
             self.kept_attempt(At(time, ty), before, outcome)?;
         }
@@ -381,10 +376,16 @@ impl Trace {
         self.timers.end_load(|time| owned(true, time));
     }
 
-    /// Ends an operation in memory.
-    fn end(&mut self, change: Change, outcome: Outcome) {
-        let loaded = self.loaded;
+    /// Ends an operation in memory. A done one leaves no note of its rows.
+    fn end(&mut self, change: Change, outcome: Outcome) -> Result<()> {
+        let (ty, loaded) = (change.timer_type, self.loaded);
+        let mut rows = change.deletes();
+        rows.extend(change.write.iter().map(|write| write.trigger.time));
         (self.timers).end(change, outcome, |time| owned(loaded, time));
+        let noted = |&time| self.timers.unread.contains(&(key(), ty, time));
+        let stale = outcome == Outcome::Done && rows.iter().any(noted);
+        ensure!(!stale, "memory still notes a row of a done operation");
+        Ok(())
     }
 
     /// Checks that a removal that is not done leaves the attempt that waited.
@@ -398,8 +399,7 @@ impl Trace {
 
     /// The tag of the attempt that waits at `at`.
     fn waiting(&self, at: At) -> Option<i32> {
-        let next = self.entry(at)?.next.as_ref();
-        next.map(|next| next.trigger.tag)
+        (self.entry(at)?.next.as_ref()).map(|next| next.trigger.tag)
     }
 
     fn entry(&self, At(time, ty): At) -> Option<&Entry> {

@@ -42,7 +42,7 @@ pub(crate) struct Change {
     ///
     /// The key rows alone do not decide this. A replace during a delivery
     /// removes the key row of the timer that fires and keeps its slab row.
-    /// A row change that stopped early can leave such a slab row too. Only
+    /// A row change that failed or stopped can leave such a slab row too. Only
     /// memory knows it. So the start of a clear picks the times in memory, and
     /// its caller adds the times of the key rows.
     pub(super) picked: SmallVec<[CompactDateTime; 2]>,

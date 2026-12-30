@@ -52,8 +52,8 @@ struct Trace {
     known: Known,
 }
 
-/// Each store call can fail before or after it changes its row, or stall until
-/// the caller drops the operation. After each operation:
+/// Each write or point read of the store can fail before or after it runs, or
+/// stall until the caller drops the operation. After each operation:
 ///
 /// - A timer that a successful call scheduled keeps its slab row until a call
 ///   or a commit removes it.
@@ -162,7 +162,8 @@ impl Trace {
                     return Ok(());
                 }
                 let done = timeout(STALL / 2, firing.commit()).await.is_ok();
-                // The timer that replaced itself waits again.
+                // A timer that replaced itself waits again. After a failed
+                // replace, it can wait or not.
                 let again = replacement == Some(fired);
                 if again && !handled {
                     self.known[fired] = None;
