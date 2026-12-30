@@ -4,7 +4,7 @@ use super::*;
 use crate::consumer::KeyedStateConfiguration;
 use crate::consumer::partition::Assignment;
 use crate::peer::router::grpc::state::Owner;
-use crate::peer::{GrpcRouter, PeerConfiguration, Router};
+use crate::peer::{GrpcRouter, OwnerQuery, PeerConfiguration, Router};
 use crate::state::StateKey;
 use crate::state::backend::AdmissionChecks;
 use crate::state::cached::Cached;
@@ -14,8 +14,10 @@ use crate::state::tests::cell_suite::value_cell;
 use crate::state::{CollectionId, StateVisibility};
 use crate::state_reader::FallbackPolicy;
 use crate::state_reader::tests::support::registry_of;
+use bytes::Bytes;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 type Deps = StateReaderDependencies<JsonCodec, CoreCassandraReaderBackend<JsonCodec, ()>>;
@@ -49,6 +51,20 @@ async fn seed(backend: &CassandraReaderBackend) -> Result<(SubsystemName, StateK
     .await?;
 
     Ok((sub, state_key))
+}
+
+async fn answer_length(inbox: &mut mpsc::Receiver<OwnerQuery>, key: &str) -> Result<()> {
+    let query = timeout(Duration::from_secs(2), inbox.recv())
+        .await?
+        .ok_or_else(|| eyre!("missing query"))?;
+    ensure!(query.target() == (key, VALUE_NAME));
+    ensure!(query.request == "length");
+    let value = query
+        .get(0, &[])
+        .await?
+        .ok_or_else(|| eyre!("missing value"))?;
+    query.respond(value.len().to_string().into());
+    Ok(())
 }
 
 #[test]
@@ -88,7 +104,9 @@ fn remote_point_fallback() -> Result<()> {
             checks,
             registry: registry.clone(),
         };
+        let (queries, mut inbox) = mpsc::channel(1);
         let config = PeerConfiguration::builder()
+            .queries(queries)
             .bind_address("127.0.0.1:0".parse::<SocketAddr>()?)
             .build()?;
         let router = GrpcRouter::new(&config, backend.cells.session.clone()).await?;
@@ -97,12 +115,26 @@ fn remote_point_fallback() -> Result<()> {
         let task = tokio::spawn(owner.serve(gates.clone(), assignment.subscribe()));
         let outcome: Result<()> = async {
             timeout(Duration::from_secs(10), gates.ready.notified()).await?;
-            ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
             let id = CollectionId::new(state_key.clone(), StateType::Application, name);
+            let mut search = async || -> Result<()> {
+                let _exclusive = gates.stripe(&key).write().await;
+                let request = strict.query(key.clone(), Bytes::from_static(b"length"));
+                let (answer, handled) = tokio::join!(request, answer_length(&mut inbox, &key));
+                handled?;
+                assert_eq!(answer?, "5");
+                Ok(())
+            };
+            search().await?;
+            ensure!(matches!(
+                cache.get::<Values>(&id, value_cell().as_ref()).await?,
+                CacheRead::Miss
+            ));
+            ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
             ensure!(matches!(
                 cache.get::<Values>(&id, value_cell().as_ref()).await?,
                 CacheRead::Hit(_)
             ));
+            search().await?;
             let dispatch = gates.stripe(&key).read().await;
             ensure!(strict.get(key.clone()).await.is_err());
             owner_commit_cell(

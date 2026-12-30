@@ -1,5 +1,6 @@
 //! What an operator sets to join the peer fleet and how the runtime uses it.
 
+use crate::peer::OwnerQuery;
 use crate::peer::PeerEndpoint;
 use crate::peer::router::cache_config::PeerCacheConfiguration;
 use crate::peer::router::directory::{RegistrationTtl, RegistrationTtlError};
@@ -12,6 +13,7 @@ use std::net::AddrParseError;
 use std::net::SocketAddr;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::mpsc::Sender;
 use validator::{Validate, ValidationError, ValidationErrors};
 
 /// The peer listener port when the operator sets no address.
@@ -31,6 +33,9 @@ const DEFAULT_PORT: u16 = 9099;
 )]
 #[validate(schema(function = "validate_peer"))]
 pub struct PeerConfiguration {
+    /// A bounded inbox for ephemeral queries. Drop a query to reject it.
+    #[builder(default)]
+    pub queries: Option<Sender<OwnerQuery>>,
     /// The address for the peer listener.
     ///
     /// Peers connect to the address that the listener binds. A listener on an

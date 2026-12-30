@@ -1,4 +1,4 @@
-//! Point reads on the peer listener. Each assignment publishes a fresh token.
+//! Point reads and queries. Each assignment publishes a fresh token.
 //! Revocation removes its queue. A stale route cannot reach a new assignment.
 
 use crate::consumer::partition::ShutdownPhase;
@@ -7,7 +7,7 @@ use crate::state::cached::Cached;
 use crate::state::cassandra::{CassandraCellResources, CassandraStore};
 use crate::state::cell::{Presence, Projection, Values};
 use crate::state::cell_key::CellRef;
-use crate::state::fjall::MarkerCheckSet;
+use crate::state::fjall::{CacheRead, MarkerCheckSet};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::CellRead;
 use crate::state::{CollectionId, Section, StateKey, StateName, StateType};
@@ -15,6 +15,7 @@ use crate::state_reader::CommittedCellSource;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use quick_cache::sync::Cache;
+use std::sync::Weak;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 #[cfg(test)]
 use tokio::sync::Notify;
@@ -41,12 +42,59 @@ mod wire {
 pub(super) use wire::state_service_server;
 use wire::{ReadRequest, ReadResponse, state_service_client::StateServiceClient};
 
-type Job = (ReadRequest, oneshot::Sender<Result<ReadResponse, Status>>);
+/// One query on a published collection. Each read can observe a different
+/// commit.
+pub struct OwnerQuery {
+    /// The caller's request bytes.
+    pub request: Bytes,
+    owner: Weak<Owner>,
+    id: CollectionId,
+    reply: Reply,
+}
+
+impl OwnerQuery {
+    /// The key and collection that the caller selected.
+    pub fn target(&self) -> (&str, &str) {
+        (&self.id.state_key().key, self.id.name().as_str())
+    }
+
+    /// Read a raw cell without a dispatch lock. Never fill the cache across a
+    /// concurrent write.
+    ///
+    /// # Errors
+    /// Returns an error if the assignment ends or storage fails.
+    pub async fn get(&self, section: i8, coordinate: &[u8]) -> Result<Option<Bytes>, Status> {
+        let owner = self.owner.upgrade().ok_or_else(unavailable)?;
+        let cell = CellRef {
+            section: Section::new(section),
+            coordinate,
+        };
+        if let Some(cache) = owner.cell.slot.active()
+            && let Ok(CacheRead::Hit((value, _))) = cache.get::<Values>(&self.id, cell).await
+        {
+            return Ok(value.into_inner());
+        }
+        owner.project::<Values>(&self.id, cell, false).await
+    }
+
+    /// Send the result if the caller still waits.
+    pub fn respond(self, result: Bytes) {
+        drop(self.reply.send(Ok(ReadResponse {
+            result: Some(result),
+            value: None,
+        })));
+    }
+}
+
+type Assignment = (mpsc::Sender<Job>, Weak<Owner>);
+type Reply = oneshot::Sender<Result<ReadResponse, Status>>;
+type Job = (ReadRequest, Reply);
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Owners {
+    pub(crate) inbox: Option<mpsc::Sender<OwnerQuery>>,
     address: Arc<Mutex<Option<SocketAddr>>>,
-    queues: Arc<Mutex<HashMap<Uuid, mpsc::Sender<Job>>>>,
+    queues: Arc<Mutex<HashMap<Uuid, Assignment>>>,
 }
 
 impl Owners {
@@ -61,14 +109,32 @@ impl state_service_server::StateService for Owners {
         let point = request.into_inner();
         let token = Uuid::from_slice(&point.assignment)
             .map_err(|_| Status::invalid_argument("assignment"))?;
-        let (tx, rx) = oneshot::channel();
-        self.queues
+        let (reply, rx) = oneshot::channel();
+        let (queue, owner) = self
+            .queues
             .lock()
             .get(&token)
-            .ok_or_else(unavailable)?
-            .try_send((point, tx))
-            .map_err(|_| unavailable())?;
-        Ok(Response::new(rx.await.map_err(|_| unavailable())??))
+            .cloned()
+            .ok_or_else(unavailable)?;
+        if let Some(request) = point.query {
+            let inbox = self.inbox.as_ref().ok_or_else(unavailable)?;
+            let active = owner.upgrade().ok_or_else(unavailable)?;
+            let id = active.collection(point.key, point.name)?;
+            let query = OwnerQuery {
+                request,
+                owner,
+                id,
+                reply,
+            };
+            inbox.try_send(query).map_err(|_| unavailable())?;
+        } else {
+            queue.try_send((point, reply)).map_err(|_| unavailable())?;
+        }
+        tokio::select! {
+            biased;
+            () = queue.closed() => Err(unavailable()),
+            answer = rx => Ok(Response::new(answer.map_err(|_| unavailable())??)),
+        }
     }
 }
 
@@ -104,10 +170,14 @@ impl Reads {
 
 impl Owner {
     pub(crate) async fn serve(self, reads: Arc<Reads>, mut phase: watch::Receiver<ShutdownPhase>) {
-        let owners = self.resources.session.owners();
+        let this = Arc::new(self);
+        let owners = this.resources.session.owners();
         let token = Uuid::new_v4();
         let (tx, mut rx) = mpsc::channel::<Job>(16);
-        owners.queues.lock().insert(token, tx);
+        owners
+            .queues
+            .lock()
+            .insert(token, (tx, Arc::downgrade(&this)));
         let mut refresh = interval(Duration::from_secs(20));
         while *phase.borrow() == ShutdownPhase::Running {
             tokio::select! {
@@ -115,7 +185,7 @@ impl Owner {
                 _ = refresh.tick() => {
                     let address = *owners.address.lock();
                     if let Some(address) = address {
-                        match self.resources.advertise(self.segment, &address.to_string(), token).await {
+                        match this.resources.advertise(this.segment, &address.to_string(), token).await {
                             Ok(()) => {
                                 #[cfg(test)]
                                 reads.ready.notify_one();
@@ -126,7 +196,7 @@ impl Owner {
                 }
                 Some((point, reply)) = rx.recv() => {
                     if !reply.is_closed() {
-                        let result = self.read(&reads, point).await;
+                        let result = this.read(&reads, point).await;
                         if *phase.borrow() == ShutdownPhase::Running {
                             drop(reply.send(result));
                         }
@@ -137,16 +207,20 @@ impl Owner {
         owners.queues.lock().remove(&token);
     }
 
-    async fn read(&self, reads: &Reads, point: ReadRequest) -> Result<ReadResponse, Status> {
-        let name = StateName::try_new(point.name).map_err(|_| Status::invalid_argument("name"))?;
+    fn collection(&self, key: String, name: String) -> Result<CollectionId, Status> {
+        let name = StateName::try_new(name).map_err(|_| Status::invalid_argument("name"))?;
         if !self.registry.is_published(StateType::Application, &name) {
             return Err(Status::permission_denied("private collection"));
         }
-        let id = CollectionId::new(
-            StateKey::new(self.segment, point.key.into()),
+        Ok(CollectionId::new(
+            StateKey::new(self.segment, key.into()),
             StateType::Application,
             name,
-        );
+        ))
+    }
+
+    async fn read(&self, reads: &Reads, point: ReadRequest) -> Result<ReadResponse, Status> {
+        let id = self.collection(point.key, point.name)?;
         let key = &id.state_key().key;
         let cell = CellRef {
             section: Section::new(
@@ -163,7 +237,10 @@ impl Owner {
         } else {
             self.project::<Values>(&id, cell, admitted).await?
         };
-        Ok(ReadResponse { value })
+        Ok(ReadResponse {
+            value,
+            result: None,
+        })
     }
 
     // Before admission, only the standalone evidence read can resolve a prior
@@ -210,6 +287,24 @@ impl Routes {
         id: &CollectionId,
         cell: CellRef<'_>,
     ) -> Result<Option<P::Payload>, Status> {
+        let request = ReadRequest {
+            section: i8::from(cell.section).into(),
+            coordinate: Bytes::copy_from_slice(cell.coordinate),
+            presence: P::NAME == Presence::NAME,
+            ..Default::default()
+        };
+        Ok(self.call(id, request).await?.value.map(P::from_value))
+    }
+
+    pub(crate) async fn query(&self, id: &CollectionId, payload: Bytes) -> Result<Bytes, Status> {
+        let request = ReadRequest {
+            query: Some(payload),
+            ..Default::default()
+        };
+        self.call(id, request).await?.result.ok_or_else(unavailable)
+    }
+
+    async fn call(&self, id: &CollectionId, request: ReadRequest) -> Result<ReadResponse, Status> {
         let segment = id.state_key().segment_id;
         let result = timeout(Duration::from_millis(250), async {
             let (channel, token) = if let Some(route) = self.routes.get(&segment) {
@@ -231,9 +326,7 @@ impl Routes {
                 assignment: Bytes::copy_from_slice(token.as_bytes()),
                 key: id.state_key().key.to_string(),
                 name: id.name().as_str().to_owned(),
-                section: i8::from(cell.section).into(),
-                coordinate: Bytes::copy_from_slice(cell.coordinate),
-                presence: P::NAME == Presence::NAME,
+                ..request
             };
             StateServiceClient::new(channel).read(point).await
         })
@@ -242,6 +335,6 @@ impl Routes {
         if result.is_err() {
             self.routes.remove(&segment);
         }
-        result.map(|reply| reply.into_inner().value.map(P::from_value))
+        result.map(Response::into_inner)
     }
 }

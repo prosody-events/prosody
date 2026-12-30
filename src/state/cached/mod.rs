@@ -70,7 +70,7 @@ pub(crate) const DELETE_RETRY_BUDGET: usize = 5;
 /// A shared cache over a durable store for one partition assignment.
 #[derive(Clone)]
 pub struct Cached<L> {
-    slot: CacheSlot,
+    pub(crate) slot: CacheSlot,
     lower: L,
     metrics: CellMetrics,
 }

@@ -22,16 +22,14 @@
 
 use crate::Key;
 use crate::codec::Codec;
-use crate::segment::partition_segment_id;
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
-use crate::state::identity::{CollectionId, StateKey};
+use crate::state::identity::CollectionId;
 use crate::state::store::{Answers, ReadBatch};
 use crate::state_reader::FallbackPolicy;
 use crate::state_reader::backend::{CommittedCellSource, ReaderBackend};
 use crate::state_reader::cache::CacheLookup;
-use crate::state_reader::partition_for_key;
 use crate::state_reader::source::{Source, ValidatedPublications};
 use futures::stream::{FuturesOrdered, Stream, StreamExt};
 use std::borrow::Cow;
@@ -107,21 +105,8 @@ impl<C: Codec, B: ReaderBackend<C>> ReadSession<C, B> {
         }
     }
 
-    /// Computes the backing [`CollectionId`] for `source`. The key routes to a
-    /// partition via `partition_for_key`, then to a segment via
-    /// `partition_segment_id`. The key is non-empty by construction, since
-    /// empty keys are rejected at the `StateReader` boundary, so
-    /// `partition_for_key` never errors here in practice.
     fn collection_id_for(&self, source: &Source) -> Result<CollectionId, StateAccessError> {
-        let partition = partition_for_key(self.key.as_bytes(), source.partition_count)
-            .map_err(|e| StateAccessError::store(&e))?;
-        let segment = partition_segment_id(source.topic, partition, &source.group_id);
-        let state_key = StateKey::new(segment, self.key.clone());
-        Ok(CollectionId::new(
-            state_key,
-            self.context.state_type,
-            self.context.name.clone(),
-        ))
+        self.context.collection_id(source, self.key.clone())
     }
 
     /// `selected` when the operation already routed this source, else a fresh

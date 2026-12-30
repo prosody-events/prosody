@@ -31,6 +31,7 @@ pub use map::MapReadItem;
 use crate::Key;
 use crate::codec::Codec;
 use crate::state::StateName;
+use crate::state::access::StateAccessError::Unavailable;
 use crate::state::descriptor::{
     CellType, ContextOf, DequeDescriptor, FromSession, ResolvedOf, StateDescriptor, ValueDescriptor,
 };
@@ -42,6 +43,7 @@ use crate::state_reader::session::{ReadSession, ReaderCollectionDef, ReaderConte
 use crate::state_reader::{MemoryReaderBackend, ReaderBackend};
 use crate::subsystem::SubsystemName;
 use acquisition::{DEFAULT_REFRESH_INTERVAL, PublicationSnapshot};
+use bytes::Bytes;
 use educe::Educe;
 use futures::{Stream, StreamExt};
 use quanta::Clock;
@@ -98,6 +100,29 @@ where
     C: Codec,
     B: ReaderBackend<C>,
 {
+    /// Send an ephemeral query to the owner without fallback.
+    ///
+    /// # Errors
+    /// The key must have one publication source. The owner must reply within
+    /// 250 ms.
+    pub async fn query<K: Into<Key>>(
+        &self,
+        key: K,
+        payload: Bytes,
+    ) -> Result<Bytes, StateReaderError> {
+        let key = key.into();
+        require_key(&key)?;
+        let snapshot = self.snapshot().await?;
+        let ([source], Some(routes)) = (snapshot.sources(), &self.context.routes) else {
+            return Err(Unavailable.into());
+        };
+        let id = self.context.collection_id(source, key)?;
+        routes
+            .query(&id, payload)
+            .await
+            .map_err(|_| Unavailable.into())
+    }
+
     /// Sets the point read policy. The default is
     /// [`FallbackPolicy::PreferOwner`].
     #[must_use]

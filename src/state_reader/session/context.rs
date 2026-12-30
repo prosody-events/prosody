@@ -1,11 +1,17 @@
 //! Collection metadata and shared handles cloned into read sessions.
 
+use crate::Key;
 use crate::codec::Codec;
 use crate::peer::router::grpc::state::Routes;
+use crate::segment::partition_segment_id;
+use crate::state::access::StateAccessError;
+use crate::state::identity::{CollectionId, StateKey};
 use crate::state::registry::CollectionDef;
 use crate::state::{StateName, StateType};
 use crate::state_reader::backend::ReaderBackend;
 use crate::state_reader::cache::ReaderCache;
+use crate::state_reader::partition_for_key;
+use crate::state_reader::source::Source;
 use crate::state_reader::{FallbackPolicy, StateReaderDependencies};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -40,6 +46,21 @@ pub(crate) struct ReaderContext<C: Codec, B> {
 }
 
 impl<C: Codec, B: ReaderBackend<C>> ReaderContext<C, B> {
+    pub(crate) fn collection_id(
+        &self,
+        source: &Source,
+        key: Key,
+    ) -> Result<CollectionId, StateAccessError> {
+        let partition = partition_for_key(key.as_bytes(), source.partition_count)
+            .map_err(|e| StateAccessError::store(&e))?;
+        let segment = partition_segment_id(source.topic, partition, &source.group_id);
+        Ok(CollectionId::new(
+            StateKey::new(segment, key),
+            self.state_type,
+            self.name.clone(),
+        ))
+    }
+
     pub(crate) fn new(
         deps: &StateReaderDependencies<C, B>,
         def: ReaderCollectionDef,

@@ -25,6 +25,7 @@ pub use router::api::{GrpcRouter, LocalRouter, Router};
 pub use router::config::{
     PeerConfiguration, PeerConfigurationBuilder, PeerConfigurationBuilderError,
 };
+pub use router::grpc::state::OwnerQuery;
 pub use runtime::ProducerHandle;
 
 use crate::heartbeat::HeartbeatRegistry;
