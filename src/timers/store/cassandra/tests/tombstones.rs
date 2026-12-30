@@ -17,6 +17,7 @@ use crate::timers::store::operations::TriggerOperations;
 use crate::timers::{TimerType, Trigger};
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, eyre};
+use futures::future::try_join_all;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use scylla::client::session::Session;
 use scylla::response::query_result::QueryRowsResult;
@@ -185,11 +186,14 @@ async fn replay(store: &CassandraTriggerStore, trace: Vec<Step>) -> Result<bool>
             }
         }
 
-        for &timer_type in TimerType::VARIANTS {
-            let times = model.get(&timer_type).cloned().unwrap_or_default();
-            if !check(store, &key, timer_type, &times).await? {
-                return Ok(false);
-            }
+        // Read each type concurrently. Finish every check before the next
+        // mutation.
+        let empty = BTreeSet::new();
+        let checks = TimerType::VARIANTS
+            .iter()
+            .map(|&ty| check(store, &key, ty, model.get(&ty).unwrap_or(&empty)));
+        if try_join_all(checks).await?.contains(&false) {
+            return Ok(false);
         }
     }
 

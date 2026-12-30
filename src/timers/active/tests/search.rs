@@ -27,11 +27,10 @@ fn every_reachable_state_keeps_the_invariants() -> Result<()> {
 
 /// Searches the states breadth first, and the workers share each level.
 ///
-/// Memory compares tags only for equality, and it treats the two owned times
-/// alike. So a swap of the tags, or of the owned times when the universe holds
-/// both, maps the reachable states and the alphabet onto themselves. One state
-/// of each orbit stands for the others. A failure names the state, which
-/// [`rebuild`] makes again.
+/// Each coordinate compares only its own tags. Both tags occur in every
+/// operation that takes a tag. Thus each coordinate can rename its tags
+/// independently. The two owned times can also swap if both have the same
+/// timer types. A failure names the state that [`rebuild`] makes again.
 fn explore(coordinates: &[At]) -> Result<()> {
     let ops = alphabet(coordinates);
     let times = coordinates
@@ -113,40 +112,35 @@ fn repeats(op: Op, ((loaded, _), held): &State) -> bool {
     }
 }
 
-/// The least state in the orbit of `state`.
-fn orbit(state: State, times: bool) -> State {
-    let least = swap_tags(&state).min(state);
-    if !times {
-        return least;
+/// Use tag zero for the first tag at each coordinate. Preserve equality
+/// between the row, the waiting attempt and the delivery. Sort interchangeable
+/// owned times last. Comparisons across coordinates would invalidate the
+/// rename.
+fn orbit(mut state: State, times: bool) -> State {
+    let held = &mut state.1;
+    for (row, _, entry) in held.iter_mut() {
+        let mut first = None;
+        let mut rename = |tag: &mut i32| *tag ^= *first.get_or_insert(*tag);
+        if let Stored::Present(tag) = row {
+            rename(tag);
+        }
+        if let Some((next, firing)) = entry {
+            if let Some((tag, _)) = next {
+                rename(tag);
+            }
+            if let Some(tag) = firing {
+                rename(tag);
+            }
+        }
     }
-    let swapped = swap_times(&least);
-    least.min(swap_tags(&swapped)).min(swapped)
-}
-
-/// `state` with the two tags swapped.
-fn swap_tags((slab, held): &State) -> State {
-    let swap = |tag: i32| 1_i32 - tag;
-    let held = held.iter().map(|&(row, kept, entry)| {
-        let row = match row {
-            Stored::Present(tag) => Stored::Present(swap(tag)),
-            row => row,
-        };
-        let entry = entry.map(|(next, firing)| {
-            let next = next.map(|(tag, queued)| (swap(tag), queued));
-            (next, firing.map(swap))
-        });
-        (row, kept, entry)
-    });
-    (slab.clone(), held.collect())
-}
-
-/// `state` with the two owned times swapped.
-fn swap_times((slab, held): &State) -> State {
-    let mut held = held.clone();
-    for ty in 0..TYPES.len() {
-        held.swap(ty, TYPES.len() + ty);
+    if times {
+        let (earlier, rest) = held.split_at_mut(TYPES.len());
+        let later = &mut rest[..TYPES.len()];
+        if earlier > later {
+            earlier.swap_with_slice(later);
+        }
     }
-    (slab.clone(), held)
+    state
 }
 
 /// The owned time that a swap of the owned times maps `time` to.

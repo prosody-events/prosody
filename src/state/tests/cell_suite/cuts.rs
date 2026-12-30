@@ -1,6 +1,8 @@
 //! Crash cuts inside the stage and promote plans.
 
 use super::*;
+use futures::future::try_join_all;
+use futures::try_join;
 
 /// Executes a prefix of the production promote plan, then observes its commit
 /// point.
@@ -156,12 +158,13 @@ pub(super) async fn assert_crash_state<S: CellStore, P: ShapeProbe>(
     model: &[BTreeMap<(u8, u8), Option<Bytes>>],
     certificates: &[Option<EventRef>],
 ) -> Result<()> {
-    for (slot, id) in ids.iter().enumerate() {
+    // Admission has finished. Each collection has independent rows.
+    try_join_all(ids.iter().enumerate().map(|(slot, id)| async move {
         let marker = store.marker_state(id).await?;
         ensure!(marker.staged.is_none(), "admit left a stage");
         ensure!(marker.committed.as_ref().map(|marker| marker.event) == certificates[slot]);
         for section in 0..SECTIONS.len() as u8 {
-            for coordinate in 0..CRASH_CELLS {
+            try_join_all((0..CRASH_CELLS).map(|coordinate| async move {
                 let value = model[slot]
                     .get(&(section, coordinate))
                     .and_then(Option::as_ref);
@@ -172,19 +175,28 @@ pub(super) async fn assert_crash_state<S: CellStore, P: ShapeProbe>(
                         .get()
                         == value
                 );
-            }
+                Ok::<_, color_eyre::Report>(())
+            }))
+            .await?;
         }
         let expected: RowKeys = model[slot]
             .iter()
             .filter(|(_, value)| value.is_some())
             .map(|(&(section, coordinate), _)| row_key(&cell_in(section, coordinate)))
             .collect();
+        let (rows, provisional, marker) = try_join!(
+            probe.cell_rows(id),
+            probe.provisional_rows(id),
+            probe.unsettled_marker(id)
+        )?;
         ensure!(
-            probe.cell_rows(id).await? == expected,
+            rows == expected,
             "the durable row set differs from the model"
         );
-        ensure!(probe.provisional_rows(id).await?.is_empty());
-        ensure!(probe.unsettled_marker(id).await?.is_none());
-    }
+        ensure!(provisional.is_empty());
+        ensure!(marker.is_none());
+        Ok::<_, color_eyre::Report>(())
+    }))
+    .await?;
     Ok(())
 }

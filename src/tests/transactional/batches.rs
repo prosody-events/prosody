@@ -190,10 +190,8 @@ fn a_member_that_gives_up_its_decision_stops_the_partition() -> Result<()> {
     })
 }
 
-/// Batch A fails its Kafka commit while batch B of another key waits for
-/// it. B makes no decision, and a transaction that it began aborts. No
-/// state change of B is visible. The row keeps the decision of A for recovery,
-/// and neither event settles.
+/// A failed commit leaves only A's decision for recovery. B aborts any
+/// records it sent. Neither event settles.
 #[test]
 fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
     init_test_logging();
@@ -222,17 +220,16 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
         let Pending::Decided(decision) = dispatch.pending().await? else {
             bail!("the row lost the decision of A");
         };
-        let keys: Vec<&str> = (decision.runs().iter()).map(|run| &*run.key).collect();
-        ensure!(
-            keys == [KEY],
-            "the row holds the runs of {keys:?}, not the run of A"
-        );
+        let keys: Vec<_> = decision.runs().iter().map(|run| &*run.key).collect();
+        ensure!(keys == [KEY], "unexpected decision keys {keys:?}");
         ensure!(
             !dispatch.fixture.recorded(event(1)?).await?,
             "the event of batch B recorded its dedup id"
         );
-        let ends = (broker.commits(), broker.aborts() + 1);
-        ensure!(ends == (1, broker.begins()), "a transaction stays open");
+        // Revocation can close the producer before checkout returns a lease.
+        ensure!(timeout(GUARD, dispatch.coordinator.inner().transactions().idle()).await?);
+        ensure!(broker.commits() == 1, "expected one commit request");
+        ensure!(broker.only_pending(KEY), "only A may have an open record");
         let state = expect([&later_call]);
         let committed = dispatch.fixture.committed(state.keys()).await?;
         ensure!(
