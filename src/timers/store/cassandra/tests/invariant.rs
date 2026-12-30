@@ -137,7 +137,9 @@ async fn apply_op_and_verify_tags(
             expected_tags.retain(|(k, ..), _| k != key);
         }
         KeyTriggerOperation::ClearAndSchedule { trigger } => {
-            store.clear_and_schedule_key(trigger.clone()).await?;
+            store
+                .clear_and_schedule_key(trigger.clone(), &mut Vec::new())
+                .await?;
             expected_tags.retain(|(k, tt, _), _| !(k == &trigger.key && *tt == trigger.timer_type));
             snapshot_tag(
                 store,

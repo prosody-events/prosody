@@ -212,10 +212,9 @@ where
             let started = register_slab(state, trigger.time)
                 .await
                 .map(|()| timers.start_insert(trigger, insert))
-                .map(|(trigger, change, clear, idle)| Inserted {
+                .map(|(trigger, change, idle)| Inserted {
                     trigger,
                     ticket: ticket(change),
-                    clear,
                     idle,
                 });
             match reply.send(started) {
@@ -233,8 +232,8 @@ where
             kept,
             reply,
         } => {
-            let (change, clear) = timers.start_unschedule_all(key, timer_type, kept);
-            reply.send((ticket(change), clear)).err().map(|(t, _)| t)
+            let change = timers.start_unschedule_all(key, timer_type, kept);
+            reply.send(ticket(change)).err()
         }
         Start::Complete { id, tag, reply } => {
             let change = timers.start_complete(id, tag);
@@ -258,10 +257,12 @@ where
 
 /// Ends an operation in `timers`.
 fn end<T>(state: &ActorState<T>, timers: &mut Timers, change: Change, outcome: Outcome) {
-    let slab_size = state.segment.slab_size;
-    timers.end(change, outcome, |time| {
-        owns_slab(state, Slab::from_time(slab_size, time).id())
-    });
+    timers.end(change, outcome, |time| owns_time(state, time));
+}
+
+/// Whether the actor owns the slab that holds `time`.
+fn owns_time<T>(state: &ActorState<T>, time: CompactDateTime) -> bool {
+    owns_slab(state, Slab::from_time(state.segment.slab_size, time).id())
 }
 
 /// Registers the slab that holds `time` before an insert writes its row.

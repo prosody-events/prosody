@@ -470,7 +470,7 @@ where
         KeyTriggerOperation::ClearAndSchedule { trigger } => {
             model.apply(op);
             operations
-                .clear_and_schedule_key(trigger.clone())
+                .clear_and_schedule_key(trigger.clone(), &mut Vec::new())
                 .await
                 .map_err(|e| {
                     color_eyre::eyre::eyre!("Op #{op_idx} ClearAndSchedule key failed: {e:?}")

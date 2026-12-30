@@ -4,7 +4,7 @@
 //! the preload window. Each successful load then runs [`cleanup_step`], which
 //! deletes completed slabs and advances the watermark.
 
-use super::ActorState;
+use super::{ActorState, owns_time};
 use crate::timers::DELETE_CONCURRENCY;
 use crate::timers::active::Timers;
 use crate::timers::datetime::CompactDateTime;
@@ -194,6 +194,7 @@ where
     match load_result {
         Ok(count) => {
             state.highest_loaded_slab_id = Some(target_slab_id);
+            timers.end_load(|time| owns_time(state, time));
             debug!(
                 start_slab_id,
                 target_slab_id,
