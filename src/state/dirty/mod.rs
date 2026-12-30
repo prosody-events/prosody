@@ -125,15 +125,23 @@ impl DirtyVal {
 /// per partition.
 #[derive(Debug, Default)]
 pub struct Layer {
+    /// The buffered cells.
+    ///
+    /// Invariant: each [`Bytes`] in this tree, in a key or a value, is a clone.
+    /// The first clone of a [`Bytes`] can allocate its reference count. A leaf
+    /// split copies entries bit for bit, so the count must exist before the
+    /// insert. Without it, each copy starts its own count, and one count frees
+    /// bytes that the other copy still reads.
     entries: scc::TreeIndex<DirtyKey, DirtyVal>,
     markers: scc::TreeIndex<MarkerKey, ()>,
 }
 
 impl Layer {
-    /// Buffers a set of one cell's owned bytes (last-writer-wins).
-    pub fn set_owned(&self, collection: &CollectionId, cell: &CellKey, bytes: Bytes) {
+    /// Buffers a set of one cell's bytes (last-writer-wins).
+    pub fn set(&self, collection: &CollectionId, cell: &CellKey, bytes: &Bytes) {
+        // Store a clone, as the invariant on `entries` requires.
         self.entries
-            .upsert_sync(dirty_key(collection, cell), DirtyVal::Set(bytes));
+            .upsert_sync(dirty_key(collection, cell), DirtyVal::Set(bytes.clone()));
     }
 
     /// Buffers a clear of one cell (last-writer-wins).
@@ -174,7 +182,7 @@ impl Layer {
     /// a point lookup.
     ///
     /// Uses the lock-free [`scc::TreeIndex::peek_with`], not `read_sync`. A
-    /// [`DirtyVal`] is replaced as a whole by [`Self::set_owned`] and
+    /// [`DirtyVal`] is replaced as a whole by [`Self::set`] and
     /// [`Self::clear`] and never changed in place, so a lock-free read is
     /// correct. `read_sync` retries its lock forever on a key that a drain just
     /// removed.
