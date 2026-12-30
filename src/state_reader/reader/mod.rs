@@ -101,10 +101,12 @@ where
     B: ReaderBackend<C>,
 {
     /// Send an ephemeral query to the owner without fallback.
+    /// The 4 MiB limit includes the payload, key, collection name, assignment
+    /// token and Protobuf encoding.
     ///
     /// # Errors
     /// The key must have one publication source. The owner must reply within
-    /// 250 ms.
+    /// 250 ms. An oversized request returns a permanent error.
     pub async fn query<K: Into<Key>>(
         &self,
         key: K,

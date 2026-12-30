@@ -221,6 +221,11 @@ async fn keyed_queries(
         .routes
         .as_ref()
         .ok_or_else(|| eyre!("missing routes"))?;
+    // The payload alone fits. The complete request exceeds the wire limit.
+    let target = CollectionId::new(key.clone(), StateType::Application, state_name(MAP_NAME)?);
+    let payload = Bytes::from(vec![0; 4 * 1024 * 1024]);
+    assert_eq!(routes.query(&target, payload).await, Err(Code::OutOfRange));
+
     for name in [MAP_NAME, SET_NAME] {
         let id = CollectionId::new(key.clone(), StateType::Application, state_name(name)?);
         let handler = async {
