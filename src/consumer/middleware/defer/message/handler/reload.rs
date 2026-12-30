@@ -152,11 +152,9 @@ where
 
 impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
 where
-    T: RunHandler<Payload = L::Payload>,
     M: MessageDeferStore,
     L: MessageLoader + 'static,
     D: DeferralDecider,
-    L::Payload: EventIdentity,
 {
     /// Retire the trigger only after its replacement exists. A split gives
     /// the same trigger back to the partition for a fresh session.
@@ -170,6 +168,8 @@ where
         result: RunOutcome<T::Output, T::Error>,
     ) -> Option<Replay<U>>
     where
+        T: RunHandler<Payload = L::Payload>,
+        L::Payload: EventIdentity,
         C: EventContext<Payload = L::Payload>,
         U: UncommittedTimer,
     {

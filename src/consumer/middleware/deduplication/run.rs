@@ -243,7 +243,11 @@ async fn extend<P>(
             }
         }
     }
-    debug_assert_eq!(run.records.len(), later.len() + 1);
+    debug_assert_eq!(
+        run.records.len(),
+        later.len() + 1,
+        "Each record needs an ID"
+    );
     run.ids = RunIds::of(run.ids.head(), &later);
 }
 

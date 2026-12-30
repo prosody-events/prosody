@@ -69,11 +69,7 @@ impl MessageDeferStore for MemoryMessageDeferStore {
                 offsets.insert(offset);
                 *retry_count = 0;
             })
-            .or_insert_with(|| {
-                let mut offsets = BTreeSet::new();
-                offsets.insert(offset);
-                (offsets, 0)
-            });
+            .or_insert_with(|| (BTreeSet::from([offset]), 0));
 
         Ok(())
     }
@@ -127,13 +123,7 @@ impl MessageDeferStore for MemoryMessageDeferStore {
             .and_modify(|(offsets, _)| {
                 offsets.insert(offset);
             })
-            .or_insert_with(|| {
-                // Shouldn't happen (should use defer_first_message first)
-                // but handle gracefully with retry_count=0
-                let mut offsets = BTreeSet::new();
-                offsets.insert(offset);
-                (offsets, 0)
-            });
+            .or_insert_with(|| (BTreeSet::from([offset]), 0));
 
         Ok(())
     }

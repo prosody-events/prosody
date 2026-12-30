@@ -79,16 +79,17 @@ async fn prefix(
         assignment: &assignment,
     };
     let mut count = 0;
-    let mut removed = 0;
     let retry = TimerType::DeferredMessage;
     let width = if fail_last { 2 } else { capacity.min(limit) };
     let empty = &offsets[..0];
     let crash = width == offsets.len();
-    for chunk in once(empty)
+    for (step, chunk) in once(empty)
         .chain(offsets.chunks(width))
-        .chain(repeat_n(empty, if crash { 3 } else { 1 }))
+        .chain(repeat_n(empty, if crash { offsets.len() } else { 1 }))
+        .enumerate()
     {
-        if crash && !chunk.is_empty() {
+        let interrupt = crash && step == 1;
+        if interrupt {
             store
                 .next_fault
                 .set(Some((StoreOp::Remove, FaultKind::Transient)));
@@ -96,7 +97,7 @@ async fn prefix(
             queue.defer_first_message(&key, 42).await?;
         }
         let mut tag = None;
-        if chunk.is_empty() && (!crash || count == 0) {
+        if step == 0 || (!crash && chunk.is_empty()) {
             let trigger = create_test_trigger("k0", 0, retry)?;
             tag = Some(trigger.tag);
             timers.schedule_trigger(trigger).await?;
@@ -116,16 +117,10 @@ async fn prefix(
         Box::pin(process).await;
         assert_eq!(events.len() - prior, 2, "one dispatch and one outcome");
         count += chunk.len();
-        if crash && !chunk.is_empty() {
-            assert_eq!(
-                store.next_fault.phase().take_consumed(),
-                Some(FaultKind::Transient)
-            );
-        } else if crash && count > 0 {
-            removed += 1;
-        } else {
-            removed = count;
-        }
+        let fault = store.next_fault.phase().take_consumed();
+        assert_eq!(fault, interrupt.then_some(FaultKind::Transient));
+        // After failed removal, each retry retires one known ID.
+        let removed = if crash { step.saturating_sub(1) } else { count };
         let scheduled = timers.scheduled_times(&key, retry).await?;
         assert_eq!(scheduled.len(), usize::from(removed < offsets.len()));
         if count == 0 {
