@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tracing::Instrument;
 
 use super::{DeduplicationError, DeduplicationHandler, DeduplicationStore};
@@ -101,30 +101,29 @@ where
             let call = self.inner.call(context.clone(), record.clone(), demand);
             call.instrument(record.span())
         };
+        let stop = |halt, result| halted(&self.inner, context.clone(), halt, vec![result]);
         let first = match step::<T>(call(&run.records[0], run.demand(0)).await) {
             AfterCall::Next(output) => output,
-            AfterCall::Abandon(result) => {
-                return halted(&self.inner, context.clone(), Halt::Abandon, vec![result]).await;
-            }
+            AfterCall::Abandon(result) => return stop(Halt::Abandon, result).await,
             AfterCall::Errored(error) => {
-                let halt = Halt::Split(SplitCause::CallFailed);
-                return halted(&self.inner, context.clone(), halt, vec![Err(error)]).await;
+                return stop(Halt::Split(SplitCause::CallFailed), Err(error)).await;
             }
             AfterCall::Unsettled(output) => {
-                let halt = Halt::Split(SplitCause::Bypassed);
-                return halted(&self.inner, context.clone(), halt, vec![Ok(output)]).await;
+                return stop(Halt::Split(SplitCause::Bypassed), Ok(output)).await;
             }
         };
         if reload && cut_before(run, 1, gate).is_none() {
             // Reserve half the remaining timeout for the accepted prefix.
             let mut shutdown = run.shutdown.clone();
+            let start = Instant::now();
             let budget = gate.end_allowance(Duration::from_secs(2)) / 2;
             tokio::select! {
                 biased;
-                () = async { extend(run, tail.await, &self.store).await } => gate.extend_run(&run.ids),
+                () = async { extend(run, tail.await, &self.store).await } => {}
                 _ = shutdown.wait_for(|phase| *phase >= ShutdownPhase::Draining) => {}
                 () = sleep(budget) => {}
             }
+            gate.extend_run(&run.ids, start.elapsed());
         }
         let mut rest = Vec::with_capacity(run.calls.min(run.records.len()) - 1);
         let mut cut = None;

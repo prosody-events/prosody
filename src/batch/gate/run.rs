@@ -37,7 +37,7 @@ pub(super) struct RunState {
     pub(super) calls: usize,
     /// The handler timeout, which the first call sets.
     timeout: Option<Duration>,
-    /// The time of the calls so far.
+    /// Time spent on calls and deferred reads.
     spent: Duration,
     /// The time of the longest call so far.
     longest: Duration,
@@ -79,9 +79,12 @@ impl RunView<'_> {
         });
     }
 
-    /// Keep the first call's limits and commit history when the tail arrives.
-    pub(crate) fn extend_run(self, ids: &RunIds) {
-        self.with_run(|run| run.ids = ids.clone());
+    /// Charge the read to the timeout. Only handler calls set the longest call.
+    pub(crate) fn extend_run(self, ids: &RunIds, elapsed: Duration) {
+        self.with_run(|run| {
+            run.ids = ids.clone();
+            run.spent += elapsed;
+        });
     }
 
     /// Whether the session writes the call layer of the buffer: in a run,

@@ -24,7 +24,7 @@ use crate::state::manager::{Admission, PartitionStateManager};
 use crate::state::session::{EventSession, TerminationWatch};
 use crate::state::{EventRef, TimerEventRef};
 use crate::timers::store::TriggerStore;
-use crate::timers::{FiringTimer, PendingTimer, TimerManager, TimerType, UncommittedTimer};
+use crate::timers::{PendingTimer, TimerManager, TimerType, UncommittedTimer};
 use crate::{EventIdentity, EventType, Key, ProcessScope};
 
 /// The timer manager, the state manager and the assignment of one partition,
@@ -210,10 +210,24 @@ async fn process_timer<T, S, M, P>(
     }
 
     let _guard = firing.process_scope();
-    dispatch_firing(firing, handler, services).await;
+    let trigger = firing.trigger();
+    let event = EventRef::Timer(TimerEventRef::new(
+        trigger.timer_type,
+        trigger.time,
+        trigger.tag,
+    ));
+    let dispatch_span = firing.trigger().span();
+    services
+        .dispatch(firing.key().clone(), event, |context| {
+            handler
+                .on_timer(context, firing, DemandType::Normal)
+                .instrument(dispatch_span)
+        })
+        .await;
 }
 
-/// A split returns the fired timer to the single path in a fresh session.
+/// The first session can dispatch the timer alone. Only a retry needs
+/// fresh admission and a new session.
 pub(super) async fn process_reload<T, S, M, P>(
     timer: PendingTimer<S>,
     handler: &T,
@@ -252,60 +266,34 @@ pub(super) async fn process_reload<T, S, M, P>(
     };
     let mut timer = firing;
     loop {
+        let current = &attempt;
         let replay = services
             .dispatch(key.clone(), event, |context| {
-                handler
-                    .reload(context, timer, &attempt)
-                    .instrument(span.clone())
+                async move {
+                    match handler.reload(context.clone(), timer, current).await? {
+                        Replay::Retry(timer, bound) => Some((timer, bound)),
+                        Replay::Single(timer) => {
+                            EventHandler::on_timer(handler, context, timer, DemandType::Normal)
+                                .await;
+                            None
+                        }
+                    }
+                }
+                .instrument(span.clone())
             })
             .await;
-        let single;
-        (timer, single) = match replay {
-            None => return,
-            Some(Replay::Single(timer)) => (timer, true),
-            Some(Replay::Retry(timer, bound)) => {
-                if bound.is_some() {
-                    attempt.before = bound;
-                } else {
-                    attempt.limit = 1;
-                }
-                (timer, false)
-            }
-        };
+        let Some((retry, bound)) = replay else { return };
+        timer = retry;
         if !services.admit_run(&key).await {
             timer.abort().await;
             return;
         }
-        if single {
-            return dispatch_firing(timer, handler, services).await;
+        if bound.is_some() {
+            attempt.before = bound;
+        } else {
+            attempt.limit = 1;
         }
     }
-}
-
-async fn dispatch_firing<T, S, M, P>(
-    firing: FiringTimer<S>,
-    handler: &T,
-    services: Services<'_, S, M>,
-) where
-    T: EventHandler<Payload = P>,
-    S: TriggerStore,
-    M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
-    P: Send + Sync + 'static,
-{
-    let trigger = firing.trigger();
-    let event = EventRef::Timer(TimerEventRef::new(
-        trigger.timer_type,
-        trigger.time,
-        trigger.tag,
-    ));
-    let dispatch_span = firing.trigger().span();
-    services
-        .dispatch(firing.key().clone(), event, |context| {
-            handler
-                .on_timer(context, firing, DemandType::Normal)
-                .instrument(dispatch_span)
-        })
-        .await;
 }
 
 /// Builds a message processing stream with filtering over `records`, which

@@ -16,18 +16,14 @@ use crate::state::dirty::DirtyStore;
 use crate::state::tests::support::session_over;
 use crate::state::{EventRef, TimerEventRef};
 use crate::telemetry::Telemetry;
-use crate::timers::TimerRequest;
-use crate::timers::store::memory::memory_store;
-use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
+use crate::timers::datetime::CompactDateTime;
+use crate::timers::test_support::create_test_trigger;
 use color_eyre::eyre::OptionExt;
 use futures::StreamExt;
 use std::iter::once;
-use std::pin::pin;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
-use tracing::Span;
 
 #[test]
 fn deferred_run_flushes_only_the_available_prefix() -> Result<()> {
@@ -49,10 +45,8 @@ async fn prefix(
     let key = Key::from("k0");
     let offsets = [7, 19, 42];
     let (loader, queue) = seed(&key, capacity).await?;
-    let mut script = Script {
-        batch,
-        ..Script::one_key(&[Step::Count; 43], limit)
-    };
+    let mut script = Script::one_key(&[Step::Count; 43], limit);
+    script.batch = batch;
     script.messages[7].1 = Step::Heals(2);
     if fail_last {
         script.messages[42].1 = Step::Heals(2);
@@ -69,11 +63,8 @@ async fn prefix(
         loader.clone(),
     );
     let handler = stack_for_queue(&leaf, &log, loader, queue.clone())?;
-    let store = memory_store(test_segment("reload", 300_u32));
-    let past = own_past_slabs(&store).await?;
-    let (stream, timers, assignment) =
-        setup_timer_manager_with_store(store, ShutdownPhase::default(), &Telemetry::new()).await?;
-    let mut stream = pin!(stream);
+    let (stream, timers, assignment) = setup_timer_manager().await?;
+    let mut stream = std::pin::pin!(stream);
     let services = Services {
         timer_manager: &timers,
         state_manager: &manager,
@@ -88,18 +79,22 @@ async fn prefix(
             // A crash left the last entry in the queue after its ID committed.
             queue.defer_first_message(&key, 42).await?;
         }
-        // CompactDateTime uses wall time. Move the retry into an owned slab.
-        let request = TimerRequest::new(key.clone(), past, retry, Span::current());
-        timers.clear_and_schedule(request).await?;
+        let mut tag = None;
+        if chunk.is_empty() {
+            let trigger = create_test_trigger("k0", 0, retry)?;
+            tag = Some(trigger.tag);
+            timers.schedule_trigger(trigger).await?;
+        }
         let timer = loop {
-            let pending = timeout(Duration::from_secs(60), stream.next())
+            let next = timeout(Duration::from_secs(60), stream.next())
                 .await?
                 .ok_or_eyre("no retry timer")?;
-            if pending.trigger().time == past {
-                break pending;
+            if tag.is_none_or(|tag| next.trigger().tag == tag) {
+                break next;
             }
-            assert!(pending.fire().await.is_none());
+            assert!(next.fire().await.is_none());
         };
+        let start = CompactDateTime::now()?.epoch_seconds();
         let process = process_reload(timer, &handler, services, SpanRelation::default(), limit);
         Box::pin(process).await;
         count += chunk.len();
@@ -108,14 +103,17 @@ async fn prefix(
         if count == 0 {
             assert_eq!(leaf.reads.lock().len(), 1);
         }
-        let expected = [7, 19, 42];
-        assert_eq!(*leaf.commits.lock(), expected[..count]);
+        assert_eq!(*leaf.commits.lock(), [7, 19, 42][..count]);
         assert_eq!(leaf.dedup.recorded().lock().len(), count);
         let head = offsets.get(count).map(|&offset| {
             let failed = count == 0 || fail_last && offset == 42;
             (offset, u32::from(failed))
         });
         assert_eq!(queue.get_next_deferred_message(&key).await?, head);
+        if let Some((_, delay)) = head {
+            let end = CompactDateTime::now()?.epoch_seconds();
+            assert!((start + delay..=end + delay).contains(&scheduled[0].epoch_seconds()));
+        }
     }
     assignment.advance(ShutdownPhase::Cancelling);
 

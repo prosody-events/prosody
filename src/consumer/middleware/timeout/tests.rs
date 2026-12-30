@@ -209,11 +209,10 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
     let timeout = Duration::from_millis(10);
     let spent = Duration::from_millis(3);
     let context = MockEventContext::new();
-    context
-        .state(Registered::new(LifecycleAccess))?
-        .attempt_view()
-        .run_view()
-        .open_run(&RunIds::for_test());
+    let session = context.state(Registered::new(LifecycleAccess))?;
+    let gate = session.attempt_view().run_view();
+    let ids = RunIds::for_test();
+    gate.open_run(&ids);
     let call = TimeoutHandler {
         handler: MockHandler::with_delay(spent),
         timeout,
@@ -225,6 +224,7 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
     )
     .await?;
 
+    gate.extend_run(&ids, spent);
     let handler = MockHandler::with_delay(timeout * 100);
     let end = TimeoutHandler {
         handler: handler.clone(),
@@ -235,7 +235,7 @@ async fn run_end_gets_the_rest_of_the_timeout() -> color_eyre::Result<()> {
 
     assert!(result.is_err(), "the end ended in {result:?}");
     assert!(handler.observed_cancellation());
-    assert_eq!(start.elapsed(), timeout.saturating_sub(spent));
+    assert_eq!(start.elapsed(), timeout.saturating_sub(spent * 2));
     Ok(())
 }
 

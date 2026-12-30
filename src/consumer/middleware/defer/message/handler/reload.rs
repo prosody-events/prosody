@@ -101,26 +101,28 @@ where
             RunOutcome::Ended(outputs, _) => {
                 outputs.discarded.as_ref().map(|e| (outputs.calls(), e))
             }
-            RunOutcome::Split(SplitCause::CallFailed, calls) | RunOutcome::Abandoned(calls) => {
-                calls
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, call)| call.as_ref().err().map(|e| (i, e)))
-            }
-            RunOutcome::Rerun(_) | RunOutcome::Split(..) => None,
+            RunOutcome::Split(SplitCause::CallFailed, calls)
+            | RunOutcome::Abandoned(calls)
+            | RunOutcome::Rerun(calls) => calls
+                .iter()
+                .enumerate()
+                .find_map(|(i, call)| call.as_ref().err().map(|e| (i, e))),
+            RunOutcome::Split(..) => None,
         };
         if let Some((index, error)) = failure {
+            let record = &run.records[index];
             if matches!(result, RunOutcome::Abandoned(_)) && !context.is_shutdown() {
-                let record = &run.records[index];
                 log_at!(attempt.alert.once(), %key, topic = %record.topic(), partition = record.partition(),
                     offset = record.offset(), "Prosody abandoned the retry timer. It can fire again after restart. {error:#}");
+            } else if error.classify_error() == ErrorCategory::Transient && !context.is_shutdown() {
+                warn!(%key, offset = record.offset(), "Prosody will retry the deferred message. {error:#}");
             }
             emit(TimerEventType::Failed {
                 demand_type,
                 error_category: error.classify_error(),
                 exception: format!("{error:?}").into_boxed_str(),
             });
-        } else if matches!(result, RunOutcome::Ended(..)) {
+        } else if attempt.before.is_none() && matches!(result, RunOutcome::Ended(..)) {
             emit(TimerEventType::Succeeded { demand_type });
         }
 
