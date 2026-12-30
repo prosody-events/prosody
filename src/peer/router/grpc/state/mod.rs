@@ -8,7 +8,7 @@ use crate::peer::router::cache_config::PeerCacheConfiguration;
 use crate::peer::router::directory::cache::AddressResolver;
 use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
 use crate::peer::router::directory::{NetworkId, PeerRegistration};
-use crate::peer::router::{PeerId, choose_route};
+use crate::peer::router::{EndpointKind, PeerId, choose_route};
 use crate::state::cached::Cached;
 use crate::state::cassandra::{CassandraCellResources, CassandraStore};
 use crate::state::cell::{Presence, Projection, Values};
@@ -81,7 +81,7 @@ impl state_service_server::StateService for Owners {
             .assignments
             .get(&token)
             .and_then(Weak::upgrade)
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| Status::not_found("unknown assignment"))?;
         owner.check().map_err(|_| unavailable())?;
         let (name, collection) = owner
             .registry
@@ -194,6 +194,7 @@ impl Owner {
                 .await
             {
                 warn!(%error, "Could not publish the partition owner");
+                refresh.reset_after(Duration::from_secs(1));
             }
         }
         owners.write().assignments.remove(&token);
@@ -223,7 +224,7 @@ impl Owner {
                 .peer_read::<Values, _, _>(&self.cell, acquire, id, cell)
                 .await
         }
-        .map_err(|_| unavailable())?;
+        .map_err(|_| Status::internal("state read failed"))?;
         Ok(ReadResponse {
             value,
             result: None,
@@ -281,6 +282,10 @@ impl Routes {
             .map_err(|_| Code::Internal)?
             .ok_or(Code::NotFound)?;
         let route = choose_route(self.network.as_ref(), &registration).ok_or(Code::Unavailable)?;
+        // An advertised endpoint can balance requests across multiple owners.
+        if route.kind != EndpointKind::Direct {
+            return Err(Code::Unavailable);
+        }
         Ok((self.channels.channel(&route.endpoint).await, token))
     }
 
@@ -301,6 +306,28 @@ impl Routes {
         let ttl = Duration::from_secs(if target.is_ok() { 30 } else { 1 });
         drop(guard.insert((Instant::now() + ttl, target.clone())));
         target
+    }
+
+    /// A late failure must not replace a newer assignment. A timeout can
+    /// mean a slow cell, so retry discovery without blocking other keys.
+    fn failed(&self, segment: Uuid, token: Uuid, code: Code) {
+        drop(
+            self.segments
+                .entry(&segment, Some(Duration::ZERO), |_, entry| {
+                    if matches!(&entry.1, Ok((_, current)) if *current == token) {
+                        match code {
+                            Code::DeadlineExceeded | Code::Unimplemented => {
+                                return EntryAction::Remove;
+                            }
+                            Code::Unavailable | Code::NotFound => {
+                                *entry = (Instant::now() + Duration::from_secs(1), Err(code));
+                            }
+                            _ => {}
+                        }
+                    }
+                    EntryAction::Retain(())
+                }),
+        );
     }
 
     pub(crate) async fn read<P: Projection>(
@@ -354,19 +381,8 @@ impl Routes {
                 .await
                 .map_err(|_| Code::DeadlineExceeded)
                 .and_then(|reply| reply.map_err(|s| s.code()));
-            if let Err(code) = &response
-                && !matches!(code, Code::ResourceExhausted | Code::FailedPrecondition)
-            {
-                // A late failure must not replace a newer assignment.
-                drop(
-                    self.segments
-                        .entry(&segment, Some(Duration::ZERO), |_, entry| {
-                            if matches!(&entry.1, Ok((_, current)) if *current == token) {
-                                *entry = (Instant::now() + Duration::from_secs(1), Err(*code));
-                            }
-                            EntryAction::Retain(())
-                        }),
-                );
+            if let Err(code) = &response {
+                self.failed(segment, token, *code);
             }
             response.map(Response::into_inner)
         }

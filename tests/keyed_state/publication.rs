@@ -3,11 +3,13 @@
 //! different consumer group would — through a standalone [`StateReader`] over
 //! the production read path.
 
-use crate::cart::{LAST_SEEN, RECEIPT, cart};
+use crate::cart::{CartHandler, LAST_SEEN, RECEIPT, cart, last_seen, verify_observations};
 use crate::common;
 use color_eyre::eyre::{Result, ensure, eyre};
 use prosody::cassandra::CassandraStore;
+use prosody::codec::UnitCodec;
 use prosody::consumer::{ConsumerConfiguration, KeyedStateConfiguration, message_state};
+use prosody::high_level::{ClientHandler, Codecs};
 use prosody::loader::KafkaLoader;
 use prosody::state::cassandra::{CassandraPublicationStore, PublicationQueries};
 use prosody::state::publication::PublicationStore;
@@ -135,4 +137,79 @@ pub(crate) async fn read_cart_via_standalone_reader(
         receipt.payload()
     );
     Ok(())
+}
+
+impl ClientHandler for CartHandler {
+    type Codecs = Codecs<JsonCodec, UnitCodec>;
+}
+
+/// The timer observes the commit before the strict reader queries the owner.
+#[tokio::test]
+async fn high_level_owner() -> Result<()> {
+    use common::kafka::{BOOTSTRAP, create_topic_with_partitions};
+    use prosody::KafkaCluster;
+    use prosody::high_level::{CassandraHighLevelClient, ConsumerBuilders, mode::Mode};
+    use prosody::producer::ProducerConfiguration;
+    use prosody::state::descriptor::StateDescriptor;
+    use prosody::state_reader::FallbackPolicy;
+    use tokio::sync::mpsc::channel;
+
+    let (topic, admin) = create_topic_with_partitions(1).await?;
+    let subsystem = crate::fresh_subsystem()?;
+    let kafka = KafkaCluster::new(vec![BOOTSTRAP.to_owned()])?;
+    let mut config = ConsumerBuilders::new()?;
+    config
+        .consumer
+        .group_id(topic.to_string())
+        .probe_port(None)
+        .subscribed_topics([topic.to_string()]);
+    config.peer = common::test_peer_config()?;
+    config.keyed_state = KeyedStateConfiguration::builder()
+        .subsystem(Some(subsystem.clone()))
+        .build()?;
+    let mut producer = ProducerConfiguration::builder();
+    producer.source_system("owner");
+    let client = Box::pin(CassandraHighLevelClient::<CartHandler>::new(
+        common::test_cassandra_config(),
+        &kafka,
+        Mode::Pipeline,
+        &mut producer,
+        &config,
+    ))
+    .await?;
+    let registered = client.register(cart().published(true)).await?;
+    let _last = client.register(last_seen()).await?;
+    let _receipt = client
+        .register(message_state::<KafkaLoader<JsonCodec>>(RECEIPT))
+        .await?;
+    let (observations_tx, mut rx) = channel(3);
+    client
+        .subscribe(CartHandler {
+            observations_tx,
+            cart: registered,
+        })
+        .await?;
+
+    let outcome = async {
+        let second = json!({"id": "evt-2", "item": "banana"});
+        client
+            .send(topic, crate::KEY, json!({"id":"evt-1", "item":"apple"}))
+            .await?;
+        client.send(topic, crate::KEY, second.clone()).await?;
+        verify_observations(&mut rx, &second).await?;
+        let reader = client
+            .state(subsystem, cart())
+            .await?
+            .with_fallback_policy(FallbackPolicy::OwnerOnly);
+        let value = reader.get(crate::KEY).await?;
+        ensure!(
+            value == Some(json!(["apple", "banana"])),
+            "owner returned {value:?}"
+        );
+        Ok(())
+    }
+    .await;
+    client.unsubscribe().await?;
+    admin.delete_topic(&topic).await?;
+    outcome
 }

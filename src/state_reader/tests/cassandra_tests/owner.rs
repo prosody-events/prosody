@@ -5,6 +5,12 @@ use crate::consumer::KeyedStateConfiguration;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
+use crate::peer::router::PeerId;
+use crate::peer::router::directory::tests::{
+    suite::STABLE_LEASE,
+    support::{cassandra_directory, registration},
+};
+use crate::peer::router::directory::{DirectAddress, PeerDirectory};
 use crate::peer::router::grpc::state::Owner;
 use crate::peer::{GrpcRouter, OwnerQuery, PeerConfiguration, Router};
 use crate::state::StateKey;
@@ -22,10 +28,12 @@ use futures::FutureExt;
 use serde_json::from_slice;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::yield_now;
 use tokio::time::timeout;
 use tokio::try_join;
+use tonic::Code;
 
 type Deps = StateReaderDependencies<JsonCodec, CoreCassandraReaderBackend<JsonCodec, ()>>;
 
@@ -125,9 +133,21 @@ async fn query_router(
     Ok((router, inbox))
 }
 
-async fn wait_for_owner(backend: &CassandraReaderBackend, key: &StateKey) -> Result<()> {
+async fn start_owner(
+    backend: &CassandraReaderBackend,
+    deps: &Deps,
+    id: &CollectionId,
+    assignment: &Assignment,
+) -> Result<()> {
+    let stale = silent_owner(backend, deps, id).await?;
+    assignment.serve_reads();
     timeout(Duration::from_secs(10), async {
-        while backend.cells.owner(key.segment_id).await?.is_none() {
+        while backend
+            .cells
+            .owner(id.state_key().segment_id)
+            .await?
+            .is_none_or(|(_, token)| token == stale)
+        {
             yield_now().await;
         }
         Ok(())
@@ -160,6 +180,44 @@ async fn answer_length(inbox: &mut mpsc::Receiver<OwnerQuery>, key: &str) -> Res
     ensure!(query.request == "length");
     let value = query.get(value_state::<JsonCodec>(VALUE_NAME), &()).await?;
     query.respond(value.map_or(0, |v| v.len()).to_string().into());
+    Ok(())
+}
+
+/// A silent peer must not prevent the next read from finding its successor.
+async fn silent_owner(
+    backend: &CassandraReaderBackend,
+    deps: &Deps,
+    id: &CollectionId,
+) -> Result<Uuid> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut peer = registration(PeerId::from_bytes(Uuid::new_v4().into_bytes()));
+    peer.direct = DirectAddress::new(listener.local_addr()?)?;
+    peer.network = None;
+    let directory = cassandra_directory(STABLE_LEASE).await?;
+    directory.register(&peer).await?;
+    let token = Uuid::new_v4();
+    backend
+        .cells
+        .advertise(id.state_key().segment_id, &peer.peer.to_string(), token)
+        .await?;
+    assert_failure(deps, id, Code::DeadlineExceeded).await?;
+    directory.deregister(&peer).await?;
+    Ok(token)
+}
+
+async fn check_retired(deps: &Deps, key: &StateKey) -> Result<()> {
+    let retired = CollectionId::new(key.clone(), StateType::Application, state_name("retired")?);
+    assert_failure(deps, &retired, Code::PermissionDenied).await
+}
+
+async fn assert_failure(deps: &Deps, id: &CollectionId, code: Code) -> Result<()> {
+    let result = deps
+        .routes
+        .as_ref()
+        .ok_or_else(|| eyre!("missing routes"))?
+        .read::<Values>(id, value_cell().as_ref(), FallbackPolicy::OwnerOnly)
+        .await;
+    ensure!(result == Err(code), "expected {code:?}, got {result:?}");
     Ok(())
 }
 
@@ -200,10 +258,9 @@ fn remote_point_fallback() -> Result<()> {
             .reads
             .get()
             .ok_or_else(|| eyre!("missing assignment owner"))?;
-        assignment.serve_reads();
+        let id = CollectionId::new(state_key.clone(), StateType::Application, name);
         let outcome: Result<()> = async {
-            wait_for_owner(backend, &state_key).await?;
-            let id = CollectionId::new(state_key.clone(), StateType::Application, name);
+            start_owner(backend, &deps, &id, &assignment).await?;
             let (rejected, handled) =
                 tokio::join!(strict.query(key.clone(), Bytes::new()), async {
                     receive(&mut inbox).await.map(drop)
@@ -229,6 +286,8 @@ fn remote_point_fallback() -> Result<()> {
                 CacheRead::Hit(_)
             ));
             ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
+
+            check_retired(&deps, &state_key).await?;
             let (dispatch, admission) = services.admit(key.clone()).await;
             ensure!(matches!(admission, Admission::Fresh));
             ensure!(owner.stripe(&key).try_write().is_err());
