@@ -29,13 +29,15 @@ use std::{
     time::Duration,
 };
 use tokio::spawn;
-use tokio::sync::{RwLock, Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::{Instant, interval, timeout_at};
 use tonic::{Code, Request, Response, Status, transport::Channel};
 use tracing::warn;
 use uuid::Uuid;
 
 mod query;
+mod stripe;
+use stripe::Stripe;
 
 #[expect(
     unused_qualifications,
@@ -117,11 +119,11 @@ fn unavailable() -> Status {
     Status::unavailable("partition unavailable")
 }
 
-/// Dispatches share a stripe. Only one query can fill a stripe at a time.
+/// One assignment shares its cache and stripes across all reads.
 pub(crate) struct Owner {
     phase: watch::Receiver<ShutdownPhase>,
     limit: Arc<Semaphore>,
-    stripes: [Arc<RwLock<()>>; 256],
+    stripes: [Stripe; 256],
     hash: ahash::RandomState,
     segment: Uuid,
     resources: CassandraCellResources,
@@ -150,13 +152,13 @@ impl Owner {
                 phase: assignment.subscribe(),
                 hash: ahash::RandomState::new(),
                 limit: Arc::new(Semaphore::new(256)),
-                stripes: array::from_fn(|_| Arc::default()),
+                stripes: array::from_fn(|_| Stripe::default()),
             })
         });
         owner.cell.clone()
     }
 
-    pub(crate) fn stripe(&self, key: &str) -> &Arc<RwLock<()>> {
+    pub(crate) fn stripe(&self, key: &str) -> &Stripe {
         &self.stripes[self.hash.hash_one(key) as usize % self.stripes.len()]
     }
 
@@ -342,11 +344,10 @@ impl Routes {
             presence: P::PRESENCE_ONLY,
             ..Default::default()
         };
-        Ok(self
-            .call(id, request, policy)
-            .await?
-            .value
-            .map(P::from_value))
+        self.call(id, request, policy, |reply| {
+            Ok(reply.value.map(P::from_value))
+        })
+        .await
     }
 
     pub(crate) async fn query(&self, id: &CollectionId, payload: Bytes) -> Result<Bytes, Code> {
@@ -354,18 +355,20 @@ impl Routes {
             query: Some(payload),
             ..Default::default()
         };
-        self.call(id, request, FallbackPolicy::OwnerOnly)
-            .await?
-            .result
-            .ok_or(Code::Unimplemented)
+        self.call(id, request, FallbackPolicy::OwnerOnly, |reply| {
+            // A point-only owner ignores the query field.
+            reply.result.ok_or(Code::Unimplemented)
+        })
+        .await
     }
 
-    async fn call(
+    async fn call<T, F: FnOnce(ReadResponse) -> Result<T, Code>>(
         &self,
         id: &CollectionId,
         request: ReadRequest,
         policy: FallbackPolicy,
-    ) -> Result<ReadResponse, Code> {
+        decode: F,
+    ) -> Result<T, Code> {
         let segment = id.state_key().segment_id;
         let deadline = Instant::now() + Duration::from_millis(250);
         let reply = async {
@@ -380,11 +383,13 @@ impl Routes {
             let response = timeout_at(deadline, client.read(point))
                 .await
                 .map_err(|_| Code::DeadlineExceeded)
-                .and_then(|reply| reply.map_err(|s| s.code()));
+                .and_then(|reply| reply.map_err(|s| s.code()))
+                .map(Response::into_inner)
+                .and_then(decode);
             if let Err(code) = &response {
                 self.failed(segment, token, *code);
             }
-            response.map(Response::into_inner)
+            response
         }
         .await;
         let code = reply.as_ref().err().copied().unwrap_or(Code::Ok);

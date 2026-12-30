@@ -93,22 +93,29 @@ impl CassandraCellResources {
         id: &CollectionId,
         cell: CellRef<'_>,
     ) -> Result<Option<P::Payload>, StateAccessError> {
-        let load = || async move {
+        let acquire = || {
+            let Ok(guard) = acquire() else { return None };
+            Some(guard)
+        };
+        let load = |guard| async move {
             let row = fetch_point::<P>(&self.session, &self.queries, id, cell);
-            let lookup = self.peer_miss::<P, _, _>(acquire(), id, cell, row);
+            let lookup = self.peer_miss::<P, _, _>(guard, id, cell, row);
             timeout(Duration::from_millis(250), lookup)
                 .await
                 .map_err(|_| StateAccessError::Unavailable)?
                 .map_err(|e| StateAccessError::store(&e))
         };
-        Ok(read_through(cache, id, cell, load).await?.0.into_inner())
+        Ok(read_through(cache, id, cell, acquire, load)
+            .await?
+            .0
+            .into_inner())
     }
 
     /// A late promotion deletes the stage last. Read evidence first so an
     /// earlier cell cannot enter fjall with a later, empty marker snapshot.
     pub(super) async fn peer_miss<P: CassandraProjection, F, G>(
         &self,
-        guard: Result<G, TryLockError>,
+        guard: Option<G>,
         id: &CollectionId,
         cell: CellRef<'_>,
         row: F,
@@ -118,10 +125,7 @@ impl CassandraCellResources {
     {
         let evidence = self.reader_evidence(id).await?;
         let value = project::<P>(cell, row.await?, &evidence)?;
-        let fill = match guard {
-            Ok(guard) if evidence.state.staged.is_none() => Some(guard),
-            _ => None,
-        };
+        let fill = guard.filter(|_| evidence.state.staged.is_none());
         Ok((value, fill))
     }
 

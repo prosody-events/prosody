@@ -9,42 +9,16 @@ use crate::state::descriptor::{
 use crate::state::order_codec::OrderedKeyCodec;
 use crate::state::{CollectionId, StateAccessError};
 use bytes::Bytes;
-use parking_lot::Mutex;
 use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use tokio::{
-    spawn,
-    sync::{OwnedRwLockWriteGuard, RwLock, TryLockError, oneshot},
-    time::timeout,
-};
+use tokio::{spawn, sync::oneshot, time::timeout};
 use tonic::Status;
 
 /// Reserve time for the server to report overload before the client drops the
 /// route.
 const HANDLER_BUDGET: Duration = Duration::from_millis(200);
-
-/// Only overlapping misses in one query share the stripe. The last fill
-/// releases it, even when the application keeps the query.
-#[derive(Default)]
-struct Fills(Mutex<Weak<OwnedRwLockWriteGuard<()>>>);
-
-impl Fills {
-    fn acquire(
-        &self,
-        stripe: &Arc<RwLock<()>>,
-    ) -> Result<Arc<OwnedRwLockWriteGuard<()>>, TryLockError> {
-        let mut current = self.0.lock();
-        if let Some(guard) = current.upgrade() {
-            return Ok(guard);
-        }
-        let guard = stripe.clone().try_write_owned()?;
-        let guard = Arc::new(guard);
-        *current = Arc::downgrade(&guard);
-        Ok(guard)
-    }
-}
 
 /// One ephemeral request for a published collection. Each read can see a
 /// different commit.
@@ -54,7 +28,6 @@ pub struct OwnerQuery {
     owner: Weak<Owner>,
     id: CollectionId,
     identity: StructuralIdentity,
-    fills: Arc<Fills>,
     reply: oneshot::Sender<Bytes>,
 }
 
@@ -93,7 +66,6 @@ impl OwnerQuery {
             .map_err(|_| StateAccessError::Unavailable)?;
         let coordinate = <L::Cell as CellType>::Key::encode(key);
         let id = self.id.clone();
-        let fills = self.fills.clone();
         // The task keeps the lock until fjall finishes even if the caller
         // leaves.
         let task = spawn(async move {
@@ -107,7 +79,7 @@ impl OwnerQuery {
                 .resources
                 .peer_read::<Values, _, _>(
                     &owner.cell,
-                    || fills.acquire(owner.stripe(&id.state_key().key)),
+                    || owner.stripe(&id.state_key().key).fill(),
                     &id,
                     cell,
                 )
@@ -141,7 +113,6 @@ pub(super) async fn dispatch(
         owner: Arc::downgrade(owner),
         id,
         identity,
-        fills: Arc::default(),
         reply,
     };
     inbox.try_send(query).map_err(|_| busy())?;
@@ -158,23 +129,4 @@ pub(super) async fn dispatch(
 
 fn busy() -> Status {
     Status::resource_exhausted("owner busy")
-}
-
-#[cfg(test)]
-#[quickcheck_macros::quickcheck]
-fn only_overlapping_misses_share_the_stripe(trace: Vec<bool>) {
-    let stripe = Arc::default();
-    let fills = Fills::default();
-    let mut active = Vec::new();
-    for start in trace {
-        if start {
-            let guard = fills.acquire(&stripe);
-            assert!(guard.is_ok());
-            active.push(guard);
-        } else {
-            active.pop();
-        }
-        assert_eq!(stripe.try_read().is_ok(), active.is_empty());
-        assert_eq!(Fills::default().acquire(&stripe).is_ok(), active.is_empty());
-    }
 }

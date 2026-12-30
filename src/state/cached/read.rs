@@ -19,12 +19,14 @@ pub(crate) async fn read_through<
     P: Projection,
     E: ClassifyError,
     G,
-    F: FnOnce() -> Fut,
+    A: FnOnce() -> Option<G>,
+    F: FnOnce(Option<G>) -> Fut,
     Fut: Future<Output = Result<(Durable<P>, Option<G>), E>>,
 >(
     cache: &Cached<L>,
     collection: &CollectionId,
     cell: CellRef<'_>,
+    acquire: A,
     load: F,
 ) -> Result<Durable<P>, E> {
     let started = Instant::now();
@@ -39,7 +41,7 @@ pub(crate) async fn read_through<
         return finish(
             Source::Store,
             CacheResult::Disabled,
-            load().await.map(bypass),
+            load(None).await.map(bypass),
         );
     };
     let cache_result = match fjall.get::<P>(collection, cell).await {
@@ -53,11 +55,15 @@ pub(crate) async fn read_through<
         Err(error) => {
             warn_skip("read", &error);
             cache.metrics.cache_error("get", "lookup");
-            return finish(Source::Store, CacheResult::Error, load().await.map(bypass));
+            return finish(
+                Source::Store,
+                CacheResult::Error,
+                load(None).await.map(bypass),
+            );
         }
     };
     let stamped_at = fjall.clock().now_ms();
-    let loaded = load().await;
+    let loaded = load(acquire()).await;
     if let Ok(((committed, remaining), Some(_))) = &loaded
         && let Err(error) = fjall
             .put::<P>(
@@ -80,13 +86,13 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
         collection: &'a CollectionId,
         cell: CellRef<'a>,
     ) -> Result<Durable<P>, Self::Error> {
-        let load = || async {
+        let load = |guard| async move {
             Ok((
                 CellRead::<P>::read(&self.lower, collection, cell).await?,
-                Some(()),
+                guard,
             ))
         };
-        read_through(self, collection, cell, load).await
+        read_through(self, collection, cell, || Some(()), load).await
     }
 
     /// Reads the whole lower batch after any miss and publishes only probe

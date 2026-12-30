@@ -77,7 +77,7 @@ async fn rolled_back_staged_clear_reports_finite_co_expiry() -> Result<()> {
         Ok(row)
     };
     let ((value, _), fill) = resources
-        .peer_miss::<Values, _, _>(stripe.try_write(), c.id(), cell.as_ref(), promote)
+        .peer_miss::<Values, _, _>(Some(stripe.try_write()?), c.id(), cell.as_ref(), promote)
         .await?;
     assert_eq!(value.into_inner(), Some(old));
     assert!(fill.is_none());
