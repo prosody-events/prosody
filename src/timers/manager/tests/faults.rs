@@ -7,6 +7,7 @@ use crate::consumer::partition::ShutdownPhase;
 use crate::telemetry::Telemetry;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
+use crate::timers::slab::Slab;
 use crate::timers::store::TriggerStore;
 use crate::timers::store::adapter::TableAdapter;
 use crate::timers::store::memory::InMemoryTriggerStore;
@@ -22,10 +23,11 @@ use tokio::time::timeout;
 
 type Store = TableAdapter<FaultyStore>;
 
-/// Seconds from now: one slab that loads during the trace, and two that do not.
-const LATER: [u32; 3] = [90, 3_600, 7_200];
+/// Slabs from now. The first load reads the next slab, and no load reads the
+/// other two.
+const LATER: [u32; 3] = [1, 60, 120];
 
-/// The overdue time and the [`LATER`] times.
+/// The overdue time and the start of each [`LATER`] slab.
 const TIMES: usize = LATER.len() + 1;
 
 /// Whether each time has a timer, or `None` when a failed call leaves it open.
@@ -39,7 +41,8 @@ enum Op {
     ClearAndSchedule(usize),
     UnscheduleAll,
     /// Runs the next due timer. The handler can clear and schedule. The
-    /// delivery then commits, or aborts when the flag is false.
+    /// delivery then commits, even after a failed call, or aborts when the flag
+    /// is false.
     Deliver(Option<usize>, bool),
 }
 
@@ -86,7 +89,10 @@ async fn run(ops: Vec<(Op, Vec<Fault>)>) -> Result<()> {
     pin_mut!(stream);
     let mut times = [past(now); TIMES];
     for (time, later) in times[1..].iter_mut().zip(LATER) {
-        *time = now.add_duration(CompactDuration::new(later))?;
+        let slab = slab_id(now).saturating_add(later);
+        *time = Slab::new(slab, CompactDuration::new(SLAB_SECONDS))
+            .range()
+            .start;
     }
 
     let mut trace = Trace {
@@ -151,12 +157,17 @@ impl Trace {
                     Some(at) => self.clear_and_schedule(at, Some(fired)).await,
                     None => true,
                 };
-                if !handled || !commits {
+                if !commits {
                     firing.abort().await;
+                    return Ok(());
+                }
+                let done = timeout(STALL / 2, firing.commit()).await.is_ok();
+                // The timer that replaced itself waits again.
+                let again = replacement == Some(fired);
+                if again && !handled {
+                    self.known[fired] = None;
                 } else {
-                    let done = timeout(STALL / 2, firing.commit()).await.is_ok();
-                    // The timer that replaced itself waits again.
-                    self.set(fired, replacement == Some(fired), done);
+                    self.set(fired, again, done);
                 }
             }
         }

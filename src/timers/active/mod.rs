@@ -53,6 +53,8 @@ pub(crate) struct Timers {
     entries: HashMap<Key, Coordinates>,
     queue: DelayQueue<Trigger>,
     /// The rows that may exist without a key row, in slabs that no load read.
+    /// Only a call that failed or stopped adds one. A later call that succeeds
+    /// on the row removes it, and so does the load of its slab.
     unread: BTreeSet<(Key, TimerType, CompactDateTime)>,
 }
 

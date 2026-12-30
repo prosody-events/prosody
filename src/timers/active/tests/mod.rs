@@ -124,10 +124,9 @@ impl Trace {
         self.check()
     }
 
-    /// Applies `op`, and checks the rules of the operation itself: a removal
-    /// that is not done keeps the waiting attempt, an abort keeps every
-    /// attempt that it did not deliver, and a schedule of the waiting attempt
-    /// moves it onto the newest trace.
+    /// Applies `op`, and checks its own rules. A removal that is not done, or an
+    /// abort of another attempt, keeps the waiting attempt. A schedule of the
+    /// waiting attempt moves it onto the newest trace.
     fn apply(&mut self, op: Op) -> Result<()> {
         let key = key();
         let mut ended = None;
@@ -270,9 +269,8 @@ impl Trace {
         Ok(())
     }
 
-    /// Removes every timer of type `ty`, except the timer at the `kept`
-    /// time. A running delivery keeps its row and loses only its waiting
-    /// attempt.
+    /// Removes every timer of type `ty`, except the timer at `kept`. A running
+    /// delivery loses only its waiting attempt.
     fn unschedule_all(
         &mut self,
         ty: usize,
@@ -288,16 +286,19 @@ impl Trace {
         change.extend(stored);
         self.clear_rows(ty, kept, &change, outcome)?;
         self.end(change, outcome);
+        let mut noted = self.timers.unread.iter().filter(|row| row.1 == TYPES[ty]);
+        ensure!(
+            outcome != Outcome::Done || noted.all(|row| Some(row.2) == kept.map(time_of)),
+            "memory still notes a row that a clear deleted"
+        );
         for (time, before) in before.into_iter().enumerate() {
             self.kept_attempt(At(time, ty), before, outcome)?;
         }
         Ok(())
     }
 
-    /// The time that a clear reads from the key rows. Only a known row in the
-    /// unowned slab has a key row here. A replace, or a row change with an
-    /// unknown result, can leave a slab row alone. So a clear must find every
-    /// other row in memory.
+    /// The time that a clear reads from the key rows: a known row in the unowned
+    /// slab. A clear must find every other row in memory.
     fn unowned(&self, ty: usize) -> Option<CompactDateTime> {
         let stored = matches!(self.rows[UNOWNED][ty], Stored::Present(_));
         (!self.loaded && stored).then(|| time_of(UNOWNED))
