@@ -14,7 +14,7 @@ use crate::state::collection::{
     WritableStateSession, collection_layout, collection_methods, same_token, spec_matches,
 };
 use crate::state::order_codec::UnitKey;
-use crate::state::{CollectionKindId, StoreOutcome};
+use crate::state::{CollectionKindId, Section, StoreOutcome};
 use educe::Educe;
 use tracing::instrument;
 
@@ -101,6 +101,7 @@ impl<T: CellType<Key = UnitKey>> CollectionSpec for ValueKind<T> {
     type Cell = T;
     type Handle<S: StateSession> = ValueHandle<S, T>;
 
+    const DATA: Section = Self::ENTRIES.section();
     const KIND: CollectionKindId = CollectionKindId::Value;
 
     fn handle<S: StateSession>(collection: Collection<S, Self>) -> ValueHandle<S, T> {

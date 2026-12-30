@@ -13,6 +13,7 @@ use crate::state_reader::cache::ReaderCache;
 use crate::state_reader::partition_for_key;
 use crate::state_reader::source::Source;
 use crate::state_reader::{FallbackPolicy, StateReaderDependencies};
+use educe::Educe;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +35,8 @@ impl ReaderCollectionDef {
 }
 
 /// Everything a reader shares with every session it builds.
+#[derive(Educe)]
+#[educe(Clone(bound = ""))]
 pub(crate) struct ReaderContext<C: Codec, B> {
     pub(crate) routes: Option<Arc<Routes>>,
     pub(crate) policy: FallbackPolicy,
@@ -76,22 +79,6 @@ impl<C: Codec, B: ReaderBackend<C>> ReaderContext<C, B> {
             def,
             state_type,
             name,
-        }
-    }
-}
-
-/// Cloning shares handles without requiring `C: Clone`.
-impl<C: Codec, B> Clone for ReaderContext<C, B> {
-    fn clone(&self) -> Self {
-        Self {
-            routes: self.routes.clone(),
-            policy: self.policy,
-            backend: self.backend.clone(),
-            codec: PhantomData,
-            cache: self.cache.clone(),
-            def: self.def,
-            state_type: self.state_type,
-            name: self.name.clone(),
         }
     }
 }

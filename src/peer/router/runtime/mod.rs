@@ -182,6 +182,7 @@ impl<D: PeerDirectory> PreparedPeerRuntime<D> {
         let (stop_listener, stopped) = oneshot::channel();
         let mut service = PeerService::new(local.clone(), Relay::new(network.clone()));
         service.owners = directory.owners();
+        service.owners.inbox.clone_from(&inputs.router.queries);
         let listener =
             match serve(inputs.listener, service, async move { drop(stopped.await) }).await {
                 Ok(listener) => listener,

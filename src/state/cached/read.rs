@@ -2,6 +2,7 @@
 
 use super::metrics::{CacheResult, Source};
 use super::{Cached, expiry_at, warn_skip};
+use crate::error::ClassifyError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::fjall::CacheRead;
@@ -10,67 +11,71 @@ use crate::state::store::{CacheBatch, CellRead, Durable, ReadBatch};
 use futures::Stream;
 use quanta::Instant;
 
+/// Use the assignment cache for both handler and peer reads. On a miss,
+/// the caller supplies the committed projection and its durable TTL.
+pub(crate) async fn read_through<
+    L,
+    P: Projection,
+    E: ClassifyError,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Durable<P>, E>>,
+>(
+    cache: &Cached<L>,
+    collection: &CollectionId,
+    cell: CellRef<'_>,
+    load: F,
+) -> Result<Durable<P>, E> {
+    let started = Instant::now();
+    let finish = |source, result, answer| {
+        cache
+            .metrics
+            .point(P::NAME, started, source, result, &answer);
+        answer
+    };
+    let Some(fjall) = cache.slot.active() else {
+        return finish(Source::Store, CacheResult::Disabled, load().await);
+    };
+    let cache_result = match fjall.get::<P>(collection, cell).await {
+        Ok(CacheRead::Hit(hit)) => return finish(Source::Cache, CacheResult::Hit, Ok(hit)),
+        Ok(CacheRead::Miss) => CacheResult::Miss,
+        Ok(CacheRead::Expired) => CacheResult::Expired,
+        Ok(CacheRead::Corrupt) => {
+            cache.metrics.cache_error("get", "lookup");
+            CacheResult::Error
+        }
+        Err(error) => {
+            warn_skip("read", &error);
+            cache.metrics.cache_error("get", "lookup");
+            return finish(Source::Store, CacheResult::Error, load().await);
+        }
+    };
+    let stamped_at = fjall.clock().now_ms();
+    let loaded = load().await;
+    if let Ok((committed, remaining)) = &loaded
+        && remaining.is_none_or(|ttl| ttl.seconds() > 0)
+        && let Err(error) = fjall
+            .put::<P>(
+                collection,
+                cell,
+                committed.clone(),
+                expiry_at(stamped_at, *remaining),
+            )
+            .await
+    {
+        warn_skip("populate", &error);
+        cache.metrics.cache_error("get", "fill");
+    }
+    finish(Source::Store, cache_result, loaded)
+}
+
 impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
     async fn read<'a>(
         &'a self,
         collection: &'a CollectionId,
         cell: CellRef<'a>,
     ) -> Result<Durable<P>, Self::Error> {
-        let started = Instant::now();
-        let Some(fjall) = self.slot.active() else {
-            let loaded = CellRead::<P>::read(&self.lower, collection, cell).await;
-            self.metrics.point(
-                P::NAME,
-                started,
-                Source::Store,
-                CacheResult::Disabled,
-                &loaded,
-            );
-            return loaded;
-        };
-        let cache_result = match fjall.get::<P>(collection, cell).await {
-            Ok(CacheRead::Hit(hit)) => {
-                let loaded = Ok(hit);
-                self.metrics
-                    .point(P::NAME, started, Source::Cache, CacheResult::Hit, &loaded);
-                return loaded;
-            }
-            Ok(CacheRead::Miss) => CacheResult::Miss,
-            Ok(CacheRead::Expired) => CacheResult::Expired,
-            Ok(CacheRead::Corrupt) => {
-                self.metrics.cache_error("get", "lookup");
-                CacheResult::Error
-            }
-            Err(error) => {
-                warn_skip("read", &error);
-                self.metrics.cache_error("get", "lookup");
-                let loaded = CellRead::<P>::read(&self.lower, collection, cell).await;
-                self.metrics
-                    .point(P::NAME, started, Source::Store, CacheResult::Error, &loaded);
-                return loaded;
-            }
-        };
-        let stamped_at = fjall.clock().now_ms();
-        let loaded = async {
-            let (committed, remaining) = CellRead::<P>::read(&self.lower, collection, cell).await?;
-            if let Err(error) = fjall
-                .put::<P>(
-                    collection,
-                    cell,
-                    committed.clone(),
-                    expiry_at(stamped_at, remaining),
-                )
-                .await
-            {
-                warn_skip("populate", &error);
-                self.metrics.cache_error("get", "fill");
-            }
-            Ok((committed, remaining))
-        }
-        .await;
-        self.metrics
-            .point(P::NAME, started, Source::Store, cache_result, &loaded);
-        loaded
+        let load = || CellRead::<P>::read(&self.lower, collection, cell);
+        read_through(self, collection, cell, load).await
     }
 
     /// Reads the whole lower batch after any miss and publishes only probe

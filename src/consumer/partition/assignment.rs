@@ -2,9 +2,10 @@
 
 use super::ShutdownPhase;
 use crate::error::Release;
-use crate::peer::router::grpc::state::Reads;
+use crate::peer::router::grpc::state::Owner;
 use crate::producer::transaction::Ownership;
 use crate::{Partition, Topic};
+use educe::Educe;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -27,9 +28,11 @@ const GRACE_FIFTHS: u32 = 4;
 ///
 /// **Invariant:** the phase only advances, so an ended assignment never admits
 /// an event again. Every wait of the partition observes this one phase.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Educe, Default)]
+#[educe(Debug)]
 pub struct Assignment {
-    pub(crate) reads: Arc<OnceLock<Arc<Reads>>>,
+    #[educe(Debug(ignore))]
+    pub(crate) reads: Arc<OnceLock<Arc<Owner>>>,
     phase: watch::Sender<ShutdownPhase>,
     /// The decision writes and the timer actor. They can outlive the partition
     /// task.

@@ -83,7 +83,7 @@ use crate::state::StateAccessError;
 use crate::state::collection::sealed_spec::SealedSpec;
 use crate::state::collection::{Collection, StateSession};
 use crate::state::registry::{CollectionDef, ReadCachePolicy, StateVisibility};
-use crate::state::{CollectionKindId, CommitMode, StateType};
+use crate::state::{CollectionKindId, CommitMode, Section, StateType};
 use crate::timers::duration::CompactDuration;
 use educe::Educe;
 use internment::Intern;
@@ -139,6 +139,16 @@ pub struct StructuralIdentity {
 }
 
 impl StructuralIdentity {
+    pub(crate) fn verify(&self, asserted: &Self) -> Result<(), StateAccessError> {
+        if self != asserted {
+            return Err(StateAccessError::IdentityMismatch {
+                stored: self.clone(),
+                asserted: asserted.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// Derives the identity a `kind` asserts for cell type `T`: every token is
     /// read straight off `T`'s axes, so a kind cannot lie about the cell it
     /// stores.
@@ -353,6 +363,8 @@ impl<D> Registered<D> {
 pub trait CollectionSpec: SealedSpec + Sized {
     /// This kind's durable discriminator.
     const KIND: CollectionKindId;
+    /// The section that stores user values or set members.
+    const DATA: Section;
 
     /// The cell type stored in this kind's data cells. The framework reads its
     /// identity tokens off it.

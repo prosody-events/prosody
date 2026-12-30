@@ -36,9 +36,9 @@
 //!
 //! Co-stamping keeps the window move and its entry mutation together. One
 //! invocation stages both into one journal. They buffer as one op. They stage
-//! under one event marker with one write timestamp and one TTL. The attempt stage of
-//! the session applies them at the end of the attempt. Recovery therefore
-//! restores both together, whatever the batching does.
+//! under one event marker with one write timestamp and one TTL. The attempt
+//! stage of the session applies them at the end of the attempt. Recovery
+//! therefore restores both together, whatever the batching does.
 //!
 //! A mid-handler [`DequeHandle::commit`] stages and promotes them together, so
 //! a crash keeps both or neither.
@@ -87,7 +87,7 @@ use crate::state::collection::{
     spec_matches,
 };
 use crate::state::order_codec::{I64KeyCodec, UnitKey};
-use crate::state::{CollectionKindId, StateAccessError, StoreOutcome};
+use crate::state::{CollectionKindId, Section, StateAccessError, StoreOutcome};
 use educe::Educe;
 use futures::Stream;
 use std::error::Error;
@@ -222,6 +222,7 @@ impl<T: CellType<Key = UnitKey>> CollectionSpec for DequeKind<T> {
     type Cell = Keyed<I64KeyCodec, T>;
     type Handle<S: StateSession> = DequeHandle<S, T>;
 
+    const DATA: Section = Self::ENTRIES.section();
     const KIND: CollectionKindId = CollectionKindId::Deque;
 
     fn handle<S: StateSession>(collection: Collection<S, Self>) -> DequeHandle<S, T> {

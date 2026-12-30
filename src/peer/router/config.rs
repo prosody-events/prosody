@@ -107,6 +107,7 @@ impl PeerConfiguration {
                 .bind_address
                 .map_or_else(|| default_address(None, DEFAULT_PORT), Ok)?,
             router: RouterConfiguration {
+                queries: self.queries.clone(),
                 advertised: self
                     .advertised_connect
                     .clone()
@@ -123,6 +124,7 @@ impl PeerConfiguration {
 
 fn validate_peer(config: &PeerConfiguration) -> Result<(), ValidationError> {
     RouterConfiguration {
+        queries: None,
         advertised: config
             .advertised_connect
             .clone()

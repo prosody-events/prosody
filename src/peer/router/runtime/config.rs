@@ -1,8 +1,10 @@
 //! What an operator sets for peer routing, and the rules that refuse a
 //! degenerate value at startup.
 
+use crate::peer::OwnerQuery;
 use crate::peer::router::directory::Endpoint;
 use derive_builder::Builder;
+use tokio::sync::mpsc::Sender;
 use validator::{Validate, ValidationError};
 
 /// What an operator sets for peer routing.
@@ -12,6 +14,7 @@ use validator::{Validate, ValidationError};
 #[derive(Builder, Clone, Debug, Default, Validate)]
 #[builder(setter(into, strip_option), default)]
 pub(crate) struct RouterConfiguration {
+    pub(crate) queries: Option<Sender<OwnerQuery>>,
     /// The validated entry point peers on another network use. Unset means
     /// intra-network only.
     pub(crate) advertised: Option<Endpoint>,

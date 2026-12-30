@@ -31,6 +31,7 @@ use crate::state_reader::FallbackPolicy;
 use crate::state_reader::backend::{CommittedCellSource, ReaderBackend};
 use crate::state_reader::cache::CacheLookup;
 use crate::state_reader::source::{Source, ValidatedPublications};
+use educe::Educe;
 use futures::stream::{FuturesOrdered, Stream, StreamExt};
 use std::borrow::Cow;
 use std::future::Future;
@@ -52,6 +53,8 @@ pub(crate) use context::{ReaderCollectionDef, ReaderContext};
 /// public `KeyedStateSession`. Its fields and constructor stay crate-internal,
 /// so a downstream crate can name it in a bound but can neither build one nor
 /// reach a cell through it.
+#[derive(Educe)]
+#[educe(Clone(bound = ""))]
 pub struct ReadSession<C: Codec, B> {
     context: ReaderContext<C, B>,
     snapshot: Arc<ValidatedPublications>,
@@ -77,17 +80,6 @@ pub struct ReadSession<C: Codec, B> {
 pub struct PinnedSource {
     source: Source,
     collection: CollectionId,
-}
-
-impl<C: Codec, B> Clone for ReadSession<C, B> {
-    fn clone(&self) -> Self {
-        Self {
-            context: self.context.clone(),
-            snapshot: self.snapshot.clone(),
-            key: self.key.clone(),
-            pin: self.pin.clone(),
-        }
-    }
 }
 
 impl<C: Codec, B: ReaderBackend<C>> ReadSession<C, B> {
@@ -144,41 +136,34 @@ impl<C: Codec, B: ReaderBackend<C>> ReadSession<C, B> {
     where
         B::Cells: CommittedCellSource<P>,
     {
+        let mut routed = None;
         if self.context.policy != FallbackPolicy::Standalone {
             if let Some(routes) = &self.context.routes {
                 let id = self.resolved_id(selected, source)?;
                 if let Ok(answer) = routes.read::<P>(&id, cell).await {
                     return Ok(answer);
                 }
+                routed = Some(id);
             }
             if self.context.policy == FallbackPolicy::OwnerOnly {
                 return Err(StateAccessError::Unavailable);
             }
         }
 
-        match self.context.def.read_cache_ttl {
-            None => {
-                let id = self.resolved_id(selected, source)?;
-                CommittedCellSource::<P>::load(self.context.backend.cells(), &id, cell)
-                    .await
-                    .map_err(|error| StateAccessError::store(&error))
-            }
-            Some(ttl) => {
-                let key = self.cache_key(source, cell);
-                // `collection_id_for` hashes the key and routes it to a
-                // segment. It runs only inside the fill closure on a cache
-                // miss, never on a hit.
-                self.context
-                    .cache
-                    .get_cached::<P, _, _>(key, ttl, || async {
-                        let id = self.resolved_id(selected, source)?;
-                        CommittedCellSource::<P>::load(self.context.backend.cells(), &id, cell)
-                            .await
-                            .map_err(|error| StateAccessError::store(&error))
-                    })
-                    .await
-            }
-        }
+        let fill = || async {
+            let id = self.resolved_id(routed.as_deref().or(selected), source)?;
+            CommittedCellSource::<P>::load(self.context.backend.cells(), &id, cell)
+                .await
+                .map_err(|error| StateAccessError::store(&error))
+        };
+        let Some(ttl) = self.context.def.read_cache_ttl else {
+            return fill().await;
+        };
+        let key = self.cache_key(source, cell);
+        self.context
+            .cache
+            .get_cached::<P, _, _>(key, ttl, fill)
+            .await
     }
 
     /// One source's committed batch read, cached per policy (index-aligned to
@@ -193,46 +178,28 @@ impl<C: Codec, B: ReaderBackend<C>> ReadSession<C, B> {
     where
         B::Cells: CommittedCellSource<P>,
     {
-        match self.context.def.read_cache_ttl {
-            None => {
-                let id = self.resolved_id(selected, source)?;
-                CommittedCellSource::<P>::load_many(
-                    self.context.backend.cells(),
-                    &id,
-                    section,
-                    batch,
-                )
+        let fill = || async {
+            let id = self.resolved_id(selected, source)?;
+            CommittedCellSource::<P>::load_many(self.context.backend.cells(), &id, section, batch)
                 .await
                 .map_err(|error| StateAccessError::store(&error))
-            }
-            Some(ttl) => {
-                let key = |coordinate| {
-                    self.cache_key(
-                        source,
-                        CellRef {
-                            section,
-                            coordinate,
-                        },
-                    )
-                };
-                // `collection_id_for` runs only when the batch fill fires (a
-                // miss), never when the batch is served entirely from the cache.
-                self.context
-                    .cache
-                    .get_many_cached::<P, _, _>(batch, key, ttl, || async {
-                        let id = self.resolved_id(selected, source)?;
-                        CommittedCellSource::<P>::load_many(
-                            self.context.backend.cells(),
-                            &id,
-                            section,
-                            batch,
-                        )
-                        .await
-                        .map_err(|error| StateAccessError::store(&error))
-                    })
-                    .await
-            }
-        }
+        };
+        let Some(ttl) = self.context.def.read_cache_ttl else {
+            return fill().await;
+        };
+        let key = |coordinate| {
+            self.cache_key(
+                source,
+                CellRef {
+                    section,
+                    coordinate,
+                },
+            )
+        };
+        self.context
+            .cache
+            .get_many_cached::<P, _, _>(batch, key, ttl, fill)
+            .await
     }
 
     /// One operation's committed point read: address the already-selected

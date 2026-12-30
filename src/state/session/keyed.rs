@@ -166,12 +166,7 @@ where
         let Some((state_name, registered)) = self.inner.registry.lookup(state_type, name) else {
             return Err(StateAccessError::Unregistered { name });
         };
-        if registered.identity != *identity {
-            return Err(StateAccessError::IdentityMismatch {
-                stored: registered.identity.clone(),
-                asserted: identity.clone(),
-            });
-        }
+        registered.identity.verify(identity)?;
         Ok(state_name.clone())
     }
 

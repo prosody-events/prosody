@@ -22,12 +22,11 @@ pub(crate) async fn prepare_cassandra(
     store: CassandraStore,
 ) -> Result<PreparedPeerRuntime<CassandraPeerDirectory>, ConsumerError> {
     let parts = config.parts().map_err(PeerInitError::from)?;
-    let mut directory = CassandraPeerDirectory::new(store, parts.lease)
+    let directory = CassandraPeerDirectory::new(store, parts.lease)
         .await
         .map_err(|error| PeerInitError::Directory {
             message: format!("{error:#}"),
         })?;
-    directory.inbox = config.queries.clone();
     prepare_network(parts, directory).await
 }
 

@@ -4,14 +4,12 @@ use super::{DirectAddress, Endpoint, NetworkId, PeerDirectory, PeerRegistration,
 use crate::cassandra::errors::CassandraStoreError;
 use crate::cassandra::{CassandraStore, TABLE_PEER_DIRECTORY};
 use crate::cassandra_queries;
-use crate::peer::OwnerQuery;
 use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::{Host, PeerId};
 use fixedstr::Flexstr;
 use scylla::statement::Consistency;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::mpsc::Sender;
 use tracing::{instrument, warn};
 use uuid::Uuid;
 
@@ -59,7 +57,6 @@ type DirectoryColumns = (
 /// buy nothing on top of a row that is rewritten every interval.
 #[derive(Clone, Debug)]
 pub(crate) struct CassandraPeerDirectory {
-    pub(crate) inbox: Option<Sender<OwnerQuery>>,
     store: CassandraStore,
     queries: Arc<DirectoryQueries>,
     ttl: RegistrationTtl,
@@ -85,7 +82,6 @@ impl CassandraPeerDirectory {
             statement.set_consistency(Consistency::LocalOne);
         }
         Ok(Self {
-            inbox: None,
             store,
             queries: Arc::new(queries),
             ttl,
@@ -107,9 +103,7 @@ impl PeerDirectory for CassandraPeerDirectory {
     type Error = CassandraStoreError;
 
     fn owners(&self) -> Owners {
-        let mut owners = self.store.owners().clone();
-        owners.inbox.clone_from(&self.inbox);
-        owners
+        self.store.owners().clone()
     }
 
     fn ttl(&self) -> RegistrationTtl {

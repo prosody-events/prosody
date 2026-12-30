@@ -6,18 +6,20 @@ use crate::consumer::partition::Assignment;
 use crate::peer::router::grpc::state::Owner;
 use crate::peer::{GrpcRouter, OwnerQuery, PeerConfiguration, Router};
 use crate::state::StateKey;
-use crate::state::backend::AdmissionChecks;
 use crate::state::cached::Cached;
 use crate::state::cell::Values;
-use crate::state::fjall::{CacheRead, CacheSlot, MarkerCheckSet, test_db};
+use crate::state::fjall::{CacheRead, CacheSlot, FjallCellCache, test_db};
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::{CollectionId, StateVisibility};
 use crate::state_reader::FallbackPolicy;
 use crate::state_reader::tests::support::registry_of;
 use bytes::Bytes;
+use std::array;
 use std::net::SocketAddr;
+use std::ptr;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::RwLock;
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::time::timeout;
 
 type Deps = StateReaderDependencies<JsonCodec, CoreCassandraReaderBackend<JsonCodec, ()>>;
@@ -53,13 +55,57 @@ async fn seed(backend: &CassandraReaderBackend) -> Result<(SubsystemName, StateK
     Ok((sub, state_key))
 }
 
-async fn answer_length(inbox: &mut mpsc::Receiver<OwnerQuery>, key: &str) -> Result<()> {
-    let query = timeout(Duration::from_secs(2), inbox.recv())
+fn make_owner(
+    backend: &CassandraReaderBackend,
+    assignment: &Assignment,
+    key: &StateKey,
+) -> Result<(Arc<Owner>, FjallCellCache)> {
+    let cache = test_db::cache("remote_read")?;
+    let slot = CacheSlot::from(cache.clone());
+    let descriptor = value_state::<JsonCodec>(VALUE_NAME);
+    let cell = Cached::new(slot, backend.owner_cell());
+    let mut def = CollectionDef::new(None);
+    def.visibility = StateVisibility::Published;
+    let registry = registry_of(&descriptor, def)?;
+
+    let owner = Arc::new(Owner {
+        limit: Arc::new(Semaphore::new(256)),
+        phase: assignment.subscribe(),
+        hash: ahash::RandomState::new(),
+        stripes: array::from_fn(|_| RwLock::new(())),
+        ready: Notify::new(),
+        segment: key.segment_id,
+        resources: backend.cells.clone(),
+        cell,
+        registry,
+    });
+    Ok((owner, cache))
+}
+
+async fn receive(inbox: &mut mpsc::Receiver<OwnerQuery>) -> Result<OwnerQuery> {
+    timeout(Duration::from_secs(2), inbox.recv())
         .await?
-        .ok_or_else(|| eyre!("missing query"))?;
+        .ok_or_else(|| eyre!("missing query"))
+}
+
+async fn revoke(inbox: &mut mpsc::Receiver<OwnerQuery>, assignment: &Assignment) -> Result<()> {
+    let query = receive(inbox).await?;
+    assignment.finish().await;
+    ensure!(
+        query
+            .get(value_state::<JsonCodec>(VALUE_NAME), &())
+            .await
+            .is_err()
+    );
+    query.respond(Bytes::new());
+    Ok(())
+}
+
+async fn answer_length(inbox: &mut mpsc::Receiver<OwnerQuery>, key: &str) -> Result<()> {
+    let query = receive(inbox).await?;
     ensure!(query.target() == (key, VALUE_NAME));
     ensure!(query.request == "length");
-    let value = query.get(value_cell()).await?;
+    let value = query.get(value_state::<JsonCodec>(VALUE_NAME), &()).await?;
     query.respond(value.map_or(0, |v| v.len()).to_string().into());
     Ok(())
 }
@@ -86,31 +132,17 @@ fn remote_point_fallback() -> Result<()> {
         ensure!(reader.get(key.clone()).await? == Some(Value::from("old")));
         ensure!(strict.get(key.clone()).await.is_err());
 
-        let cache = test_db::cache("remote_read")?;
-        let slot = CacheSlot::from(cache.clone());
-        let checks = MarkerCheckSet::from(slot.clone());
-        let cell = Cached::new(slot, backend.owner_cell());
-        let mut def = CollectionDef::new(None);
-        def.visibility = StateVisibility::Published;
-        let registry = registry_of(&descriptor, def)?;
-        let owner = Owner {
-            segment: state_key.segment_id,
-            resources: backend.cells.clone(),
-            cell: cell.clone(),
-            checks: checks.clone(),
-            registry: registry.clone(),
-        };
+        let assignment = Assignment::default();
+        let (owner, cache) = make_owner(backend, &assignment, &state_key)?;
         let (queries, mut inbox) = mpsc::channel(1);
         let config = PeerConfiguration::builder()
             .queries(queries)
             .bind_address("127.0.0.1:0".parse::<SocketAddr>()?)
             .build()?;
         let router = GrpcRouter::new(&config, backend.cells.session.clone()).await?;
-        let assignment = Assignment::default();
-        let gates = assignment.reads.get_or_init(Default::default);
-        let task = tokio::spawn(owner.serve(gates.clone(), assignment.subscribe()));
+        let task = tokio::spawn(owner.clone().serve());
         let outcome: Result<()> = async {
-            timeout(Duration::from_secs(10), gates.ready.notified()).await?;
+            timeout(Duration::from_secs(10), owner.ready.notified()).await?;
             let id = CollectionId::new(state_key.clone(), StateType::Application, name);
             let mut search = async || -> Result<Bytes> {
                 let request = strict.query(key.clone(), Bytes::from_static(b"length"));
@@ -118,7 +150,7 @@ fn remote_point_fallback() -> Result<()> {
                 handled?;
                 Ok(answer?)
             };
-            let busy = gates.stripe(&key).write().await;
+            let busy = owner.stripe(&key).write().await;
             assert_eq!(search().await?, "5");
             drop(busy);
             ensure!(matches!(
@@ -130,14 +162,19 @@ fn remote_point_fallback() -> Result<()> {
                 cache.get::<Values>(&id, value_cell().as_ref()).await?,
                 CacheRead::Hit(_)
             ));
-            checks.mark(&key).await?;
             ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
-            let dispatch = gates.stripe(&key).read().await;
+            let dispatch = owner.stripe(&key).read().await;
             ensure!(strict.get(key.clone()).await.is_err());
             assert_eq!(search().await?, "5");
+            let independent = (0_u8..128)
+                .map(|index| format!("other-{index}"))
+                .find(|other| !ptr::eq(owner.stripe(&key), owner.stripe(other)))
+                .ok_or_else(|| eyre!("no independent stripe"))?;
+            ensure!(strict.get(independent).await?.is_none());
+
             owner_commit_cell(
-                cell,
-                &registry,
+                owner.cell.clone(),
+                &owner.registry,
                 &state_key,
                 descriptor,
                 2,
@@ -152,6 +189,12 @@ fn remote_point_fallback() -> Result<()> {
             ensure!(standalone.get(key.clone()).await? == Some(Value::from("old")));
             ensure!(reader.get(key.clone()).await?.is_none());
             ensure!(!strict.contains(key.clone()).await?);
+            let (answer, done) = tokio::join!(
+                strict.query(key.clone(), Bytes::new()),
+                revoke(&mut inbox, &assignment)
+            );
+            done?;
+            ensure!(answer.is_err());
             Ok(())
         }
         .await;
