@@ -3,7 +3,7 @@
 //! gate that the calls kept open, and it flushes their work once.
 
 use super::Flushed;
-use super::attempt::{AttemptCleanup, finish, serve};
+use super::attempt::{AttemptCleanup, answer_and_abort, finish, serve};
 use super::context::HoldingContext;
 use super::error::AttemptError;
 use super::held::Outbox;
@@ -12,8 +12,7 @@ use crate::consumer::event_context::EventContext;
 use crate::state::descriptor::Registered;
 use crate::state::marker::LaterIds;
 use crate::state::session::LifecycleAccess;
-use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
-use std::pin::pin;
+use crate::state::session::sealed::StateLifecycle;
 use std::time::Duration;
 
 /// Shows that the leaf removed all work of a failed call of a run, and kept
@@ -36,6 +35,7 @@ pub(crate) async fn run_call<T, O, C, Out, E, F, K>(
     tables: &T,
     outbox: &O,
     context: C,
+    reply_floor: Option<Duration>,
     call: K,
 ) -> Result<Flushed<Out, T::Objects>, AttemptError<E, Out, T::Error>>
 where
@@ -52,19 +52,16 @@ where
             .map_err(AttemptError::Handler);
     };
     let view = session.attempt_view();
-    let live = view.gate().start_call(tables, session.send_source()).await;
-    let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
-    let (result, failed) = serve(
-        live,
-        tables,
-        &context,
-        &session,
-        outbox,
-        pin!(call(holding)),
-    )
-    .await;
+    let (result, failed) = serve(tables, &context, &session, outbox, call).await;
     let output = result.map_err(|error| AttemptError::handler(error, failed.as_ref()))?;
     if let Some(failure) = failed.or_else(|| view.gate().refusal()) {
+        // Only a deferred head can retire without a replay after a failed call.
+        if let Some(floor) = reply_floor
+            && !view.run_view().writes_call_layer()
+        {
+            let cleanup = AttemptCleanup::new(view.gate(), tables);
+            answer_and_abort(cleanup, &context, outbox, floor).await;
+        }
         return Err(AttemptError::Phase { output, failure });
     }
 

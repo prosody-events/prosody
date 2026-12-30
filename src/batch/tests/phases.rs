@@ -424,13 +424,13 @@ where
     if let Ok(session) = context.state(Registered::new(LifecycleAccess)) {
         session.attempt_view().run_view().open_run(&ids);
     }
-    if let Err(error) = run_call(tables, &(), context.clone(), call).await {
+    if let Err(error) = run_call(tables, &(), context.clone(), None, call).await {
         abort_run(tables, &context).await;
         return Err(error);
     }
     next_call(&context).await;
     let nothing = |_| async { Ok(()) };
-    if let Err(error) = run_call(tables, &(), context.clone(), nothing).await {
+    if let Err(error) = run_call(tables, &(), context.clone(), None, nothing).await {
         abort_run(tables, &context).await;
         return Err(error);
     }

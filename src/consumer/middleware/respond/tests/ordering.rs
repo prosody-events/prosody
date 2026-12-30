@@ -3,14 +3,14 @@
 use super::{Fixture, ResultProbeCodec, requesting};
 use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::ConsumerMessage;
+use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::run::CallHandler;
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, ScriptedHandler, TestError, buffered, is_provisional,
 };
 use crate::error::ErrorCategory;
 use crate::peer::router::loopback::paused;
-use crate::state::tests::support::UnavailableState;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use color_eyre::Result;
@@ -119,26 +119,23 @@ fn the_answer_leaves_with_the_flush() -> Result<()> {
 #[test]
 fn a_failed_commit_still_sends_the_answer() -> Result<()> {
     paused()?.block_on(async {
-        let mut fixture = Fixture::<ResultProbeCodec>::new()?;
-        let context = MockEventContext::new()
-            .with_timer_failures(1, ErrorCategory::Permanent)
-            .with_session(UnavailableState::new());
-        let handler = IgnoresItsCommit::default();
-        let leaf = fixture.leaf(handler.clone())?;
-        let message = requesting(1, 11, "ignored")?;
-        let result = leaf.on_message(context, message, DemandType::Normal).await;
-        assert!(
-            result.is_err(),
-            "the failed commit did not fail the attempt"
-        );
-        assert!(
-            handler.failed.load(Ordering::Relaxed),
-            "the commit did not fail"
-        );
-        assert!(
-            fixture.deliveries.try_recv().is_ok(),
-            "the Ok call sent no answer"
-        );
+        for demand in [DemandType::Normal, DemandType::Failure { retry: 1 }] {
+            let mut fixture = Fixture::<ResultProbeCodec>::new()?;
+            let context = MockEventContext::new().with_timer_failures(1, ErrorCategory::Permanent);
+            let handler = IgnoresItsCommit::default();
+            let leaf = fixture.leaf(handler.clone())?;
+            let message = requesting(1, 11, "ignored")?;
+            let result = match demand {
+                DemandType::Normal => leaf.on_message(context, message, demand).await,
+                DemandType::Failure { .. } => {
+                    leaf.call(context, ConsumerRecord::Message(message), demand)
+                        .await
+                }
+            };
+            assert!(result.is_err());
+            assert!(handler.failed.load(Ordering::Relaxed));
+            fixture.deliveries.try_recv()?;
+        }
         Ok(())
     })
 }

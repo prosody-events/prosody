@@ -250,7 +250,8 @@ impl Run {
                 None => &[],
             };
             let call = |holding| self.call(holding, index, ops, fails);
-            let called = run_call(&self.tables, &self.model, self.context.clone(), call).await;
+            let called =
+                run_call(&self.tables, &self.model, self.context.clone(), None, call).await;
             if called.is_err() {
                 return Ok(Some(index));
             }

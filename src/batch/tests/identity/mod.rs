@@ -281,7 +281,7 @@ async fn run(
             .filter(|&(at, _)| at == index)
             .map(|(_, before)| usize::from(before).min(sent.len()));
         let fails = case.fails == Some(index);
-        let called = run_call(&(), broker, context.clone(), |holding| async move {
+        let called = run_call(&(), broker, context.clone(), None, |holding| async move {
             let (before, after) = sent.split_at(commits.unwrap_or(sent.len()));
             send_all(&holding, before)?;
             if commits.is_some() {

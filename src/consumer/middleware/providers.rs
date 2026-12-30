@@ -257,7 +257,8 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        run_call(&self.tables, &self.outbox, context, |context| async move {
+        let reply_floor = matches!(demand_type, DemandType::Failure { .. }).then_some(self.floor);
+        let call = |context| async move {
             match record {
                 ConsumerRecord::Message(message) => {
                     self.handler.on_message(context, message, demand_type).await
@@ -266,8 +267,8 @@ where
                     self.handler.on_excise(context, excise, demand_type).await
                 }
             }
-        })
-        .await
+        };
+        run_call(&self.tables, &self.outbox, context, reply_floor, call).await
     }
 
     async fn end<C>(
