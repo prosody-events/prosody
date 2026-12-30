@@ -16,7 +16,7 @@ use std::future::ready;
 use std::iter::once;
 use std::time::Duration;
 
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use tokio::task::coop::cooperative;
 use tokio::time::{Instant, sleep};
 use tracing::Instrument;
@@ -27,10 +27,10 @@ use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::run::{
-    CallHandler, Cut, RunHandler, RunOutcome, RunRecords, SplitCause, Tail, abandons,
+    CallHandler, Cut, Loaded, RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, abandons,
 };
 use crate::consumer::middleware::{FallibleHandler, Settlement, next_call};
-use crate::consumer::partition::ShutdownPhase;
+use crate::consumer::partition::{RunBuf, ShutdownPhase};
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -78,7 +78,7 @@ where
         &self,
         context: C,
         run: &mut RunRecords<T::Payload>,
-        tail: impl Future<Output = Tail<T::Payload>> + Send,
+        tail: impl Stream<Item = Loaded<T::Payload>> + Send,
     ) -> RunOutcome<Self::Output, Self::Error>
     where
         C: EventContext<Payload = T::Payload>,
@@ -113,16 +113,8 @@ where
             }
         };
         if reload && cut_before(run, 1, gate).is_none() {
-            // Reserve half the remaining timeout for the accepted prefix.
-            let mut shutdown = run.shutdown.clone();
             let start = Instant::now();
-            let budget = gate.end_allowance(Duration::from_secs(2)) / 2;
-            tokio::select! {
-                biased;
-                () = async { extend(run, tail.await, &self.store).await } => {}
-                _ = shutdown.wait_for(|phase| *phase >= ShutdownPhase::Draining) => {}
-                () = sleep(budget) => {}
-            }
+            extend(run, tail, &self.store, gate.admission_budget()).await;
             gate.extend_run(&run.ids, start.elapsed());
         }
         let mut rest = Vec::with_capacity(run.calls.min(run.records.len()) - 1);
@@ -214,25 +206,45 @@ async fn filter<P, O, E>(
         .then(|| RunOutcome::Split(SplitCause::Dedup, Vec::new()))
 }
 
-/// A repeated or unverified id ends the prefix. The next timer checks it alone.
-async fn extend<P>(run: &mut RunRecords<P>, mut later: Tail<P>, store: &impl DeduplicationStore) {
-    if later.is_empty() {
-        return;
-    }
-    let mut reads = stream::iter(0..later.len())
-        .map(|i| cooperative(store.exists(later[i].1)))
-        .buffered(later.len());
-    let mut count = 0;
-    while let Some(Ok(false)) = reads.next().await {
-        let id = later[count].1;
-        if id == run.ids.head() || later[..count].iter().any(|(_, prior)| *prior == id) {
-            break;
+/// Keep each verified record even if a later read stalls. Optional reads
+/// share one deadline and must leave time for another call.
+async fn extend<P>(
+    run: &mut RunRecords<P>,
+    tail: impl Stream<Item = Loaded<P>>,
+    store: &impl DeduplicationStore,
+    budget: Duration,
+) {
+    let reads = tail
+        .map(|(record, id)| async move {
+            let known = cooperative(store.exists(id)).await;
+            (record, id, known)
+        })
+        .buffered(run.calls);
+    let mut reads = std::pin::pin!(reads);
+    let mut later = RunBuf::new();
+    let mut shutdown = run.shutdown.clone();
+    let mut deadline = std::pin::pin!(sleep(budget.min(Duration::from_millis(50))));
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|phase| *phase >= ShutdownPhase::Draining) => break,
+            () = &mut deadline => break,
+            next = reads.next() => {
+                let Some((record, id, Ok(false))) = next else { break };
+                if id == run.ids.head() || later.contains(&id) {
+                    break;
+                }
+                if later.is_empty() {
+                    later.reserve_exact(run.calls - 1);
+                    run.records.reserve_exact(run.calls - 1);
+                }
+                later.push(id);
+                run.records.push(record);
+            }
         }
-        count += 1;
     }
-    drop(reads);
-    later.truncate(count);
-    run.extend(later);
+    debug_assert_eq!(run.records.len(), later.len() + 1);
+    run.ids = RunIds::of(run.ids.head(), &later);
 }
 
 impl<T: CallHandler, C: EventContext> Drop for ClearOnDrop<'_, T, C> {
@@ -270,7 +282,7 @@ fn cut_before<P>(run: &RunRecords<P>, index: usize, gate: RunView<'_>) -> Option
         Some(Cut::Draining)
     } else if gate.at_limit() {
         Some(Cut::Limit)
-    } else if !gate.admits_call() {
+    } else if gate.admission_budget().is_zero() {
         Some(Cut::Timeout)
     } else {
         None

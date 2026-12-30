@@ -41,13 +41,14 @@
 //!
 //! [`ErrorCategory`]: crate::consumer::middleware::ErrorCategory
 
+use futures::Stream;
 use tracing::{debug, error};
 
 use crate::consumer::DemandType;
 use crate::consumer::HandlerProvider;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, Tail};
+use crate::consumer::middleware::run::{Loaded, RunHandler, RunOutcome, RunRecords};
 use crate::consumer::middleware::{
     ClassifyError, ErrorCategory, FallibleEventHandler, FallibleHandler, FallibleHandlerProvider,
     HandlerMiddleware, Settlement, SettlementHandler,
@@ -205,7 +206,7 @@ where
         &self,
         context: C,
         run: &mut RunRecords<Self::Payload>,
-        tail: impl Future<Output = Tail<Self::Payload>> + Send,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
     ) -> impl Future<Output = RunOutcome<Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,

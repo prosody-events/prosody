@@ -40,41 +40,6 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         Ok(self.cache.read(key, read).await?.value)
     }
 
-    #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn complete_retry_success(
-        &self,
-        key: &Key,
-        offset: Offset,
-    ) -> Result<MessageRetryCompletionResult, Self::Error> {
-        let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
-        let Some((cur_next, _)) = cached.value else {
-            self.delete_key(key).await?;
-            return Ok(MessageRetryCompletionResult::Completed);
-        };
-        if cur_next == offset {
-            return self.complete_through(key, offset, None).await;
-        }
-        // A single removal outside FIFO order must preserve the head.
-        let ttl = self.store.base_ttl();
-        let next = cached.then(Some((cur_next, 0)), ttl.into());
-        let write = self.session().execute_unpaged(
-            &self.queries.batch_complete_retry_no_advance,
-            (
-                &segment_id,
-                key.as_ref(),
-                offset,
-                ttl,
-                &segment_id,
-                key.as_ref(),
-            ),
-        );
-        self.cache
-            .write(key, next, write)
-            .await
-            .map_err(CassandraStoreError::from)?;
-        Ok(MessageRetryCompletionResult::MoreMessages)
-    }
-
     async fn offsets_after(
         &self,
         key: &Key,
@@ -119,7 +84,6 @@ impl MessageDeferStore for CassandraMessageDeferStore {
         if cached.value.is_some_and(|(head, _)| head > last) {
             return Ok(MessageRetryCompletionResult::MoreMessages);
         }
-        // FIFO hot path: probe for the successor before deleting
         let found_next = self.offsets_after(key, last, 1).await?.first().copied();
         if let Some(next_offset) = found_next {
             let retry = retry == Some(next_offset);
@@ -163,8 +127,7 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                     .await?;
             }
             Some((cur_next, cur_rc)) if offset < cur_next => {
-                // Out-of-order: lower next_offset in the same BATCH as the
-                // INSERT
+                // Out-of-order: lower next_offset in the same BATCH as the INSERT
                 let next = cached.then(Some((offset, cur_rc)), ttl.into());
                 let write = self.session().execute_unpaged(
                     &self.queries.batch_append_with_next,
@@ -194,53 +157,6 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                     .await
                     .map_err(CassandraStoreError::from)?;
             }
-        }
-
-        Ok(())
-    }
-
-    #[instrument(level = "debug", skip(self), err(level = "warn"))]
-    async fn remove_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {
-        let (segment_id, cached) = self.resolve_cache_or_read(key).await?;
-        let ttl = self.store.base_ttl();
-
-        let cur_next = cached.value.map(|(o, _)| o);
-
-        if cur_next == Some(offset) {
-            let found_next = self.offsets_after(key, offset, 1).await?.first().copied();
-            match found_next {
-                Some(next_offset) => {
-                    let cur_rc = cached.value.map_or(0, |(_, rc)| rc);
-                    let next = cached.then(Some((next_offset, cur_rc)), ttl.into());
-                    let write = self.session().execute_unpaged(
-                        &self.queries.batch_remove_and_repair_next,
-                        (
-                            &segment_id,
-                            key.as_ref(),
-                            offset,
-                            ttl,
-                            next_offset,
-                            &segment_id,
-                            key.as_ref(),
-                        ),
-                    );
-                    self.cache
-                        .write(key, next, write)
-                        .await
-                        .map_err(CassandraStoreError::from)?;
-                }
-                None => {
-                    self.delete_key(key).await?;
-                }
-            }
-        } else {
-            self.session()
-                .execute_unpaged(
-                    &self.queries.remove_deferred_message,
-                    (&segment_id, key.as_ref(), offset),
-                )
-                .await
-                .map_err(CassandraStoreError::from)?;
         }
 
         Ok(())

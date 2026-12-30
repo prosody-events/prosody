@@ -1,4 +1,4 @@
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use tokio::task::coop::cooperative;
 use tracing::{debug, warn};
 
@@ -10,7 +10,7 @@ use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::{DeferError, DeferResult};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{ReloadRun, Tail};
+use crate::consumer::middleware::run::{Loaded, ReloadRun};
 use crate::{Key, Offset};
 use uuid::Uuid;
 
@@ -74,41 +74,39 @@ where
     }
 
     /// Take the available prefix without a wait for loader capacity.
-    pub(super) async fn load_tail(
+    pub(super) fn load_tail(
         &self,
         key: &Key,
         head: Offset,
         attempt: &ReloadRun<'_>,
-    ) -> Tail<L::Payload> {
-        let limit = attempt.limit - 1;
-        let offsets = match self.store.offsets_after(key, head, limit).await {
-            Ok(offsets) => offsets,
-            Err(error) => {
-                warn!(%key,"Prosody cannot read later offsets: {error}. Prosody retries only the head.");
-                return Tail::new();
+    ) -> impl Stream<Item = Loaded<L::Payload>> + Send {
+        async_stream::stream! {
+            let offsets = match self.store.offsets_after(key, head, attempt.limit - 1).await {
+                Ok(offsets) => offsets,
+                Err(error) => {
+                    warn!(%key, topic = %self.topic, partition = self.partition,
+                        "Prosody cannot read later offsets. It retries only the head. {error:#}");
+                    return;
+                }
+            };
+            let length = attempt.before.map_or(offsets.len(), |failed| {
+                offsets.partition_point(|&offset| offset < failed.offset)
+            });
+            if length == 0 {
+                return;
             }
-        };
-        let identity = self.identity();
-        let loader = &self.loader;
-        let length = attempt.before.map_or(offsets.len(), |failed| {
-            offsets.partition_point(|&offset| offset < failed.offset)
-        });
-        let length = length.min(limit);
-        if length == 0 {
-            return Tail::new();
-        }
-        let mut records = Tail::with_capacity(length);
-        let mut loads = stream::iter(offsets[..length].iter().copied())
-            .map(|offset| cooperative(loader.try_load_message(self.topic, self.partition, offset)))
-            .buffered(length);
-        while let Some(Ok(record)) = loads.next().await {
-            if record.key() != key || record.offset() != offsets[records.len()] {
-                break;
+            let mut loads = stream::iter(offsets[..length].iter().copied())
+                .map(|offset| cooperative(self.loader.try_load_message(self.topic, self.partition, offset)))
+                .buffered(length);
+            for &offset in &offsets[..length] {
+                let Some(Ok(record)) = loads.next().await else { break };
+                if record.key() != key || record.offset() != offset {
+                    break;
+                }
+                let id = dedup_uuid_for_record(self.identity(), &record);
+                yield (record, id);
             }
-            let id = dedup_uuid_for_record(identity, &record);
-            records.push((record, id));
         }
-        records
     }
 
     async fn handle<H, C>(
@@ -134,8 +132,7 @@ where
                 .await;
         }
 
-        // Not deferred: call the handler. Defer a transient failure when
-        // enabled.
+        // Not deferred: call the handler. Defer a transient failure when enabled.
         let record = H::decoded(&message);
         let error = match H::call(&self.handler, context.clone(), message, demand_type).await {
             Ok(output) => return Ok(MessageDeferOutput::Inner(output)),
@@ -146,8 +143,7 @@ where
             return Err(DeferError::Handler(error));
         }
 
-        // Gate only the initial deferral. Always defer later transient failures
-        // again.
+        // Gate only the initial deferral. Always defer later transient failures again.
         if !self.config.enabled {
             debug!(
                 key = %record.meta().key,
@@ -251,18 +247,17 @@ where
     {
         // Apply-hook routing (see module docs):
         // - Inner(o):    inner ran and succeeded           -> after_commit(Ok)
-        // - Reloaded(o): a reload succeeded                -> dequeue,
-        //   after_commit(Ok)
+        // - Reloaded(o): a reload succeeded                -> dequeue, after_commit(Ok)
         // - NoInner:     no inner dispatch happened        -> suppress
-        // - Deferred(e): inner ran, transient err deferred ->
-        //   after_abort(Err(e)) (retry coming)
+        // - Deferred(e): inner ran, transient err deferred -> after_abort(Err(e))
+        //   (retry coming)
         // - Handler(e):  inner ran and surfaced an error   -> after_commit(Err)
-        // - Store/Timer/Loader: defer-layer rescue failed. Suppress the inner
-        //   hook regardless of whether the inner ran on this dispatch. These
-        //   errors classify as Transient (see `DeferError::classify_error`) so
-        //   the outer retry layer will redrive the whole stack; consistency
-        //   lives in the failed Result, not in the hook. Apply hooks are
-        //   best-effort — see `FallibleHandler::after_commit` docs.
+        // - Store/Timer/Loader: defer-layer rescue failed. Suppress the inner hook
+        //   regardless of whether the inner ran on this dispatch. These errors classify
+        //   as Transient (see `DeferError::classify_error`) so the outer retry layer
+        //   will redrive the whole stack; consistency lives in the failed Result, not
+        //   in the hook. Apply hooks are best-effort — see
+        //   `FallibleHandler::after_commit` docs.
         match result {
             Ok(MessageDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
@@ -288,11 +283,10 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         // Symmetric to after_commit. Three notes:
-        //   - Deferred(e) still routes to after_abort(Err(e)) regardless of the
-        //     outer commit/abort decision (a retry is coming via the deferred
-        //     timer).
-        //   - Store/Timer/Loader rescue-failure paths suppress the inner hook
-        //     on purpose; the outer retry redrives the stack. See after_commit.
+        //   - Deferred(e) still routes to after_abort(Err(e)) regardless of the outer
+        //     commit/abort decision (a retry is coming via the deferred timer).
+        //   - Store/Timer/Loader rescue-failure paths suppress the inner hook on
+        //     purpose; the outer retry redrives the stack. See after_commit.
         //   - Reloaded drops its completion, so the entry runs again.
         match result {
             Ok(MessageDeferOutput::Inner(output) | MessageDeferOutput::Reloaded(output, _)) => {

@@ -2,6 +2,7 @@ use super::*;
 use crate::batch::{AttemptError, Flushed};
 use crate::consumer::middleware::defer::Covered;
 use crate::consumer::middleware::defer::message::handler::tests::store::StoreOp;
+use crate::consumer::middleware::defer::message::store::MessageRetryCompletionResult;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, retry};
 use std::convert::Infallible;
 use std::future::ready;
@@ -111,13 +112,11 @@ async fn retry_redispatch_records_under_the_new_head_id() -> Result<()> {
     let context = MockEventContext::new().with_session(scope.handle());
     let (timer, committed, _aborted) = RecordingTimer::new(defer_trigger());
 
-    // M1 fails permanently. Poison the retry-count reset, which runs after
-    // the schedule and after the pop. Attempt 1 advances the queue durably,
-    // then fails Transient.
+    // The store removes M1 after permanent failure, then loses the reply.
     fx.leaf.fail_next(ErrorCategory::Permanent);
     fx.defer_store
         .next_fault
-        .set(Some((StoreOp::IncrementRetryCount, FaultKind::Transient)));
+        .set(Some((StoreOp::LostReply, FaultKind::Transient)));
 
     let retry_handler = retry(fx.handler.clone())?;
     EventHandler::on_timer(&retry_handler, context, timer, DemandType::Normal).await;
@@ -170,12 +169,13 @@ impl MessageDeferStore for TableStore {
         ready(Ok(()))
     }
 
-    fn remove_deferred_message(
+    fn complete_through(
         &self,
-        _key: &Key,
-        _offset: Offset,
-    ) -> impl Future<Output = Result<(), StagingError>> {
-        ready(Ok(()))
+        _: &Key,
+        _: Offset,
+        _: Option<Offset>,
+    ) -> impl Future<Output = Result<MessageRetryCompletionResult, StagingError>> {
+        ready(Ok(MessageRetryCompletionResult::Completed))
     }
 
     fn set_retry_count(

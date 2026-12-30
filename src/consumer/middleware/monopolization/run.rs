@@ -1,5 +1,6 @@
 //! The monopolization layer on the run path.
 
+use futures::Stream;
 use std::convert::identity;
 
 use quanta::Instant;
@@ -7,7 +8,7 @@ use quanta::Instant;
 use super::{MonopolizationError, MonopolizationHandler};
 use crate::TopicPartitionKey;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause, Tail};
+use crate::consumer::middleware::run::{Loaded, RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::error::RetryAlert;
 
 /// Checks a run once, at its start. A run of a key over the threshold splits
@@ -22,7 +23,7 @@ where
         &self,
         context: C,
         run: &mut RunRecords<Self::Payload>,
-        tail: impl Future<Output = Tail<Self::Payload>> + Send,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
     ) -> RunOutcome<T::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,

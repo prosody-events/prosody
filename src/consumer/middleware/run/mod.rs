@@ -12,10 +12,16 @@
 //! implements [`CallHandler`], which carries each call and the one end.
 
 use std::future::Future;
-use std::iter::{empty, once};
+use std::iter::once;
+use std::sync::LazyLock;
 
+use futures::Stream;
+use opentelemetry::KeyValue;
+use opentelemetry::global::meter;
+use opentelemetry::metrics::Histogram;
 use strum::IntoStaticStr;
 use tokio::sync::watch;
+use tracing::{Span, debug_span};
 use uuid::Uuid;
 
 use super::SettlementHandler;
@@ -29,6 +35,16 @@ use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::state::marker::LaterIds;
 use crate::timers::UncommittedTimer;
 use crate::{EventIdentity, Key, Offset};
+
+/// The length of each run, by how the run ended. The `end` attribute names
+/// the cut or the split cause, or is `complete`, `discarded`, `rerun`, or
+/// `abandoned`.
+static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+    meter("prosody")
+        .u64_histogram("prosody.run.length")
+        .with_description("Records in each run of one key, by how the run ended")
+        .build()
+});
 
 /// The shared calls of a key. The dispatcher keeps the offset guards or the
 /// retry timer until the calls finish.
@@ -52,7 +68,7 @@ impl<P> Drop for RunRecords<P> {
 }
 
 /// Only a deferred run reads more records after the first call succeeds.
-pub(crate) type Tail<P> = RunBuf<(ConsumerRecord<P>, Uuid)>;
+pub(crate) type Loaded<P> = (ConsumerRecord<P>, Uuid);
 
 /// The dedup ids of a run: the head's id, and the ids of records 2 to N.
 #[derive(Clone, Debug)]
@@ -170,7 +186,7 @@ pub(crate) trait RunHandler: SettlementHandler {
         &self,
         context: C,
         run: &mut RunRecords<Self::Payload>,
-        tail: impl Future<Output = Tail<Self::Payload>> + Send,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
     ) -> impl Future<Output = RunOutcome<Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>;
@@ -287,14 +303,23 @@ impl<P> RunRecords<P> {
         Self {
             records: smallvec::smallvec![record],
             calls: attempt.limit,
-            ids: RunIds {
-                head,
-                list: LaterIds::new(empty()),
-            },
+            ids: RunIds::of(head, &[]),
             shutdown: attempt.shutdown.clone(),
             demand: DemandType::Failure { retry },
             released: attempt.limit,
         }
+    }
+
+    pub(crate) fn span(&self) -> Span {
+        let span = debug_span!("message.run", run.length = self.records.len() as i64);
+        for record in &self.records {
+            span.follows_from(record.span().id());
+        }
+        span
+    }
+
+    pub(crate) fn record_length(&self, end: &'static str) {
+        LENGTH.record(self.records.len() as u64, &[KeyValue::new("end", end)]);
     }
 
     pub(crate) fn key(&self) -> &Key {
@@ -306,14 +331,6 @@ impl<P> RunRecords<P> {
             DemandType::Failure { .. } if index > 0 => DemandType::Failure { retry: 1 },
             demand => demand,
         }
-    }
-
-    pub(crate) fn extend(&mut self, tail: Tail<P>) {
-        debug_assert_eq!(self.records.len(), 1, "Only the head can start a reload");
-        debug_assert!(tail.len() < self.calls, "A reload must fit the run limit");
-        self.ids.list = LaterIds::new(tail.iter().map(|(_, id)| *id));
-        self.records
-            .extend(tail.into_iter().map(|(record, _)| record));
     }
 
     pub(crate) fn draining(&self) -> bool {
@@ -332,9 +349,6 @@ impl RunIds {
         }
     }
 
-    /// The ids `head` and `later` of a run, for tests that open a run
-    /// without its records.
-    #[cfg(test)]
     pub(crate) fn of(head: Uuid, later: &[Uuid]) -> Self {
         Self {
             head,

@@ -168,13 +168,14 @@ impl RunView<'_> {
         });
     }
 
-    /// Whether the run admits another call, per [`RunState`].
-    pub(crate) fn admits_call(self) -> bool {
+    /// Time left before another call of the longest duration would no longer fit.
+    pub(crate) fn admission_budget(self) -> Duration {
         self.with_run(|run| {
-            run.timeout
-                .is_none_or(|timeout| run.spent + run.longest < timeout / 2)
+            run.timeout.map_or(Duration::MAX, |timeout| {
+                (timeout / 2).saturating_sub(run.spent + run.longest)
+            })
         })
-        .unwrap_or(true)
+        .unwrap_or(Duration::MAX)
     }
 
     /// Calls `f` on the session's run under the gate mutex. A session outside

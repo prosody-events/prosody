@@ -10,14 +10,9 @@
 //! offset order, through the single-event path. A drain drops the rest of a
 //! run and the replays of a split, as the key manager drops its queue.
 
+use futures::stream;
 use std::error::Error;
-use std::future::ready;
-use std::sync::LazyLock;
-
-use opentelemetry::KeyValue;
-use opentelemetry::global::meter;
-use opentelemetry::metrics::Histogram;
-use tracing::{Instrument, debug, debug_span};
+use tracing::{Instrument, debug};
 
 use super::dispatch::{Services, process_event};
 use super::keyed::{Rest, Run, RunBuf};
@@ -27,7 +22,7 @@ use crate::consumer::event_context::{EventContext, TerminationSignals};
 use crate::consumer::message::{ConsumerRecord, UncommittedEvent, UncommittedRecord};
 use crate::consumer::middleware::deduplication::DedupIdentity;
 use crate::consumer::middleware::run::{
-    RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, Stop, Tail, abandons,
+    RunHandler, RunIds, RunOutcome, RunRecords, SplitCause, Stop, abandons,
 };
 use crate::consumer::middleware::{Many, Settled, abandon, abort, settle, split};
 use crate::consumer::{EventHandler, Keyed, Uncommitted};
@@ -39,16 +34,6 @@ use crate::state::EventRef;
 use crate::state::manager::PartitionStateManager;
 use crate::state::session::EventSession;
 use crate::timers::store::TriggerStore;
-
-/// The length of each run, by how the run ended. The `end` attribute names
-/// the cut or the split cause, or is `complete`, `discarded`, `rerun`, or
-/// `abandoned`.
-static LENGTH: LazyLock<Histogram<u64>> = LazyLock::new(|| {
-    meter("prosody")
-        .u64_histogram("prosody.run.length")
-        .with_description("Records in each run of one key, by how the run ended")
-        .build()
-});
 
 /// How the sources of one run attempt resolved.
 enum Resolved<P> {
@@ -193,7 +178,7 @@ where
     let key = calls.key().clone();
     if repeats(&calls.ids) {
         let end = <&str>::from(SplitCause::RepeatedId);
-        LENGTH.record(calls.records.len() as u64, &[KeyValue::new("end", end)]);
+        calls.record_length(end);
         log_split(SplitCause::RepeatedId, &calls.records[0]);
         return Some(Next::Replay(run.into_records()));
     }
@@ -205,12 +190,7 @@ where
 
     let length = calls.records.len();
     calls.released = length;
-    // A hand-built span links the run to each record span, which
-    // `#[instrument]` cannot express.
-    let span = debug_span!("message.run", run.length = length as i64);
-    for record in &calls.records {
-        span.follows_from(record.span().id());
-    }
+    let span = calls.span();
     let event = EventRef::Message {
         dedup_id: calls.ids.head(),
     };
@@ -218,8 +198,7 @@ where
         .dispatch(key.clone(), event, |context| {
             async {
                 let ran =
-                    RunHandler::on_run(handler, context.clone(), &mut calls, ready(Tail::new()))
-                        .await;
+                    RunHandler::on_run(handler, context.clone(), &mut calls, stream::empty()).await;
                 if !context.is_shutdown() {
                     log_abandoned(handler.abort_alert().unwrap_or(alert), &calls, &ran);
                 }
@@ -237,7 +216,7 @@ where
         Resolved::Abandoned(_) => (length, "abandoned"),
     };
     calls.released = released;
-    LENGTH.record(length as u64, &[KeyValue::new("end", end)]);
+    calls.record_length(end);
     debug!(length, released, "Prosody processed a run of records");
     let head = &calls.records[0];
     match resolved {

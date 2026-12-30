@@ -1,3 +1,4 @@
+use futures::Stream;
 use std::future::Future;
 
 use super::{
@@ -6,7 +7,7 @@ use super::{
 };
 use crate::consumer::Uncommitted;
 use crate::consumer::middleware::run::{
-    ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, Tail,
+    Loaded, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords,
 };
 use crate::consumer::middleware::{One, abort};
 use crate::error::RetryAlert;
@@ -78,7 +79,7 @@ where
         &self,
         context: C,
         run: &mut RunRecords<Self::Payload>,
-        tail: impl Future<Output = Tail<Self::Payload>> + Send,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
     ) -> impl Future<Output = RunOutcome<Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,

@@ -283,7 +283,10 @@ fn prop_run_budget_keeps_half_for_the_end() {
         let (mut spent, mut longest) = (Duration::ZERO, Duration::ZERO);
         for (index, call) in calls.into_iter().enumerate() {
             let admits = index == 0 || spent + longest < half;
-            ensure!(run.admits_call() == admits, "call {index}: admits differs");
+            ensure!(
+                run.admission_budget().is_zero() != admits,
+                "call {index}: admits differs"
+            );
             if !admits {
                 break;
             }

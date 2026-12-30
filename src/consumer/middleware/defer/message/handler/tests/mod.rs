@@ -14,7 +14,9 @@ mod replay;
 mod store;
 mod types;
 
+pub(crate) use context::TimerCapture;
 pub use loader::{FailableLoader, FailableLoaderError, LoaderFailureType};
+pub(crate) use store::{FailableStore, StoreOp};
 
 /// Base backoff delay in seconds for test handler config.
 pub const TEST_BASE_BACKOFF_SECS: u32 = 1;

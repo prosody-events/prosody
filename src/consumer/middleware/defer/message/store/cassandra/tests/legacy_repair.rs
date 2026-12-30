@@ -74,31 +74,18 @@ async fn test_legacy_append_on_legacy_partition() -> color_eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn test_legacy_complete_retry_at_min() -> color_eyre::Result<()> {
-    let (store, k) = seeded_legacy(&[5, 10], Some(2)).await?;
-
-    let result = store
-        .complete_retry_success(&k, Offset::from(5_i64))
-        .await?;
-    assert_eq!(result, MessageRetryCompletionResult::MoreMessages);
-
-    assert_next_offset(&store, &k, Some(10)).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_legacy_complete_retry_above_min() -> color_eyre::Result<()> {
-    let (store, k) = seeded_legacy(&[5, 10], Some(2)).await?;
-
-    let result = store
-        .complete_retry_success(&k, Offset::from(10_i64))
-        .await?;
-    assert_eq!(result, MessageRetryCompletionResult::MoreMessages);
-
-    // Repair advanced next_offset to 5 on the initial read; completing a
-    // non-min offset leaves next_offset anchored at the true minimum.
-    assert_next_offset(&store, &k, Some(5)).await?;
-    Ok(())
+async fn test_legacy_complete_prefix_repairs_the_successor() -> color_eyre::Result<()> {
+    let (store, k) = seeded_legacy(&[5, 10, 15], Some(2)).await?;
+    for (last, next) in [(3, 5), (5, 10), (10, 15)] {
+        let result = store.complete_through(&k, last, Some(next)).await?;
+        assert_eq!(result, MessageRetryCompletionResult::MoreMessages);
+        assert_next_offset(&store, &k, Some(next)).await?;
+    }
+    assert_eq!(
+        store.complete_through(&k, 15, None).await?,
+        MessageRetryCompletionResult::Completed
+    );
+    assert_next_offset(&store, &k, None).await
 }
 
 #[tokio::test]
@@ -132,32 +119,6 @@ async fn test_legacy_repair_idempotent() -> color_eyre::Result<()> {
 
     let second = store.get_next_deferred_message(&k).await?;
     assert_eq!(second, Some((Offset::from(11_i64), 5)));
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_legacy_remove_at_min() -> color_eyre::Result<()> {
-    let (store, k) = seeded_legacy(&[5, 10], Some(1)).await?;
-
-    store
-        .remove_deferred_message(&k, Offset::from(5_i64))
-        .await?;
-
-    assert_next_offset(&store, &k, Some(10)).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_legacy_remove_above_min() -> color_eyre::Result<()> {
-    let (store, k) = seeded_legacy(&[5, 10], Some(1)).await?;
-
-    store
-        .remove_deferred_message(&k, Offset::from(10_i64))
-        .await?;
-
-    // Repair anchored next_offset at the true minimum; removing a
-    // non-min clustering row leaves that anchor unchanged.
-    assert_next_offset(&store, &k, Some(5)).await?;
     Ok(())
 }
 

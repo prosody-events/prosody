@@ -4,10 +4,14 @@ use super::*;
 use crate::batch::tests::probe::{Entry, Script as Batch};
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::message::MessageDeferHandler;
+use crate::consumer::middleware::defer::message::handler::tests::{
+    FailableLoader, FailableStore, StoreOp, TimerCapture,
+};
 use crate::consumer::middleware::defer::message::store::{
     MemoryMessageDeferStore, MessageDeferStore,
 };
-use crate::consumer::middleware::run::ReloadRun;
+use crate::consumer::middleware::run::{FailedCall, ReloadRun};
+use crate::consumer::middleware::tests::test_support::faults::FaultKind;
 use crate::consumer::middleware::tests::test_support::{
     FlakyMarkerDedup, MockEventContext, RecordingTimer, create_test_trigger_with,
 };
@@ -20,9 +24,10 @@ use crate::timers::datetime::CompactDateTime;
 use crate::timers::test_support::create_test_trigger;
 use color_eyre::eyre::OptionExt;
 use futures::StreamExt;
-use std::iter::once;
+use std::iter::{once, repeat_n};
 use std::sync::atomic::Ordering;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 use tokio::time::timeout;
 
 #[test]
@@ -64,7 +69,8 @@ async fn prefix(
     );
     let telemetry = Telemetry::new();
     let events = telemetry.subscribe();
-    let handler = stack_for_queue(&leaf, &log, loader, &queue, &telemetry)?;
+    let store = FailableStore::new(queue.clone(), TimerCapture::default());
+    let handler = stack_for_queue(&leaf, &log, loader, &store, &telemetry)?;
     let (stream, timers, assignment) = setup_timer_manager().await?;
     let mut stream = std::pin::pin!(stream);
     let services = Services {
@@ -73,16 +79,24 @@ async fn prefix(
         assignment: &assignment,
     };
     let mut count = 0;
+    let mut removed = 0;
     let retry = TimerType::DeferredMessage;
     let width = if fail_last { 2 } else { capacity.min(limit) };
     let empty = &offsets[..0];
-    for chunk in once(empty).chain(offsets.chunks(width)).chain(once(empty)) {
-        if count == offsets.len() {
-            // A crash left the last entry in the queue after its ID committed.
+    let crash = width == offsets.len();
+    for chunk in once(empty)
+        .chain(offsets.chunks(width))
+        .chain(repeat_n(empty, if crash { 3 } else { 1 }))
+    {
+        if crash && !chunk.is_empty() {
+            store
+                .next_fault
+                .set(Some((StoreOp::Remove, FaultKind::Transient)));
+        } else if !crash && count == offsets.len() {
             queue.defer_first_message(&key, 42).await?;
         }
         let mut tag = None;
-        if chunk.is_empty() {
+        if chunk.is_empty() && (!crash || count == 0) {
             let trigger = create_test_trigger("k0", 0, retry)?;
             tag = Some(trigger.tag);
             timers.schedule_trigger(trigger).await?;
@@ -102,15 +116,25 @@ async fn prefix(
         Box::pin(process).await;
         assert_eq!(events.len() - prior, 2, "one dispatch and one outcome");
         count += chunk.len();
+        if crash && !chunk.is_empty() {
+            assert_eq!(
+                store.next_fault.phase().take_consumed(),
+                Some(FaultKind::Transient)
+            );
+        } else if crash && count > 0 {
+            removed += 1;
+        } else {
+            removed = count;
+        }
         let scheduled = timers.scheduled_times(&key, retry).await?;
-        assert_eq!(scheduled.len(), usize::from(count < offsets.len()));
+        assert_eq!(scheduled.len(), usize::from(removed < offsets.len()));
         if count == 0 {
             assert_eq!(leaf.reads.lock().len(), 1);
         }
         assert_eq!(*leaf.commits.lock(), [7, 19, 42][..count]);
         assert_eq!(leaf.dedup.recorded().lock().len(), count);
-        let head = offsets.get(count).map(|&offset| {
-            let failed = count == 0 || fail_last && offset == 42;
+        let head = offsets.get(removed).map(|&offset| {
+            let failed = removed == 0 || fail_last && offset == 42;
             (offset, u32::from(failed))
         });
         assert_eq!(queue.get_next_deferred_message(&key).await?, head);
@@ -148,8 +172,8 @@ async fn seed(
 fn stack_for_queue(
     leaf: &Leaf,
     log: &Log,
-    loader: MemoryLoader<Value>,
-    queue: &MemoryMessageDeferStore,
+    loader: impl MessageLoader<Payload = Value> + 'static,
+    queue: &impl MessageDeferStore,
     telemetry: &Telemetry,
 ) -> Result<impl RunHandler<Payload = Value> + EventHandler<Payload = Value>> {
     let inner = adapt_with_log(leaf.clone(), log)?;
@@ -199,10 +223,11 @@ fn rejected_replacement_keeps_the_original_timer() -> Result<()> {
             let leaf = Leaf::new(Arc::new(Script::one_key(&[Step::Pass; 43], 3)), None);
             let handler =
                 stack_for_queue(&leaf, &Log::default(), loader, &queue, &Telemetry::new())?;
+            let (_signal, shutdown) = watch::channel(ShutdownPhase::default());
             let attempt = ReloadRun {
                 limit: 3,
                 before: None,
-                shutdown: watch::channel(ShutdownPhase::default()).1,
+                shutdown,
                 alert: &RetryAlert::default(),
             };
             let retry = Box::pin(handler.reload(context.clone(), timer, &attempt)).await;
@@ -219,6 +244,75 @@ fn rejected_replacement_keeps_the_original_timer() -> Result<()> {
             assert_eq!(
                 queue.get_next_deferred_message(&key).await?,
                 (!healed).then_some((7, 0))
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A slow read must not hold the head or discard a verified prefix.
+/// Drain stops calls. A shorter replay cannot transfer backoff across a gap.
+#[test]
+fn a_stalled_read_keeps_the_verified_prefix() -> Result<()> {
+    for (blocked, drain, calls) in [(42, false, 2), (42, true, 1), (19, false, 1)] {
+        paused(async {
+            let key = Key::from("k0");
+            let (loader, queue) = seed(&key, 3).await?;
+            let mut loader = FailableLoader::new(loader);
+            let entered = Arc::new(Notify::new());
+            loader.stall = Some((blocked, entered.clone()));
+            let leaf = Leaf::new(Arc::new(Script::one_key(&[Step::Pass; 43], 3)), None);
+            let handler =
+                stack_for_queue(&leaf, &Log::default(), loader, &queue, &Telemetry::new())?;
+            let (signal, shutdown) = watch::channel(ShutdownPhase::default());
+            let attempt = ReloadRun {
+                limit: 3,
+                before: (blocked == 19).then_some(FailedCall {
+                    offset: 42,
+                    after: 19,
+                    transient: true,
+                }),
+                shutdown,
+                alert: &RetryAlert::default(),
+            };
+            let trigger = create_test_trigger_with("k0", 1, TimerType::DeferredMessage);
+            let fired = TimerEventRef::new(trigger.timer_type, trigger.time, trigger.tag);
+            let (timer, committed, _) = RecordingTimer::new(trigger);
+            let session = session_over(
+                MemoryCellStore::new(MemoryCells::new()),
+                leaf.dedup.clone(),
+                MemoryLoader::<Value>::new(),
+                &Arc::default(),
+                StateKey::new(Uuid::new_v4(), key.clone()),
+                EventRef::Timer(fired),
+                Arc::new(DirtyStore::new()),
+            );
+            let context = MockEventContext::new().with_session(session);
+            let mut run = Box::pin(handler.reload(context.clone(), timer, &attempt));
+            tokio::select! {
+                () = entered.notified() => {},
+                _ = &mut run => bail!("the load did not reach {blocked}"),
+            }
+            if drain {
+                signal.send(ShutdownPhase::Draining)?;
+            }
+            let start = Instant::now();
+            assert!(run.await.is_none());
+            ensure!(
+                start.elapsed() <= Duration::from_millis(51),
+                "the head waited {:?}",
+                start.elapsed()
+            );
+            assert_eq!(committed.load(Ordering::SeqCst), 1);
+            assert_eq!(*leaf.commits.lock(), [7, 19][..calls]);
+            assert_eq!(
+                queue.get_next_deferred_message(&key).await?,
+                Some(([7, 19, 42][calls], 0))
+            );
+            assert_eq!(
+                context.durable_scheduled(TimerType::DeferredMessage).len(),
+                1
             );
             Ok(())
         })?;

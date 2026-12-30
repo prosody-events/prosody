@@ -9,8 +9,8 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, TimerOp};
 use crate::timers::duration::CompactDuration;
 
-/// A failed replacement leaves the head in place until retry. A rejected
-/// count reset follows removal, so redelivery must not consume the next entry.
+/// A failed replacement leaves the head in place until retry. After a
+/// lost reply, the next entry must keep its timer.
 #[test]
 fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
     TEST_RUNTIME.block_on(async {
@@ -35,7 +35,7 @@ fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
             let (outcome, fault) = match kind {
                 FaultKind::Permanent => (
                     TimerOutcome::Permanent,
-                    Fault::Store(StoreOp::IncrementRetryCount, kind),
+                    Fault::Store(StoreOp::LostReply, kind),
                 ),
                 _ => (
                     TimerOutcome::Success,

@@ -10,8 +10,10 @@ use crate::loader::{MemoryLoader, MemoryLoaderError, MessageLoader};
 use crate::{Key, Offset, Partition, Topic};
 use parking_lot::Mutex;
 use serde_json::Value;
+use std::future::pending;
 use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::Notify;
 
 // ============================================================================
 // Types
@@ -38,6 +40,7 @@ pub enum LoaderFailureType {
 #[derive(Clone)]
 pub struct FailableLoader {
     inner: MemoryLoader<Value>,
+    pub(crate) stall: Option<(Offset, Arc<Notify>)>,
     next_failure: Arc<Mutex<Option<LoaderFailureType>>>,
 }
 
@@ -47,6 +50,7 @@ impl FailableLoader {
     pub fn new(inner: MemoryLoader<Value>) -> Self {
         Self {
             inner,
+            stall: None,
             next_failure: Arc::new(Mutex::new(None)),
         }
     }
@@ -102,6 +106,12 @@ impl MessageLoader for FailableLoader {
         partition: Partition,
         offset: Offset,
     ) -> Result<ConsumerRecord<Value>, Self::Error> {
+        if let Some((blocked, entered)) = &self.stall
+            && *blocked == offset
+        {
+            entered.notify_one();
+            return pending().await;
+        }
         self.inner
             .try_load_message(topic, partition, offset)
             .await

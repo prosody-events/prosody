@@ -266,7 +266,7 @@ where
 }
 
 /// The handler timeout is the budget of a whole run. See
-/// [`RunView::admits_call`](crate::batch::RunView::admits_call) for the rule.
+/// [`RunView::admission_budget`](crate::batch::RunView::admission_budget) for the rule.
 impl<T> CallHandler for TimeoutHandler<T>
 where
     T: CallHandler,

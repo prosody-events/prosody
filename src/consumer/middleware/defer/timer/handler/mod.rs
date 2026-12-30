@@ -41,12 +41,13 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause, Tail};
+use crate::consumer::middleware::run::{Loaded, RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::error::RetryAlert;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::{TimerType, Trigger};
 use crate::{Partition, Topic};
+use futures::Stream;
 use std::sync::Arc;
 
 mod completion;
@@ -188,14 +189,13 @@ where
         let context = TimerDeferContext::new(context, self.store.clone());
         // Apply-hook routing (see module docs):
         // - Inner(o):     inner ran and succeeded         -> after_commit(Ok)
-        // - Reloaded(o):  a retry succeeded               -> dequeue,
-        //   after_commit(Ok)
+        // - Reloaded(o):  a retry succeeded               -> dequeue, after_commit(Ok)
         // - NoInner:      no inner dispatch happened      -> suppress
         // - Deferred(e):  inner ran, transient err swallowed by defer ->
         //   after_abort(Err(e)) (a retry is coming)
         // - Handler(e):   inner ran and surfaced an error -> after_commit(Err)
-        // - Store/Timer/...: defer-layer error before/after inner work; no
-        //   inner apply work to forward -> suppress.
+        // - Store/Timer/...: defer-layer error before/after inner work; no inner apply
+        //   work to forward -> suppress.
         match result {
             Ok(TimerDeferOutput::Inner(output)) => {
                 self.handler.after_commit(context, Ok(output)).await;
@@ -255,7 +255,7 @@ where
         &self,
         context: C,
         run: &mut RunRecords<Self::Payload>,
-        tail: impl Future<Output = Tail<Self::Payload>> + Send,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
     ) -> RunOutcome<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,

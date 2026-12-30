@@ -209,13 +209,13 @@ async fn process_timer<T, S, M, P>(
         return;
     }
 
-    let _guard = firing.process_scope();
     let trigger = firing.trigger();
     let event = EventRef::Timer(TimerEventRef::new(
         trigger.timer_type,
         trigger.time,
         trigger.tag,
     ));
+    let _guard = firing.process_scope();
     let dispatch_span = firing.trigger().span();
     services
         .dispatch(firing.key().clone(), event, |context| {

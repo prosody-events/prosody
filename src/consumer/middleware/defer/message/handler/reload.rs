@@ -3,11 +3,10 @@
 
 use super::super::store::MessageDeferStore;
 use super::{Completion, MessageDeferHandler, MessageDeferOutput};
-use crate::EventIdentity;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::defer::{decider::DeferralDecider, error::DeferError};
 use crate::consumer::middleware::run::{
-    FailedCall, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, SplitCause, Tail,
+    FailedCall, Loaded, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, SplitCause,
 };
 use crate::consumer::middleware::{
     Many, One, abandon, abort, recovery_owns, settle, settle_with, split,
@@ -20,9 +19,11 @@ use crate::state::retry::DURABILITY_RETRY_DELAY;
 use crate::state::session::{LifecycleAccess, sealed::StateLifecycle};
 use crate::telemetry::event::TimerEventType;
 use crate::timers::UncommittedTimer;
+use crate::{EventIdentity, Key};
+use futures::Stream;
 use std::error::Error;
 use tokio::time::sleep;
-use tracing::{error, warn};
+use tracing::{Instrument, error, warn};
 
 /// A run of a deferred key splits, so each message queues behind the key's
 /// deferred messages alone.
@@ -38,7 +39,7 @@ where
         &self,
         context: C,
         run: &mut RunRecords<Self::Payload>,
-        tail: impl Future<Output = Tail<Self::Payload>> + Send,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
     ) -> RunOutcome<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
@@ -65,7 +66,7 @@ where
 
         let key = timer.key().clone();
         let load = || self.load_head(&context, &key);
-        let Some(head) = retry(&context, attempt.alert, load).await else {
+        let Some(head) = self.retry(&context, &key, attempt.alert, load).await else {
             timer.abort().await;
             return None;
         };
@@ -93,7 +94,23 @@ where
             emit(TimerEventType::Dispatched { demand_type });
         }
         let tail = self.load_tail(&key, offset, attempt);
-        let result = self.handler.on_run(context.clone(), &mut run, tail).await;
+        let span = run.span();
+        let result = self
+            .handler
+            .on_run(context.clone(), &mut run, tail)
+            .instrument(span.clone())
+            .await;
+        span.record("run.length", run.records.len() as i64);
+        for record in &run.records[1..] {
+            span.follows_from(record.span().id());
+        }
+        run.record_length(match &result {
+            RunOutcome::Ended(_, Some(stop)) => stop.label(),
+            RunOutcome::Ended(_, None) => "complete",
+            RunOutcome::Split(cause, _) => (*cause).into(),
+            RunOutcome::Rerun(_) => "rerun",
+            RunOutcome::Abandoned(_) => "abandoned",
+        });
         context.uncancel();
         let failure = match &result {
             RunOutcome::Ended(outputs, _) => {
@@ -113,7 +130,7 @@ where
                 log_at!(attempt.alert.once(), %key, topic = %record.topic(), partition = record.partition(),
                     offset = record.offset(), "Prosody abandoned the retry timer. It can fire again after restart. {error:#}");
             } else if error.classify_error() == ErrorCategory::Transient && !context.is_shutdown() {
-                warn!(%key, offset = record.offset(), "Prosody will retry the deferred message. {error:#}");
+                warn!(%key, topic = %self.topic, partition = self.partition, offset = record.offset(), "Prosody will retry the deferred message. {error:#}");
             }
             emit(TimerEventType::Failed {
                 demand_type,
@@ -124,7 +141,8 @@ where
             emit(TimerEventType::Succeeded { demand_type });
         }
 
-        finish(self, context, timer, run, attempt, count, result).await
+        self.finish(context, timer, run, attempt, count, result)
+            .await
     }
 
     fn abort_alert(&self) -> Option<&RetryAlert> {
@@ -132,143 +150,152 @@ where
     }
 }
 
-/// Retire the trigger only after its replacement exists. A split gives
-/// the same trigger back to the partition for a fresh session.
-async fn finish<T, M, L, D, C, U>(
-    handler: &MessageDeferHandler<T, M, L, D>,
-    context: C,
-    timer: U,
-    run: RunRecords<L::Payload>,
-    attempt: &ReloadRun<'_>,
-    count: u32,
-    result: RunOutcome<T::Output, T::Error>,
-) -> Option<Replay<U>>
+impl<T, M, L, D> MessageDeferHandler<T, M, L, D>
 where
     T: RunHandler<Payload = L::Payload>,
     M: MessageDeferStore,
     L: MessageLoader + 'static,
     D: DeferralDecider,
     L::Payload: EventIdentity,
-    C: EventContext<Payload = L::Payload>,
-    U: UncommittedTimer,
 {
-    let key = timer.key().clone();
-    let offset = run.records[0].offset();
-    let (calls, shorter) = match result {
-        RunOutcome::Ended(outputs, _) => {
-            let ran = outputs.calls();
-            let last = run.records[ran - 1].offset();
-            let next = match &outputs.discarded {
-                Some(error) if error.classify_error() == ErrorCategory::Transient => {
-                    Some(run.records[ran].offset())
-                }
-                Some(_) => None,
-                None => attempt
-                    .before
-                    .filter(|failed| failed.transient && failed.after == last)
-                    .map(|failed| failed.offset),
-            };
-            drop(run);
-            let delay = u32::from(next.is_some());
-            let replace = || handler.schedule_retry_timer(&context, delay);
-            let Some(covered) = retry(&context, attempt.alert, replace).await else {
-                abandon(&handler.handler, context, abort([timer], outputs.results())).await;
-                return None;
-            };
-            let mut completion = Completion::new(covered, key, last);
-            completion.retry = next;
-            let (_, guard) = timer.into_inner();
-            let hook = completion.finish(handler, &context);
-            let sources = Many(guard, outputs);
-            settle_with(&handler.handler, context.clone(), sources, hook).await;
-            return None;
-        }
-        RunOutcome::Split(SplitCause::CallFailed, mut calls) => {
-            if let Some(Err(error)) = calls.pop() {
-                drop(run);
-                let permanent = error.classify_error() == ErrorCategory::Permanent;
-                let replace = || async {
-                    if permanent {
-                        handler.schedule_retry_timer(&context, 0).await.map(Some)
-                    } else {
-                        handler.re_defer(&context, &key, count).await.map(|_| None)
+    /// Retire the trigger only after its replacement exists. A split gives
+    /// the same trigger back to the partition for a fresh session.
+    async fn finish<C, U>(
+        &self,
+        context: C,
+        timer: U,
+        run: RunRecords<L::Payload>,
+        attempt: &ReloadRun<'_>,
+        count: u32,
+        result: RunOutcome<T::Output, T::Error>,
+    ) -> Option<Replay<U>>
+    where
+        C: EventContext<Payload = L::Payload>,
+        U: UncommittedTimer,
+    {
+        let key = timer.key().clone();
+        let offset = run.records[0].offset();
+        let (calls, shorter) = match result {
+            RunOutcome::Ended(outputs, _) => {
+                let ran = outputs.calls();
+                let last = run.records[ran - 1].offset();
+                let next = match &outputs.discarded {
+                    Some(error) if error.classify_error() == ErrorCategory::Transient => {
+                        Some(run.records[ran].offset())
                     }
+                    Some(_) => None,
+                    None => attempt
+                        .before
+                        .filter(|failed| failed.transient && failed.after == last)
+                        .map(|failed| failed.offset),
                 };
-                let covered = if recovery_owns(&context) {
-                    None
-                } else {
-                    retry(&context, attempt.alert, replace).await
-                };
-                let Some(covered) = covered else {
-                    abandon(&handler.handler, context, abort([timer], [Err(error)])).await;
+                drop(run);
+                let delay = u32::from(next.is_some());
+                let replace = || self.schedule_retry_timer(&context, delay);
+                let Some(covered) = self.retry(&context, &key, attempt.alert, replace).await else {
+                    abandon(&self.handler, context, abort([timer], outputs.results())).await;
                     return None;
                 };
+                let mut completion = Completion::new(covered, key, last);
+                completion.retry = next;
                 let (_, guard) = timer.into_inner();
-                if let Some(covered) = covered {
-                    error!(%key,offset,"Prosody rejected a deferred message. {error:#}");
-                    let hook = Completion::new(covered, key, offset).finish(handler, &context);
-                    let source = One(guard, Err(error));
-                    settle_with(&handler.handler, context.clone(), source, hook).await;
-                } else {
-                    let result = Ok(MessageDeferOutput::Deferred(error));
-                    settle(handler, context, One(guard, result)).await;
-                }
+                let hook = completion.finish(self, &context);
+                let sources = Many(guard, outputs);
+                settle_with(&self.handler, context.clone(), sources, hook).await;
                 return None;
             }
-            (calls, None)
-        }
-        RunOutcome::Rerun(calls) => {
-            let i = calls.len() - 1;
-            let transient = calls[i]
-                .as_ref()
-                .is_err_and(|e| e.classify_error() == ErrorCategory::Transient);
-            (
-                calls,
-                Some(FailedCall {
-                    offset: run.records[i].offset(),
-                    after: run.records[i - 1].offset(),
-                    transient,
-                }),
-            )
-        }
-        RunOutcome::Split(_, calls) if run.calls > 1 => (calls, None),
-        RunOutcome::Abandoned(calls) | RunOutcome::Split(_, calls) => {
-            drop(run);
-            abandon(&handler.handler, context, abort([timer], calls)).await;
-            return None;
-        }
-    };
-    drop(run);
-    let [timer] = split(&handler.handler, context, [timer], calls).await?;
-    Some(Replay::Retry(timer, shorter))
-}
-
-/// Keep the original trigger until the replacement succeeds. Retry the
-/// write alone so a store outage cannot repeat a successful batch flush.
-async fn retry<R, E: ClassifyError + Error, F: Future<Output = Result<R, E>>>(
-    context: &impl EventContext,
-    alert: &RetryAlert,
-    mut step: impl FnMut() -> F,
-) -> Option<R> {
-    while !context.is_shutdown() {
-        match step().await {
-            Ok(value) => return Some(value),
-            Err(_) if context.is_shutdown() => return None,
-            Err(error) if error.classify_error() == ErrorCategory::Transient => {
-                warn!("Prosody retries the deferred queue operation. {error:#}");
-                tokio::select! {
-                    () = sleep(DURABILITY_RETRY_DELAY) => {}
-                    () = context.on_shutdown() => return None,
+            RunOutcome::Split(SplitCause::CallFailed, mut calls) => {
+                if let Some(Err(error)) = calls.pop() {
+                    drop(run);
+                    let permanent = error.classify_error() == ErrorCategory::Permanent;
+                    let replace = || async {
+                        if permanent {
+                            self.schedule_retry_timer(&context, 0).await
+                        } else {
+                            self.re_defer(&context, &key, count)
+                                .await
+                                .map(|(covered, _)| covered)
+                        }
+                    };
+                    let covered = if recovery_owns(&context) {
+                        None
+                    } else {
+                        self.retry(&context, &key, attempt.alert, replace).await
+                    };
+                    let Some(covered) = covered else {
+                        abandon(&self.handler, context, abort([timer], [Err(error)])).await;
+                        return None;
+                    };
+                    let (_, guard) = timer.into_inner();
+                    if permanent {
+                        error!(%key, offset, topic = %self.topic, partition = self.partition,
+                            "Prosody rejected a deferred message. Check the payload and the handler error. {error:#}");
+                        let hook = Completion::new(covered, key, offset).finish(self, &context);
+                        let source = One(guard, Err(error));
+                        settle_with(&self.handler, context.clone(), source, hook).await;
+                    } else {
+                        let result = Ok(MessageDeferOutput::Deferred(error));
+                        settle(self, context, One(guard, result)).await;
+                    }
+                    return None;
                 }
+                (calls, None)
             }
-            Err(error) => {
-                log_at!(
-                    alert.once(),
-                    "Prosody cannot complete the deferred queue operation. {error:#}"
-                );
+            RunOutcome::Rerun(calls) => {
+                let i = calls.len() - 1;
+                let transient = calls[i]
+                    .as_ref()
+                    .is_err_and(|e| e.classify_error() == ErrorCategory::Transient);
+                (
+                    calls,
+                    Some(FailedCall {
+                        offset: run.records[i].offset(),
+                        after: run.records[i - 1].offset(),
+                        transient,
+                    }),
+                )
+            }
+            RunOutcome::Split(_, calls) if run.calls > 1 => (calls, None),
+            RunOutcome::Abandoned(calls) | RunOutcome::Split(_, calls) => {
+                drop(run);
+                abandon(&self.handler, context, abort([timer], calls)).await;
                 return None;
             }
-        }
+        };
+        drop(run);
+        let [timer] = split(&self.handler, context, [timer], calls).await?;
+        Some(Replay::Retry(timer, shorter))
     }
-    None
+
+    /// Keep the original trigger until the replacement succeeds. Retry the
+    /// write alone so a store outage cannot repeat a successful batch flush.
+    async fn retry<R, E: ClassifyError + Error, F: Future<Output = Result<R, E>>>(
+        &self,
+        context: &impl EventContext,
+        key: &Key,
+        alert: &RetryAlert,
+        mut step: impl FnMut() -> F,
+    ) -> Option<R> {
+        while !context.is_shutdown() {
+            match step().await {
+                Ok(value) => return Some(value),
+                Err(_) if context.is_shutdown() => return None,
+                Err(error) if error.classify_error() == ErrorCategory::Transient => {
+                    warn!(%key, topic = %self.topic, partition = self.partition, "Prosody retries the deferred queue operation. {error:#}");
+                    tokio::select! {
+                        () = sleep(DURABILITY_RETRY_DELAY) => {}
+                        () = context.on_shutdown() => return None,
+                    }
+                }
+                Err(error) => {
+                    log_at!(
+                        alert.once(), %key, topic = %self.topic, partition = self.partition,
+                        "Prosody cannot complete the deferred queue operation. Check the store and restart the partition. {error:#}"
+                    );
+                    return None;
+                }
+            }
+        }
+        None
+    }
 }

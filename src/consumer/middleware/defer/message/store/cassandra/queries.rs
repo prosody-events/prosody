@@ -66,15 +66,6 @@ cassandra_queries! {
             TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS
         ),
 
-        /// UNLOGGED BATCH — non-FIFO `complete_retry_success`: DELETE + reset `retry_count = 0`, `next_offset` unchanged.
-        batch_complete_retry_no_advance: (
-            "BEGIN UNLOGGED BATCH \
-             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET retry_count = 0 WHERE segment_id = ? AND key = ?; \
-             APPLY BATCH",
-            TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS
-        ),
-
         /// UNLOGGED BATCH — out-of-order append: INSERT + lower `next_offset`.
         batch_append_with_next: (
             "BEGIN UNLOGGED BATCH \
@@ -82,21 +73,6 @@ cassandra_queries! {
              UPDATE $keyspace.{} USING TTL ? SET next_offset = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS
-        ),
-
-        /// UNLOGGED BATCH — min-removal repair: DELETE + update `next_offset` to successor.
-        batch_remove_and_repair_next: (
-            "BEGIN UNLOGGED BATCH \
-             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset = ?; \
-             UPDATE $keyspace.{} USING TTL ? SET next_offset = ? WHERE segment_id = ? AND key = ?; \
-             APPLY BATCH",
-            TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS
-        ),
-
-        /// Removes a specific clustering row (primitive, non-min removal).
-        remove_deferred_message: (
-            "DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset = ?",
-            TABLE_DEFERRED_OFFSETS
         ),
 
         /// Deletes the entire partition including static columns.

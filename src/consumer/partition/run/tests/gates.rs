@@ -30,7 +30,7 @@ use crate::consumer::middleware::monopolization::MonopolizationError;
 use crate::consumer::middleware::monopolization::tests::WindowedCase;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::respond::respond;
-use crate::consumer::middleware::run::{Cut, RunHandler, RunOutcome, SplitCause, Stop, Tail};
+use crate::consumer::middleware::run::{Cut, RunHandler, RunOutcome, SplitCause, Stop};
 use crate::consumer::middleware::tests::test_support::{
     MockEventContext, create_test_trigger_with, paused,
 };
@@ -41,7 +41,7 @@ use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::TimerType;
-use std::future::ready;
+use futures::stream;
 
 /// A run of a key with a deferred timer splits before any call. A run of a
 /// key without one passes the gate to the dedup fold.
@@ -64,7 +64,7 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
         let ran = Box::pin(handler.on_run(
             MockEventContext::new(),
             &mut run_records(2).await?,
-            ready(Tail::new()),
+            stream::empty(),
         ))
         .await;
         ensure!(
@@ -76,7 +76,7 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
         let ran = Box::pin(handler.on_run(
             MockEventContext::new(),
             &mut run_records(2).await?,
-            ready(Tail::new()),
+            stream::empty(),
         ))
         .await;
         ensure!(
@@ -112,7 +112,7 @@ fn monopolized_split(case: &WindowedCase) -> Result<()> {
                 let handler = case.handler(inner, reference);
                 let mut run = run_records(2).await?;
                 let ran =
-                    Box::pin(handler.on_run(MockEventContext::new(), &mut run, ready(Tail::new())))
+                    Box::pin(handler.on_run(MockEventContext::new(), &mut run, stream::empty()))
                         .await;
                 match ran {
                     RunOutcome::Split(SplitCause::Monopolized, calls) => {
@@ -160,7 +160,7 @@ fn failed_end_stops_the_run() -> Result<()> {
                 .with_timer_failures(1, category);
             let terminal = category == ErrorCategory::Terminal;
             let stopped = match handler
-                .on_run(context, &mut run_records(2).await?, ready(Tail::new()))
+                .on_run(context, &mut run_records(2).await?, stream::empty())
                 .await
             {
                 RunOutcome::Split(SplitCause::EndFailed, calls) => !terminal && calls.len() == 2,
@@ -208,11 +208,7 @@ async fn check_cut(
     };
     let context = MockEventContext::new().with_session(UnavailableState::new());
     let ran = fold(script)?
-        .on_run(
-            context,
-            &mut run_records(messages).await?,
-            ready(Tail::new()),
-        )
+        .on_run(context, &mut run_records(messages).await?, stream::empty())
         .await;
     let RunOutcome::Ended(many, cut) = ran else {
         bail!("a run of {messages} did not end");
@@ -267,7 +263,7 @@ fn an_answer_never_waits_for_the_group() -> Result<()> {
                 Ok::<_, Report>(answer.map(|_| begun.elapsed()))
             };
             let mut records = script_run(&script).await?;
-            let run = handler.on_run(context, &mut records, ready(Tail::new()));
+            let run = handler.on_run(context, &mut records, stream::empty());
             let (ran, answered) = Box::pin(join(run, answered)).await;
             let answered = answered?;
             let took = begun.elapsed();

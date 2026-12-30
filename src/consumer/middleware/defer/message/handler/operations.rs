@@ -173,16 +173,19 @@ where
         context: &C,
         key: &Key,
         retry_count: u32,
-    ) -> DeferResult<u32, M::Error, T::Error, L::Error>
+    ) -> DeferResult<(Covered, u32), M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.schedule_retry_timer(context, retry_count.saturating_add(1))
+        let covered = self
+            .schedule_retry_timer(context, retry_count.saturating_add(1))
             .await?;
-        self.store
+        let count = self
+            .store
             .increment_retry_count(key, retry_count)
             .await
-            .map_err(DeferError::Store)
+            .map_err(DeferError::Store)?;
+        Ok((covered, count))
     }
 
     /// Defer a transient failure again. Remove the message on a permanent
@@ -215,7 +218,7 @@ where
         );
         match error_category {
             ErrorCategory::Transient => {
-                let count = self.re_defer(context, message_key, retry_count).await?;
+                let (_, count) = self.re_defer(context, message_key, retry_count).await?;
                 info!(key = %message_key, offset, retry_count = count, topic = %self.topic,
                     partition = self.partition, "Prosody deferred the message again");
                 Ok(MessageDeferOutput::Deferred(error))
@@ -314,7 +317,7 @@ where
                     .await?;
             }
             ErrorCategory::Transient => {
-                let new_retry_count = self.re_defer(context, message_key, retry_count).await?;
+                let (_, new_retry_count) = self.re_defer(context, message_key, retry_count).await?;
 
                 warn!(
                     key = %message_key,
