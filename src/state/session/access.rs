@@ -71,8 +71,8 @@ impl StateDescriptor for LifecycleAccess {
     }
 }
 
-/// The marker-identity handle of the defer reload, the dedup filter, and the
-/// failure topic. It wraps a session clone but exposes only the
+/// The marker-identity handle of the defer reload, the timer defer context, the
+/// dedup filter, and the failure topic. It wraps a session clone but exposes only the
 /// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot call the
 /// settlement methods.
 pub(crate) struct MarkerHandle<S>(S);
@@ -151,9 +151,8 @@ impl StateDescriptor for MarkerAccess {
     }
 }
 
-/// Crate-private extension giving the defer reload and the dedup filter
-/// one-call access to their event's [`MarkerHandle`]
-/// through the public [`EventContext::state`] method.
+/// Crate-private extension giving the users of a [`MarkerHandle`] one-call
+/// access to the handle of their event through the public [`EventContext::state`] method.
 pub(crate) trait MarkerAccessExt: EventContext {
     /// Binds the event's marker-identity handle. Fails with
     /// [`StateAccessError`] only when the context is terminated;

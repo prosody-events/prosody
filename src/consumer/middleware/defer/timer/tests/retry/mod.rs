@@ -197,6 +197,8 @@ impl Fixture {
         let replaced = trigger.timer_type == TimerType::DeferredTimer
             && !(self.timers.durable_scheduled(TimerType::DeferredTimer)).is_empty();
         // The source fires again after redelivery, unless the retry replaced it.
+        // The mock drops a timer when it fires, so this trace does not check a
+        // hook that cancels the source of an aborted first fire.
         if !committed && !replaced {
             context.schedule(trigger.time, trigger.timer_type).await?;
         }

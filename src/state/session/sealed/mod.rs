@@ -34,8 +34,8 @@ pub struct MessageMarker(Uuid);
 pub enum Reload {
     /// A deferred message, by its dedup id.
     Message(MessageMarker),
-    /// A deferred application timer, as it fired first. A timer has no dedup
-    /// id, so it only gives the source of the sends.
+    /// A deferred application timer, as it fired first. It gives the source
+    /// of the sends and the delivered timer. A timer has no dedup id.
     Timer(TimerEventRef),
 }
 
@@ -318,11 +318,12 @@ pub trait StateLifecycle: Clone + Send + Sync + 'static {
     fn in_call(self, call: CallScope) -> Self;
 }
 
-/// The message dedup id of a session. It is not on [`StateLifecycle`], so
-/// the settlement interface has no marker methods. The message-defer reload
-/// sets the override and the dedup filter reads it, both through
-/// [`MarkerHandle`](super::MarkerHandle). The settle boundary reads it on its
-/// lifecycle session.
+/// The identity of the event that a session runs. It is not on
+/// [`StateLifecycle`], so the settlement interface has no marker methods. The
+/// defer reloads set the override. The dedup filter reads the message dedup
+/// id, and the timer defer context reads the delivered timer. All use
+/// [`MarkerHandle`](super::MarkerHandle). The settle boundary reads the dedup
+/// id on its lifecycle session.
 pub trait MarkerIdentity {
     /// Sets the reload override: the event that the current dispatch loaded
     /// from a defer queue. Only the defer reloads call it, after the load and
