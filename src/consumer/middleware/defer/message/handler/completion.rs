@@ -15,18 +15,16 @@ use crate::{Key, Offset};
 #[derive(Debug)]
 pub struct Completion {
     key: Key,
-    offset: Offset,
-    pub(super) last: Offset,
+    last: Offset,
     pub(super) retry: Option<Offset>,
 }
 
 impl Completion {
-    /// The entry at `offset` in the queue of `key`.
-    pub(super) fn new(key: Key, offset: Offset) -> Self {
+    /// The committed prefix through `last`.
+    pub(super) fn new(key: Key, last: Offset) -> Self {
         Self {
             key,
-            offset,
-            last: offset,
+            last,
             retry: None,
         }
     }
@@ -49,11 +47,8 @@ impl Completion {
             return;
         }
         let key = &self.key;
-        if let Err(error) = handler
-            .dequeue(context, key, self.offset, self.last, self.retry)
-            .await
-        {
-            warn!(%key, offset = self.offset, topic = %handler.topic, partition = handler.partition,
+        if let Err(error) = handler.dequeue(context, key, self.last, self.retry).await {
+            warn!(%key, offset = self.last, topic = %handler.topic, partition = handler.partition,
                 "Prosody cannot remove the deferred prefix. The retry timer covers it. {error:#}");
         }
     }

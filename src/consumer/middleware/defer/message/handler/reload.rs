@@ -69,7 +69,7 @@ where
 
         let key = timer.key().clone();
         let load = || self.load_head(&context, &key);
-        let Some(head) = retry(&context, load).await else {
+        let Some(head) = retry(&context, attempt.alert, load).await else {
             timer.abort().await;
             return None;
         };
@@ -124,7 +124,7 @@ where
             emit(TimerEventType::Succeeded { demand_type });
         }
 
-        finish(self, context, timer, run, attempt.before, count, result).await
+        finish(self, context, timer, run, attempt, count, result).await
     }
 
     fn abort_alert(&self) -> Option<&RetryAlert> {
@@ -139,7 +139,7 @@ async fn finish<T, M, L, D, C, U>(
     context: C,
     timer: U,
     run: RunRecords<L::Payload>,
-    before: Option<FailedCall>,
+    attempt: &ReloadRun<'_>,
     count: u32,
     result: RunOutcome<T::Output, T::Error>,
 ) -> Option<Replay<U>>
@@ -157,21 +157,22 @@ where
     let (calls, shorter) = match result {
         RunOutcome::Ended(outputs, _) => {
             let ran = outputs.calls();
-            let mut completion = Completion::new(key.clone(), offset);
-            completion.last = run.records[ran - 1].offset();
+            let last = run.records[ran - 1].offset();
+            let mut completion = Completion::new(key.clone(), last);
             completion.retry = match &outputs.discarded {
                 Some(error) if error.classify_error() == ErrorCategory::Transient => {
                     Some(run.records[ran].offset())
                 }
                 Some(_) => None,
-                None => before
-                    .filter(|failed| failed.transient && failed.after == completion.last)
+                None => attempt
+                    .before
+                    .filter(|failed| failed.transient && failed.after == last)
                     .map(|failed| failed.offset),
             };
             drop(run);
             let delay = u32::from(completion.retry.is_some());
             let replace = || handler.schedule_retry_timer(&context, delay);
-            if retry(&context, replace).await.is_none() {
+            if retry(&context, attempt.alert, replace).await.is_none() {
                 abandon(&handler.handler, context, abort([timer], outputs.results())).await;
                 return None;
             }
@@ -192,7 +193,9 @@ where
                         handler.re_defer(&context, &key, count).await.map(drop)
                     }
                 };
-                if recovery_owns(&context) || retry(&context, replace).await.is_none() {
+                if recovery_owns(&context)
+                    || retry(&context, attempt.alert, replace).await.is_none()
+                {
                     abandon(&handler.handler, context, abort([timer], [Err(error)])).await;
                     return None;
                 }
@@ -226,6 +229,7 @@ where
         }
         RunOutcome::Split(_, calls) if run.calls > 1 => (calls, None),
         RunOutcome::Abandoned(calls) | RunOutcome::Split(_, calls) => {
+            drop(run);
             abandon(&handler.handler, context, abort([timer], calls)).await;
             return None;
         }
@@ -239,11 +243,13 @@ where
 /// write alone so a store outage cannot repeat a successful batch flush.
 async fn retry<R, E: ClassifyError + Error, F: Future<Output = Result<R, E>>>(
     context: &impl EventContext,
+    alert: &RetryAlert,
     mut step: impl FnMut() -> F,
 ) -> Option<R> {
     while !context.is_shutdown() {
         match step().await {
             Ok(value) => return Some(value),
+            Err(_) if context.is_shutdown() => return None,
             Err(error) if error.classify_error() == ErrorCategory::Transient => {
                 warn!("Prosody retries the deferred queue operation. {error:#}");
                 tokio::select! {
@@ -252,7 +258,10 @@ async fn retry<R, E: ClassifyError + Error, F: Future<Output = Result<R, E>>>(
                 }
             }
             Err(error) => {
-                error!("Prosody cannot complete the deferred queue operation. {error:#}");
+                log_at!(
+                    alert.once(),
+                    "Prosody cannot complete the deferred queue operation. {error:#}"
+                );
                 return None;
             }
         }
@@ -285,6 +294,7 @@ where
         }
     };
     records.reserve_exact(offsets.len().min(limit));
+    let loader = &handler.loader;
     let mut loads = stream::iter(
         offsets
             .iter()
@@ -292,13 +302,7 @@ where
             .take(limit)
             .take_while(|&offset| attempt.before.is_none_or(|failed| offset < failed.offset)),
     )
-    .map(|offset| {
-        cooperative(
-            handler
-                .loader
-                .try_load_message(handler.topic, handler.partition, offset),
-        )
-    })
+    .map(|offset| cooperative(loader.try_load_message(handler.topic, handler.partition, offset)))
     .buffered(limit);
     while let Some(Ok(record)) = loads.next().await {
         if record.key() != key || record.offset() != offsets[records.len()] {

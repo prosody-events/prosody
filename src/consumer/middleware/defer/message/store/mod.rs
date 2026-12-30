@@ -31,8 +31,7 @@ pub use provider::MessageDeferStoreProvider;
 /// Outcome of completing a successful retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRetryCompletionResult {
-    /// The queue keeps more messages and the retry count is 0. Read the new
-    /// head with
+    /// The queue still has messages. Read the current head with
     /// [`get_next_deferred_message`](MessageDeferStore::get_next_deferred_message).
     MoreMessages,
 
@@ -119,30 +118,29 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
     fn complete_through(
         &self,
         key: &Key,
-        first: Offset,
         last: Offset,
         retry: Option<Offset>,
     ) -> impl Future<Output = Result<MessageRetryCompletionResult, Self::Error>> + Send {
         async move {
-            let mut offset = first;
-            loop {
-                let result = self.complete_retry_success(key, offset).await?;
-                if result == MessageRetryCompletionResult::Completed
-                    || (offset == last && retry.is_none())
-                {
+            while let Some((offset, _)) = self.get_next_deferred_message(key).await? {
+                if offset > last {
+                    return Ok(MessageRetryCompletionResult::MoreMessages);
+                }
+                if offset == last {
+                    let result = self.complete_retry_success(key, offset).await?;
+                    if let Some(retry) = retry
+                        && self
+                            .get_next_deferred_message(key)
+                            .await?
+                            .is_some_and(|(next, _)| next == retry)
+                    {
+                        self.set_retry_count(key, 1).await?;
+                    }
                     return Ok(result);
                 }
-                let Some((next, _)) = self.get_next_deferred_message(key).await? else {
-                    return Ok(MessageRetryCompletionResult::Completed);
-                };
-                if offset == last && retry == Some(next) {
-                    self.set_retry_count(key, 1).await?;
-                }
-                if next <= offset || next > last {
-                    return Ok(result);
-                }
-                offset = next;
+                self.remove_deferred_message(key, offset).await?;
             }
+            Ok(MessageRetryCompletionResult::Completed)
         }
     }
 

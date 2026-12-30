@@ -77,20 +77,15 @@ where
         C: EventContext<Payload = T::Payload>,
     {
         self.schedule_retry_timer(context, 0).await?;
-        self.dequeue(context, message_key, offset, offset, None)
-            .await
+        self.dequeue(context, message_key, offset, None).await
     }
 
-    /// Removes the message at `offset` from the queue of `message_key`. A
-    /// covering retry timer exists already. An empty queue clears the timer,
-    /// so a drained queue pays one timer insert and one clear. A stray retry
-    /// timer on an empty queue reloads nothing. The fire consumes it, and the
-    /// handler deletes the key.
+    /// Remove the committed prefix. Clear the covering timer only when
+    /// the queue is empty. A stray timer can safely fire on an empty queue.
     pub(super) async fn dequeue<C>(
         &self,
         context: &C,
         message_key: &Key,
-        offset: Offset,
         last: Offset,
         retry: Option<Offset>,
     ) -> DeferResult<(), M::Error, T::Error, L::Error>
@@ -99,7 +94,7 @@ where
     {
         let result = self
             .store
-            .complete_through(message_key, offset, last, retry)
+            .complete_through(message_key, last, retry)
             .await
             .map_err(DeferError::Store)?;
 
