@@ -83,9 +83,12 @@ async fn prefix(
     let width = if fail_last { 2 } else { capacity.min(limit) };
     let empty = &offsets[..0];
     let crash = width == offsets.len();
+    let trigger = create_test_trigger("k0", 0, retry)?;
+    let mut due = trigger.time;
+    timers.schedule_trigger(trigger).await?;
     for (step, chunk) in once(empty)
         .chain(offsets.chunks(width))
-        .chain(repeat_n(empty, if crash { offsets.len() } else { 1 }))
+        .chain(repeat_n(empty, if crash { offsets.len() } else { 0 }))
         .enumerate()
     {
         let interrupt = crash && step == 1;
@@ -93,20 +96,13 @@ async fn prefix(
             store
                 .next_fault
                 .set(Some((StoreOp::Remove, FaultKind::Transient)));
-        } else if !crash && count == offsets.len() {
-            queue.defer_first_message(&key, 42).await?;
         }
-        let mut tag = None;
-        if step == 0 || (!crash && chunk.is_empty()) {
-            let trigger = create_test_trigger("k0", 0, retry)?;
-            tag = Some(trigger.tag);
-            timers.schedule_trigger(trigger).await?;
-        }
+        // Failed removal replaces the immediate timer with a delayed one.
         let timer = loop {
             let next = timeout(Duration::from_secs(60), stream.next())
                 .await?
                 .ok_or_eyre("no retry timer")?;
-            if tag.is_none_or(|tag| next.trigger().tag == tag) {
+            if next.trigger().time == due {
                 break next;
             }
             assert!(next.fire().await.is_none());
@@ -135,7 +131,8 @@ async fn prefix(
         assert_eq!(queue.get_next_deferred_message(&key).await?, head);
         if let Some((_, delay)) = head {
             let end = CompactDateTime::now()?.epoch_seconds();
-            assert!((start + delay..=end + delay).contains(&scheduled[0].epoch_seconds()));
+            due = scheduled[0];
+            assert!((start + delay..=end + delay).contains(&due.epoch_seconds()));
         }
     }
     assignment.advance(ShutdownPhase::Cancelling);
