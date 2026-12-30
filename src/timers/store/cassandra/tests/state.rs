@@ -104,18 +104,16 @@ async fn test_clear_all_types_clears_inline_and_overflow() -> Result<()> {
     // Set up: one inline Application timer, and two overflow DeferredMessage
     // timers.
     store
-        .clear_and_schedule_key(Trigger::for_testing(
-            key.clone(),
-            t1,
-            TimerType::Application,
-        ))
+        .clear_and_schedule_key(
+            Trigger::for_testing(key.clone(), t1, TimerType::Application),
+            &mut Vec::new(),
+        )
         .await?;
     store
-        .clear_and_schedule_key(Trigger::for_testing(
-            key.clone(),
-            t1,
-            TimerType::DeferredMessage,
-        ))
+        .clear_and_schedule_key(
+            Trigger::for_testing(key.clone(), t1, TimerType::DeferredMessage),
+            &mut Vec::new(),
+        )
         .await?;
     store
         .upsert_key_trigger(Trigger::for_testing(
@@ -183,7 +181,9 @@ async fn test_inline_state_round_trip() -> Result<()> {
 
     // Phase 2: clear_and_schedule_key(t1) gives Inline(t1).
     let trigger1 = Trigger::for_testing(key.clone(), t1, TimerType::Application);
-    store.clear_and_schedule_key(trigger1).await?;
+    store
+        .clear_and_schedule_key(trigger1, &mut Vec::new())
+        .await?;
 
     let (handle, _) = store
         .resolve_state(&segment_id, &key, TimerType::Application)
@@ -197,7 +197,9 @@ async fn test_inline_state_round_trip() -> Result<()> {
     // Phase 3: clear_and_schedule_key(t2) gives Inline(t2). A change from
     // Inline to Inline writes no tombstone.
     let trigger2 = Trigger::for_testing(key.clone(), t2, TimerType::Application);
-    store.clear_and_schedule_key(trigger2).await?;
+    store
+        .clear_and_schedule_key(trigger2, &mut Vec::new())
+        .await?;
 
     let (handle, _) = store
         .resolve_state(&segment_id, &key, TimerType::Application)
@@ -225,7 +227,9 @@ async fn test_inline_state_round_trip() -> Result<()> {
     // Phase 5: clear_and_schedule_key(t4) on an overflow key gives Inline(t4)
     // again.
     let trigger4 = Trigger::for_testing(key.clone(), t4, TimerType::Application);
-    store.clear_and_schedule_key(trigger4).await?;
+    store
+        .clear_and_schedule_key(trigger4, &mut Vec::new())
+        .await?;
 
     let (handle, _) = store
         .resolve_state(&segment_id, &key, TimerType::Application)

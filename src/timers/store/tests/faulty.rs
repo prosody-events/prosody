@@ -11,7 +11,6 @@ use crate::timers::{TimerType, Trigger};
 use futures::{Stream, StreamExt};
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
-use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -196,8 +195,10 @@ impl TriggerOperations for FaultyStore {
     async fn clear_and_schedule_key(
         &self,
         trigger: Trigger,
-    ) -> Result<SmallVec<[CompactDateTime; 1]>, FaultError> {
-        self.call(self.inner.clear_and_schedule_key(trigger)).await
+        replaced: &mut (impl Extend<CompactDateTime> + Send),
+    ) -> Result<(), FaultError> {
+        let write = self.inner.clear_and_schedule_key(trigger, replaced);
+        self.call(write).await
     }
 
     async fn clear_key_triggers_all_types(&self, key: &Key) -> Result<(), FaultError> {

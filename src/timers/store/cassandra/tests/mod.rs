@@ -366,7 +366,7 @@ async fn test_provider_creates_independent_stores() -> Result<()> {
 
     // Write via store A: clear_and_schedule_key populates store A's cache.
     ops_a
-        .clear_and_schedule_key(Trigger::for_testing(key.clone(), t1, tt))
+        .clear_and_schedule_key(Trigger::for_testing(key.clone(), t1, tt), &mut Vec::new())
         .await?;
 
     // Store A cache is warm: Inline(t1).

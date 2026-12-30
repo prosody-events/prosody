@@ -211,10 +211,7 @@ where
     ) -> Result<(), Self::Error> {
         let slab = Slab::from_time(self.slab_size(), trigger.time);
         let slab_row = self.operations.insert_slab_trigger(slab, trigger.clone());
-        let key_row = async {
-            replaced.extend(self.operations.clear_and_schedule_key(trigger).await?);
-            Ok(())
-        };
+        let key_row = self.operations.clear_and_schedule_key(trigger, replaced);
         try_join!(slab_row, key_row)?;
         Ok(())
     }

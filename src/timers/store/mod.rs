@@ -460,8 +460,8 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
     ///
     /// This is the core primitive for tombstone-free singleton timer
     /// overwrites. Adds the times of the replaced key rows to `replaced`,
-    /// without the new time. It adds them also when the slab write then fails,
-    /// because no key row names them any more. Their slab rows stay. After this
+    /// without the new time. It adds them also when a write then fails, because
+    /// maybe no key row names them any more. Their slab rows stay. After this
     /// write, the caller deletes them with
     /// [`remove_trigger`](Self::remove_trigger), except the slab row of a timer
     /// whose delivery runs. A crash between the two can leave both timers, but

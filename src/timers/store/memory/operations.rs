@@ -10,7 +10,6 @@ use crate::timers::{TimerType, Trigger};
 use async_stream::try_stream;
 use futures::TryStreamExt;
 use futures::stream::Stream;
-use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::ops::RangeInclusive;
 use tokio::join;
@@ -389,7 +388,8 @@ impl TriggerOperations for InMemoryTriggerStore {
     async fn clear_and_schedule_key(
         &self,
         trigger: Trigger,
-    ) -> Result<SmallVec<[CompactDateTime; 1]>, Self::Error> {
+        replaced: &mut (impl Extend<CompactDateTime> + Send),
+    ) -> Result<(), Self::Error> {
         let segment_id = self.segment.id;
         let partition_key = (segment_id, trigger.key.clone());
         let clustering_key = (trigger.timer_type, trigger.time);
@@ -402,14 +402,11 @@ impl TriggerOperations for InMemoryTriggerStore {
             .await
             .or_default();
 
-        // Collect old times before clearing (exclude the new trigger's own
-        // time).
-        let old_times: SmallVec<[CompactDateTime; 1]> = entry
-            .get()
-            .keys()
-            .filter(|(t_type, time)| *t_type == trigger.timer_type && *time != trigger.time)
-            .map(|(_, time)| *time)
-            .collect();
+        let old = entry.get().keys();
+        replaced.extend(
+            old.filter(|(ty, time)| *ty == trigger.timer_type && *time != trigger.time)
+                .map(|(_, time)| *time),
+        );
 
         // Clear all existing triggers for this timer_type, then insert the new
         // one.
@@ -418,7 +415,7 @@ impl TriggerOperations for InMemoryTriggerStore {
             .retain(|(t_type, _time), _| *t_type != trigger.timer_type);
         entry.get_mut().insert(clustering_key, trigger);
 
-        Ok(old_times)
+        Ok(())
     }
 
     /// Remove all triggers for a key across ALL timer types from the key index.
