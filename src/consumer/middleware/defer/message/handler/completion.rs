@@ -5,27 +5,27 @@ use tracing::warn;
 use super::MessageDeferHandler;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::defer::Covered;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::loader::MessageLoader;
 use crate::{Key, Offset};
 
-/// The queue entry of a deferred message whose reload succeeded. It waits
-/// for the commit of the reload.
+/// The queue entry of a deferred message that finished.
 ///
 /// **Invariant:** the queue keeps the entry of a successful reload until the
-/// source of that reload commits. Only a successful reload makes a
-/// `Completion`, and only `after_commit` spends it. An attempt that ends
-/// without a commit drops it, and the entry runs again.
+/// source of that reload commits. `after_commit` then spends the `Completion`.
+/// An attempt that ends without a commit drops it, and the entry runs again. A
+/// permanent failure spends its `Completion` at once.
 #[derive(Debug)]
 pub struct Completion {
-    key: Key,
-    offset: Offset,
+    pub(super) key: Key,
+    pub(super) offset: Offset,
 }
 
 impl Completion {
     /// The entry at `offset` in the queue of `key`.
-    pub(super) fn new(key: Key, offset: Offset) -> Self {
+    pub(super) fn new(_: Covered, key: Key, offset: Offset) -> Self {
         Self { key, offset }
     }
 
@@ -43,11 +43,10 @@ impl Completion {
         D: DeferralDecider,
         C: EventContext<Payload = T::Payload>,
     {
-        let Self { key, offset } = self;
-        if let Err(error) = handler.dequeue(context, &key, offset).await {
+        if let Err(error) = handler.dequeue(context, &self).await {
             warn!(
-                key = %key,
-                offset = offset,
+                key = %self.key,
+                offset = self.offset,
                 topic = %handler.topic,
                 partition = handler.partition,
                 "Prosody cannot remove a completed deferred message from its queue: {error:#}. \

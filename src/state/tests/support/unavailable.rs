@@ -3,6 +3,7 @@
 use crate::batch::{self, AttemptGate, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::coordinator::{Completes, Plan, Transactional};
 
+use crate::Key;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::loader::MemoryLoader;
 use crate::state::access::StateAccessError;
@@ -21,6 +22,7 @@ use crate::state::session::{
 };
 use crate::state::store::{Answers, ReadBatch};
 use crate::state::{StateName, StateType, StoreOutcome};
+use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::Result;
 use futures::stream::{self, Stream};
 use std::convert::Infallible;
@@ -53,6 +55,8 @@ pub struct UnavailableState<P> {
     staged: Arc<AtomicBool>,
     /// The dedup id of the event, if it has one.
     marker: Option<MessageMarker>,
+    /// The key of the event, and the application timer that it delivers.
+    delivered: (Key, Option<CompactDateTime>),
 }
 
 impl<P> UnavailableState<P>
@@ -72,6 +76,17 @@ where
             stage: Duration::ZERO,
             staged: Arc::new(AtomicBool::new(false)),
             marker: None,
+            delivered: (Key::from(""), None),
+        }
+    }
+
+    /// The stub of an event of `key` that delivers the application timer at
+    /// `time`, if any.
+    #[must_use]
+    pub fn delivering(self, key: Key, time: Option<CompactDateTime>) -> Self {
+        Self {
+            delivered: (key, time),
+            ..self
         }
     }
 
@@ -448,5 +463,9 @@ where
     /// The marker's id, else the nil id.
     fn send_source(&self) -> Uuid {
         self.marker.map_or(Uuid::nil(), MessageMarker::into_uuid)
+    }
+
+    fn delivered_timer(&self) -> (Key, Option<CompactDateTime>) {
+        self.delivered.clone()
     }
 }

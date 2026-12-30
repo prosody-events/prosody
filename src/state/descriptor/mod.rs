@@ -20,7 +20,7 @@
 //! - **Address:** an
 //!   [`OrderedKeyCodec`](crate::state::order_codec::OrderedKeyCodec) maps a
 //!   logical key to order-preserving bytes.
-//!   [`UnitKey`](crate::state::order_codec::UnitKey) addresses a single-cell
+//!   [`UnitKey`] addresses a single-cell
 //!   collection, and a real key codec addresses a keyed one.
 //! - **Payload:** a [`Codec`] maps bytes to the stored value synchronously. The
 //!   codec is the stored typing.
@@ -28,7 +28,7 @@
 //!   value asynchronously.
 //!
 //! Every plain [`Codec`] is a complete cell type. The blanket impls address it
-//! with [`UnitKey`](crate::state::order_codec::UnitKey) and make it its own
+//! with [`UnitKey`] and make it its own
 //! passthrough resolver. A value collection over `CartCodec: Codec<Payload =
 //! Cart>` needs no other layer. A reference cell stores a durable pointer that
 //! a resolver loads into a full value. Pair a codec with a resolver through
@@ -132,7 +132,7 @@ pub struct StructuralIdentity {
     pub resolver_id: Option<&'static str>,
 
     /// Key-format token ([`Codec::FORMAT_ID`] of the cell's key axis) —
-    /// [`UnitKey`](crate::state::order_codec::UnitKey)'s for single-cell kinds
+    /// [`UnitKey`]'s for single-cell kinds
     /// (Value), the kind's pinned index codec for Deque, the user's chosen
     /// key codec for Map. Frozen into the durable identity the same way
     /// `format_id` is, so a collection's key encoding can never silently
