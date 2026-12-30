@@ -80,8 +80,7 @@ impl scc::Comparable<DirtyKey> for DirtyRef<'_> {
     }
 }
 
-/// Builds the tree key for one cell of a collection. The key holds a clone of
-/// `cell`, as the invariant on `Layer::entries` requires.
+/// Builds the tree key for one cell of a collection.
 pub(super) fn dirty_key(collection: &CollectionId, cell: &CellKey) -> DirtyKey {
     DirtyKey {
         key: collection.state_key().key.clone(),

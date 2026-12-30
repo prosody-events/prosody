@@ -61,9 +61,7 @@ fn lookup_after_remove_returns_none_without_spinning() -> Result<()> {
 /// Invariant: every copy of a buffered key or value shares one reference count.
 ///
 /// A full leaf of the tree splits by a bitwise copy of its entries. A guard
-/// keeps the old leaf readable, so two copies of one entry then exist. When
-/// each copy starts its own count, one count frees bytes that the other still
-/// reads.
+/// keeps the old leaf readable, so two copies of one entry then exist.
 ///
 /// The test keeps references to the old leaf across the splits. While a clone
 /// from the new leaf is alive, no old copy can be the only owner.
