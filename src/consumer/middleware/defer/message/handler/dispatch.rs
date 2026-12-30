@@ -1,7 +1,8 @@
-use tracing::debug;
+use futures::{StreamExt, stream};
+use tokio::task::coop::cooperative;
+use tracing::{debug, warn};
 
 use super::{MessageDeferHandler, MessageDeferOutput};
-use crate::Key;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
@@ -9,6 +10,8 @@ use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::{DeferError, DeferResult};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
+use crate::consumer::middleware::run::{ReloadRun, Tail};
+use crate::{Key, Offset};
 use uuid::Uuid;
 
 use crate::consumer::middleware::{FallibleHandler, recovery_owns};
@@ -26,7 +29,7 @@ where
     D: DeferralDecider,
     L::Payload: crate::EventIdentity,
 {
-    pub(super) fn identity(&self) -> DedupIdentity<'_> {
+    fn identity(&self) -> DedupIdentity<'_> {
         DedupIdentity {
             version: &self.dedup_version,
             group_id: &self.source,
@@ -68,6 +71,44 @@ where
             marker.set_reload(Reload::Message(MessageMarker::new(id)));
         }
         Ok(Some((record, count, id)))
+    }
+
+    /// Take the available prefix without a wait for loader capacity.
+    pub(super) async fn load_tail(
+        &self,
+        key: &Key,
+        head: Offset,
+        attempt: &ReloadRun<'_>,
+    ) -> Tail<L::Payload> {
+        let limit = attempt.limit - 1;
+        let offsets = match self.store.offsets_after(key, head, limit).await {
+            Ok(offsets) => offsets,
+            Err(error) => {
+                warn!(%key,"Prosody cannot read later offsets: {error}. Prosody retries only the head.");
+                return Tail::new();
+            }
+        };
+        let identity = self.identity();
+        let loader = &self.loader;
+        let length = attempt.before.map_or(offsets.len(), |failed| {
+            offsets.partition_point(|&offset| offset < failed.offset)
+        });
+        let length = length.min(limit);
+        if length == 0 {
+            return Tail::new();
+        }
+        let mut records = Tail::with_capacity(length);
+        let mut loads = stream::iter(offsets[..length].iter().copied())
+            .map(|offset| cooperative(loader.try_load_message(self.topic, self.partition, offset)))
+            .buffered(length);
+        while let Some(Ok(record)) = loads.next().await {
+            if record.key() != key || record.offset() != offsets[records.len()] {
+                break;
+            }
+            let id = dedup_uuid_for_record(identity, &record);
+            records.push((record, id));
+        }
+        records
     }
 
     async fn handle<H, C>(

@@ -170,7 +170,7 @@ where
             ended @ Err(_) => {
                 let halt = if abandons(&ended) {
                     Halt::Abandon
-                } else if reload && run.calls == 1 {
+                } else if reload && ran == 1 && failed.is_none() {
                     Halt::Split(SplitCause::CallFailed)
                 } else {
                     Halt::Split(SplitCause::EndFailed)
@@ -216,9 +216,12 @@ async fn filter<P, O, E>(
 
 /// A repeated or unverified id ends the prefix. The next timer checks it alone.
 async fn extend<P>(run: &mut RunRecords<P>, mut later: Tail<P>, store: &impl DeduplicationStore) {
+    if later.is_empty() {
+        return;
+    }
     let mut reads = stream::iter(0..later.len())
         .map(|i| cooperative(store.exists(later[i].1)))
-        .buffered(later.len().max(1));
+        .buffered(later.len());
     let mut count = 0;
     while let Some(Ok(false)) = reads.next().await {
         let id = later[count].1;

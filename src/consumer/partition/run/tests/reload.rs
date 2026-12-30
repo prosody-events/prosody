@@ -62,7 +62,9 @@ async fn prefix(
         (),
         loader.clone(),
     );
-    let handler = stack_for_queue(&leaf, &log, loader, queue.clone())?;
+    let telemetry = Telemetry::new();
+    let events = telemetry.subscribe();
+    let handler = stack_for_queue(&leaf, &log, loader, &queue, &telemetry)?;
     let (stream, timers, assignment) = setup_timer_manager().await?;
     let mut stream = std::pin::pin!(stream);
     let services = Services {
@@ -95,8 +97,10 @@ async fn prefix(
             assert!(next.fire().await.is_none());
         };
         let start = CompactDateTime::now()?.epoch_seconds();
+        let prior = events.len();
         let process = process_reload(timer, &handler, services, SpanRelation::default(), limit);
         Box::pin(process).await;
+        assert_eq!(events.len() - prior, 2, "one dispatch and one outcome");
         count += chunk.len();
         let scheduled = timers.scheduled_times(&key, retry).await?;
         assert_eq!(scheduled.len(), usize::from(count < offsets.len()));
@@ -117,17 +121,10 @@ async fn prefix(
     }
     assignment.advance(ShutdownPhase::Cancelling);
 
-    let flushes: Vec<_> = log
-        .entries()
-        .into_iter()
-        .filter(Entry::ok_flush)
-        .map(|entry| entry.records)
-        .collect();
-    if batch.is_some() {
-        assert_eq!(flushes, [7, 19, 42].chunks(width).collect::<Vec<_>>());
-    } else {
-        assert_eq!(flushes.len(), 0);
-    }
+    let entries = log.entries().into_iter().filter(Entry::ok_flush);
+    let flushes = entries.map(|entry| entry.records);
+    let expected = [7, 19, 42];
+    assert!(flushes.eq(batch.iter().flat_map(|_| expected.chunks(width))));
     Ok(())
 }
 
@@ -152,7 +149,8 @@ fn stack_for_queue(
     leaf: &Leaf,
     log: &Log,
     loader: MemoryLoader<Value>,
-    queue: MemoryMessageDeferStore,
+    queue: &MemoryMessageDeferStore,
+    telemetry: &Telemetry,
 ) -> Result<impl RunHandler<Payload = Value> + EventHandler<Payload = Value>> {
     let inner = adapt_with_log(leaf.clone(), log)?;
     let (topic, partition) = (IDENTITY.topic.into(), IDENTITY.partition);
@@ -162,12 +160,12 @@ fn stack_for_queue(
             store: leaf.dedup.clone(),
         },
         loader,
-        store: queue,
+        store: queue.clone(),
         decider: AlwaysDefer,
         config: defer_config()?,
         topic,
         partition,
-        sender: Telemetry::new().partition_sender(topic, partition),
+        sender: telemetry.partition_sender(topic, partition),
         source: Arc::from(IDENTITY.group_id),
         dedup_version: Arc::from(IDENTITY.version),
     })
@@ -199,7 +197,8 @@ fn rejected_replacement_keeps_the_original_timer() -> Result<()> {
                 .with_session(session)
                 .with_timer_failures(usize::from(!stop), category);
             let leaf = Leaf::new(Arc::new(Script::one_key(&[Step::Pass; 43], 3)), None);
-            let handler = stack_for_queue(&leaf, &Log::default(), loader, queue.clone())?;
+            let handler =
+                stack_for_queue(&leaf, &Log::default(), loader, &queue, &Telemetry::new())?;
             let attempt = ReloadRun {
                 limit: 3,
                 before: None,

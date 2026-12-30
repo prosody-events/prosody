@@ -3,9 +3,8 @@
 
 use super::super::store::MessageDeferStore;
 use super::{Completion, MessageDeferHandler, MessageDeferOutput};
-use crate::consumer::Keyed;
+use crate::EventIdentity;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::{decider::DeferralDecider, error::DeferError};
 use crate::consumer::middleware::run::{
     FailedCall, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, SplitCause, Tail,
@@ -21,10 +20,7 @@ use crate::state::retry::DURABILITY_RETRY_DELAY;
 use crate::state::session::{LifecycleAccess, sealed::StateLifecycle};
 use crate::telemetry::event::TimerEventType;
 use crate::timers::UncommittedTimer;
-use crate::{EventIdentity, Key, Offset};
-use futures::{StreamExt, stream};
 use std::error::Error;
-use tokio::task::coop::cooperative;
 use tokio::time::sleep;
 use tracing::{error, warn};
 
@@ -84,17 +80,19 @@ where
         let time = timer.time();
         let kind = timer.timer_type();
         let emit = |event| {
-            self.sender
-                .emit_timer(event, key.clone(), time, kind, self.source.clone());
+            if attempt.before.is_none() {
+                self.sender
+                    .emit_timer(event, key.clone(), time, kind, self.source.clone());
+            }
         };
         if run.draining() {
             timer.abort().await;
             return None;
         }
-        if attempt.limit > 1 && attempt.before.is_none() {
+        if attempt.limit > 1 {
             emit(TimerEventType::Dispatched { demand_type });
         }
-        let tail = tail(self, &key, offset, attempt, self.identity());
+        let tail = self.load_tail(&key, offset, attempt);
         let result = self.handler.on_run(context.clone(), &mut run, tail).await;
         context.uncancel();
         let failure = match &result {
@@ -122,7 +120,7 @@ where
                 error_category: error.classify_error(),
                 exception: format!("{error:?}").into_boxed_str(),
             });
-        } else if attempt.before.is_none() && matches!(result, RunOutcome::Ended(..)) {
+        } else if matches!(result, RunOutcome::Ended(..)) {
             emit(TimerEventType::Succeeded { demand_type });
         }
 
@@ -269,49 +267,4 @@ async fn retry<R, E: ClassifyError + Error, F: Future<Output = Result<R, E>>>(
         }
     }
     None
-}
-
-/// A later load never waits for capacity. The first unavailable entry
-/// ends the prefix and remains in the queue.
-async fn tail<T, M, L, D>(
-    handler: &MessageDeferHandler<T, M, L, D>,
-    key: &Key,
-    head: Offset,
-    attempt: &ReloadRun<'_>,
-    identity: DedupIdentity<'_>,
-) -> Tail<L::Payload>
-where
-    M: MessageDeferStore,
-    L: MessageLoader,
-    D: DeferralDecider,
-    L::Payload: EventIdentity,
-{
-    let limit = attempt.limit - 1;
-    let mut records = Tail::new();
-    let offsets = match handler.store.offsets_after(key, head, limit).await {
-        Ok(offsets) => offsets,
-        Err(error) => {
-            warn!(%key,"Prosody cannot read later offsets: {error}. Prosody retries only the head.");
-            return records;
-        }
-    };
-    records.reserve_exact(offsets.len().min(limit));
-    let loader = &handler.loader;
-    let mut loads = stream::iter(
-        offsets
-            .iter()
-            .copied()
-            .take(limit)
-            .take_while(|&offset| attempt.before.is_none_or(|failed| offset < failed.offset)),
-    )
-    .map(|offset| cooperative(loader.try_load_message(handler.topic, handler.partition, offset)))
-    .buffered(limit);
-    while let Some(Ok(record)) = loads.next().await {
-        if record.key() != key || record.offset() != offsets[records.len()] {
-            break;
-        }
-        let id = dedup_uuid_for_record(identity, &record);
-        records.push((record, id));
-    }
-    records
 }
