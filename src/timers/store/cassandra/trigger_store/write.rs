@@ -11,18 +11,18 @@ use crate::timers::store::cassandra::state::{ClusteringEntry, InlineTimer, Timer
 use crate::timers::{TimerType, Trigger, TriggerId};
 use futures::{
     TryStreamExt,
-    future::{join_all, ready, try_join},
+    future::{ready, try_join},
 };
 use opentelemetry::propagation::TextMapCompositePropagator;
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use strum::VariantArray;
 use tracing::field::Empty;
-use tracing::{Span, instrument};
+use tracing::instrument;
 
 /// Upserts a trigger into the key index with state-aware transitions.
 ///
-/// Uses `resolve_state` (cache-first):
+/// Uses `take_state` (cache-first):
 /// - **Inline(old)**: Promote old timer to clustering + write new to clustering
 ///   + set overflow state → `Overflow`
 /// - **Overflow**: Write clustering only (1 query) → stays `Overflow`
@@ -36,14 +36,11 @@ pub(super) async fn upsert(
     let segment_id = store.segment.id;
     let pending = PendingKeyTrigger::from_trigger(store.propagator(), &trigger);
 
-    let (handle, cached) = store
-        .resolve_state(&segment_id, &pending.id.key, pending.id.timer_type)
+    let (state, slot) = store
+        .take_state(&pending.id.key, pending.id.timer_type)
         .await?;
-    Span::current().record("state_cached", cached);
-
-    let mut guard = handle.lock().await;
-    let transition = KeyUpsertTransition::from_state(&guard, pending);
-    *guard = transition.apply(store, &segment_id).await?;
+    let transition = KeyUpsertTransition::from_state(state, pending);
+    slot.put(transition.apply(store, &segment_id).await?);
 
     Ok(())
 }
@@ -51,7 +48,7 @@ pub(super) async fn upsert(
 /// Deletes a specific trigger from the key index with state-aware
 /// demotion.
 ///
-/// Uses `resolve_state` (cache-first):
+/// Uses `take_state` (cache-first):
 /// - **Inline(timer), time matches**: Remove state entry → `Absent`
 /// - **Inline(timer), time mismatch**: No-op (Inline guarantees zero clustering
 ///   rows) → stays `Inline`
@@ -72,11 +69,8 @@ pub(super) async fn delete(
 ) -> Result<(), CassandraTriggerStoreError> {
     let segment_id = store.segment.id;
 
-    let (handle, cached) = store.resolve_state(&segment_id, key, timer_type).await?;
-    Span::current().record("state_cached", cached);
-
-    let mut guard = handle.lock().await;
-    match &*guard {
+    let (state, slot) = store.take_state(key, timer_type).await?;
+    let state = match state {
         TimerState::Inline(timer) if timer.time == time => {
             // Inline timer matches the delete target → remove state, become
             // Absent. No clustering row exists for inline timers,
@@ -84,7 +78,7 @@ pub(super) async fn delete(
             store
                 .remove_state_entry(&segment_id, key, timer_type)
                 .await?;
-            *guard = TimerState::Absent;
+            TimerState::Absent
         }
         TimerState::Overflow => {
             let queries = store.queries();
@@ -97,7 +91,7 @@ pub(super) async fn delete(
             let (start, end) = gap(&below, &above);
             let mut survivors = below.into_iter().chain(above);
 
-            *guard = match (survivors.next(), survivors.next()) {
+            match (survivors.next(), survivors.next()) {
                 (None, _) => {
                     store
                         .batch_clear_key_triggers(&segment_id, key, timer_type)
@@ -120,22 +114,18 @@ pub(super) async fn delete(
                         .await?;
                     TimerState::Overflow
                 }
-            };
+            }
         }
-        TimerState::Inline(_) | TimerState::Absent => {
-            // Inline state guarantees zero clustering rows — nothing to
-            // delete. Post-V3 Absent is unambiguous: 0
-            // timers, no clustering rows.
-        }
-    }
+        // Inline state guarantees zero clustering rows — nothing to delete.
+        // Post-V3 Absent is unambiguous: 0 timers, no clustering rows.
+        state @ (TimerState::Inline(_) | TimerState::Absent) => state,
+    };
 
+    slot.put(state);
     Ok(())
 }
 
 /// Clears all triggers for a key/type with state awareness.
-///
-/// Uses `resolve_state` to read the real DB state on cache miss, avoiding
-/// stale `Absent` entries if the DB operation later fails.
 #[instrument(
     name = "clear_key_triggers",
     level = "debug",
@@ -148,31 +138,26 @@ pub(super) async fn clear(
     key: &Key,
 ) -> Result<(), CassandraTriggerStoreError> {
     let segment_id = store.segment.id;
-    let (handle, _) = store.resolve_state(&segment_id, key, timer_type).await?;
-    let mut guard = handle.lock().await;
-
-    if matches!(*guard, TimerState::Absent) {
-        return Ok(());
+    let (state, slot) = store.take_state(key, timer_type).await?;
+    if state != TimerState::Absent {
+        store
+            .batch_clear_key_triggers(&segment_id, key, timer_type)
+            .await?;
     }
 
-    store
-        .batch_clear_key_triggers(&segment_id, key, timer_type)
-        .await?;
-
-    *guard = TimerState::Absent;
+    slot.put(TimerState::Absent);
     Ok(())
 }
 
 /// Atomically clears existing timers and schedules a new one in the key
 /// index.
 ///
-/// Uses `resolve_state` (cache-first) to select the write strategy:
+/// Uses `take_state` (cache-first) to select the write strategy:
 /// - **Inline or Absent**: plain UPDATE on the static column (0 tombstones).
 ///   Post-V3 Absent is unambiguous — no clustering rows to delete.
 /// - **Overflow**: BATCH (DELETE clustering + UPDATE state).
 ///
-/// `resolve_state` returns the per-`(key, timer_type)` mutex; holding
-/// `handle.lock().await` for the entire match serialises the
+/// The slot stays locked until the write succeeds, which serialises the
 /// read-decide-write sequence against concurrent same-key writers.
 #[instrument(name = "clear_and_schedule_key", level = "debug", skip(store, replaced), fields(state_cached = Empty), err(level = "warn"))]
 pub(super) async fn clear_and_schedule(
@@ -190,18 +175,13 @@ pub(super) async fn clear_and_schedule(
         tag: trigger.tag,
     });
 
-    let (handle, cached) = store
-        .resolve_state(&segment_id, &trigger.key, trigger.timer_type)
-        .await?;
-    Span::current().record("state_cached", cached);
-
-    let mut guard = handle.lock().await;
-    if let TimerState::Overflow = &*guard {
+    let (state, slot) = store.take_state(&trigger.key, trigger.timer_type).await?;
+    if state == TimerState::Overflow {
         clear_overflow_and_schedule_key(store, &segment_id, &trigger, &new_state, replaced).await?;
     } else {
         // Fast path: at most one prior timer, in the state column. A plain
         // UPDATE replaces it without a tombstone.
-        if let TimerState::Inline(old) = &*guard
+        if let TimerState::Inline(old) = state
             && old.time != trigger.time
         {
             replaced.extend([old.time]);
@@ -211,7 +191,7 @@ pub(super) async fn clear_and_schedule(
             .await?;
     }
 
-    *guard = new_state;
+    slot.put(new_state);
     Ok(())
 }
 
@@ -230,29 +210,25 @@ pub(super) async fn clear_all_types(
     // Acquire per-key locks for all timer types before mutating.
     // Order is deterministic (matches TimerType discriminant order) so
     // two concurrent clear_key_triggers_all_types calls cannot deadlock.
-    // Use resolve_state to read real DB state on cache miss, avoiding
-    // stale Absent entries if DB operations later fail.
-    let mut handles = Vec::with_capacity(TimerType::VARIANTS.len());
+    let mut slots = Vec::with_capacity(TimerType::VARIANTS.len());
+    let mut absent = true;
     for &tt in TimerType::VARIANTS {
-        let (handle, _) = store.resolve_state(&segment_id, key, tt).await?;
-        handles.push(handle);
-    }
-    let mut guards: Vec<_> = join_all(handles.iter().map(|h| h.lock())).await;
-
-    if guards.iter().all(|g| matches!(**g, TimerState::Absent)) {
-        return Ok(());
+        let (state, slot) = store.take_state(key, tt).await?;
+        absent &= state == TimerState::Absent;
+        slots.push(slot);
     }
 
-    store
-        .execute_unpaged_discard(
-            &store.queries().clear_key_triggers_all_types,
-            (&segment_id, key.as_ref()),
-        )
-        .await?;
+    if !absent {
+        store
+            .execute_unpaged_discard(
+                &store.queries().clear_key_triggers_all_types,
+                (&segment_id, key.as_ref()),
+            )
+            .await?;
+    }
 
-    // Update all cached states to Absent.
-    for guard in &mut guards {
-        **guard = TimerState::Absent;
+    for slot in slots {
+        slot.put(TimerState::Absent);
     }
 
     Ok(())
@@ -266,7 +242,7 @@ async fn clear_overflow_and_schedule_key(
     replaced: &mut (impl Extend<CompactDateTime> + Send),
 ) -> Result<(), CassandraTriggerStoreError> {
     // Overflow: fetch clustering times directly while the caller holds the
-    // per-key state lock. State is known Overflow, so skip resolve_state to
+    // per-key state lock. State is known Overflow, so skip take_state to
     // avoid a self-deadlock. Reuses the get_key_times prepared statement.
     let times: SmallVec<[CompactDateTime; 2]> = store
         .session()
@@ -359,14 +335,11 @@ enum KeyUpsertTransition {
 }
 
 impl KeyUpsertTransition {
-    fn from_state(state: &TimerState, new: PendingKeyTrigger) -> Self {
+    fn from_state(state: TimerState, new: PendingKeyTrigger) -> Self {
         match state {
             TimerState::Absent => Self::WriteInline(new),
             TimerState::Inline(existing) if existing.time == new.id.time => Self::WriteInline(new),
-            TimerState::Inline(existing) => Self::PromoteToOverflow {
-                existing: existing.clone(),
-                new,
-            },
+            TimerState::Inline(existing) => Self::PromoteToOverflow { existing, new },
             TimerState::Overflow => Self::UpsertClustering(new),
         }
     }

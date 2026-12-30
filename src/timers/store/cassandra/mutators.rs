@@ -23,9 +23,8 @@
 //! stamps writes in order, so its later schedules survive. After a rebalance,
 //! a new owner whose clock lags can lose a schedule in a recent gap.
 //!
-//! `resolve_state` shares cached state across clones of the partition's store.
-//! Callers hold the returned lock through each read or write for that key and
-//! type.
+//! `take_state` shares cached state across clones of the partition's store.
+//! Callers hold the returned slot through each write for that key and type.
 
 use crate::Key;
 use crate::cassandra::errors::CassandraStoreError;
@@ -34,7 +33,7 @@ use crate::timers::store::SegmentId;
 use crate::timers::store::cassandra::CassandraTriggerStore;
 use crate::timers::store::cassandra::error::CassandraTriggerStoreError;
 use crate::timers::store::cassandra::state::{
-    CachedState, ClusteringEntry, InlineTimer, PeekedTrigger, TimerState,
+    ClusteringEntry, InlineTimer, PeekedTrigger, StateSlot, TimerState,
 };
 use crate::timers::store::cassandra::trigger_store::extract_span_map;
 use crate::timers::{TimerType, Trigger};
@@ -44,10 +43,10 @@ use scylla::serialize::row::SerializeRow;
 use scylla::statement::prepared::PreparedStatement;
 use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fmt::Debug;
 use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
-use tracing::instrument;
+use tracing::{Span, instrument};
 
 /// Bind values for `batch_promote_and_set_overflow` (TTL variant).
 ///
@@ -141,44 +140,44 @@ impl CassandraTriggerStore {
         Ok(row.and_then(|(entry,)| entry).unwrap_or(TimerState::Absent))
     }
 
-    /// Resolves the timer state for a `(key, timer_type)` with cache-first
-    /// semantics.
+    /// Locks the timer state of a `(key, timer_type)` and takes it out of the
+    /// cache. Reads it from the database when the cache holds none.
     ///
-    /// Logic:
-    /// 1. Cache hit → clone the `Arc<AsyncMutex<TimerState>>` and return
-    ///    `(handle, true)` immediately.
-    /// 2. Cache miss → fetch state from DB, wrap in a new
-    ///    `Arc<AsyncMutex<TimerState>>`, insert into cache, return `(handle,
-    ///    false)`.
+    /// The caller puts the state back into the [`StateSlot`] after its last
+    /// write succeeds. The `state_cached` field of the current span records
+    /// whether the cache held the state.
     ///
-    /// The returned `Arc` handle lets callers lock the mutex after dropping
-    /// all cache-internal guards (no await across a shard lock).  The `bool`
-    /// indicates whether the result was a cache hit; callers record it as the
-    /// `state_cached` tracing field.
-    ///
-    /// Post-V3, a NULL/missing MAP entry unambiguously means "new key, 0
-    /// timers," so all states (including `Absent`) are cached.
-    pub(super) async fn resolve_state(
+    /// Post-V3, a missing map entry unambiguously means that the key has no
+    /// timers, so all states (including `Absent`) are cached.
+    pub(super) async fn take_state(
         &self,
-        segment_id: &SegmentId,
         key: &Key,
         timer_type: TimerType,
-    ) -> Result<(CachedState, bool), CassandraTriggerStoreError> {
-        let cache_key = (key.clone(), timer_type);
+    ) -> Result<(TimerState, StateSlot), CassandraTriggerStoreError> {
+        let Ok(handle) = self
+            .state_cache
+            .get_or_insert_with(&(key.clone(), timer_type), || {
+                Ok::<_, Infallible>(Arc::default())
+            });
+        let (cached, slot) = StateSlot::take(handle).await;
+        Span::current().record("state_cached", cached.is_some());
 
-        // Fast path: cache hit — clone the Arc, shard lock drops immediately.
-        match self.state_cache.get_value_or_guard_async(&cache_key).await {
-            Ok(handle) => Ok((handle, true)),
-            Err(guard) => {
-                // Cache miss: read only the requested type from DB.
-                let state = self.fetch_state(segment_id, key, timer_type).await?;
-                let handle = Arc::new(AsyncMutex::new(state));
-                // Ignore eviction: if the entry was evicted between the miss
-                // and here, the next caller will re-fetch from DB.
-                let _ = guard.insert(handle.clone());
-                Ok((handle, false))
-            }
-        }
+        let state = match cached {
+            Some(state) => state,
+            None => self.fetch_state(&self.segment.id, key, timer_type).await?,
+        };
+        Ok((state, slot))
+    }
+
+    /// Returns a copy of the timer state of a `(key, timer_type)`.
+    pub(super) async fn state(
+        &self,
+        key: &Key,
+        timer_type: TimerType,
+    ) -> Result<TimerState, CassandraTriggerStoreError> {
+        let (state, slot) = self.take_state(key, timer_type).await?;
+        slot.put(state.clone());
+        Ok(state)
     }
 
     /// Atomically clears clustering rows and sets inline state.
@@ -294,15 +293,11 @@ impl CassandraTriggerStore {
         key: &Key,
         timer_type: TimerType,
     ) -> Result<(), CassandraTriggerStoreError> {
-        self.session()
-            .execute_unpaged(
-                &self.queries().remove_state_entry,
-                (timer_type, segment_id, key.as_ref()),
-            )
-            .await
-            .map_err(CassandraStoreError::from)?;
-
-        Ok(())
+        self.execute_unpaged_discard(
+            &self.queries().remove_state_entry,
+            (timer_type, segment_id, key.as_ref()),
+        )
+        .await
     }
 
     /// Reads at most 2 clustering rows of one type with a `peek_*_key_triggers`
