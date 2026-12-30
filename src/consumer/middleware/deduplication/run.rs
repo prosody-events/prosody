@@ -4,35 +4,21 @@
 //! alone. A known head retires without another call. A later known or
 //! unreadable ID ends the prefix before that record.
 //!
-//! The fold calls the inner handler once for each record, in offset order,
-//! on one session. Between two calls, the session merges the writes of the
-//! earlier call into its dirty overlay. After each call, the fold stops
-//! the run on these rules, in this order:
+//! Each call reads the writes of earlier calls. A terminal error abandons
+//! the run. If a later call fails, the leaf discards it or the partition
+//! retries the earlier calls in a fresh session. A whole checkpoint can
+//! already have recorded their IDs.
 //!
-//! - A terminal error abandons the run.
-//! - A failed call 1, or a call 1 output that does not settle the event, splits
-//!   the run.
-//! - Such a call k, for k of 2 or more, stops the run before it. The fold asks
-//!   the leaf to discard a call that failed, and then ends the attempt of calls
-//!   1 to k − 1. When the leaf cannot discard the call, or the call returned an
-//!   output, the run runs again, shorter.
-//! - Before the next call, the fold cuts the run in four cases. These are a
-//!   record whose call failed in an earlier attempt, a drain, a batch object at
-//!   its limit, and a next call that could exceed half the handler timeout. The
-//!   calls that ran settle, and the rest starts a new attempt.
-//!
-//! Then the fold ends the attempt of the calls that ran, once. A failed end
-//! splits the run, or abandons it on a terminal error. Each run that stops
-//! without an end aborts its batch objects.
-//!
-//! A call can checkpoint. A whole checkpoint records the ids of the earlier
-//! calls, so a later split filters those records at their replay.
+//! A batch limit, drain, earlier failure or timeout budget can cut a run.
+//! The leaf ends the accepted prefix once and aborts an unfinished attempt.
 
 use std::future::ready;
 use std::iter::once;
+use std::time::Duration;
 
 use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
+use tokio::time::sleep;
 use tracing::Instrument;
 
 use super::{DeduplicationError, DeduplicationHandler, DeduplicationStore};
@@ -44,6 +30,7 @@ use crate::consumer::middleware::run::{
     CallHandler, Cut, RunHandler, RunOutcome, RunRecords, SplitCause, Tail, abandons,
 };
 use crate::consumer::middleware::{FallibleHandler, Settlement, next_call};
+use crate::consumer::partition::ShutdownPhase;
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -129,14 +116,20 @@ where
             }
         };
         if reload && cut_before(run, 1, gate).is_none() {
-            extend(run, tail.await, &self.store).await;
-            gate.extend_run(&run.ids);
+            // Reserve half the remaining timeout for the accepted prefix.
+            let mut shutdown = run.shutdown.clone();
+            let budget = gate.end_allowance(Duration::from_secs(2)) / 2;
+            tokio::select! {
+                biased;
+                () = async { extend(run, tail.await, &self.store).await } => gate.extend_run(&run.ids),
+                _ = shutdown.wait_for(|phase| *phase >= ShutdownPhase::Draining) => {}
+                () = sleep(budget) => {}
+            }
         }
-        let len = run.records.len();
-        let mut rest = Vec::with_capacity(run.calls.min(len) - 1);
+        let mut rest = Vec::with_capacity(run.calls.min(run.records.len()) - 1);
         let mut cut = None;
         let mut failed = None;
-        for index in 1..len {
+        for index in 1..run.records.len() {
             cut = cut_before(run, index, gate);
             if cut.is_some() {
                 break;

@@ -2,9 +2,8 @@
 //! run that ended, and the dedup records that let them commit.
 
 use std::future::{Future, ready};
-use std::iter::{Once, once};
+use std::iter::once;
 use std::num::NonZeroUsize;
-use std::vec::IntoIter;
 
 use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
@@ -38,9 +37,6 @@ pub struct Recorded(());
 /// [`One`] contains a single event, and [`Many`] contains a run that ended.
 /// Each dispatch strategy builds only the shapes that it dispatches.
 pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
-    /// The result of each call, in offset order.
-    type Results: DoubleEndedIterator<Item = Result<O, E>> + Send;
-
     /// The result that classifies the sources.
     fn result(&self) -> Result<&O, &E>;
 
@@ -56,10 +52,17 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     fn commit(
         self,
         recorded: Recorded,
-    ) -> impl Future<Output = (Self::Results, Option<Result<O, E>>)> + Send;
+    ) -> impl Future<
+        Output = (
+            impl DoubleEndedIterator<Item = Result<O, E>> + Send,
+            Option<Result<O, E>>,
+        ),
+    > + Send;
 
     /// Aborts each source, and returns every result, a discarded call last.
-    fn abort(self) -> impl Future<Output = Self::Results> + Send;
+    fn abort(
+        self,
+    ) -> impl Future<Output = impl DoubleEndedIterator<Item = Result<O, E>> + Send> + Send;
 }
 
 /// The source of a single event, and the result of its call.
@@ -75,14 +78,7 @@ impl From<Restored> for Recorded {
     }
 }
 
-impl<G, O, E> Sources<O, E> for One<G, O, E>
-where
-    G: Uncommitted + Send,
-    O: Send,
-    E: Send,
-{
-    type Results = Once<Result<O, E>>;
-
+impl<G: Uncommitted + Send, O: Send, E: Send> Sources<O, E> for One<G, O, E> {
     fn result(&self) -> Result<&O, &E> {
         self.1.as_ref()
     }
@@ -91,19 +87,25 @@ where
         self.0.retire_timer(recorded)
     }
 
-    async fn commit(self, _: Recorded) -> (Self::Results, Option<Result<O, E>>) {
+    async fn commit(
+        self,
+        _: Recorded,
+    ) -> (
+        impl DoubleEndedIterator<Item = Result<O, E>> + Send,
+        Option<Result<O, E>>,
+    ) {
         self.0.commit().await;
         (once(self.1), None)
     }
 
-    fn abort(self) -> impl Future<Output = Self::Results> + Send {
+    fn abort(
+        self,
+    ) -> impl Future<Output = impl DoubleEndedIterator<Item = Result<O, E>> + Send> + Send {
         abort([self.0], once(self.1))
     }
 }
 
 impl<G: Uncommitted + Send, O: Send, E: Send> Sources<O, E> for Many<G, O, E> {
-    type Results = IntoIter<Result<O, E>>;
-
     fn result(&self) -> Result<&O, &E> {
         Ok(&self.1.first)
     }
@@ -112,16 +114,22 @@ impl<G: Uncommitted + Send, O: Send, E: Send> Sources<O, E> for Many<G, O, E> {
         self.0.retire_timer(recorded)
     }
 
-    async fn commit(self, _: Recorded) -> (Self::Results, Option<Result<O, E>>) {
+    async fn commit(
+        self,
+        _: Recorded,
+    ) -> (
+        impl DoubleEndedIterator<Item = Result<O, E>> + Send,
+        Option<Result<O, E>>,
+    ) {
         self.0.commit().await;
         let mut outputs = self.1;
         let discarded = outputs.discarded.take();
-        (outputs.results().into_iter(), discarded.map(Err))
+        (outputs.results(), discarded.map(Err))
     }
 
-    async fn abort(self) -> Self::Results {
+    async fn abort(self) -> impl DoubleEndedIterator<Item = Result<O, E>> + Send {
         self.0.abort().await;
-        self.1.results().into_iter()
+        self.1.results()
     }
 }
 

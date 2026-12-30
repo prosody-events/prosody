@@ -36,7 +36,7 @@ pub(crate) struct RunRecords<P> {
     pub(crate) records: RunBuf<ConsumerRecord<P>>,
     pub(crate) calls: usize,
     pub(crate) ids: RunIds,
-    shutdown: watch::Receiver<ShutdownPhase>,
+    pub(crate) shutdown: watch::Receiver<ShutdownPhase>,
     demand: DemandType,
     /// Drop releases the spans and permits of this prefix. A live replay
     /// keeps its records. A reload always returns all its permits.
@@ -69,12 +69,11 @@ pub(crate) struct Outputs<O, E> {
 }
 
 impl<O, E> Outputs<O, E> {
-    pub(crate) fn results(self) -> Vec<Result<O, E>> {
-        let mut results = Vec::with_capacity(self.calls() + usize::from(self.discarded.is_some()));
-        results.push(Ok(self.first));
-        results.extend(self.rest.into_iter().map(Ok));
-        results.extend(self.discarded.map(Err));
-        results
+    pub(crate) fn results(self) -> impl DoubleEndedIterator<Item = Result<O, E>> {
+        once(self.first)
+            .chain(self.rest)
+            .map(Ok)
+            .chain(self.discarded.map(Err))
     }
 
     pub(crate) fn calls(&self) -> usize {
@@ -116,15 +115,8 @@ pub(crate) enum Cut {
     Failed,
 }
 
-/// Why a run processes each of its records again, alone. The variant name
-/// in snake case is the `end` attribute of the run length metric.
-///
-/// A failed retry of the head keeps its backoff. Other splits send the
-/// head to single dispatch.
-/// A failed call k, for k of 2 or more, does not split: the fold discards
-/// it, or the run runs again shorter. See [`RunOutcome`]. The stack splits
-/// through [`RunOutcome::Split`], and the partition splits a repeated run
-/// before the stack.
+/// Why a live run replays each record alone. A deferred run retries
+/// only its head. A failed head keeps its backoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum SplitCause {
@@ -132,9 +124,7 @@ pub(crate) enum SplitCause {
     Deferred,
     /// The dedup store holds an id of the run, or its read failed.
     Dedup,
-    /// The context of the run ended before the run started, so it has no
-    /// session. Every dispatch opens a session, also when the handler uses no
-    /// keyed state.
+    /// The context lost its session before the first call.
     NoSession,
     /// Call 1 failed.
     CallFailed,
@@ -200,10 +190,12 @@ pub(crate) trait RunHandler: SettlementHandler {
         async move { Some(Replay::Single(timer)) }
     }
 
-    /// The partition's alert for a message that a terminal error aborts. The
-    /// outermost retry layer owns it, so a run and a single message share
-    /// one alert. A stack with no retry layer has none.
+    /// Only a message abort can block Kafka commits. Keep its alert separate.
     fn abort_alert(&self) -> Option<&RetryAlert>;
+
+    fn timer_alert(&self) -> Option<&RetryAlert> {
+        None
+    }
 }
 
 /// A layer below the dedup filter on the run path.
@@ -290,19 +282,18 @@ impl<P> RunRecords<P> {
         record: ConsumerRecord<P>,
         head: Uuid,
         retry: u32,
-        calls: usize,
-        shutdown: watch::Receiver<ShutdownPhase>,
+        attempt: &ReloadRun<'_>,
     ) -> Self {
         Self {
             records: smallvec::smallvec![record],
-            calls,
+            calls: attempt.limit,
             ids: RunIds {
                 head,
                 list: LaterIds::new(empty()),
             },
-            shutdown,
+            shutdown: attempt.shutdown.clone(),
             demand: DemandType::Failure { retry },
-            released: calls,
+            released: attempt.limit,
         }
     }
 

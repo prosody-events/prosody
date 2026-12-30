@@ -248,7 +248,7 @@ pub(super) async fn process_reload<T, S, M, P>(
         limit,
         before: None,
         shutdown: services.assignment.subscribe(),
-        alert: handler.abort_alert().unwrap_or(&fallback),
+        alert: handler.timer_alert().unwrap_or(&fallback),
     };
     let mut timer = firing;
     loop {

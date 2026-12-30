@@ -79,13 +79,7 @@ where
             return None;
         };
         let offset = head.offset();
-        let mut run = RunRecords::deferred(
-            head,
-            id,
-            count.saturating_add(1),
-            attempt.limit,
-            attempt.shutdown.clone(),
-        );
+        let mut run = RunRecords::deferred(head, id, count.saturating_add(1), attempt);
         let demand_type = run.demand(0);
         let time = timer.time();
         let kind = timer.timer_type();
@@ -103,16 +97,23 @@ where
         let tail = tail(self, &key, offset, attempt, self.identity());
         let result = self.handler.on_run(context.clone(), &mut run, tail).await;
         context.uncancel();
-        let error = match &result {
-            RunOutcome::Ended(outputs, _) => outputs.discarded.as_ref(),
+        let failure = match &result {
+            RunOutcome::Ended(outputs, _) => {
+                outputs.discarded.as_ref().map(|e| (outputs.calls(), e))
+            }
             RunOutcome::Split(SplitCause::CallFailed, calls) | RunOutcome::Abandoned(calls) => {
-                calls.iter().find_map(|call| call.as_ref().err())
+                calls
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, call)| call.as_ref().err().map(|e| (i, e)))
             }
             RunOutcome::Rerun(_) | RunOutcome::Split(..) => None,
         };
-        if let Some(error) = error {
+        if let Some((index, error)) = failure {
             if matches!(result, RunOutcome::Abandoned(_)) && !context.is_shutdown() {
-                log_at!(attempt.alert.once(), %key, offset, "Prosody abandoned the retry timer. It can fire again after restart. {error:#}");
+                let record = &run.records[index];
+                log_at!(attempt.alert.once(), %key, topic = %record.topic(), partition = record.partition(),
+                    offset = record.offset(), "Prosody abandoned the retry timer. It can fire again after restart. {error:#}");
             }
             emit(TimerEventType::Failed {
                 demand_type,

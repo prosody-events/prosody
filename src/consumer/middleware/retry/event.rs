@@ -102,6 +102,10 @@ where
     fn abort_alert(&self) -> Option<&RetryAlert> {
         Some(&self.aborts.message)
     }
+
+    fn timer_alert(&self) -> Option<&RetryAlert> {
+        Some(&self.aborts.timer)
+    }
 }
 
 impl<T> EventHandler for RetryHandler<T>
