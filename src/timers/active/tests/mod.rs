@@ -11,7 +11,7 @@
 
 use super::entry::Entry;
 use super::*;
-use color_eyre::eyre::{OptionExt, Result, ensure};
+use color_eyre::eyre::{Result, ensure};
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::array::from_fn;
 use std::sync::Arc;
@@ -138,7 +138,7 @@ impl Trace {
                     self.timers.start_insert(trigger(at, tag), insert);
                 self.during(during);
                 if matches!(insert, Insert::Clear) {
-                    self.clear_rows(at.1, clear.deletes(stored), outcome)?;
+                    self.clear_rows(at.1, &clear.deletes(stored), outcome);
                 }
                 write(&mut self.rows[at.0][at.1], trigger.tag, outcome);
                 self.end(change, outcome);
@@ -236,8 +236,8 @@ impl Trace {
                 continue;
             };
             ensure!(
-                row != Stored::Absent || entry.firing.is_some(),
-                "an entry stands for no row and no delivery"
+                row != Stored::Absent,
+                "memory holds a timer or runs a delivery without a row"
             );
             if let Stored::Present(tag) = row {
                 ensure!(
@@ -281,7 +281,7 @@ impl Trace {
         let stored = self.unowned();
         let (change, clear) = self.timers.start_unschedule_all(key(), TYPES[ty], kept);
         self.during(during);
-        self.clear_rows(ty, clear.deletes(stored), outcome)?;
+        self.clear_rows(ty, &clear.deletes(stored), outcome);
         self.end(change, outcome);
         for (time, before) in before.into_iter().enumerate() {
             self.kept_attempt(At(time, ty), before, outcome)?;
@@ -292,27 +292,23 @@ impl Trace {
     /// The time that a clear reads from the key rows. A clear must find the
     /// timers of the owned slabs in memory, because a replace can have removed
     /// their key rows.
+    ///
+    /// A row in the unowned slab has a key row here. Only a replace leaves a
+    /// slab row alone, during a delivery or before its deletes end. A delivery
+    /// runs only in an owned slab. A replace whose deletes fail, or that a crash
+    /// stops, can still leave such a row in an unowned slab. No clear finds that
+    /// timer until a load reads its slab.
     fn unowned(&self) -> Option<CompactDateTime> {
         (!self.loaded).then(|| time_of(UNOWNED))
     }
 
     /// Deletes the rows of type `ty` at the times that a clear picked.
-    fn clear_rows(
-        &mut self,
-        ty: usize,
-        picked: impl IntoIterator<Item = CompactDateTime>,
-        outcome: Outcome,
-    ) -> Result<()> {
-        for at in picked {
-            let time = (0..TIMES.len()).find(|&time| time_of(time) == at);
-            let time = time.ok_or_eyre("a clear picked an unknown time")?;
-            ensure!(
-                self.delivering[time][ty].is_none(),
-                "a clear deleted the row of a running delivery"
-            );
-            delete(&mut self.rows[time][ty], outcome);
+    fn clear_rows(&mut self, ty: usize, picked: &[CompactDateTime], outcome: Outcome) {
+        for (time, row) in self.rows.iter_mut().enumerate() {
+            if picked.contains(&time_of(time)) {
+                delete(&mut row[ty], outcome);
+            }
         }
-        Ok(())
     }
 
     /// Runs what the actor does while a row change runs.

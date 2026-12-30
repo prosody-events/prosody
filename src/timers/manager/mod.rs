@@ -8,7 +8,7 @@ use crate::error::Release;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
-use crate::timers::active::{Insert, Listed, TimerSnapshot};
+use crate::timers::active::{Clear, Insert, Listed, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Partition, Topic};
 
@@ -23,6 +23,7 @@ use async_stream::stream;
 use educe::Educe;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
 use smallvec::SmallVec;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use tokio::task::coop::cooperative;
 use tokio_stream::wrappers::ReceiverStream;
@@ -274,17 +275,8 @@ where
             .await?;
         // The read runs in the operation, so it sees the rows of the
         // operations before it on the key and type.
-        let rows = async {
-            let stored: SmallVec<[_; 1]> = inner
-                .store
-                .get_key_times(timer_type, key)
-                .try_collect()
-                .await?;
-            inner
-                .delete_all(key, timer_type, clear.deletes(stored))
-                .await
-        };
-        inner.clear(key, timer_type, ticket, rows).await
+        let stored = pin!(inner.store.get_key_times(timer_type, key).try_collect());
+        inner.clear(key, timer_type, ticket, clear, stored).await
     }
 
     /// Clears the key's other timers of the type and schedules a new one.
@@ -313,14 +305,10 @@ where
             .scheduler
             .insert(request.into_trigger(), Insert::Clear)
             .await?;
-        let (key, timer_type) = (&trigger.key, trigger.timer_type);
-        let rows = async {
-            let replaced = inner.store.replace(trigger.clone()).await?;
-            inner
-                .delete_all(key, timer_type, clear.deletes(replaced))
-                .await
-        };
-        inner.clear(key, timer_type, ticket, rows).await?;
+        let replaced = pin!(inner.store.replace(trigger.clone()));
+        inner
+            .clear(&trigger.key, trigger.timer_type, ticket, clear, replaced)
+            .await?;
         inner.scheduled(&trigger);
         Ok(())
     }
@@ -473,36 +461,32 @@ impl<T: TriggerStore> TimerManagerInner<T> {
         Ok(true)
     }
 
-    /// Runs `rows`, the row change of a clear, and reports a cancel for each
-    /// time that it returns.
+    /// Runs the row change of a clear, and reports each cancel.
+    ///
+    /// `stored` gives the times of the key rows. The deletes run up to
+    /// [`DELETE_CONCURRENCY`] at once. `stored` comes pinned, because this
+    /// future would otherwise hold it twice.
     async fn clear(
         &self,
         key: &Key,
         timer_type: TimerType,
         ticket: Ticket<T::Error>,
-        rows: impl Future<Output = Result<SmallVec<[CompactDateTime; 2]>, T::Error>>,
+        clear: Clear,
+        stored: Pin<&mut impl Future<Output = Result<SmallVec<[CompactDateTime; 1]>, T::Error>>>,
     ) -> Result<(), TimerManagerError<T::Error>> {
-        let times = ticket.run(rows).await.map_err(TimerManagerError::Store)?;
-        for time in times {
+        let rows = async {
+            let times = clear.deletes(stored.await?);
+            stream::iter(times.iter().copied())
+                .map(|time| cooperative(self.store.remove_trigger(key, time, timer_type)))
+                .buffer_unordered(DELETE_CONCURRENCY)
+                .try_collect::<()>()
+                .await?;
+            Ok(times)
+        };
+        for time in ticket.run(rows).await.map_err(TimerManagerError::Store)? {
             self.cancelled(key, time, timer_type);
         }
         Ok(())
-    }
-
-    /// Deletes the rows at `times`, up to [`DELETE_CONCURRENCY`] at once, and
-    /// returns the times.
-    async fn delete_all(
-        &self,
-        key: &Key,
-        timer_type: TimerType,
-        times: SmallVec<[CompactDateTime; 2]>,
-    ) -> Result<SmallVec<[CompactDateTime; 2]>, T::Error> {
-        stream::iter(times.iter().copied())
-            .map(|time| cooperative(self.store.remove_trigger(key, time, timer_type)))
-            .buffer_unordered(DELETE_CONCURRENCY)
-            .try_collect::<()>()
-            .await?;
-        Ok(times)
     }
 
     /// Reports a scheduled timer to telemetry.

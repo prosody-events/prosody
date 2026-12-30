@@ -100,12 +100,13 @@ pub(super) async fn run_actor<T>(
 
     let mut trigger_to_send: Option<Trigger> = None;
 
+    // A clear finds a timer without a key row only in memory.
+    load_step(&mut state, &mut timers).await;
+
     loop {
         heartbeat.beat();
 
         let load_deadline = state.next_load_at;
-        // Only a load sets the high-water before the first command.
-        let loaded = state.highest_loaded_slab_id.is_some();
 
         // A trigger that the full channel refused waits for space before the
         // queue releases the next one. A drain drops the timer stream, which
@@ -114,7 +115,7 @@ pub(super) async fn run_actor<T>(
         let delivering = !trigger_tx.is_closed();
         let waiting = trigger_to_send.is_some();
         select! {
-            result = commands.recv(), if loaded => {
+            result = commands.recv() => {
                 let Some(command) = result else { break; };
                 process_command(&mut state, &mut timers, &mut lanes, &tickets, command).await;
             }

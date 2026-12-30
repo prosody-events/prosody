@@ -22,9 +22,10 @@
 //! # Delivery invariant
 //!
 //! While a delivery runs, its slab row exists, so a crash before the commit
-//! runs the event again. Only the commit of the delivery, or the retirement of
-//! its committed event, deletes the row. A clear deletes the rows that its
-//! [`Clear`] picks, and never the row of a running delivery.
+//! runs the event again. Only the commit of the delivery deletes the row. After
+//! a crash, the retirement of a committed event deletes it instead. A clear
+//! deletes the rows that its [`Clear`] picks, and never the row of a running
+//! delivery.
 
 use crate::Key;
 use crate::timers::datetime::CompactDateTime;

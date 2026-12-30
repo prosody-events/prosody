@@ -20,9 +20,11 @@
 //! the end when it drops. A caller that stops early thus ends its operation at
 //! once, before it or anyone else on the key can start another operation.
 //!
-//! The actor serves commands only after its first slab load succeeds. From then
-//! on, memory holds every timer that is due, also a timer whose only row is its
-//! slab row. A clear can thus delete that row.
+//! The actor loads the due slabs before its first command. Memory then holds
+//! every timer that is due, also a timer whose only row is its slab row, and a
+//! clear can delete that row. When this load fails, the actor serves commands
+//! between the retries. Until a retry succeeds, a clear can miss such a timer,
+//! and the timer then fires.
 
 use crate::Key;
 use crate::consumer::partition::{Assignment, ShutdownPhase};

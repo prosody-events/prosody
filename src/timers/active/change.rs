@@ -44,7 +44,8 @@ pub(crate) struct Change {
 /// The rows of the key and type that an operation changes.
 #[derive(Debug)]
 pub(super) enum Rows {
-    /// Writes the row of `trigger`. A clear also deletes every other row.
+    /// Writes the row of `trigger`. A clear also deletes every other row whose
+    /// delivery does not run.
     Write {
         trigger: Trigger,
         insert: Insert,
