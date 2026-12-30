@@ -59,11 +59,8 @@ async fn answer_length(inbox: &mut mpsc::Receiver<OwnerQuery>, key: &str) -> Res
         .ok_or_else(|| eyre!("missing query"))?;
     ensure!(query.target() == (key, VALUE_NAME));
     ensure!(query.request == "length");
-    let value = query
-        .get(0, &[])
-        .await?
-        .ok_or_else(|| eyre!("missing value"))?;
-    query.respond(value.len().to_string().into());
+    let value = query.get(value_cell()).await?;
+    query.respond(value.map_or(0, |v| v.len()).to_string().into());
     Ok(())
 }
 
@@ -92,7 +89,6 @@ fn remote_point_fallback() -> Result<()> {
         let cache = test_db::cache("remote_read")?;
         let slot = CacheSlot::from(cache.clone());
         let checks = MarkerCheckSet::from(slot.clone());
-        checks.mark(&key).await?;
         let cell = Cached::new(slot, backend.owner_cell());
         let mut def = CollectionDef::new(None);
         def.visibility = StateVisibility::Published;
@@ -101,7 +97,7 @@ fn remote_point_fallback() -> Result<()> {
             segment: state_key.segment_id,
             resources: backend.cells.clone(),
             cell: cell.clone(),
-            checks,
+            checks: checks.clone(),
             registry: registry.clone(),
         };
         let (queries, mut inbox) = mpsc::channel(1);
@@ -116,27 +112,29 @@ fn remote_point_fallback() -> Result<()> {
         let outcome: Result<()> = async {
             timeout(Duration::from_secs(10), gates.ready.notified()).await?;
             let id = CollectionId::new(state_key.clone(), StateType::Application, name);
-            let mut search = async || -> Result<()> {
-                let _exclusive = gates.stripe(&key).write().await;
+            let mut search = async || -> Result<Bytes> {
                 let request = strict.query(key.clone(), Bytes::from_static(b"length"));
                 let (answer, handled) = tokio::join!(request, answer_length(&mut inbox, &key));
                 handled?;
-                assert_eq!(answer?, "5");
-                Ok(())
+                Ok(answer?)
             };
-            search().await?;
+            let busy = gates.stripe(&key).write().await;
+            assert_eq!(search().await?, "5");
+            drop(busy);
             ensure!(matches!(
                 cache.get::<Values>(&id, value_cell().as_ref()).await?,
                 CacheRead::Miss
             ));
-            ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
+            assert_eq!(search().await?, "5");
             ensure!(matches!(
                 cache.get::<Values>(&id, value_cell().as_ref()).await?,
                 CacheRead::Hit(_)
             ));
-            search().await?;
+            checks.mark(&key).await?;
+            ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
             let dispatch = gates.stripe(&key).read().await;
             ensure!(strict.get(key.clone()).await.is_err());
+            assert_eq!(search().await?, "5");
             owner_commit_cell(
                 cell,
                 &registry,
@@ -150,6 +148,7 @@ fn remote_point_fallback() -> Result<()> {
             )
             .await?;
             drop(dispatch);
+            assert_eq!(search().await?, "0");
             ensure!(standalone.get(key.clone()).await? == Some(Value::from("old")));
             ensure!(reader.get(key.clone()).await?.is_none());
             ensure!(!strict.contains(key.clone()).await?);

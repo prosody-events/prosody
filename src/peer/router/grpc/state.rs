@@ -6,10 +6,10 @@ use crate::state::backend::AdmissionChecks;
 use crate::state::cached::Cached;
 use crate::state::cassandra::{CassandraCellResources, CassandraStore};
 use crate::state::cell::{Presence, Projection, Values};
-use crate::state::cell_key::CellRef;
+use crate::state::cell_key::{CellKey, CellRef, Coordinate};
 use crate::state::fjall::{CacheRead, MarkerCheckSet};
 use crate::state::registry::CollectionDefRegistry;
-use crate::state::store::CellRead;
+use crate::state::store::{CellRead, CellStore};
 use crate::state::{CollectionId, Section, StateKey, StateName, StateType};
 use crate::state_reader::CommittedCellSource;
 use bytes::Bytes;
@@ -48,6 +48,7 @@ pub struct OwnerQuery {
     /// The caller's request bytes.
     pub request: Bytes,
     owner: Weak<Owner>,
+    queue: mpsc::Sender<Job>,
     id: CollectionId,
     reply: Reply,
 }
@@ -58,23 +59,27 @@ impl OwnerQuery {
         (&self.id.state_key().key, self.id.name().as_str())
     }
 
-    /// Read a raw cell without a dispatch lock. Never fill the cache across a
-    /// concurrent write.
+    /// Read one raw cell. Only a cache fill needs the dispatch lock.
     ///
     /// # Errors
-    /// Returns an error if the assignment ends or storage fails.
-    pub async fn get(&self, section: i8, coordinate: &[u8]) -> Result<Option<Bytes>, Status> {
+    /// Returns an error if the assignment ends, the queue fills or storage
+    /// fails.
+    pub async fn get(&self, cell: CellKey) -> Result<Option<Bytes>, Status> {
         let owner = self.owner.upgrade().ok_or_else(unavailable)?;
-        let cell = CellRef {
-            section: Section::new(section),
-            coordinate,
-        };
         if let Some(cache) = owner.cell.slot.active()
-            && let Ok(CacheRead::Hit((value, _))) = cache.get::<Values>(&self.id, cell).await
+            && let Ok(CacheRead::Hit((value, _))) =
+                cache.get::<Values>(&self.id, cell.as_ref()).await
         {
             return Ok(value.into_inner());
         }
-        owner.project::<Values>(&self.id, cell, false).await
+
+        // The assignment finishes the fill even if the caller cancels the
+        // query.
+        let (reply, rx) = oneshot::channel();
+        self.queue
+            .try_send((self.id.clone(), cell, Read::Query, reply))
+            .map_err(|_| unavailable())?;
+        Ok(rx.await.map_err(|_| unavailable())??.value)
     }
 
     /// Send the result if the caller still waits.
@@ -88,7 +93,13 @@ impl OwnerQuery {
 
 type Assignment = (mpsc::Sender<Job>, Weak<Owner>);
 type Reply = oneshot::Sender<Result<ReadResponse, Status>>;
-type Job = (ReadRequest, Reply);
+type Job = (CollectionId, CellKey, Read, Reply);
+
+enum Read {
+    Presence,
+    Value,
+    Query,
+}
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Owners {
@@ -116,19 +127,34 @@ impl state_service_server::StateService for Owners {
             .get(&token)
             .cloned()
             .ok_or_else(unavailable)?;
+        let active = owner.upgrade().ok_or_else(unavailable)?;
+        let id = active.collection(point.key, point.name)?;
         if let Some(request) = point.query {
             let inbox = self.inbox.as_ref().ok_or_else(unavailable)?;
-            let active = owner.upgrade().ok_or_else(unavailable)?;
-            let id = active.collection(point.key, point.name)?;
+
             let query = OwnerQuery {
                 request,
+                queue: queue.clone(),
                 owner,
                 id,
                 reply,
             };
             inbox.try_send(query).map_err(|_| unavailable())?;
         } else {
-            queue.try_send((point, reply)).map_err(|_| unavailable())?;
+            let section =
+                i8::try_from(point.section).map_err(|_| Status::invalid_argument("section"))?;
+            let cell = CellKey {
+                section: Section::new(section),
+                coordinate: Coordinate::from_bytes(point.coordinate),
+            };
+            let read = if point.presence {
+                Read::Presence
+            } else {
+                Read::Value
+            };
+            queue
+                .try_send((id, cell, read, reply))
+                .map_err(|_| unavailable())?;
         }
         tokio::select! {
             biased;
@@ -194,9 +220,9 @@ impl Owner {
                         }
                     }
                 }
-                Some((point, reply)) = rx.recv() => {
+                Some((id, cell, read, reply)) = rx.recv() => {
                     if !reply.is_closed() {
-                        let result = this.read(&reads, point).await;
+                        let result = this.read(&reads, &id, cell.as_ref(), read).await;
                         if *phase.borrow() == ShutdownPhase::Running {
                             drop(reply.send(result));
                         }
@@ -219,43 +245,56 @@ impl Owner {
         ))
     }
 
-    async fn read(&self, reads: &Reads, point: ReadRequest) -> Result<ReadResponse, Status> {
-        let id = self.collection(point.key, point.name)?;
+    async fn read(
+        &self,
+        reads: &Reads,
+        id: &CollectionId,
+        cell: CellRef<'_>,
+        read: Read,
+    ) -> Result<ReadResponse, Status> {
         let key = &id.state_key().key;
-        let cell = CellRef {
-            section: Section::new(
-                i8::try_from(point.section).map_err(|_| Status::invalid_argument("section"))?,
-            ),
-            coordinate: &point.coordinate,
+        let guard = reads.stripe(key).try_write();
+        let cacheable = match guard {
+            Err(_) if matches!(read, Read::Query) => false,
+            Err(_) => return Err(unavailable()),
+            Ok(_) if self.checks.contains(key).await.map_err(|_| unavailable())? => true,
+            Ok(_) if matches!(read, Read::Query) => {
+                let markers = self
+                    .cell
+                    .marker_state(id)
+                    .await
+                    .map_err(|_| unavailable())?;
+                markers.staged.is_none()
+            }
+            Ok(_) => false,
         };
-        let _guard = reads.stripe(key).try_write().map_err(|_| unavailable())?;
-        let admitted = self.checks.contains(key).await.map_err(|_| unavailable())?;
-        let value = if point.presence {
-            self.project::<Presence>(&id, cell, admitted)
+        let value = match read {
+            Read::Presence => self
+                .project::<Presence>(id, cell, cacheable)
                 .await?
-                .map(|()| Bytes::new())
-        } else {
-            self.project::<Values>(&id, cell, admitted).await?
+                .map(|()| Bytes::new()),
+            Read::Value | Read::Query => self.project::<Values>(id, cell, cacheable).await?,
         };
+        drop(guard);
         Ok(ReadResponse {
             value,
             result: None,
         })
     }
 
-    // Before admission, only the standalone evidence read can resolve a prior
-    // owner's stage.
+    // A staged section clear can hide a resolved row before admission.
+    // Use the evidence reader until the owner resolves that stage.
     async fn project<P: Projection>(
         &self,
         id: &CollectionId,
         cell: CellRef<'_>,
-        admitted: bool,
+        cacheable: bool,
     ) -> Result<Option<P::Payload>, Status>
     where
         Cached<CassandraStore>: CellRead<P>,
         CassandraCellResources: CommittedCellSource<P>,
     {
-        if admitted {
+        if cacheable {
             Ok(CellRead::<P>::read(&self.cell, id, cell)
                 .await
                 .map_err(|_| unavailable())?
