@@ -13,7 +13,6 @@ use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, SegmentId, SegmentVersion, StoredSegment, TriggerStore};
 use futures::Stream;
-use smallvec::SmallVec;
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -204,16 +203,16 @@ where
         self.operations.current_trigger(key, time, timer_type).await
     }
 
-    #[instrument(level = "debug", skip(self, trigger), err(level = "warn"))]
+    #[instrument(level = "debug", skip(self, trigger, replaced), err(level = "warn"))]
     async fn replace(
         &self,
         trigger: Trigger,
-    ) -> Result<SmallVec<[CompactDateTime; 1]>, Self::Error> {
+        replaced: &mut (impl Extend<CompactDateTime> + Send),
+    ) -> Result<(), Self::Error> {
         let slab = Slab::from_time(self.slab_size(), trigger.time);
-        let ((), replaced) = try_join!(
-            self.operations.insert_slab_trigger(slab, trigger.clone()),
-            self.operations.clear_and_schedule_key(trigger),
-        )?;
-        Ok(replaced)
+        let slab_row = self.operations.insert_slab_trigger(slab, trigger.clone());
+        let key_row = self.operations.clear_and_schedule_key(trigger, replaced);
+        try_join!(slab_row, key_row)?;
+        Ok(())
     }
 }

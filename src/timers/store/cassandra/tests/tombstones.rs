@@ -170,7 +170,9 @@ async fn replay(store: &CassandraTriggerStore, trace: Vec<Step>) -> Result<bool>
                 times.remove(&at.into());
             }
             Action::Reschedule(at) => {
-                store.clear_and_schedule_key(trigger(at)).await?;
+                store
+                    .clear_and_schedule_key(trigger(at), &mut Vec::new())
+                    .await?;
                 *times = BTreeSet::from([at.into()]);
             }
             Action::Clear => {

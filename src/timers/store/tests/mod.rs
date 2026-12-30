@@ -20,6 +20,8 @@ pub mod common;
 pub mod contention;
 /// Tests for operations spanning multiple slabs.
 pub mod cross_slab;
+/// A memory store whose calls fail or stall.
+pub(crate) mod faulty;
 /// Property-based tests for the high-level dual-index trigger operations.
 pub mod prop_high_level;
 /// Property-based tests for key trigger table operations.
