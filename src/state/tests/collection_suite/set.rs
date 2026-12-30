@@ -115,10 +115,10 @@ async fn run_set_trace(
 /// Check duplicates and absent keys in batches that can span storage requests.
 #[quickcheck]
 fn prop_set_batch(input: MapGetManyInput, constraints: StreamConstraints) -> Result<()> {
-    TEST_RUNTIME.block_on(assert_batch(&input, constraints))
+    TEST_RUNTIME.block_on(assert_batch(input, constraints))
 }
 
-async fn assert_batch(input: &MapGetManyInput, constraints: StreamConstraints) -> Result<()> {
+async fn assert_batch(input: MapGetManyInput, constraints: StreamConstraints) -> Result<()> {
     let cells = MemoryCells::new();
     let dedup = MemoryDeduplicationStore::default();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("batch"));
@@ -129,7 +129,7 @@ async fn assert_batch(input: &MapGetManyInput, constraints: StreamConstraints) -
     let session = make_session(&cells, &dedup, &registry, &state_key, event);
     let handle = descriptor.bind(&session)?;
     let mut model = BTreeSet::new();
-    for &(member, _) in &input.entries {
+    for (member, _) in input.entries {
         handle.insert(&member).await?;
         model.insert(member);
     }
