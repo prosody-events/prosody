@@ -1,9 +1,8 @@
 //! The dedup filter on the run path, and the fold of the run's calls.
 //!
-//! The filter reads every id of the run. A seen id splits the run, so each
-//! record meets the single-event filter alone. A store read error also
-//! splits the run, and each record then meets the single-event filter, which
-//! returns the error.
+//! A known ID or read error splits a live run. A reload checks the head
+//! alone. A known head retires without another call. A later known or
+//! unreadable ID ends the prefix before that record.
 //!
 //! The fold calls the inner handler once for each record, in offset order,
 //! on one session. Between two calls, the session merges the writes of the
@@ -97,12 +96,10 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        if seen(run, &self.store).await {
-            return RunOutcome::Split(SplitCause::Dedup, Vec::new());
+        if let Some(stop) = filter(run, &self.store).await {
+            return stop;
         }
-        if run.draining() && matches!(run.demand(0), DemandType::Failure { .. }) {
-            return RunOutcome::Abandoned(Vec::new());
-        }
+        let reload = matches!(run.demand(0), DemandType::Failure { .. });
         let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
             return RunOutcome::Split(SplitCause::NoSession, Vec::new());
         };
@@ -131,8 +128,7 @@ where
                 return halted(&self.inner, context.clone(), halt, vec![Ok(output)]).await;
             }
         };
-        if matches!(run.demand(0), DemandType::Failure { .. }) && cut_before(run, 1, gate).is_none()
-        {
+        if reload && cut_before(run, 1, gate).is_none() {
             extend(run, tail.await, &self.store).await;
             gate.extend_run(&run.ids);
         }
@@ -182,6 +178,8 @@ where
             ended @ Err(_) => {
                 let halt = if abandons(&ended) {
                     Halt::Abandon
+                } else if reload && run.calls == 1 {
+                    Halt::Split(SplitCause::CallFailed)
                 } else {
                     Halt::Split(SplitCause::EndFailed)
                 };
@@ -201,13 +199,27 @@ where
     }
 }
 
-/// Check the live run or the head of a reload before the first call.
-async fn seen<P>(run: &RunRecords<P>, store: &impl DeduplicationStore) -> bool {
+async fn filter<P, O, E>(
+    run: &RunRecords<P>,
+    store: &impl DeduplicationStore,
+) -> Option<RunOutcome<Option<O>, DeduplicationError<E>>> {
+    if matches!(run.demand(0), DemandType::Failure { .. }) {
+        return match store.exists(run.ids.head()).await {
+            Ok(true) => Some(RunOutcome::ended(None, Vec::new(), None, None)),
+            Err(error) => {
+                let error = DeduplicationError::Store(Box::new(error));
+                Some(RunOutcome::Split(SplitCause::CallFailed, vec![Err(error)]))
+            }
+            Ok(false) if run.draining() => Some(RunOutcome::Abandoned(Vec::new())),
+            Ok(false) => None,
+        };
+    }
     stream::iter(run.ids.iter())
         .map(|id| cooperative(store.exists(id)))
         .buffer_unordered(run.records.len())
         .any(|exists| ready(!matches!(exists, Ok(false))))
         .await
+        .then(|| RunOutcome::Split(SplitCause::Dedup, Vec::new()))
 }
 
 /// A repeated or unverified id ends the prefix. The next timer checks it alone.

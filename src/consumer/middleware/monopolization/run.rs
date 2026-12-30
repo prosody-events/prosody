@@ -28,7 +28,12 @@ where
         C: EventContext<Payload = Self::Payload>,
     {
         let tp_key = TopicPartitionKey::new(self.topic, self.partition, run.key().clone());
-        if self.usage(&tp_key, Instant::now()).is_some() {
+        let now = Instant::now();
+        if run.calls == 1 {
+            if let Some(error) = self.check_monopolization(&tp_key, now) {
+                return RunOutcome::Split(SplitCause::CallFailed, vec![Err(error)]);
+            }
+        } else if self.usage(&tp_key, now).is_some() {
             return RunOutcome::Split(SplitCause::Monopolized, Vec::new());
         }
 

@@ -401,7 +401,26 @@ where
         self.sender
             .message_dispatched(key.clone(), offset, demand, self.source.clone());
 
-        match self.call_record(context.clone(), record, demand).await {
+        let span = record.span();
+        let _guard = match &record {
+            ConsumerRecord::Message(message) => message.process_scope(),
+            ConsumerRecord::Excise(message) => message.process_scope(),
+        };
+        let result = match record {
+            ConsumerRecord::Message(message) => {
+                self.handler
+                    .on_message(context.clone(), message, demand)
+                    .instrument(span)
+                    .await
+            }
+            ConsumerRecord::Excise(message) => {
+                self.handler
+                    .on_excise(context.clone(), message, demand)
+                    .instrument(span)
+                    .await
+            }
+        };
+        match result {
             Ok(output) => {
                 emit(TimerEventType::Succeeded {
                     demand_type: demand,
@@ -423,31 +442,6 @@ where
                     exception: format!("{error:?}").into_boxed_str(),
                 });
                 self.handle_retry_failure(&context, key, offset, retry_count, demand, error)
-                    .await
-            }
-        }
-    }
-
-    pub(super) async fn call_record<C: EventContext<Payload = T::Payload>>(
-        &self,
-        context: C,
-        record: ConsumerRecord<T::Payload>,
-        demand: DemandType,
-    ) -> Result<T::Output, T::Error> {
-        let span = record.span();
-        match record {
-            ConsumerRecord::Message(message) => {
-                let _guard = message.process_scope();
-                self.handler
-                    .on_message(context, message, demand)
-                    .instrument(span)
-                    .await
-            }
-            ConsumerRecord::Excise(message) => {
-                let _guard = message.process_scope();
-                self.handler
-                    .on_excise(context, message, demand)
-                    .instrument(span)
                     .await
             }
         }

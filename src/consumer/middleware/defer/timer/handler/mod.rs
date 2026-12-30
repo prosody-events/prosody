@@ -265,15 +265,12 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        match self.store.is_deferred(run.key()).await {
-            Ok(None) => {
-                let context =
-                    TimerDeferContext::new(context, self.store.clone(), run.key().clone());
-                let ran = self.handler.on_run(context, run, tail).await;
-                ran.map(TimerDeferOutput::Inner, DeferError::Handler)
-            }
-            _ => RunOutcome::Split(SplitCause::Deferred, Vec::new()),
+        if run.calls > 1 && !matches!(self.store.is_deferred(run.key()).await, Ok(None)) {
+            return RunOutcome::Split(SplitCause::Deferred, Vec::new());
         }
+        let context = TimerDeferContext::new(context, self.store.clone(), run.key().clone());
+        let ran = self.handler.on_run(context, run, tail).await;
+        ran.map(TimerDeferOutput::Inner, DeferError::Handler)
     }
 
     fn abort_alert(&self) -> Option<&RetryAlert> {

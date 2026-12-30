@@ -11,7 +11,7 @@ use crate::consumer::middleware::run::{
     FailedCall, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, SplitCause, Tail,
 };
 use crate::consumer::middleware::{
-    Many, One, Settlement, abandon, abort, recovery_owns, settle, settle_with, split,
+    Many, One, abandon, abort, recovery_owns, settle, settle_with, split,
 };
 use crate::coordinator::Transactional;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert, log_at};
@@ -100,23 +100,8 @@ where
         if attempt.limit > 1 && attempt.before.is_none() {
             emit(TimerEventType::Dispatched { demand_type });
         }
-        let result = if attempt.limit == 1 {
-            let call = self.call_record(context.clone(), run.records[0].clone(), demand_type);
-            match call.await {
-                Ok(output) => RunOutcome::ended(output, Vec::new(), None, None),
-                Err(error)
-                    if error.classify_error() == ErrorCategory::Terminal
-                        || (error.classify_error() == ErrorCategory::Permanent
-                            && T::settlement(Err(&error)) == Settlement::Bypassed) =>
-                {
-                    RunOutcome::Abandoned(vec![Err(error)])
-                }
-                Err(error) => RunOutcome::Split(SplitCause::CallFailed, vec![Err(error)]),
-            }
-        } else {
-            let tail = tail(self, &key, offset, attempt, self.identity());
-            self.handler.on_run(context.clone(), &mut run, tail).await
-        };
+        let tail = tail(self, &key, offset, attempt, self.identity());
+        let result = self.handler.on_run(context.clone(), &mut run, tail).await;
         context.uncancel();
         let error = match &result {
             RunOutcome::Ended(outputs, _) => outputs.discarded.as_ref(),
@@ -238,8 +223,8 @@ where
                 }),
             )
         }
-        RunOutcome::Split(_, calls) => (calls, None),
-        RunOutcome::Abandoned(calls) => {
+        RunOutcome::Split(_, calls) if run.calls > 1 => (calls, None),
+        RunOutcome::Abandoned(calls) | RunOutcome::Split(_, calls) => {
             abandon(&handler.handler, context, abort([timer], calls)).await;
             return None;
         }
