@@ -60,7 +60,7 @@ cassandra_queries! {
         /// UNLOGGED BATCH — Remove the prefix and set the next head and its count.
         batch_complete_retry: (
             "BEGIN UNLOGGED BATCH \
-             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset >= ? AND offset <= ?; \
+             DELETE FROM $keyspace.{} WHERE segment_id = ? AND key = ? AND offset <= ?; \
              UPDATE $keyspace.{} USING TTL ? SET next_offset = ?, retry_count = ? WHERE segment_id = ? AND key = ?; \
              APPLY BATCH",
             TABLE_DEFERRED_OFFSETS, TABLE_DEFERRED_OFFSETS

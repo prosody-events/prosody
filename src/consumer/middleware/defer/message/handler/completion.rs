@@ -10,9 +10,8 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::loader::MessageLoader;
 use crate::{Key, Offset};
 
-/// The prefix to remove when a reload commits. A single call removes
-/// it in its commit hook. A run waits for settlement of all its calls.
-/// An abandoned attempt leaves every entry in the queue.
+/// A reload removes this prefix after its source commits and before
+/// the inner hooks run. An abandoned attempt keeps the entire queue.
 #[derive(Debug)]
 pub struct Completion {
     key: Key,
@@ -46,22 +45,16 @@ impl Completion {
         D: DeferralDecider,
         C: EventContext<Payload = T::Payload>,
     {
-        let Self {
-            key,
-            offset,
-            last,
-            retry,
-        } = self;
-        if let Err(error) = handler.dequeue(context, &key, offset, last, retry).await {
-            warn!(
-                key = %key,
-                offset = offset,
-                topic = %handler.topic,
-                partition = handler.partition,
-                "Prosody cannot remove a completed deferred message from its queue: {error:#}. \
-                 The retry timer fires again, the dedup filter skips the message, and Prosody \
-                 removes it then."
-            );
+        if context.is_shutdown() {
+            return;
+        }
+        let key = &self.key;
+        if let Err(error) = handler
+            .dequeue(context, key, self.offset, self.last, self.retry)
+            .await
+        {
+            warn!(%key, offset = self.offset, topic = %handler.topic, partition = handler.partition,
+                "Prosody cannot remove the deferred prefix. The retry timer covers it. {error:#}");
         }
     }
 }

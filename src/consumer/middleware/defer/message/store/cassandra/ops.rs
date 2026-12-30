@@ -110,7 +110,6 @@ impl MessageDeferStore for CassandraMessageDeferStore {
                     (
                         &segment_id,
                         key.as_ref(),
-                        offset,
                         last,
                         ttl,
                         next_offset,

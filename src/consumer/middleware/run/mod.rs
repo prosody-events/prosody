@@ -149,11 +149,11 @@ pub(crate) enum SplitCause {
     RepeatedId,
 }
 
-/// A timer retries a shorter prefix only when the last call could not
-/// discard its batch work. The failed offset strictly decreases.
+/// Use ordinary dispatch for a stack without reloads. A split retries the
+/// head alone. A failed later call sets a smaller upper bound.
 pub(crate) enum Replay<U> {
     Single(U),
-    Shorter(U, FailedCall),
+    Retry(U, Option<FailedCall>),
 }
 
 #[derive(Clone, Copy)]
@@ -409,18 +409,11 @@ impl<O, E> RunOutcome<O, E> {
                 .collect()
         };
         match self {
-            Self::Ended(
+            Self::Ended(outputs, stop) => RunOutcome::Ended(
                 Outputs {
-                    first,
-                    rest,
-                    discarded,
-                },
-                stop,
-            ) => RunOutcome::Ended(
-                Outputs {
-                    first: ok(first),
-                    rest: rest.into_iter().map(ok).collect(),
-                    discarded: discarded.map(err),
+                    first: ok(outputs.first),
+                    rest: outputs.rest.into_iter().map(ok).collect(),
+                    discarded: outputs.discarded.map(err),
                 },
                 stop,
             ),

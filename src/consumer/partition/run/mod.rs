@@ -347,7 +347,7 @@ fn repeats(ids: &RunIds) -> bool {
 }
 
 /// Report the terminal failure against the record whose call failed.
-pub(crate) fn log_abandoned<P, O, E: ClassifyError + Error>(
+fn log_abandoned<P, O, E: ClassifyError + Error>(
     alert: &RetryAlert,
     run: &RunRecords<P>,
     ran: &RunOutcome<O, E>,

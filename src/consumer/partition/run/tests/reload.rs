@@ -80,7 +80,12 @@ async fn prefix(
     let mut count = 0;
     let retry = TimerType::DeferredMessage;
     let width = failure.map_or(capacity.min(limit), |_| 2);
-    for chunk in once(&offsets[..0]).chain(offsets.chunks(width)) {
+    let empty = &offsets[..0];
+    for chunk in once(empty).chain(offsets.chunks(width)).chain(once(empty)) {
+        if count == offsets.len() {
+            // A crash left the last entry in the queue after its ID committed.
+            queue.defer_first_message(&key, 42).await?;
+        }
         // CompactDateTime uses wall time. Move the retry into an owned slab.
         let request = TimerRequest::new(key.clone(), past, retry, Span::current());
         timers.clear_and_schedule(request).await?;

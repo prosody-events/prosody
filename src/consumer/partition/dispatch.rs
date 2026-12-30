@@ -263,8 +263,12 @@ pub(super) async fn process_reload<T, S, M, P>(
         (timer, single) = match replay {
             None => return,
             Some(Replay::Single(timer)) => (timer, true),
-            Some(Replay::Shorter(timer, failed)) => {
-                attempt.before = Some(failed);
+            Some(Replay::Retry(timer, bound)) => {
+                if bound.is_some() {
+                    attempt.before = bound;
+                } else {
+                    attempt.limit = 1;
+                }
                 (timer, false)
             }
         };

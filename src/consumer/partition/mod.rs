@@ -56,7 +56,6 @@ use runtime::handle_messages;
 
 pub(crate) use assignment::Assignment;
 pub(crate) use keyed::{Run, RunBuf, Runs, Singles};
-pub(crate) use run::log_abandoned;
 pub(crate) use strategy::Strategy;
 
 #[cfg(test)]
