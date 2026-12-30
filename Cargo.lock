@@ -3114,7 +3114,7 @@ dependencies = [
 [[package]]
 name = "scc"
 version = "3.9.9"
-source = "git+https://github.com/hadronzoo/scalable-concurrent-containers?branch=tree-stable-entries#8ec20476b930401b41868221bc99783f3c956ecc"
+source = "git+https://github.com/hadronzoo/scalable-concurrent-containers?rev=8ec20476b930401b41868221bc99783f3c956ecc#8ec20476b930401b41868221bc99783f3c956ecc"
 dependencies = [
  "saa",
  "sdd",
