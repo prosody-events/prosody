@@ -125,8 +125,6 @@ impl DirtyVal {
 /// per partition.
 #[derive(Debug, Default)]
 pub struct Layer {
-    /// The buffered cells.
-    ///
     /// Invariant: each [`Bytes`] in this tree, in a key or a value, is a clone.
     /// The first clone of a [`Bytes`] can allocate its reference count. A leaf
     /// split copies entries bit for bit, so the count must exist before the
