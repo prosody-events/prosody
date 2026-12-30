@@ -375,7 +375,7 @@ async fn test_provider_creates_independent_stores() -> Result<()> {
     assert!(cached_a.is_some(), "store A cache should have Inline(t1)");
     let cached_a_state = cached_a.as_ref().map(|h| h.try_lock().map(|g| g.clone()));
     assert!(
-        matches!(&cached_a_state, Some(Ok(TimerState::Inline(timer))) if timer.time == t1),
+        matches!(&cached_a_state, Some(Ok(Some(TimerState::Inline(timer)))) if timer.time == t1),
         "store A cache should have Inline(t1), got {cached_a_state:?}"
     );
 
@@ -393,7 +393,7 @@ async fn test_provider_creates_independent_stores() -> Result<()> {
     assert!(warm_b.is_some(), "store B cache should be warm after read");
     let warm_b_state = warm_b.as_ref().map(|h| h.try_lock().map(|g| g.clone()));
     assert!(
-        matches!(&warm_b_state, Some(Ok(TimerState::Inline(t))) if t.time == t1),
+        matches!(&warm_b_state, Some(Ok(Some(TimerState::Inline(t)))) if t.time == t1),
         "store B cache should be warm after read, got {warm_b_state:?}"
     );
 

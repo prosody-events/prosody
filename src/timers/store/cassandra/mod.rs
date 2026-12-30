@@ -36,6 +36,12 @@ use scylla::statement::prepared::PreparedStatement;
 use state::{CachedState, StateCacheKey};
 use std::sync::Arc;
 use tracing::instrument;
+#[cfg(test)]
+use {
+    scylla::errors::ExecutionError,
+    std::sync::atomic::{AtomicBool, Ordering},
+    std::time::Duration,
+};
 
 mod error;
 mod mutators;
@@ -77,10 +83,13 @@ pub struct CassandraTriggerStore {
     /// - `Overflow` — >1 timers, stored in clustering rows
     /// - `Absent` — 0 timers (post-V3: all states including Absent are cached)
     ///
-    /// Cache miss → `resolve_state` reads only the requested type via
-    /// `fetch_state` (single map-entry query) and caches the result.
+    /// Cache miss → `take_state` reads only the requested type via
+    /// `fetch_state` (single map-entry query).
     #[educe(Debug(ignore))]
     pub(super) state_cache: Arc<Cache<StateCacheKey, CachedState>>,
+    /// Makes the next write fail after Cassandra applied it.
+    #[cfg(test)]
+    pub(super) lose_reply: Arc<AtomicBool>,
 }
 
 #[expect(
@@ -106,12 +115,7 @@ impl CassandraTriggerStore {
     ) -> Result<Self, CassandraTriggerStoreError> {
         let queries = Arc::new(Queries::new(store.session(), keyspace).await?);
 
-        Ok(Self {
-            store,
-            queries,
-            segment,
-            state_cache: state::new_state_cache(),
-        })
+        Ok(Self::with_shared(store, queries, segment))
     }
 
     /// Creates a store using pre-existing shared resources and a fresh cache.
@@ -128,6 +132,8 @@ impl CassandraTriggerStore {
             queries,
             segment,
             state_cache: state::new_state_cache(),
+            #[cfg(test)]
+            lose_reply: Arc::default(),
         }
     }
 
@@ -155,6 +161,11 @@ impl CassandraTriggerStore {
         params: impl SerializeRow,
     ) -> Result<(), CassandraTriggerStoreError> {
         self.store.execute_unpaged_discard(query, params).await?;
+        #[cfg(test)]
+        if self.lose_reply.swap(false, Ordering::Relaxed) {
+            let lost = ExecutionError::RequestTimeout(Duration::ZERO);
+            return Err(CassandraStoreError::from(lost).into());
+        }
         Ok(())
     }
 

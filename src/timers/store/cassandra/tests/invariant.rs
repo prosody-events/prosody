@@ -1,7 +1,7 @@
 //! The timer state invariant over random operation sequences.
 
 use super::super::CassandraTriggerStore;
-use super::super::TimerState;
+use super::super::{CassandraTriggerStoreError, TimerState};
 use crate::Key;
 use crate::cassandra::CassandraStore;
 use crate::test_util::TEST_RUNTIME;
@@ -14,7 +14,10 @@ use crate::timers::store::tests::prop_key_triggers::{KeyTriggerOperation, KeyTri
 use crate::timers::test_support::test_segment;
 use crate::tracing::init_test_logging;
 use color_eyre::Result;
-use std::collections::HashMap;
+use color_eyre::eyre::ensure;
+use std::collections::{BTreeSet, HashMap};
+use std::iter::repeat;
+use std::sync::atomic::Ordering;
 use strum::VariantArray;
 
 /// Property test verifying the timer state invariant:
@@ -25,13 +28,15 @@ use strum::VariantArray;
 /// - **0 timers** → state must be `Absent`.
 ///
 /// Applies a random sequence of operations then inspects every
-/// `(key, timer_type)` combination against the reference model.
+/// `(key, timer_type)` combination against the reference model. A write can
+/// lose its reply: it changes the row, but its caller gets an error. The
+/// operations after it must still see the change.
 #[test]
 fn test_prop_timer_state_invariant() {
     use quickcheck::{QuickCheck, TestResult};
     use tracing::Instrument;
 
-    fn prop(input: KeyTriggerTestInput) -> TestResult {
+    fn prop(input: KeyTriggerTestInput, lost: Vec<bool>) -> TestResult {
         let runtime = &*TEST_RUNTIME;
         let span = tracing::Span::current();
 
@@ -49,9 +54,9 @@ fn test_prop_timer_state_invariant() {
             Err(e) => return TestResult::error(format!("Failed to create store: {e:?}")),
         };
 
-        match runtime
-            .block_on(async { prop_timer_state_invariant(&store, input).await }.instrument(span))
-        {
+        match runtime.block_on(
+            async { prop_timer_state_invariant(&store, input, lost).await }.instrument(span),
+        ) {
             Ok(()) => TestResult::passed(),
             Err(e) => TestResult::error(format!("{e:?}")),
         }
@@ -60,7 +65,7 @@ fn test_prop_timer_state_invariant() {
     init_test_logging();
     QuickCheck::new()
         .tests(integration_test_count(25))
-        .quickcheck(prop as fn(KeyTriggerTestInput) -> TestResult);
+        .quickcheck(prop as fn(KeyTriggerTestInput, Vec<bool>) -> TestResult);
 }
 
 /// Asserts `current_trigger` matches `expected_tags` for every entry on the
@@ -103,11 +108,12 @@ async fn verify_tags_for_key_type(
 async fn apply_op_and_verify_tags(
     store: &CassandraTriggerStore,
     op: &KeyTriggerOperation,
+    lost: bool,
     expected_tags: &mut HashMap<(Key, TimerType, CompactDateTime), i32>,
 ) -> Result<()> {
     match op {
         KeyTriggerOperation::Insert { trigger } => {
-            store.upsert_key_trigger(trigger.clone()).await?;
+            write(store, lost, store.upsert_key_trigger(trigger.clone())).await?;
             snapshot_tag(
                 store,
                 expected_tags,
@@ -124,20 +130,36 @@ async fn apply_op_and_verify_tags(
             key,
             time,
         } => {
-            store.delete_key_trigger(*timer_type, key, *time).await?;
+            write(
+                store,
+                lost,
+                store.delete_key_trigger(*timer_type, key, *time),
+            )
+            .await?;
             expected_tags.remove(&(key.clone(), *timer_type, *time));
             verify_tags_for_key_type(store, expected_tags, key, *timer_type).await?;
         }
         KeyTriggerOperation::ClearByType { timer_type, key } => {
-            store.clear_key_triggers(*timer_type, key).await?;
+            write(store, lost, store.clear_key_triggers(*timer_type, key)).await?;
             expected_tags.retain(|(k, tt, _), _| !(k == key && *tt == *timer_type));
         }
         KeyTriggerOperation::ClearAllTypes { key } => {
-            store.clear_key_triggers_all_types(key).await?;
+            write(store, lost, store.clear_key_triggers_all_types(key)).await?;
             expected_tags.retain(|(k, ..), _| k != key);
         }
         KeyTriggerOperation::ClearAndSchedule { trigger } => {
-            store.clear_and_schedule_key(trigger.clone()).await?;
+            let replaced =
+                write(store, lost, store.clear_and_schedule_key(trigger.clone())).await?;
+            if let Some(replaced) = replaced {
+                let stored = expected_tags.keys().filter(|(k, tt, time)| {
+                    (k, *tt) == (&trigger.key, trigger.timer_type) && *time != trigger.time
+                });
+                assert_eq!(
+                    replaced.into_iter().collect::<BTreeSet<_>>(),
+                    stored.map(|(.., time)| *time).collect(),
+                    "a replace must report every timer that it removes",
+                );
+            }
             expected_tags.retain(|(k, tt, _), _| !(k == &trigger.key && *tt == trigger.timer_type));
             snapshot_tag(
                 store,
@@ -155,6 +177,22 @@ async fn apply_op_and_verify_tags(
         | KeyTriggerOperation::GetAllTypes { .. } => {}
     }
     Ok(())
+}
+
+/// Runs a write of `store`. A `lost` write runs, but its caller gets an error,
+/// and this returns `None`.
+async fn write<T>(
+    store: &CassandraTriggerStore,
+    lost: bool,
+    write: impl Future<Output = Result<T, CassandraTriggerStoreError>>,
+) -> Result<Option<T>> {
+    store.lose_reply.store(lost, Ordering::Relaxed);
+    let result = write.await;
+    if lost && !store.lose_reply.swap(false, Ordering::Relaxed) {
+        ensure!(result.is_err(), "a lost reply must fail the write");
+        return Ok(None);
+    }
+    Ok(Some(result?))
 }
 
 /// Reads the store's current tag for `(key, timer_type, time)` and
@@ -184,6 +222,7 @@ async fn snapshot_tag(
 async fn prop_timer_state_invariant(
     store: &CassandraTriggerStore,
     input: KeyTriggerTestInput,
+    lost: Vec<bool>,
 ) -> Result<()> {
     use crate::timers::store::tests::prop_key_triggers::KeyTriggerModel;
 
@@ -196,9 +235,10 @@ async fn prop_timer_state_invariant(
     // Apply all operations to both model and store, verifying tags as we go.
     let mut model = KeyTriggerModel::new();
     let mut expected_tags: HashMap<(Key, TimerType, CompactDateTime), i32> = HashMap::new();
-    for op in &input.operations {
+    let lost = lost.into_iter().chain(repeat(false));
+    for (op, lost) in input.operations.iter().zip(lost) {
         model.apply(op);
-        apply_op_and_verify_tags(store, op, &mut expected_tags).await?;
+        apply_op_and_verify_tags(store, op, lost, &mut expected_tags).await?;
     }
 
     // Verify timer state invariant for every (key, timer_type) against the
@@ -206,10 +246,7 @@ async fn prop_timer_state_invariant(
     for key in &model.all_keys() {
         for &timer_type in TimerType::VARIANTS {
             let expected_count = model.get_times(timer_type, key).len();
-            let (handle, _) = store
-                .resolve_state(&store.segment.id, key, timer_type)
-                .await?;
-            let timer_state = handle.lock().await.clone();
+            let timer_state = store.state(key, timer_type).await?;
 
             match expected_count {
                 0 => {

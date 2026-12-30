@@ -6,13 +6,11 @@
 //! store how many timers exist for a key without touching the clustering rows
 //! at all — the common single-timer path never issues a clustering scan.
 //!
-//! The in-memory cache (`CachedState` — an `Arc<AsyncMutex<TimerState>>`)
-//! keeps the resolved state hot between operations and serialises mutations
-//! per `(key, timer_type)`. Callers clone the handle out of the cache before
-//! awaiting the mutex, so no `quick_cache` shard lock is held across an await.
-//! Every state-mutating operation in the trigger store holds this mutex for
-//! its full read-decide-write sequence; that is the only synchronisation
-//! point that makes those operations linearisable against each other.
+//! The in-memory cache keeps the resolved state hot between operations and
+//! orders the operations of each `(key, timer_type)`. An operation takes the
+//! state out of the cache with `take_state`, and puts the new state back when
+//! its write succeeds. Callers clone the handle out of the cache before they
+//! await the lock, so no `quick_cache` shard lock is held across an await.
 
 use crate::Key;
 use crate::timers::TimerType;
@@ -26,7 +24,7 @@ use scylla::serialize::SerializationError;
 use scylla::serialize::value::SerializeValue;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// Cache key for the per-partition timer state cache.
 pub(super) type StateCacheKey = (Key, TimerType);
@@ -51,16 +49,31 @@ pub(super) type PeekedTrigger = (CompactDateTime, HashMap<String, String>, Optio
 /// correctly via the re-created mutex.
 pub(super) const STATE_CACHE_CAPACITY: usize = 8_192;
 
-/// Per-`(key, timer_type)` mutex wrapping the resolved timer state.
+/// The timer state that memory knows for one `(key, timer_type)`, and the lock
+/// that orders its operations. It holds no state when the stored one is not
+/// known.
+pub(super) type CachedState = Arc<AsyncMutex<Option<TimerState>>>;
+
+/// The lock of a [`CachedState`] whose state an operation took.
 ///
-/// Callers obtain the handle via `resolve_state` (which drops `quick_cache`'s
-/// internal shard lock as soon as the `Arc` is cloned), then `.lock().await`
-/// without holding any cache internals across an await. State-mutating
-/// `TriggerOperations` methods hold this mutex from the state read through
-/// the DB write, so concurrent operations on the same `(key, timer_type)`
-/// linearise; operations on different `(key, timer_type)` pairs do not block
-/// each other.
-pub(super) type CachedState = Arc<AsyncMutex<TimerState>>;
+/// The cache holds no state until [`Self::put`]. So a write that fails, or
+/// whose caller stops, never leaves a state that the write made old. The next
+/// operation reads the stored state again.
+#[must_use]
+pub(super) struct StateSlot(OwnedMutexGuard<Option<TimerState>>);
+
+impl StateSlot {
+    /// Locks `cached` and takes out its state, if it holds one.
+    pub(super) async fn take(cached: CachedState) -> (Option<TimerState>, Self) {
+        let mut guard = cached.lock_owned().await;
+        (guard.take(), Self(guard))
+    }
+
+    /// Caches `state`, which the store holds now, and releases the lock.
+    pub(super) fn put(mut self, state: TimerState) {
+        *self.0 = Some(state);
+    }
+}
 
 /// Timer data for a single inlined timer.
 ///

@@ -94,8 +94,7 @@ async fn test_promote_preserves_tag() -> Result<()> {
 #[tokio::test]
 async fn test_clear_all_types_clears_inline_and_overflow() -> Result<()> {
     init_test_logging();
-    let (store, segment_id) =
-        setup_test_store_with_version("clear_all_types", SegmentVersion::V2).await?;
+    let (store, _) = setup_test_store_with_version("clear_all_types", SegmentVersion::V2).await?;
 
     let key: Key = format!("clear-all-{}", Uuid::new_v4()).into();
     let t1 = CompactDateTime::from(1_000_000u32);
@@ -141,9 +140,8 @@ async fn test_clear_all_types_clears_inline_and_overflow() -> Result<()> {
 
     // Verify all types are Absent with no data.
     for &variant in TimerType::VARIANTS {
-        let (handle, _) = store.resolve_state(&segment_id, &key, variant).await?;
         assert_eq!(
-            *handle.lock().await,
+            store.state(&key, variant).await?,
             TimerState::Absent,
             "{variant:?} should be Absent"
         );
@@ -162,7 +160,7 @@ async fn test_clear_all_types_clears_inline_and_overflow() -> Result<()> {
 #[tokio::test]
 async fn test_inline_state_round_trip() -> Result<()> {
     init_test_logging();
-    let (store, segment_id) =
+    let (store, _) =
         setup_test_store_with_version("inline_state_round_trip", SegmentVersion::V1).await?;
 
     let key: Key = format!("inline-test-{}", Uuid::new_v4()).into();
@@ -172,11 +170,8 @@ async fn test_inline_state_round_trip() -> Result<()> {
     let t4 = CompactDateTime::from(4_000_000u32);
 
     // Phase 1: with no data, the state is Absent.
-    let (handle, _) = store
-        .resolve_state(&segment_id, &key, TimerType::Application)
-        .await?;
     assert_eq!(
-        *handle.lock().await,
+        store.state(&key, TimerType::Application).await?,
         TimerState::Absent,
         "phase 1: expected Absent"
     );
@@ -185,10 +180,7 @@ async fn test_inline_state_round_trip() -> Result<()> {
     let trigger1 = Trigger::for_testing(key.clone(), t1, TimerType::Application);
     store.clear_and_schedule_key(trigger1).await?;
 
-    let (handle, _) = store
-        .resolve_state(&segment_id, &key, TimerType::Application)
-        .await?;
-    let state = handle.lock().await.clone();
+    let state = store.state(&key, TimerType::Application).await?;
     assert!(
         matches!(&state, TimerState::Inline(t) if t.time == t1),
         "phase 2: expected Inline(t1), got {state:?}"
@@ -199,10 +191,7 @@ async fn test_inline_state_round_trip() -> Result<()> {
     let trigger2 = Trigger::for_testing(key.clone(), t2, TimerType::Application);
     store.clear_and_schedule_key(trigger2).await?;
 
-    let (handle, _) = store
-        .resolve_state(&segment_id, &key, TimerType::Application)
-        .await?;
-    let state = handle.lock().await.clone();
+    let state = store.state(&key, TimerType::Application).await?;
     assert!(
         matches!(&state, TimerState::Inline(t) if t.time == t2),
         "phase 3: expected Inline(t2), got {state:?}"
@@ -213,11 +202,8 @@ async fn test_inline_state_round_trip() -> Result<()> {
     let trigger3 = Trigger::for_testing(key.clone(), t3, TimerType::Application);
     store.upsert_key_trigger(trigger3).await?;
 
-    let (handle, _) = store
-        .resolve_state(&segment_id, &key, TimerType::Application)
-        .await?;
     assert_eq!(
-        *handle.lock().await,
+        store.state(&key, TimerType::Application).await?,
         TimerState::Overflow,
         "phase 4: expected Overflow after promotion"
     );
@@ -227,10 +213,7 @@ async fn test_inline_state_round_trip() -> Result<()> {
     let trigger4 = Trigger::for_testing(key.clone(), t4, TimerType::Application);
     store.clear_and_schedule_key(trigger4).await?;
 
-    let (handle, _) = store
-        .resolve_state(&segment_id, &key, TimerType::Application)
-        .await?;
-    let state = handle.lock().await.clone();
+    let state = store.state(&key, TimerType::Application).await?;
     assert!(
         matches!(&state, TimerState::Inline(t) if t.time == t4),
         "phase 5: expected Inline(t4), got {state:?}"
@@ -249,11 +232,8 @@ async fn test_inline_state_round_trip() -> Result<()> {
 
     // Phase 7: the DeferredMessage state is still Absent, because each timer
     // type has its own state.
-    let (handle, _) = store
-        .resolve_state(&segment_id, &key, TimerType::DeferredMessage)
-        .await?;
     assert_eq!(
-        *handle.lock().await,
+        store.state(&key, TimerType::DeferredMessage).await?,
         TimerState::Absent,
         "phase 7: DeferredMessage state should be Absent"
     );
@@ -261,11 +241,8 @@ async fn test_inline_state_round_trip() -> Result<()> {
     // Phase 8: clear_key_triggers_all_types resets every timer type.
     store.clear_key_triggers_all_types(&key).await?;
 
-    let (handle, _) = store
-        .resolve_state(&segment_id, &key, TimerType::Application)
-        .await?;
     assert_eq!(
-        *handle.lock().await,
+        store.state(&key, TimerType::Application).await?,
         TimerState::Absent,
         "phase 8: expected Absent after cleanup"
     );
