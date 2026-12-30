@@ -9,8 +9,9 @@
 //! returned [`StateSlot`](super::state::StateSlot) through the DB write. That
 //! makes the read-decide-write sequence linearisable against concurrent
 //! callers on the same `(key, timer_type)`. Read-only stream methods copy the
-//! state and release the lock before any DB I/O: a concurrent transition just
-//! shifts the copy, which is acceptable for a stream.
+//! state and release the lock before they scan the clustering rows: a
+//! concurrent transition just shifts the copy, which is acceptable for a
+//! stream.
 //!
 //! `get_key_triggers_all_types` is the most complex method: it reads the full
 //! `state` map in one query, then merges inline entries (sorted by
