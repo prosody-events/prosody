@@ -15,9 +15,7 @@ use crate::state::collection::{
     WritableStateSession, collection_layout, collection_methods, same_token, spec_matches,
 };
 use crate::state::order_codec::{I64KeyCodec, OrderedKeyCodec};
-use crate::state::{
-    BorrowedKeyQuery, CellBuffer, CollectionKindId, Section, StateName, StoreOutcome,
-};
+use crate::state::{BorrowedKeyQuery, CellBuffer, CollectionKindId, StateName, StoreOutcome};
 use crate::state::{KeyQuery, KeyRead, ReadQuery, ReadSource};
 use educe::Educe;
 use futures::stream::Stream;
@@ -87,7 +85,6 @@ where
     type Cell = Keyed<KC, UnitCodec>;
     type Handle<S: StateSession> = SetHandle<S, KC>;
 
-    const DATA: Section = Self::MEMBERS.section();
     const KIND: CollectionKindId = CollectionKindId::Set;
 
     fn handle<S: StateSession>(collection: Collection<S, Self>) -> SetHandle<S, KC> {

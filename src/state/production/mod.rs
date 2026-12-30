@@ -24,7 +24,7 @@ use std::array;
 use std::sync::Arc;
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
 
 mod transactional;
 
@@ -109,7 +109,7 @@ where
                     phase: assignment.subscribe(),
                     hash: ahash::RandomState::new(),
                     limit: Arc::new(Semaphore::new(256)),
-                    stripes: array::from_fn(|_| RwLock::new(())),
+                    stripes: array::from_fn(|_| Arc::default()),
                     #[cfg(test)]
                     ready: Notify::new(),
                 })

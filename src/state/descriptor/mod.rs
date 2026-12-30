@@ -78,10 +78,12 @@
 //! The two seals cover different things. [`CollectionSpec`] seals cell reach
 //! for kinds. `SealedDescriptor` seals descriptor authorship.
 
+use self::map::KeysetLayout;
 use crate::codec::Codec;
 use crate::state::StateAccessError;
 use crate::state::collection::sealed_spec::SealedSpec;
 use crate::state::collection::{Collection, StateSession};
+use crate::state::order_codec::UnitKey;
 use crate::state::registry::{CollectionDef, ReadCachePolicy, StateVisibility};
 use crate::state::{CollectionKindId, CommitMode, Section, StateType};
 use crate::timers::duration::CompactDuration;
@@ -363,8 +365,6 @@ impl<D> Registered<D> {
 pub trait CollectionSpec: SealedSpec + Sized {
     /// This kind's durable discriminator.
     const KIND: CollectionKindId;
-    /// The section that stores user values or set members.
-    const DATA: Section;
 
     /// The cell type stored in this kind's data cells. The framework reads its
     /// identity tokens off it.
@@ -376,6 +376,21 @@ pub trait CollectionSpec: SealedSpec + Sized {
     /// Mints the handle over the already-validated binding. Infallible: every
     /// check the collection needs happened while the [`Collection`] was built.
     fn handle<S: StateSession>(collection: Collection<S, Self>) -> Self::Handle<S>;
+}
+
+/// Value, map and set collections accept logical point keys.
+/// A deque index depends on the current front of the deque.
+pub trait QueryCollection: CollectionSpec {
+    /// The section that holds values or members.
+    const DATA: Section;
+}
+
+impl<T: CellType<Key = UnitKey>> QueryCollection for ValueKind<T> {
+    const DATA: Section = Self::ENTRIES.section();
+}
+
+impl<L: KeysetLayout> QueryCollection for L {
+    const DATA: Section = L::MEMBERS.section();
 }
 
 /// The one descriptor skeleton every collection kind shares: an interned name,

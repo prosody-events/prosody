@@ -7,7 +7,7 @@ use crate::state::cassandra::{CassandraCellResources, CassandraStore};
 use crate::state::cell::{Presence, Projection, Values};
 use crate::state::cell_key::CellRef;
 use crate::state::descriptor::{
-    BorrowedKeyOf, CellType, CollectionSpec, Descriptor, DescriptorIdentity, StructuralIdentity,
+    BorrowedKeyOf, CellType, Descriptor, DescriptorIdentity, QueryCollection, StructuralIdentity,
 };
 use crate::state::order_codec::OrderedKeyCodec;
 use crate::state::registry::CollectionDefRegistry;
@@ -25,7 +25,7 @@ use std::{
 use tokio::spawn;
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::sync::{RwLock, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{interval, timeout};
 use tonic::{
     Code, Request, Response, Status,
@@ -49,6 +49,29 @@ pub(super) use wire::state_service_server;
 use wire::{ReadRequest, ReadResponse, state_service_client::StateServiceClient};
 
 const DEADLINE: Duration = Duration::from_millis(250);
+/// Reserve time for the server to report overload before the client drops the
+/// route.
+const HANDLER_BUDGET: Duration = Duration::from_millis(200);
+
+/// Only overlapping misses in one query share the stripe. The last fill
+/// releases it, even when the application keeps the query.
+#[derive(Default)]
+struct Fills(Mutex<Weak<OwnedRwLockWriteGuard<()>>>);
+
+impl Fills {
+    fn acquire(&self, stripe: &Arc<RwLock<()>>) -> Option<Arc<OwnedRwLockWriteGuard<()>>> {
+        let mut current = self.0.lock();
+        if let Some(guard) = current.upgrade() {
+            return Some(guard);
+        }
+        let Ok(guard) = stripe.clone().try_write_owned() else {
+            return None;
+        };
+        let guard = Arc::new(guard);
+        *current = Arc::downgrade(&guard);
+        Some(guard)
+    }
+}
 
 /// One ephemeral request for a published collection. Each read can see a
 /// different commit.
@@ -58,6 +81,7 @@ pub struct OwnerQuery {
     owner: Weak<Owner>,
     id: CollectionId,
     identity: StructuralIdentity,
+    fills: Arc<Fills>,
     reply: oneshot::Sender<Bytes>,
 }
 
@@ -73,7 +97,7 @@ impl OwnerQuery {
     /// # Errors
     /// Fails on cancellation, revocation, overload, a descriptor mismatch or a
     /// store error.
-    pub async fn get<L: CollectionSpec>(
+    pub async fn get<L: QueryCollection>(
         &self,
         descriptor: Descriptor<L>,
         key: &BorrowedKeyOf<L::Cell>,
@@ -96,6 +120,7 @@ impl OwnerQuery {
             .map_err(|_| StateAccessError::Unavailable)?;
         let coordinate = <L::Cell as CellType>::Key::encode(key);
         let id = self.id.clone();
+        let fills = self.fills.clone();
         // The task keeps the lock until fjall finishes even if the caller
         // leaves.
         let task = spawn(async move {
@@ -107,12 +132,9 @@ impl OwnerQuery {
             };
             let result = owner
                 .resources
-                .peer_read::<Values>(
-                    &owner.cell,
-                    &id,
-                    cell,
-                    Some(owner.stripe(&id.state_key().key)),
-                )
+                .peer_read::<Values, _, _>(&owner.cell, &id, cell, || {
+                    fills.acquire(owner.stripe(&id.state_key().key))
+                })
                 .await?;
             owner.check()?;
             Ok(result)
@@ -173,13 +195,14 @@ impl state_service_server::StateService for Owners {
                 owner: Arc::downgrade(&owner),
                 id,
                 identity: collection.identity.clone(),
+                fills: Arc::default(),
                 reply,
             };
             inbox.try_send(query).map_err(|_| busy())?;
             let mut phase = owner.phase.clone();
             let bytes = tokio::select! {
                 _ = phase.wait_for(|p| *p != ShutdownPhase::Running) => return Err(unavailable()),
-                reply = timeout(DEADLINE, result) => reply.map_err(|_| busy())?.map_err(|_| busy())?,
+                reply = timeout(HANDLER_BUDGET, result) => reply.map_err(|_| busy())?.map_err(|_| busy())?,
             };
             ReadResponse {
                 result: Some(bytes),
@@ -210,11 +233,11 @@ fn unavailable() -> Status {
     Status::unavailable("partition unavailable")
 }
 
-/// Dispatches share a stripe. One exclusive fill per stripe bounds concurrency.
+/// Dispatches share a stripe. Only one query can fill a stripe at a time.
 pub(crate) struct Owner {
     pub(crate) limit: Arc<Semaphore>,
     pub(crate) phase: watch::Receiver<ShutdownPhase>,
-    pub(crate) stripes: [RwLock<()>; 256],
+    pub(crate) stripes: [Arc<RwLock<()>>; 256],
     pub(crate) hash: ahash::RandomState,
     #[cfg(test)]
     pub(crate) ready: Notify,
@@ -244,12 +267,12 @@ impl Owner {
         };
         let value = if presence {
             self.resources
-                .peer_read::<Presence>(&self.cell, id, cell, None)
+                .peer_read::<Presence, _, _>(&self.cell, id, cell, || Some(()))
                 .await
                 .map(|v| v.map(|()| Bytes::new()))
         } else {
             self.resources
-                .peer_read::<Values>(&self.cell, id, cell, None)
+                .peer_read::<Values, _, _>(&self.cell, id, cell, || Some(()))
                 .await
         }
         .map_err(|_| unavailable())?;
@@ -259,7 +282,7 @@ impl Owner {
         })
     }
 
-    pub(crate) fn stripe(&self, key: &str) -> &RwLock<()> {
+    pub(crate) fn stripe(&self, key: &str) -> &Arc<RwLock<()>> {
         &self.stripes[self.hash.hash_one(key) as usize % self.stripes.len()]
     }
 
@@ -366,7 +389,7 @@ impl Routes {
             StateServiceClient::new(channel).read(point).await
         })
         .await
-        .unwrap_or_else(|_| Err(busy()));
+        .unwrap_or_else(|_| Err(unavailable()));
         if matches!(&reply, Err(error) if matches!(error.code(), Code::Unavailable | Code::Unknown))
             && let Some(token) = used
         {
@@ -374,5 +397,27 @@ impl Routes {
                 .remove_if(&segment, |(_, current)| *current == token);
         }
         reply.map(Response::into_inner)
+    }
+}
+
+#[cfg(test)]
+#[quickcheck_macros::quickcheck]
+fn only_overlapping_misses_share_the_stripe(trace: Vec<bool>) {
+    let stripe = Arc::default();
+    let fills = Fills::default();
+    let mut active = Vec::new();
+    for start in trace {
+        if start {
+            let guard = fills.acquire(&stripe);
+            assert!(guard.is_some());
+            active.push(guard);
+        } else {
+            active.pop();
+        }
+        assert_eq!(stripe.try_read().is_ok(), active.is_empty());
+        assert_eq!(
+            Fills::default().acquire(&stripe).is_some(),
+            active.is_empty()
+        );
     }
 }

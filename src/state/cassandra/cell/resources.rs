@@ -18,7 +18,6 @@ use crate::state_reader::{CellSource, CommittedCellSource};
 use crate::timers::duration::CompactDuration;
 use futures::try_join;
 use std::future::ready;
-use tokio::sync::RwLock;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
 
@@ -76,24 +75,24 @@ impl CassandraCellResources {
     }
 
     /// Bound the Cassandra lookup. A fjall write must finish under the stripe.
-    pub(crate) async fn peer_read<P: CassandraProjection>(
+    pub(crate) async fn peer_read<P: CassandraProjection, G, F: FnOnce() -> Option<G>>(
         &self,
         cache: &Cached<CassandraStore>,
         id: &CollectionId,
         cell: CellRef<'_>,
-        stripe: Option<&RwLock<()>>,
+        acquire: F,
     ) -> Result<Option<P::Payload>, StateAccessError> {
         // Query hits need no stripe. A busy stripe permits an uncached read.
         let mut guard = None;
         let hold = &mut guard;
         let load = || async move {
-            *hold = stripe.map(RwLock::try_write);
+            *hold = acquire();
             let lookup = self.read_committed::<P>(id, cell);
             let mut answer = timeout(Duration::from_millis(250), lookup)
                 .await
                 .map_err(|_| StateAccessError::Unavailable)?
                 .map_err(|e| StateAccessError::store(&e))?;
-            if matches!(hold, Some(Err(_))) {
+            if hold.is_none() {
                 answer.1 = Some(CompactDuration::new(0));
             }
             Ok::<_, StateAccessError>(answer)

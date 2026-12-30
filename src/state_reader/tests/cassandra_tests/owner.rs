@@ -18,7 +18,6 @@ use std::array;
 use std::net::SocketAddr;
 use std::ptr;
 use std::time::Duration;
-use tokio::sync::RwLock;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::time::timeout;
 
@@ -72,7 +71,7 @@ fn make_owner(
         limit: Arc::new(Semaphore::new(256)),
         phase: assignment.subscribe(),
         hash: ahash::RandomState::new(),
-        stripes: array::from_fn(|_| RwLock::new(())),
+        stripes: array::from_fn(|_| Arc::default()),
         ready: Notify::new(),
         segment: key.segment_id,
         resources: backend.cells.clone(),

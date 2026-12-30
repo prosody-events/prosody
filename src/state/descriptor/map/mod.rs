@@ -45,7 +45,7 @@ use crate::state::collection::{
     collection_methods,
 };
 use crate::state::order_codec::{OrderedKeyCodec, UnitKey};
-use crate::state::{CellBuffer, CollectionKindId, Section, StateAccessError, StoreOutcome};
+use crate::state::{CellBuffer, CollectionKindId, StateAccessError, StoreOutcome};
 use educe::Educe;
 use futures::stream::Stream;
 use std::borrow::Borrow;
@@ -69,7 +69,6 @@ where
     type Cell = Keyed<KC, V>;
     type Handle<S: StateSession> = MapHandle<S, KC, V>;
 
-    const DATA: Section = Self::ENTRIES.section();
     const KIND: CollectionKindId = CollectionKindId::Map;
 
     fn handle<S: StateSession>(collection: Collection<S, Self>) -> MapHandle<S, KC, V> {

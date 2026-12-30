@@ -38,7 +38,7 @@ async fn rolled_back_staged_clear_reports_finite_co_expiry() -> Result<()> {
     let cache = test_db::cache("peer_stage")?;
     let owner = Cached::new(cache.clone(), store.clone());
     let answer = resources
-        .peer_read::<Values>(&owner, c.id(), cell.as_ref(), None)
+        .peer_read::<Values, _, _>(&owner, c.id(), cell.as_ref(), || Some(()))
         .await?;
     assert_eq!(answer.as_ref(), Some(&old));
     assert!(
