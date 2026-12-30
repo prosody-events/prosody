@@ -199,33 +199,9 @@ where
         let Some((message, retry_count, _)) = self.load_head(&context, &trigger.key).await? else {
             return Ok(MessageDeferOutput::NoInner);
         };
-        let offset = message.offset();
         let demand = demand_type.retried(retry_count.saturating_add(1));
-
-        match message {
-            ConsumerRecord::Message(message) => {
-                self.retry_deferred_message::<OnMessage, _>(
-                    context,
-                    &trigger,
-                    offset,
-                    retry_count,
-                    demand,
-                    message,
-                )
-                .await
-            }
-            ConsumerRecord::Excise(message) => {
-                self.retry_deferred_message::<OnExcise, _>(
-                    context,
-                    &trigger,
-                    offset,
-                    retry_count,
-                    demand,
-                    message,
-                )
-                .await
-            }
-        }
+        self.retry_deferred_message(context, &trigger, retry_count, demand, message)
+            .await
     }
 
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)

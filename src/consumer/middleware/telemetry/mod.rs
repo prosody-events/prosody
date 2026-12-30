@@ -219,10 +219,14 @@ where
             demand_type,
             self.source.clone(),
         );
+        let offset = record.offset();
         let result = self
             .handler
             .call(context.clone(), record, demand_type)
             .await;
+        if result.is_err() && matches!(demand_type, DemandType::Failure { .. }) {
+            self.message_ended(key.clone(), offset, demand_type, &result);
+        }
         self.handler_ended(key, demand_type, &context, &result);
         result
     }

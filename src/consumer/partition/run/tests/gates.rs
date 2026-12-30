@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
+use color_eyre::eyre::{Report, Result, bail, ensure};
 use futures::future::join;
 use itertools::iproduct;
 use quanta::{Clock, with_clock};
@@ -23,7 +23,6 @@ use crate::consumer::DemandType;
 use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
-use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::timer::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::{MemoryTimerDeferStore, TimerDeferStore};
@@ -55,13 +54,7 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
             handler: fold(Script::one_key(&[Step::Count; 2], 2))?,
             store: store.clone(),
             decider: AlwaysDefer,
-            config: DeferConfiguration::builder()
-                .enabled(true)
-                .base(Duration::from_secs(1))
-                .max_delay(Duration::from_hours(1))
-                .failure_threshold(0.9_f64)
-                .build()
-                .map_err(|error| eyre!("config error: {error}"))?,
+            config: super::defer_config()?,
             topic,
             partition,
             sender: Telemetry::new().partition_sender(topic, partition),

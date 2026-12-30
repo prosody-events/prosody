@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::batch::tests::probe::{Entry, Script as Batch};
-use crate::consumer::middleware::defer::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::message::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::{
@@ -46,18 +45,8 @@ async fn prefix(
     failure: Option<usize>,
 ) -> Result<()> {
     let key = Key::from("k0");
-    let (topic, partition) = (IDENTITY.topic.into(), IDENTITY.partition);
-    let loader = MemoryLoader::with_capacity(capacity);
-    let queue = MemoryMessageDeferStore::new();
     let offsets = [7, 19, 42];
-    for offset in offsets {
-        loader.store_message(topic, partition, offset, key.clone(), Value::Null);
-        if offset == 7 {
-            queue.defer_first_message(&key, offset).await?;
-        } else {
-            queue.defer_additional_message(&key, offset).await?;
-        }
-    }
+    let (loader, queue) = seed(&key, capacity).await?;
     let mut script = Script {
         batch,
         ..Script::one_key(&[Step::Count; 43], limit)
@@ -90,18 +79,20 @@ async fn prefix(
     };
     let mut count = 0;
     let retry = TimerType::DeferredMessage;
-    let width = if failure.is_some() {
-        2
-    } else {
-        capacity.min(limit)
-    };
+    let width = failure.map_or(capacity.min(limit), |_| 2);
     for chunk in once(&offsets[..0]).chain(offsets.chunks(width)) {
         // CompactDateTime uses wall time. Move the retry into an owned slab.
         let request = TimerRequest::new(key.clone(), past, retry, Span::current());
         timers.clear_and_schedule(request).await?;
-        let timer = timeout(Duration::from_secs(60), stream.next())
-            .await?
-            .ok_or_eyre("no retry timer")?;
+        let timer = loop {
+            let pending = timeout(Duration::from_secs(60), stream.next())
+                .await?
+                .ok_or_eyre("no retry timer")?;
+            if pending.trigger().time == past {
+                break pending;
+            }
+            assert!(pending.fire().await.is_none());
+        };
         let process = process_reload(timer, &handler, services, SpanRelation::default(), limit);
         Box::pin(process).await;
         count += chunk.len();
@@ -114,10 +105,8 @@ async fn prefix(
         assert_eq!(*leaf.commits.lock(), expected[..count]);
         assert_eq!(leaf.dedup.recorded().lock().len(), count);
         let head = offsets.get(count).map(|&offset| {
-            (
-                offset,
-                u32::from(count == 0 || failure == Some(42) && offset == 42),
-            )
+            let failed = count == 0 || failure == Some(42) && offset == 42;
+            (offset, u32::from(failed))
         });
         assert_eq!(queue.get_next_deferred_message(&key).await?, head);
     }
@@ -140,6 +129,23 @@ fn check_flushes(log: &Log, width: usize, batched: bool) {
     }
 }
 
+async fn seed(
+    key: &Key,
+    capacity: usize,
+) -> Result<(MemoryLoader<Value>, MemoryMessageDeferStore)> {
+    let (topic, partition) = (IDENTITY.topic.into(), IDENTITY.partition);
+    let loader = MemoryLoader::with_capacity(capacity);
+    let queue = MemoryMessageDeferStore::new();
+    queue.defer_first_message(key, 7).await?;
+    for offset in [7, 19, 42] {
+        loader.store_message(topic, partition, offset, key.clone(), Value::Null);
+        if offset != 7 {
+            queue.defer_additional_message(key, offset).await?;
+        }
+    }
+    Ok((loader, queue))
+}
+
 fn stack_for_queue(
     leaf: &Leaf,
     log: &Log,
@@ -156,12 +162,7 @@ fn stack_for_queue(
         loader,
         store: queue,
         decider: AlwaysDefer,
-        config: DeferConfiguration::builder()
-            .enabled(true)
-            .base(Duration::from_secs(1))
-            .max_delay(Duration::from_hours(1))
-            .failure_threshold(0.9_f64)
-            .build()?,
+        config: defer_config()?,
         topic,
         partition,
         sender: Telemetry::new().partition_sender(topic, partition),
@@ -172,47 +173,42 @@ fn stack_for_queue(
 
 #[test]
 fn rejected_replacement_keeps_the_original_timer() -> Result<()> {
-    paused(async {
-        let trigger = create_test_trigger_with("k0", 1, TimerType::DeferredMessage);
-        let key = trigger.key.clone();
-        let fired = TimerEventRef::new(trigger.timer_type, trigger.time, trigger.tag);
-        let (timer, committed, aborted) = RecordingTimer::new(trigger);
-        let (session, _, _, recorded) = recording_session(
-            CollectionDefRegistry::default(),
-            StateKey::new(Uuid::new_v4(), key.clone()),
-            EventRef::Timer(fired),
-        );
-        let context = MockEventContext::new()
-            .with_session(session)
-            .with_timer_failures(1, ErrorCategory::Permanent);
-        let loader = MemoryLoader::new();
-        let queue = MemoryMessageDeferStore::new();
-        queue.defer_first_message(&key, 0).await?;
-        queue.defer_additional_message(&key, 1).await?;
-        for offset in 0..2 {
-            loader.store_message(
-                IDENTITY.topic.into(),
-                IDENTITY.partition,
-                offset,
-                key.clone(),
-                Value::Null,
+    for category in [ErrorCategory::Permanent, ErrorCategory::Transient] {
+        paused(async {
+            let trigger = create_test_trigger_with("k0", 1, TimerType::DeferredMessage);
+            let key = trigger.key.clone();
+            let fired = TimerEventRef::new(trigger.timer_type, trigger.time, trigger.tag);
+            let (timer, committed, aborted) = RecordingTimer::new(trigger);
+            let (session, _, _, recorded) = recording_session(
+                CollectionDefRegistry::default(),
+                StateKey::new(Uuid::new_v4(), key.clone()),
+                EventRef::Timer(fired),
             );
-        }
-        let leaf = Leaf::new(Arc::new(Script::one_key(&[Step::Pass; 2], 2)), None);
-        let handler = stack_for_queue(&leaf, &Log::default(), loader, queue.clone())?;
-        let attempt = ReloadRun {
-            limit: 2,
-            before: None,
-            shutdown: watch::channel(ShutdownPhase::default()).1,
-            alert: &RetryAlert::default(),
-        };
-        let retry = Box::pin(handler.reload(context, timer, &attempt)).await;
-        assert!(retry.is_none());
-        assert_eq!(leaf.calls.load(Ordering::SeqCst), 2);
-        assert_eq!(committed.load(Ordering::SeqCst), 0);
-        assert_eq!(aborted.load(Ordering::SeqCst), 1);
-        assert_eq!(recorded.lock().len(), 0);
-        assert_eq!(queue.get_next_deferred_message(&key).await?, Some((0, 0)));
-        Ok(())
-    })
+            let context = MockEventContext::new()
+                .with_session(session)
+                .with_timer_failures(1, category);
+            let (loader, queue) = seed(&key, 3).await?;
+            let leaf = Leaf::new(Arc::new(Script::one_key(&[Step::Pass; 43], 3)), None);
+            let handler = stack_for_queue(&leaf, &Log::default(), loader, queue.clone())?;
+            let attempt = ReloadRun {
+                limit: 3,
+                before: None,
+                shutdown: watch::channel(ShutdownPhase::default()).1,
+                alert: &RetryAlert::default(),
+            };
+            let retry = Box::pin(handler.reload(context, timer, &attempt)).await;
+            assert!(retry.is_none());
+            assert_eq!(leaf.calls.load(Ordering::SeqCst), 3);
+            let healed = category == ErrorCategory::Transient;
+            assert_eq!(committed.load(Ordering::SeqCst), usize::from(healed));
+            assert_eq!(aborted.load(Ordering::SeqCst), usize::from(!healed));
+            assert_eq!(recorded.lock().len(), if healed { 3 } else { 0 });
+            assert_eq!(
+                queue.get_next_deferred_message(&key).await?,
+                (!healed).then_some((7, 0))
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

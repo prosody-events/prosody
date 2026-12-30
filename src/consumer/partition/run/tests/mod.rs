@@ -11,6 +11,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
 use quickcheck::QuickCheck;
@@ -29,6 +30,7 @@ use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{
     DedupIdentity, DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
 };
+use crate::consumer::middleware::defer::DeferConfiguration;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::respond::respond;
 use crate::consumer::middleware::retry::RetryHandler;
@@ -433,3 +435,12 @@ mod model;
 mod queue;
 mod reload;
 mod shutdown;
+
+fn defer_config() -> Result<DeferConfiguration> {
+    Ok(DeferConfiguration::builder()
+        .enabled(true)
+        .base(Duration::from_secs(1))
+        .max_delay(Duration::from_hours(1))
+        .failure_threshold(0.9_f64)
+        .build()?)
+}

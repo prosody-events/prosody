@@ -8,8 +8,9 @@ use crate::consumer::Uncommitted;
 use crate::consumer::middleware::run::{
     ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, Tail,
 };
-use crate::consumer::middleware::{One, abort};
+use crate::consumer::middleware::{One, Settlement, abort};
 use crate::error::RetryAlert;
+use crate::timers::TimerType;
 
 async fn process_record<T, C, Q, F, Fut>(
     handler: &RetryHandler<T>,
@@ -156,6 +157,17 @@ where
             )
             .await;
 
+        // A failed queue operation can leave this trigger as the only
+        // durable retry. Keep it when single dispatch rejects the write.
+        let resolution = match resolution {
+            Resolution::Commit(Err(error))
+                if trigger.timer_type == TimerType::DeferredMessage
+                    && T::settlement(Err(&error)) == Settlement::Bypassed =>
+            {
+                Resolution::Abort(error)
+            }
+            other => other,
+        };
         finish(self, final_ctx, uncommitted, resolution).await;
     }
 

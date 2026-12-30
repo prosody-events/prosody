@@ -1,5 +1,5 @@
-//! A retry timer owns the source of a deferred run. Only its commit hook
-//! can remove the prefix whose calls settled together.
+//! One retry timer covers a deferred run. Remove its prefix only after
+//! the calls and their source commit.
 
 use super::super::store::MessageDeferStore;
 use super::{Completion, MessageDeferHandler, MessageDeferOutput};
@@ -8,20 +8,25 @@ use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::{decider::DeferralDecider, error::DeferError};
 use crate::consumer::middleware::run::{
-    FailedCall, Outputs, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, SplitCause, Tail,
+    FailedCall, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords, SplitCause, Tail,
 };
-use crate::consumer::middleware::{Many, One, Settled, abandon, abort, settle, split};
+use crate::consumer::middleware::{
+    Many, One, Settled, abandon, abort, recovery_owns, settle, split,
+};
 use crate::consumer::partition::log_abandoned;
 use crate::coordinator::Transactional;
 use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
 use crate::loader::MessageLoader;
 use crate::state::descriptor::Registered;
+use crate::state::retry::DURABILITY_RETRY_DELAY;
 use crate::state::session::{LifecycleAccess, sealed::StateLifecycle};
 use crate::telemetry::event::TimerEventType;
 use crate::timers::UncommittedTimer;
 use crate::{EventIdentity, Key, Offset};
 use futures::{StreamExt, stream};
-
+use std::error::Error;
+use tokio::task::coop::cooperative;
+use tokio::time::sleep;
 use tracing::{error, warn};
 
 /// A run of a deferred key splits, so each message queues behind the key's
@@ -97,10 +102,15 @@ where
             self.sender
                 .emit_timer(event, key.clone(), time, kind, self.source.clone());
         };
-        emit(TimerEventType::Dispatched { demand_type });
         let result = self.handler.on_run(context.clone(), &mut run, tail).await;
         context.uncancel();
-        log_abandoned(attempt.alert, &run, &result);
+        if !context.is_shutdown() {
+            log_abandoned(attempt.alert, &run, &result);
+        }
+        if !matches!(&result, RunOutcome::Split(_, calls) | RunOutcome::Abandoned(calls) if calls.is_empty())
+        {
+            emit(TimerEventType::Dispatched { demand_type });
+        }
         let error = match &result {
             RunOutcome::Ended(outputs, _) => outputs.discarded.as_ref(),
             RunOutcome::Split(_, calls)
@@ -113,7 +123,7 @@ where
                 error_category: error.classify_error(),
                 exception: format!("{error:?}").into_boxed_str(),
             });
-        } else if matches!(result, RunOutcome::Ended(..)) {
+        } else if matches!(result, RunOutcome::Ended(..) | RunOutcome::Rerun(_)) {
             emit(TimerEventType::Succeeded { demand_type });
         }
 
@@ -147,7 +157,6 @@ where
 {
     let key = timer.key().clone();
     let offset = run.records[0].offset();
-    let demand_type = run.demand(0);
     let (calls, shorter) = match result {
         RunOutcome::Ended(outputs, _) => {
             let ran = outputs.calls();
@@ -163,44 +172,37 @@ where
                     .map(|failed| failed.offset),
             };
             let delay = u32::from(completion.retry.is_some());
-            if let Err(error) = handler.schedule_retry_timer(&context, delay).await {
-                error!(%key,offset,"Prosody cannot replace the retry timer. {error:#}");
+            if !cover(&context, || handler.schedule_retry_timer(&context, delay)).await {
                 abandon(&handler.handler, context, abort([timer], outputs.results())).await;
                 return None;
             }
-            let outputs = Outputs {
-                first: MessageDeferOutput::Reloaded(outputs.first, completion),
-                rest: outputs
-                    .rest
-                    .into_iter()
-                    .map(MessageDeferOutput::Inner)
-                    .collect(),
-                discarded: outputs.discarded.map(DeferError::Handler),
-            };
             let (_, guard) = timer.into_inner();
-            settle(handler, context, Many(guard, outputs)).await;
+            let settled = settle(&handler.handler, context.clone(), Many(guard, outputs)).await;
+            if matches!(settled, Settled::Committed) {
+                completion.finish(handler, &context).await;
+            }
             return None;
         }
         RunOutcome::Split(SplitCause::CallFailed, mut calls) => {
             if let Some(Err(error)) = calls.pop() {
                 let permanent = error.classify_error() == ErrorCategory::Permanent;
+                let covered = if recovery_owns(&context) {
+                    false
+                } else if permanent {
+                    cover(&context, || handler.schedule_retry_timer(&context, 0)).await
+                } else {
+                    cover(&context, || handler.re_defer(&context, &key, count)).await
+                };
+                if !covered {
+                    abandon(&handler.handler, context, abort([timer], [Err(error)])).await;
+                    return None;
+                }
                 let result = if permanent {
-                    if let Err(cause) = handler.schedule_retry_timer(&context, 0).await {
-                        error!(%key,offset,"Prosody cannot replace the retry timer. {cause:#}");
-                        abandon(&handler.handler, context, abort([timer], [Err(error)])).await;
-                        return None;
-                    }
                     error!(%key,offset,"Prosody rejected a deferred message. {error:#}");
                     Err(DeferError::Handler(error))
                 } else {
-                    handler
-                        .handle_retry_failure(&context, &key, offset, count, demand_type, error)
-                        .await
+                    Ok(MessageDeferOutput::Deferred(error))
                 };
-                if !matches!(result, Ok(_) | Err(DeferError::Handler(_))) {
-                    abandon(handler, context, abort([timer], [result])).await;
-                    return None;
-                }
                 let (_, guard) = timer.into_inner();
                 let settled = settle(handler, context.clone(), One(guard, result)).await;
                 if permanent && matches!(settled, Settled::Committed) {
@@ -237,6 +239,31 @@ where
     })
 }
 
+/// Keep the original trigger until the replacement succeeds. Retry the
+/// write alone so a store outage cannot repeat a successful batch flush.
+async fn cover<R, E: ClassifyError + Error, F: Future<Output = Result<R, E>>>(
+    context: &impl EventContext,
+    mut write: impl FnMut() -> F,
+) -> bool {
+    while !context.is_shutdown() {
+        match write().await {
+            Ok(_) => return true,
+            Err(error) if error.classify_error() == ErrorCategory::Transient => {
+                warn!("Prosody retries the timer write. {error:#}");
+                tokio::select! {
+                    () = sleep(DURABILITY_RETRY_DELAY) => {}
+                    () = context.on_shutdown() => return false,
+                }
+            }
+            Err(error) => {
+                error!("Prosody cannot replace the retry timer. {error:#}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
 /// A later load never waits for capacity. The first unavailable entry
 /// ends the prefix and remains in the queue.
 async fn tail<T, M, L, D>(
@@ -270,9 +297,11 @@ where
             .take_while(|&offset| attempt.before.is_none_or(|failed| offset < failed.offset)),
     )
     .map(|offset| {
-        handler
-            .loader
-            .try_load_message(handler.topic, handler.partition, offset)
+        cooperative(
+            handler
+                .loader
+                .try_load_message(handler.topic, handler.partition, offset),
+        )
     })
     .buffered(limit);
     while let Some(Ok(record)) = loads.next().await {

@@ -97,11 +97,18 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        if seen(run, &self.store).await {
+        let reload = matches!(run.demand(0), DemandType::Failure { .. });
+        if reload {
+            // A checkpoint can record the head before a shorter replay.
+            // Retire that entry with the same timer and successor backoff.
+            match self.store.exists(run.ids.head()).await {
+                Ok(true) => return RunOutcome::ended(None, Vec::new(), None, None),
+                Err(_) => return RunOutcome::Split(SplitCause::Dedup, Vec::new()),
+                Ok(false) if run.draining() => return RunOutcome::Abandoned(Vec::new()),
+                Ok(false) => {}
+            }
+        } else if seen(run, &self.store).await {
             return RunOutcome::Split(SplitCause::Dedup, Vec::new());
-        }
-        if run.draining() && matches!(run.demand(0), DemandType::Failure { .. }) {
-            return RunOutcome::Abandoned(Vec::new());
         }
         let Ok(session) = context.state(Registered::new(LifecycleAccess)) else {
             return RunOutcome::Split(SplitCause::NoSession, Vec::new());
@@ -131,8 +138,7 @@ where
                 return halted(&self.inner, context.clone(), halt, vec![Ok(output)]).await;
             }
         };
-        if matches!(run.demand(0), DemandType::Failure { .. }) && cut_before(run, 1, gate).is_none()
-        {
+        if reload && cut_before(run, 1, gate).is_none() {
             extend(run, tail.await, &self.store).await;
             gate.extend_run(&run.ids);
         }
@@ -201,7 +207,7 @@ where
     }
 }
 
-/// Check the live run or the head of a reload before the first call.
+/// Check the live run before the first call.
 async fn seen<P>(run: &RunRecords<P>, store: &impl DeduplicationStore) -> bool {
     stream::iter(run.ids.iter())
         .map(|id| cooperative(store.exists(id)))

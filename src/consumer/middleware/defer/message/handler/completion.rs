@@ -10,13 +10,9 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::loader::MessageLoader;
 use crate::{Key, Offset};
 
-/// The queue entry of a deferred message whose reload succeeded. It waits
-/// for the commit of the reload.
-///
-/// **Invariant:** the queue keeps the entry of a successful reload until the
-/// source of that reload commits. Only a successful reload makes a
-/// `Completion`, and only `after_commit` spends it. An attempt that ends
-/// without a commit drops it, and the entry runs again.
+/// The prefix to remove when a reload commits. A single call removes
+/// it in its commit hook. A run waits for settlement of all its calls.
+/// An abandoned attempt leaves every entry in the queue.
 #[derive(Debug)]
 pub struct Completion {
     key: Key,

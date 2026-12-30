@@ -17,7 +17,6 @@
 
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::time::Duration;
 
 use color_eyre::eyre::{OptionExt, Result, WrapErr, ensure};
 use futures::{Stream, StreamExt};
@@ -27,7 +26,7 @@ use tokio::time::timeout;
 use tracing::Span;
 use uuid::Uuid;
 
-use super::super::IDENTITY;
+use super::super::{IDENTITY, defer_config};
 use super::selected::{self, Decisions, Stall, check_log};
 use super::{Commit, Filter, GUARD, KEY, Plan, Publisher, SENDS, Shape, Tally, filter};
 use crate::consumer::EventHandler;
@@ -35,7 +34,6 @@ use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{
     DeduplicationStore, MemoryDeduplicationStore, dedup_uuid,
 };
-use crate::consumer::middleware::defer::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::message::MessageDeferHandler;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
@@ -180,7 +178,7 @@ impl<S: TriggerStore> Fixture<S> {
             loader,
             store: queue.clone(),
             decider: AlwaysDefer,
-            config: config()?,
+            config: defer_config()?,
             topic,
             partition,
             sender: Telemetry::new().partition_sender(topic, partition),
@@ -218,7 +216,7 @@ impl<S: TriggerStore> Fixture<S> {
             handler: inner,
             store: queue.clone(),
             decider: AlwaysDefer,
-            config: config()?,
+            config: defer_config()?,
             topic,
             partition,
             sender: Telemetry::new().partition_sender(topic, partition),
@@ -344,16 +342,6 @@ impl<S: TriggerStore> Fixture<S> {
         };
         Ok(timeout(GUARD, crashed).await?)
     }
-}
-
-/// The defer configuration of the fixtures.
-fn config() -> Result<DeferConfiguration> {
-    Ok(DeferConfiguration::builder()
-        .enabled(true)
-        .base(Duration::from_secs(1))
-        .max_delay(Duration::from_hours(1))
-        .failure_threshold(0.9_f64)
-        .build()?)
 }
 
 /// The next timer must have the type `retries`.
