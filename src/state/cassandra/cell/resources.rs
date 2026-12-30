@@ -102,7 +102,7 @@ impl CassandraCellResources {
             let lookup = self.peer_miss::<P, _, _>(guard, id, cell, row);
             timeout(Duration::from_millis(250), lookup)
                 .await
-                .map_err(|_| StateAccessError::Unavailable)?
+                .map_err(StateAccessError::transient_store)?
                 .map_err(|e| StateAccessError::store(&e))
         };
         Ok(read_through(cache, id, cell, acquire, load)

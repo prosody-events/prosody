@@ -337,3 +337,21 @@ fn cache_disablement_applies_to_all_cache_clones() -> Result<()> {
         Ok(())
     })
 }
+
+#[tokio::test]
+async fn disabled_cache_skips_the_fill_guard() -> Result<()> {
+    use crate::state::StateAccessError;
+    use crate::state::cached::read_through;
+    let cache = Cached::new(CacheSlot::default(), ());
+    let id = collection("bypass")?;
+    let acquire = || Some(());
+    let load = |guard: Option<()>| async move {
+        assert!(guard.is_none());
+        Ok::<_, StateAccessError>(((Committed::new(Some(bytes(4))), None), guard))
+    };
+    let (answer, _) =
+        read_through::<_, Values, _, _, _, _, _>(&cache, &id, cell_at(4).as_ref(), acquire, load)
+            .await?;
+    assert_eq!(answer.get(), Some(&bytes(4)));
+    Ok(())
+}

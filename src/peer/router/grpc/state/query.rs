@@ -1,5 +1,5 @@
 //! A query can read one published collection on the partition owner.
-use super::{Owner, Owners, ReadResponse, unavailable};
+use super::{Owner, Owners, unavailable};
 use crate::consumer::partition::ShutdownPhase;
 use crate::state::cell::Values;
 use crate::state::cell_key::CellRef;
@@ -13,7 +13,10 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use tokio::{spawn, sync::oneshot, time::timeout};
+use tokio::{
+    sync::{oneshot, watch},
+    time::timeout,
+};
 use tonic::Status;
 
 /// Reserve time for the server to report overload before the client drops the
@@ -63,12 +66,13 @@ impl OwnerQuery {
             .limit
             .clone()
             .try_acquire_owned()
-            .map_err(|_| StateAccessError::Unavailable)?;
+            .map_err(StateAccessError::transient_store)?;
         let coordinate = <L::Cell as CellType>::Key::encode(key);
         let id = self.id.clone();
         // The task keeps the lock until fjall finishes even if the caller
         // leaves.
-        let task = spawn(async move {
+        let runtime = owner.runtime.clone();
+        let task = runtime.spawn(async move {
             let _permit = permit;
             owner.check()?;
             let cell = CellRef {
@@ -87,7 +91,11 @@ impl OwnerQuery {
             owner.check()?;
             Ok(result)
         });
-        task.await.map_err(|_| StateAccessError::Unavailable)?
+        let result = task.await.map_err(StateAccessError::transient_store)?;
+        if self.reply.is_closed() {
+            return Err(StateAccessError::Terminated);
+        }
+        result
     }
 
     /// Complete this query. Drop it to reject the request.
@@ -102,7 +110,7 @@ pub(super) async fn dispatch(
     id: CollectionId,
     identity: StructuralIdentity,
     request: Bytes,
-) -> Result<ReadResponse, Status> {
+) -> Result<Bytes, Status> {
     let inbox = owners
         .inbox
         .as_ref()
@@ -116,17 +124,33 @@ pub(super) async fn dispatch(
         reply,
     };
     inbox.try_send(query).map_err(|_| busy())?;
-    let mut phase = owner.phase.clone();
-    let bytes = tokio::select! {
-        _ = phase.wait_for(|p| *p != ShutdownPhase::Running) => return Err(unavailable()),
-        reply = timeout(HANDLER_BUDGET, result) => reply.map_err(|_| busy())?.map_err(|_| busy())?,
-    };
-    Ok(ReadResponse {
-        result: Some(bytes),
-        value: None,
-    })
+    wait_for_reply(owner.phase.clone(), result).await
+}
+
+async fn wait_for_reply(
+    mut phase: watch::Receiver<ShutdownPhase>,
+    result: oneshot::Receiver<Bytes>,
+) -> Result<Bytes, Status> {
+    tokio::select! {
+        _ = phase.wait_for(|p| *p != ShutdownPhase::Running) => Err(unavailable()),
+        reply = timeout(HANDLER_BUDGET, result) => reply.map_err(|_| busy())?.map_err(|_| busy()),
+    }
 }
 
 fn busy() -> Status {
     Status::resource_exhausted("owner busy")
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn reply_budget_closes_an_unanswered_query() {
+    use tokio::time::Instant;
+    use tonic::Code;
+    let (_assignment, phase) = watch::channel(ShutdownPhase::Running);
+    let (reply, result) = oneshot::channel();
+    let start = Instant::now();
+    let answer = wait_for_reply(phase, result).await;
+    assert!(answer.is_err_and(|status| status.code() == Code::ResourceExhausted));
+    assert_eq!(start.elapsed(), Duration::from_millis(200));
+    assert!(reply.is_closed());
 }

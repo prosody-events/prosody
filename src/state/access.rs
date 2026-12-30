@@ -89,6 +89,10 @@ impl StateAccessError {
         Self::store_as(error, error.classify_error())
     }
 
+    pub(crate) fn transient_store<E: Error>(error: E) -> Self {
+        Self::store_as(&error, ErrorCategory::Transient)
+    }
+
     /// Type-erases a store error into [`Self::Store`] with the given
     /// `category`.
     pub(crate) fn store_as<E: Error>(error: &E, category: ErrorCategory) -> Self {

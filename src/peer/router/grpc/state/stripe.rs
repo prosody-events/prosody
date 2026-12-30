@@ -15,13 +15,20 @@ pub(crate) struct Stripe {
 
 impl Stripe {
     pub(crate) async fn read(&self) -> RwLockReadGuard<'_, ()> {
-        let mut read = pin!(self.lock.read());
-        if let Some(guard) = read.as_mut().now_or_never() {
+        if let Ok(guard) = self.lock.try_read() {
             return guard;
         }
-        // Queue first. Once the active fills end, no new fill can pass us.
-        *self.fills.lock() = Weak::new();
-        read.await
+        let mut read = pin!(self.lock.read());
+        // Stop sharing and queue the dispatch before another fill can join.
+        let ready = {
+            let mut fills = self.fills.lock();
+            *fills = Weak::new();
+            read.as_mut().now_or_never()
+        };
+        match ready {
+            Some(guard) => guard,
+            None => read.await,
+        }
     }
 
     pub(crate) fn try_write(&self) -> Result<RwLockWriteGuard<'_, ()>, TryLockError> {

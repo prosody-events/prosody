@@ -30,6 +30,7 @@ pub use map::MapReadItem;
 
 use crate::Key;
 use crate::codec::Codec;
+use crate::error::ErrorCategory;
 use crate::state::StateName;
 use crate::state::access::StateAccessError::Unavailable;
 use crate::state::descriptor::{
@@ -50,6 +51,7 @@ use quanta::Clock;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::coop::cooperative;
+use tonic::Code;
 
 /// Selects the source for point reads. Batches and scans use the standalone
 /// reader.
@@ -120,7 +122,17 @@ where
         routes
             .query(&id, payload)
             .await
-            .map_err(|_| Unavailable.into())
+            .map_err(|code| StateReaderError::Store {
+                message: format!("owner query failed: {code}"),
+                category: match code {
+                    Code::InvalidArgument
+                    | Code::PermissionDenied
+                    | Code::Unauthenticated
+                    | Code::Unimplemented
+                    | Code::FailedPrecondition => ErrorCategory::Permanent,
+                    _ => ErrorCategory::Transient,
+                },
+            })
     }
 
     /// Sets the point read policy. The default is

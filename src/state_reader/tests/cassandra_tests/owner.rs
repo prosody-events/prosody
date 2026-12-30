@@ -5,6 +5,7 @@ use crate::consumer::KeyedStateConfiguration;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
+use crate::error::ClassifyError;
 use crate::peer::router::PeerId;
 use crate::peer::router::directory::tests::{
     suite::STABLE_LEASE,
@@ -13,13 +14,13 @@ use crate::peer::router::directory::tests::{
 use crate::peer::router::directory::{DirectAddress, PeerDirectory};
 use crate::peer::router::grpc::state::Owner;
 use crate::peer::{GrpcRouter, OwnerQuery, PeerConfiguration, Router};
-use crate::state::StateKey;
 use crate::state::cached::Cached;
 use crate::state::cell::Values;
 use crate::state::fjall::{CacheRead, FjallCellCache, test_db};
 use crate::state::manager::{Admission, PartitionStateManager, test_manager};
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::{CollectionId, StateVisibility};
+use crate::state::{StateAccessError, StateKey};
 use crate::state_reader::FallbackPolicy;
 use crate::state_reader::tests::support::registry_of;
 use crate::timers::test_support::setup_timer_manager;
@@ -174,6 +175,78 @@ async fn revoke(inbox: &mut mpsc::Receiver<OwnerQuery>, assignment: &Assignment)
     Ok(())
 }
 
+fn published_registry() -> Result<Arc<CollectionDefRegistry>> {
+    let mut registry = CollectionDefRegistry::default();
+    let mut def = CollectionDef::new(None);
+    def.visibility = StateVisibility::Published;
+    registry.register(&value_state::<JsonCodec>(VALUE_NAME), def)?;
+    registry.register(&map_state::<I64KeyCodec, JsonCodec>(MAP_NAME), def)?;
+    registry.register(&set_state::<I64KeyCodec>(SET_NAME), def)?;
+    Ok(Arc::new(registry))
+}
+
+async fn keyed_queries(
+    backend: &CassandraReaderBackend,
+    deps: &Deps,
+    key: &StateKey,
+    inbox: &mut mpsc::Receiver<OwnerQuery>,
+) -> Result<()> {
+    let map = map_state::<I64KeyCodec, JsonCodec>(MAP_NAME);
+    let set = set_state::<I64KeyCodec>(SET_NAME);
+    owner_commit_cell(
+        backend.owner_cell(),
+        &backend.registry(),
+        key,
+        map,
+        4,
+        |handle| async move {
+            handle.set(&-7, Value::from(42_i32)).await?;
+            Ok(())
+        },
+    )
+    .await?;
+    owner_commit_cell(
+        backend.owner_cell(),
+        &backend.registry(),
+        key,
+        set,
+        5,
+        |handle| async move {
+            handle.insert(&-7).await?;
+            Ok(())
+        },
+    )
+    .await?;
+    let routes = deps
+        .routes
+        .as_ref()
+        .ok_or_else(|| eyre!("missing routes"))?;
+    for name in [MAP_NAME, SET_NAME] {
+        let id = CollectionId::new(key.clone(), StateType::Application, state_name(name)?);
+        let handler = async {
+            let query = receive(inbox).await?;
+            let wrong = query.get(value_state::<JsonCodec>(name), &()).await;
+            ensure!(matches!(
+                wrong,
+                Err(StateAccessError::IdentityMismatch { .. })
+            ));
+            if name == MAP_NAME {
+                let (hit, miss) = try_join!(query.get(map, &-7), query.get(map, &7))?;
+                ensure!(hit.as_deref() == Some(&b"42"[..]) && miss.is_none());
+            } else {
+                let (hit, miss) = try_join!(query.get(set, &-7), query.get(set, &7))?;
+                ensure!(hit.is_some() && miss.is_none());
+            }
+            query.respond(Bytes::new());
+            Ok::<_, color_eyre::Report>(())
+        };
+        let (answer, outcome) = tokio::join!(routes.query(&id, Bytes::new()), handler);
+        outcome?;
+        ensure!(answer == Ok(Bytes::new()));
+    }
+    Ok(())
+}
+
 async fn answer_length(inbox: &mut mpsc::Receiver<OwnerQuery>, key: &str) -> Result<()> {
     let query = receive(inbox).await?;
     ensure!(query.target() == (key, VALUE_NAME));
@@ -243,9 +316,7 @@ fn remote_point_fallback() -> Result<()> {
         ensure!(standalone.get(key.clone()).await? == Some(Value::from("old")));
 
         let cache = test_db::cache("remote_read")?;
-        let mut def = CollectionDef::new(None);
-        def.visibility = StateVisibility::Published;
-        let registry = registry_of(&descriptor, def)?;
+        let registry = published_registry()?;
         let (_stream, timers, assignment) = setup_timer_manager().await?;
         let (cell, manager) = install(backend, &assignment, &registry, &state_key, &cache);
         let services = Services {
@@ -266,7 +337,8 @@ fn remote_point_fallback() -> Result<()> {
                     receive(&mut inbox).await.map(drop)
                 });
             handled?;
-            ensure!(rejected.is_err());
+            ensure!(rejected.is_err_and(|error| error.is_recoverable()));
+            keyed_queries(backend, &deps, &state_key, &mut inbox).await?;
             let mut search = async || -> Result<Bytes> {
                 let request = strict.query(key.clone(), Bytes::from_static(b"length"));
                 let (answer, handled) = tokio::join!(request, answer_length(&mut inbox, &key));

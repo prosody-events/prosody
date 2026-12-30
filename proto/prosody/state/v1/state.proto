@@ -3,6 +3,7 @@ package prosody.state.v1;
 
 service StateService {
   rpc Read(ReadRequest) returns (ReadResponse);
+  rpc Query(QueryRequest) returns (QueryResponse);
 }
 
 message ReadRequest {
@@ -12,10 +13,19 @@ message ReadRequest {
   int32 section = 4;
   bytes coordinate = 5;
   bool presence = 6;
-  optional bytes query = 7;
 }
 
 message ReadResponse {
   optional bytes value = 1;
-  optional bytes result = 2;
+}
+
+message QueryRequest {
+  bytes assignment = 1;
+  string key = 2;
+  string name = 3;
+  bytes payload = 4;
+}
+
+message QueryResponse {
+  bytes payload = 1;
 }
