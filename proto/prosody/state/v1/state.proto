@@ -1,11 +1,11 @@
 syntax = "proto3";
 package prosody.state.v1;
 
-service State {
-  rpc Read(Point) returns (Answer);
+service StateService {
+  rpc Read(ReadRequest) returns (ReadResponse);
 }
 
-message Point {
+message ReadRequest {
   bytes assignment = 1;
   string key = 2;
   string name = 3;
@@ -14,6 +14,6 @@ message Point {
   bool presence = 6;
 }
 
-message Answer {
+message ReadResponse {
   optional bytes value = 1;
 }

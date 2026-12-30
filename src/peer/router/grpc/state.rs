@@ -36,10 +36,10 @@ use uuid::Uuid;
 mod wire {
     tonic::include_proto!("prosody.state.v1");
 }
-pub(super) use wire::state_server;
-use wire::{Answer, Point, state_client::StateClient};
+pub(super) use wire::state_service_server;
+use wire::{ReadRequest, ReadResponse, state_service_client::StateServiceClient};
 
-type Job = (Point, oneshot::Sender<Result<Answer, Status>>);
+type Job = (ReadRequest, oneshot::Sender<Result<ReadResponse, Status>>);
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Owners {
@@ -54,8 +54,8 @@ impl Owners {
 }
 
 #[tonic::async_trait]
-impl state_server::State for Owners {
-    async fn read(&self, request: Request<Point>) -> Result<Response<Answer>, Status> {
+impl state_service_server::StateService for Owners {
+    async fn read(&self, request: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
         let point = request.into_inner();
         let token = Uuid::from_slice(&point.assignment)
             .map_err(|_| Status::invalid_argument("assignment"))?;
@@ -134,7 +134,7 @@ impl Owner {
         owners.queues.lock().remove(&token);
     }
 
-    async fn read(&self, reads: &Reads, point: Point) -> Result<Answer, Status> {
+    async fn read(&self, reads: &Reads, point: ReadRequest) -> Result<ReadResponse, Status> {
         let name = StateName::try_new(point.name).map_err(|_| Status::invalid_argument("name"))?;
         if !self.registry.is_published(StateType::Application, &name) {
             return Err(Status::permission_denied("private collection"));
@@ -160,7 +160,7 @@ impl Owner {
         } else {
             self.project::<Values>(&id, cell, admitted).await?
         };
-        Ok(Answer { value })
+        Ok(ReadResponse { value })
     }
 
     // Before admission, only the standalone evidence read can resolve a prior
@@ -224,7 +224,7 @@ impl Routes {
                 self.routes.insert(segment, (channel.clone(), token));
                 (channel, token)
             };
-            let point = Point {
+            let point = ReadRequest {
                 assignment: Bytes::copy_from_slice(token.as_bytes()),
                 key: id.state_key().key.to_string(),
                 name: id.name().as_str().to_owned(),
@@ -232,7 +232,7 @@ impl Routes {
                 coordinate: Bytes::copy_from_slice(cell.coordinate),
                 presence: P::NAME == Presence::NAME,
             };
-            StateClient::new(channel).read(point).await
+            StateServiceClient::new(channel).read(point).await
         })
         .await
         .unwrap_or_else(|_| Err(unavailable()));
