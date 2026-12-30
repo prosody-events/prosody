@@ -4,6 +4,8 @@ use crate::Codec;
 use crate::consumer::middleware::deduplication::DeduplicationStoreProvider;
 use crate::consumer::partition::Assignment;
 use crate::decision::store::{CassandraDecisionStore, DecisionStore};
+use crate::peer::router::grpc::state::Owner;
+use crate::segment::partition_segment_id;
 use crate::state::cached::Cached;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
@@ -94,6 +96,19 @@ where
             self.sends.registry.clone(),
         );
         let cell = Cached::new(slot.clone(), cassandra);
+        if self.sends.registry.has_published() {
+            *assignment
+                .reads
+                .get_or_init(Default::default)
+                .pending
+                .lock() = Some(Owner {
+                segment: partition_segment_id(topic, partition, &self.sends.group),
+                resources: self.cell.clone(),
+                cell: cell.clone(),
+                checks: slot.clone().into(),
+                registry: self.sends.registry.clone(),
+            });
+        }
         let routes = self.routes.clone();
         PartitionBackend::new(dedup, self.identity.clone(), cell, slot.into(), routes)
             .with_transactional(self.sends.for_partition(topic, partition, assignment))

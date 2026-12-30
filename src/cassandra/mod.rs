@@ -4,6 +4,7 @@
 //! and migration system used by all stateful components in Prosody. It manages
 //! a single session and unified migration system.
 
+use crate::peer::router::grpc::state::Owners;
 use crate::propagator::new_propagator;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
@@ -115,6 +116,7 @@ pub struct CassandraStore {
 
 #[derive(Debug)]
 struct Inner {
+    owners: Owners,
     session: Session,
     keyspace: Arc<str>,
     propagator: TextMapCompositePropagator,
@@ -145,12 +147,17 @@ impl CassandraStore {
 
         Ok(Self {
             inner: Arc::new(Inner {
+                owners: Owners::default(),
                 session,
                 keyspace: Arc::from(config.keyspace.as_str()),
                 propagator: new_propagator(),
                 base_ttl,
             }),
         })
+    }
+
+    pub(crate) fn owners(&self) -> &Owners {
+        &self.inner.owners
     }
 
     /// Returns a reference to the Cassandra session.

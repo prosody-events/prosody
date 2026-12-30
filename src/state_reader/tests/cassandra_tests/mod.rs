@@ -20,6 +20,8 @@
 //! `UUIDv5` segment, so cell rows stay disjoint. A fresh subsystem yields a
 //! fresh publication partition, and a fresh key isolates the reader cache.
 
+mod owner;
+
 use super::reader_suite::{
     ReaderCase, ValueOp, run_reader_deque_trace, run_reader_map_trace, run_reader_set_trace,
     run_reader_value_trace,

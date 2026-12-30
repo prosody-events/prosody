@@ -4,6 +4,7 @@ use aho_corasick::{AhoCorasick, Anchored, Input};
 use async_stream::stream;
 use educe::Educe;
 use futures::{FutureExt, Stream, StreamExt, pin_mut};
+use tokio::sync::RwLockReadGuard;
 use tokio::sync::watch;
 use tracing::{Instrument, debug, debug_span, error, info_span};
 
@@ -36,6 +37,22 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
 }
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
+    /// Exclude remote fills from admission through settlement.
+    pub(super) async fn admit(&self, key: Key) -> (Option<RwLockReadGuard<'_, ()>>, Admission) {
+        let guard = match self.assignment.reads.get() {
+            Some(reads) => Some(reads.stripe(&key).read().await),
+            None => None,
+        };
+        let admission = if self.assignment.owned() {
+            self.state_manager
+                .admit(key, self.timer_manager, &self.assignment.subscribe())
+                .await
+        } else {
+            Admission::Abandoned
+        };
+        (guard, admission)
+    }
+
     /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
     /// on its context through
     /// [`EventStateScope::run`](crate::state::manager::EventStateScope::run),
@@ -96,15 +113,7 @@ pub(crate) async fn process_event<T, S, M, P>(
         }
         return;
     }
-    let key = event.key().clone();
-    let admission = services
-        .state_manager
-        .admit(
-            key,
-            services.timer_manager,
-            &services.assignment.subscribe(),
-        )
-        .await;
+    let (_dispatch, admission) = services.admit(event.key().clone()).await;
     match event {
         UncommittedEvent::Message(message) => {
             process_record(

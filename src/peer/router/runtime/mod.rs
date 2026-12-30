@@ -180,19 +180,16 @@ impl<D: PeerDirectory> PreparedPeerRuntime<D> {
             pending.metrics().clone(),
         );
         let (stop_listener, stopped) = oneshot::channel();
-        let listener = match serve(
-            inputs.listener,
-            PeerService::new(local.clone(), Relay::new(network.clone())),
-            async move { drop(stopped.await) },
-        )
-        .await
-        {
-            Ok(listener) => listener,
-            Err(error) => {
-                pending.terminate();
-                return Err(PeerRuntimeError::Listener(error));
-            }
-        };
+        let mut service = PeerService::new(local.clone(), Relay::new(network.clone()));
+        service.owners = directory.owners();
+        let listener =
+            match serve(inputs.listener, service, async move { drop(stopped.await) }).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    pending.terminate();
+                    return Err(PeerRuntimeError::Listener(error));
+                }
+            };
         Ok(Self {
             local,
             network,

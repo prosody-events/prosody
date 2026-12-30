@@ -49,6 +49,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::coop::cooperative;
 
+/// Selects the source for point reads. Batches and scans use the standalone
+/// reader.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FallbackPolicy {
+    /// Try the owner first. The standalone cache can return older data on
+    /// failure.
+    PreferOwner,
+    /// Fail a point read if the owner cannot answer.
+    OwnerOnly,
+    /// Use only the standalone reader and its configured cache.
+    Standalone,
+}
+
 /// A cross-group, read-only view over a published keyed-state collection.
 ///
 /// Built from a [`StateReaderDependencies`] bundle with [`StateReader::new`].
@@ -85,6 +98,14 @@ where
     C: Codec,
     B: ReaderBackend<C>,
 {
+    /// Sets the point read policy. The default is
+    /// [`FallbackPolicy::PreferOwner`].
+    #[must_use]
+    pub fn with_fallback_policy(mut self, policy: FallbackPolicy) -> Self {
+        self.context.policy = policy;
+        self
+    }
+
     /// Builds a reader over the shared `deps` bundle for `descriptor`, routed
     /// under `subsystem`.
     ///
@@ -130,13 +151,7 @@ where
             refresh_interval,
         );
         Ok(Self {
-            context: ReaderContext::new(
-                deps.backend().clone(),
-                deps.cache().clone(),
-                def,
-                descriptor.state_type(),
-                name,
-            ),
+            context: ReaderContext::new(deps, def, descriptor.state_type(), name),
             descriptor,
             subsystem,
             clock: deps.cache().clock(),

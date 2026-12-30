@@ -20,6 +20,7 @@ pub(crate) mod codec;
 mod deadline;
 mod inject;
 pub(crate) mod service;
+pub(crate) mod state;
 mod telemetry;
 
 /// The peer service, written from the peer Protobuf schema at build time.
@@ -161,6 +162,9 @@ where
     let router = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
+        .add_service(state::state_server::StateServer::new(
+            service.owners.clone(),
+        ))
         .add_service(PeerServiceServer::new(service))
         .add_service(health)
         .add_service(reflection);

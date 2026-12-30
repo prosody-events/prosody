@@ -75,6 +75,10 @@ fn checksums_match_baseline() -> Result<()> {
             "20261220_create_pending_sends.cql",
             "43790b1f546d8cab1709b8760f50dae14062df20e316ec3b48a1da83b1702ac8",
         ),
+        (
+            "20261229_create_state_owners.cql",
+            "3e34409b89d62e64132f8fb88fb1751b014077f437eee48e6407d33b04e90bc5",
+        ),
     ]
     .into();
 

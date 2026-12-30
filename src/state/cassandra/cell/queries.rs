@@ -149,6 +149,8 @@ const fn shape(direction: Direction, start: Bound<()>) -> (&'static str, &'stati
 cassandra_queries! {
     /// Statements without a projection axis. Each mutation changes one partition.
     pub(super) struct CellStatements {
+        advertise: ("INSERT INTO $keyspace.state_owners (segment,address,assignment) VALUES (?,?,?)"),
+        owner: ("SELECT address,assignment FROM $keyspace.state_owners WHERE segment=?"),
         /// Stages a provisional cell with TTL (the full `data | prev_data |
         /// event` shape plus the shared encoding/version columns).
         write_provisional: (

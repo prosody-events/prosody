@@ -28,6 +28,7 @@ use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::identity::{CollectionId, StateKey};
 use crate::state::store::{Answers, ReadBatch};
+use crate::state_reader::FallbackPolicy;
 use crate::state_reader::backend::{CommittedCellSource, ReaderBackend};
 use crate::state_reader::cache::CacheLookup;
 use crate::state_reader::partition_for_key;
@@ -158,6 +159,18 @@ impl<C: Codec, B: ReaderBackend<C>> ReadSession<C, B> {
     where
         B::Cells: CommittedCellSource<P>,
     {
+        if self.context.policy != FallbackPolicy::Standalone {
+            if let Some(routes) = &self.context.routes {
+                let id = self.resolved_id(selected, source)?;
+                if let Ok(answer) = routes.read::<P>(&id, cell).await {
+                    return Ok(answer);
+                }
+            }
+            if self.context.policy == FallbackPolicy::OwnerOnly {
+                return Err(StateAccessError::Unavailable);
+            }
+        }
+
         match self.context.def.read_cache_ttl {
             None => {
                 let id = self.resolved_id(selected, source)?;

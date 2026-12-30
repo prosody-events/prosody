@@ -1,0 +1,19 @@
+syntax = "proto3";
+package prosody.state.v1;
+
+service State {
+  rpc Read(Point) returns (Answer);
+}
+
+message Point {
+  bytes assignment = 1;
+  string key = 2;
+  string name = 3;
+  int32 section = 4;
+  bytes coordinate = 5;
+  bool presence = 6;
+}
+
+message Answer {
+  optional bytes value = 1;
+}

@@ -47,5 +47,5 @@ pub(crate) use source::PUBLICATION_READ_LIMIT;
 // same reason: they appear in that public signature and in the public
 // `PartitionCount::try_from`.
 pub use partitioner::{EmptyKeyError, PartitionCount, PartitionCountError, partition_for_key};
-pub use reader::{MapReadItem, StateReader};
+pub use reader::{FallbackPolicy, MapReadItem, StateReader};
 pub use session::ReadSession;

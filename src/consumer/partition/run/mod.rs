@@ -199,17 +199,8 @@ where
         return Some(Next::Replay(calls.into_sources()));
     }
     // An ended assignment and an abandoned admission release each record.
-    let admitted = services.assignment.owned()
-        && services
-            .state_manager
-            .admit(
-                key.clone(),
-                services.timer_manager,
-                &services.assignment.subscribe(),
-            )
-            .await
-            == Admission::Fresh;
-    if !admitted {
+    let (_dispatch, admission) = services.admit(key.clone()).await;
+    if admission != Admission::Fresh {
         for source in calls.into_sources() {
             source.abort().await;
         }

@@ -180,13 +180,7 @@ where
     P: Send + Sync + 'static + EventType + EventIdentity,
 {
     let PartitionParams {
-        group_id,
-        version,
-        allowed_events,
-        timer_semaphores,
-        telemetry_sender,
-        timer_spans,
-        strategy,
+        group_id, version, ..
     } = params;
     let PartitionContext {
         offsets,
@@ -201,7 +195,7 @@ where
         records,
         &group_id,
         &mut highest_offset_seen,
-        allowed_events.as_ref(),
+        params.allowed_events.as_ref(),
     );
 
     let (timer_stream, timer_manager) = retry_init(
@@ -211,7 +205,8 @@ where
         || {
             let config = TimerManagerConfig {
                 store: trigger_store.clone(),
-                telemetry: telemetry_sender
+                telemetry: params
+                    .telemetry_sender
                     .partition_sender(partition_info.topic, partition_info.partition),
                 source: group_id.clone(),
             };
@@ -219,7 +214,7 @@ where
                 config,
                 heartbeats.clone(),
                 &assignment,
-                timer_semaphores.clone(),
+                params.timer_semaphores.clone(),
             )
         },
     )
@@ -248,6 +243,12 @@ where
         }
     }
 
+    if let Some(reads) = assignment.reads.get()
+        && let Some(owner) = reads.pending.lock().take()
+    {
+        spawn(owner.serve(reads.clone(), assignment.subscribe()));
+    }
+
     spawn(metrics::run(
         timer_manager.clone(),
         group_id.clone(),
@@ -274,12 +275,13 @@ where
         state_manager: &state_manager,
         assignment: &assignment,
     };
-    strategy
+    params
+        .strategy
         .process(
             handler,
             services,
             identity,
-            timer_spans,
+            params.timer_spans,
             select(message_events, timer_events),
             heartbeat,
         )

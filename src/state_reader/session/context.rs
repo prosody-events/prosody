@@ -1,10 +1,12 @@
 //! Collection metadata and shared handles cloned into read sessions.
 
 use crate::codec::Codec;
+use crate::peer::router::grpc::state::Routes;
 use crate::state::registry::CollectionDef;
 use crate::state::{StateName, StateType};
 use crate::state_reader::backend::ReaderBackend;
 use crate::state_reader::cache::ReaderCache;
+use crate::state_reader::{FallbackPolicy, StateReaderDependencies};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +29,8 @@ impl ReaderCollectionDef {
 
 /// Everything a reader shares with every session it builds.
 pub(crate) struct ReaderContext<C: Codec, B> {
+    pub(crate) routes: Option<Arc<Routes>>,
+    pub(crate) policy: FallbackPolicy,
     pub(crate) backend: Arc<B>,
     codec: PhantomData<fn() -> C>,
     pub(crate) cache: ReaderCache,
@@ -37,16 +41,17 @@ pub(crate) struct ReaderContext<C: Codec, B> {
 
 impl<C: Codec, B: ReaderBackend<C>> ReaderContext<C, B> {
     pub(crate) fn new(
-        backend: Arc<B>,
-        cache: ReaderCache,
+        deps: &StateReaderDependencies<C, B>,
         def: ReaderCollectionDef,
         state_type: StateType,
         name: StateName,
     ) -> Self {
         Self {
-            backend,
+            backend: deps.backend().clone(),
+            routes: deps.routes.clone(),
+            policy: FallbackPolicy::PreferOwner,
             codec: PhantomData,
-            cache,
+            cache: deps.cache().clone(),
             def,
             state_type,
             name,
@@ -58,6 +63,8 @@ impl<C: Codec, B: ReaderBackend<C>> ReaderContext<C, B> {
 impl<C: Codec, B> Clone for ReaderContext<C, B> {
     fn clone(&self) -> Self {
         Self {
+            routes: self.routes.clone(),
+            policy: self.policy,
             backend: self.backend.clone(),
             codec: PhantomData,
             cache: self.cache.clone(),

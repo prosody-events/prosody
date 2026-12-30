@@ -4,6 +4,7 @@ use super::{
     Arc, CassandraCellResources, CassandraCellStoreError, CassandraSession, CellKey, CellQueries,
     CollectionId, Scan, Section, Stream, TryStreamExt, distinct, pin_mut, try_stream,
 };
+use crate::cassandra::errors::CassandraStoreError;
 use crate::state::cell::resolve_outside;
 use crate::state::cell_key::CellRef;
 use crate::state::marker::ReaderEvidence;
@@ -12,12 +13,37 @@ use crate::state::store::{Answers, ReadBatch};
 use crate::state_reader::{CellSource, CommittedCellSource};
 use futures::try_join;
 use std::future::ready;
+use uuid::Uuid;
 
 impl CassandraCellResources {
     /// Bundles the shared session and prepared cell statements.
     #[must_use]
     pub fn new(session: CassandraSession, queries: Arc<CellQueries>) -> Self {
         Self { session, queries }
+    }
+
+    pub(crate) async fn advertise(
+        &self,
+        segment: Uuid,
+        address: &str,
+        token: Uuid,
+    ) -> Result<(), CassandraStoreError> {
+        self.session
+            .execute_unpaged_discard(&self.queries.cells.advertise, (segment, address, token))
+            .await
+    }
+
+    pub(crate) async fn owner(
+        &self,
+        segment: Uuid,
+    ) -> Result<Option<(String, Uuid)>, CassandraStoreError> {
+        Ok(self
+            .session
+            .session()
+            .execute_unpaged(&self.queries.cells.owner, (segment,))
+            .await?
+            .into_rows_result()?
+            .maybe_first_row()?)
     }
 
     async fn reader_evidence(

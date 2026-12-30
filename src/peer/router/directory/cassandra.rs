@@ -4,6 +4,7 @@ use super::{DirectAddress, Endpoint, NetworkId, PeerDirectory, PeerRegistration,
 use crate::cassandra::errors::CassandraStoreError;
 use crate::cassandra::{CassandraStore, TABLE_PEER_DIRECTORY};
 use crate::cassandra_queries;
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::{Host, PeerId};
 use fixedstr::Flexstr;
 use scylla::statement::Consistency;
@@ -101,6 +102,10 @@ impl CassandraPeerDirectory {
 impl PeerDirectory for CassandraPeerDirectory {
     type Error = CassandraStoreError;
 
+    fn owners(&self) -> Owners {
+        self.store.owners().clone()
+    }
+
     fn ttl(&self) -> RegistrationTtl {
         self.ttl
     }
@@ -116,6 +121,7 @@ impl PeerDirectory for CassandraPeerDirectory {
     /// Returns the driver's error when the write fails.
     #[instrument(level = "debug", skip_all, fields(peer = %registration.peer), err(level = "warn"))]
     async fn register(&self, registration: &PeerRegistration) -> Result<(), CassandraStoreError> {
+        self.store.owners().listen(registration.direct.socket());
         let direct_socket_address = registration.direct.socket().to_string();
         let advertised_connect = registration
             .advertised

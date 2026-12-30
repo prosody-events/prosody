@@ -10,6 +10,7 @@ use crate::consumer::{ConsumerError, KeyedStateInputs};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::LoaderConfiguration;
 use crate::loader::{KafkaLoader, MemoryLoader};
+use crate::peer::router::grpc::state::Routes;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
     CellQueries, IdentityQueries, PublicationQueries,
@@ -41,6 +42,7 @@ fn next_instance_id() -> u64 {
 
 /// One backend family, cache, and heartbeat registry shared by every reader.
 pub struct StateReaderDependencies<C: Codec, B = MemoryReaderBackend<C>> {
+    pub(crate) routes: Option<Arc<Routes>>,
     backend: Arc<B>,
     codec: PhantomData<fn() -> C>,
     cache: ReaderCache,
@@ -57,6 +59,7 @@ where
 {
     fn clone(&self) -> Self {
         Self {
+            routes: self.routes.clone(),
             backend: self.backend.clone(),
             codec: PhantomData,
             cache: self.cache.clone(),
@@ -116,12 +119,15 @@ where
         // No heartbeat can register on this family (see `heartbeats`), so the
         // name and the threshold have no effect.
         let heartbeats = HeartbeatRegistry::new(String::new(), Duration::ZERO);
-        Ok(Self::build(
+        let routes = Arc::new(Routes::new(backend.cells().clone()));
+        let mut deps = Self::build(
             backend,
             ReaderCache::with_budget(keyed_state.reader_cache_size().get()),
             heartbeats,
         )
-        .with_default_read_cache_ttl(keyed_state.read_cache_ttl))
+        .with_default_read_cache_ttl(keyed_state.read_cache_ttl);
+        deps.routes = Some(routes);
+        Ok(deps)
     }
 }
 
@@ -183,11 +189,10 @@ where
                 .map_err(|error| StateReaderError::store(&error))
         })
         .await?;
-        Ok(Self::build(
-            backend,
-            ReaderCache::with_budget(budget.get()),
-            heartbeats,
-        ))
+        let routes = Arc::new(Routes::new(backend.cells().clone()));
+        let mut deps = Self::build(backend, ReaderCache::with_budget(budget.get()), heartbeats);
+        deps.routes = Some(routes);
+        Ok(deps)
     }
 }
 
@@ -198,6 +203,7 @@ where
 {
     fn build(backend: B, cache: ReaderCache, heartbeats: HeartbeatRegistry) -> Self {
         Self {
+            routes: None,
             backend: Arc::new(backend),
             codec: PhantomData,
             cache,

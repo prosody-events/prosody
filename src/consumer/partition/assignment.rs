@@ -2,6 +2,7 @@
 
 use super::ShutdownPhase;
 use crate::error::Release;
+use crate::peer::router::grpc::state::Reads;
 use crate::producer::transaction::Ownership;
 use crate::{Partition, Topic};
 use std::future::Future;
@@ -28,6 +29,7 @@ const GRACE_FIFTHS: u32 = 4;
 /// an event again. Every wait of the partition observes this one phase.
 #[derive(Clone, Debug, Default)]
 pub struct Assignment {
+    pub(crate) reads: Arc<OnceLock<Arc<Reads>>>,
     phase: watch::Sender<ShutdownPhase>,
     /// The decision writes and the timer actor. They can outlive the partition
     /// task.
