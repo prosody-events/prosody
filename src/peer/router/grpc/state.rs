@@ -113,12 +113,13 @@ impl Owner {
                 _ = refresh.tick() => {
                     let address = *owners.address.lock();
                     if let Some(address) = address {
-                        if let Err(error) = self.resources.advertise(self.segment, &address.to_string(), token).await {
-                            warn!(%error, "Could not publish the partition owner");
-                            continue;
+                        match self.resources.advertise(self.segment, &address.to_string(), token).await {
+                            Ok(()) => {
+                                #[cfg(test)]
+                                reads.ready.notify_one();
+                            }
+                            Err(error) => warn!(%error, "Could not publish the partition owner"),
                         }
-                        #[cfg(test)]
-                        reads.ready.notify_one();
                     }
                 }
                 Some((point, reply)) = rx.recv() => {
