@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    runtime::Handle,
     sync::{oneshot, watch},
     time::timeout,
 };
@@ -69,10 +70,7 @@ impl OwnerQuery {
             .map_err(StateAccessError::transient_store)?;
         let coordinate = <L::Cell as CellType>::Key::encode(key);
         let id = self.id.clone();
-        // The task keeps the lock until fjall finishes even if the caller
-        // leaves.
-        let runtime = owner.runtime.clone();
-        let task = runtime.spawn(async move {
+        run_read(owner.runtime.clone(), &self.reply, async move {
             let _permit = permit;
             owner.check()?;
             let cell = CellRef {
@@ -90,18 +88,34 @@ impl OwnerQuery {
                 .await?;
             owner.check()?;
             Ok(result)
-        });
-        let result = task.await.map_err(StateAccessError::transient_store)?;
-        if self.reply.is_closed() {
-            return Err(StateAccessError::Terminated);
-        }
-        result
+        })
+        .await
     }
 
     /// Complete this query. Drop it to reject the request.
     pub fn respond(self, result: Bytes) {
         drop(self.reply.send(result));
     }
+}
+
+/// Only the owner runtime can keep the stripe until fjall finishes if the
+/// application drops its runtime. Discard the result of a cancelled query.
+async fn run_read<F>(
+    runtime: Handle,
+    reply: &oneshot::Sender<Bytes>,
+    read: F,
+) -> Result<Option<Bytes>, StateAccessError>
+where
+    F: Future<Output = Result<Option<Bytes>, StateAccessError>> + Send + 'static,
+{
+    let result = runtime
+        .spawn(read)
+        .await
+        .map_err(StateAccessError::transient_store)?;
+    if reply.is_closed() {
+        return Err(StateAccessError::Terminated);
+    }
+    result
 }
 
 pub(super) async fn dispatch(
@@ -153,4 +167,37 @@ async fn reply_budget_closes_an_unanswered_query() {
     assert!(answer.is_err_and(|status| status.code() == Code::ResourceExhausted));
     assert_eq!(start.elapsed(), Duration::from_millis(200));
     assert!(reply.is_closed());
+}
+
+#[cfg(test)]
+#[test]
+fn a_fill_survives_caller_shutdown_but_a_cancelled_query_gets_no_result() -> color_eyre::Result<()>
+{
+    use futures::FutureExt;
+    use std::pin::pin;
+    use tokio::runtime::Builder;
+
+    let owner = Builder::new_current_thread().build()?;
+    for cancel in [false, true] {
+        let caller = Builder::new_current_thread().build()?;
+        let (reply, mut receiver) = oneshot::channel();
+        let (done, mut finished) = oneshot::channel();
+        let mut read = pin!(run_read(owner.handle().clone(), &reply, async move {
+            assert!(done.send(()).is_ok());
+            Ok(Some(Bytes::new()))
+        }));
+        caller.block_on(async { assert!(read.as_mut().now_or_never().is_none()) });
+        drop(caller);
+        if cancel {
+            receiver.close();
+        }
+        let result = owner.block_on(read);
+        finished.try_recv()?;
+        if cancel {
+            assert!(matches!(result, Err(StateAccessError::Terminated)));
+        } else {
+            assert_eq!(result?, Some(Bytes::new()));
+        }
+    }
+    Ok(())
 }

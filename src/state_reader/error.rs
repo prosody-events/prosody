@@ -7,6 +7,7 @@ use crate::subsystem::SubsystemName;
 use std::error::Error;
 use std::sync::Arc;
 use thiserror::Error;
+use tonic::Code;
 
 /// Error raised by [`StateReader`](super::StateReader) construction and its
 /// read operations.
@@ -113,6 +114,20 @@ pub enum StateReaderError {
     },
 }
 
+/// The reader validated the publication before the RPC. A different owner
+/// can support queries or publish the collection after a rollout.
+pub(super) fn query_error(code: Code) -> StateReaderError {
+    StateReaderError::Store {
+        message: format!("owner query failed: {code}"),
+        category: match code {
+            Code::InvalidArgument | Code::Unauthenticated | Code::OutOfRange => {
+                ErrorCategory::Permanent
+            }
+            _ => ErrorCategory::Transient,
+        },
+    }
+}
+
 impl StateReaderError {
     /// Type-erases a store/publication/identity error into [`Self::Store`],
     /// capturing its classification clamped to the client posture.
@@ -169,6 +184,32 @@ mod tests {
     use super::*;
     use color_eyre::Result;
     use strum::VariantArray;
+
+    #[test]
+    fn query_retry_depends_on_whether_a_new_owner_can_help() {
+        for code in [
+            Code::Unimplemented,
+            Code::FailedPrecondition,
+            Code::PermissionDenied,
+            Code::ResourceExhausted,
+            Code::DeadlineExceeded,
+            Code::NotFound,
+            Code::Unavailable,
+        ] {
+            assert!(query_error(code).is_recoverable(), "{code}");
+        }
+        for code in [
+            Code::OutOfRange,
+            Code::InvalidArgument,
+            Code::Unauthenticated,
+        ] {
+            assert_eq!(
+                query_error(code).classify_error(),
+                ErrorCategory::Permanent,
+                "{code}"
+            );
+        }
+    }
 
     /// The derived fieldless mirror of [`StateReaderError`], aliased for
     /// readability.

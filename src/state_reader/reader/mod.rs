@@ -30,7 +30,6 @@ pub use map::MapReadItem;
 
 use crate::Key;
 use crate::codec::Codec;
-use crate::error::ErrorCategory;
 use crate::state::StateName;
 use crate::state::access::StateAccessError::Unavailable;
 use crate::state::descriptor::{
@@ -39,7 +38,7 @@ use crate::state::descriptor::{
 use crate::state::order_codec::UnitKey;
 use crate::state::{DequeQuery, DequeRead, ReadQuery, ReadSource};
 use crate::state_reader::deps::StateReaderDependencies;
-use crate::state_reader::error::StateReaderError;
+use crate::state_reader::error::{StateReaderError, query_error};
 use crate::state_reader::session::{ReadSession, ReaderCollectionDef, ReaderContext};
 use crate::state_reader::{MemoryReaderBackend, ReaderBackend};
 use crate::subsystem::SubsystemName;
@@ -51,7 +50,6 @@ use quanta::Clock;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::coop::cooperative;
-use tonic::Code;
 
 /// Selects the source for point reads. Batches and scans use the standalone
 /// reader.
@@ -119,20 +117,7 @@ where
             return Err(Unavailable.into());
         };
         let id = self.context.collection_id(source, key)?;
-        routes
-            .query(&id, payload)
-            .await
-            .map_err(|code| StateReaderError::Store {
-                message: format!("owner query failed: {code}"),
-                category: match code {
-                    Code::InvalidArgument
-                    | Code::PermissionDenied
-                    | Code::Unauthenticated
-                    | Code::Unimplemented
-                    | Code::FailedPrecondition => ErrorCategory::Permanent,
-                    _ => ErrorCategory::Transient,
-                },
-            })
+        routes.query(&id, payload).await.map_err(query_error)
     }
 
     /// Sets the point read policy. The default is
