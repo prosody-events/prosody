@@ -82,7 +82,7 @@ async fn test_pre_migration_reads_and_migration() -> Result<()> {
     // Scenario C: already has state (idempotency) → backfill is no-op.
     let key_c: Key = format!("pre-mig-c-{}", Uuid::new_v4()).into();
     store
-        .clear_and_schedule_key(Trigger::for_testing(key_c.clone(), t1, tt))
+        .clear_and_schedule_key(Trigger::for_testing(key_c.clone(), t1, tt), &mut Vec::new())
         .await?;
     // State is already Inline(t1). backfill should not change it.
     store.backfill_key_state(&segment_id, &key_c, tt).await?;
@@ -114,7 +114,7 @@ async fn test_pre_migration_mutations() -> Result<()> {
     // clustering rows. After clear, Absent state is cached.
     let key_d: Key = format!("pre-mig-d-{}", Uuid::new_v4()).into();
     store
-        .clear_and_schedule_key(Trigger::for_testing(key_d.clone(), t1, tt))
+        .clear_and_schedule_key(Trigger::for_testing(key_d.clone(), t1, tt), &mut Vec::new())
         .await?;
     store
         .upsert_key_trigger(Trigger::for_testing(key_d.clone(), t2, tt))
@@ -130,7 +130,7 @@ async fn test_pre_migration_mutations() -> Result<()> {
     // Scenario E: delete_key_trigger with Overflow demotion.
     let key_e: Key = format!("pre-mig-e-{}", Uuid::new_v4()).into();
     store
-        .clear_and_schedule_key(Trigger::for_testing(key_e.clone(), t1, tt))
+        .clear_and_schedule_key(Trigger::for_testing(key_e.clone(), t1, tt), &mut Vec::new())
         .await?;
     store
         .upsert_key_trigger(Trigger::for_testing(key_e.clone(), t2, tt))

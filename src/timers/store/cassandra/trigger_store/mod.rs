@@ -46,7 +46,6 @@ use crate::timers::{TimerType, Trigger};
 use async_stream::try_stream;
 use futures::{Stream, TryStreamExt, pin_mut};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
-use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::RangeInclusive;
@@ -347,8 +346,9 @@ impl TriggerOperations for CassandraTriggerStore {
     fn clear_and_schedule_key(
         &self,
         trigger: Trigger,
-    ) -> impl Future<Output = Result<SmallVec<[CompactDateTime; 1]>, Self::Error>> + Send {
-        write::clear_and_schedule(self, trigger)
+        replaced: &mut (impl Extend<CompactDateTime> + Send),
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        write::clear_and_schedule(self, trigger, replaced)
     }
 
     fn clear_key_triggers_all_types(

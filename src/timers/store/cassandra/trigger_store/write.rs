@@ -159,11 +159,12 @@ pub(super) async fn clear(
 ///
 /// The slot stays locked until the write succeeds, which serialises the
 /// read-decide-write sequence against concurrent same-key writers.
-#[instrument(name = "clear_and_schedule_key", level = "debug", skip(store), fields(state_cached = Empty), err(level = "warn"))]
+#[instrument(name = "clear_and_schedule_key", level = "debug", skip(store, replaced), fields(state_cached = Empty), err(level = "warn"))]
 pub(super) async fn clear_and_schedule(
     store: &CassandraTriggerStore,
     trigger: Trigger,
-) -> Result<SmallVec<[CompactDateTime; 1]>, CassandraTriggerStoreError> {
+    replaced: &mut (impl Extend<CompactDateTime> + Send),
+) -> Result<(), CassandraTriggerStoreError> {
     let segment_id = store.segment.id;
     // Extract span context for storage.
     let span_map = extract_span_map(store.propagator(), &trigger);
@@ -175,22 +176,23 @@ pub(super) async fn clear_and_schedule(
     });
 
     let (state, slot) = store.take_state(&trigger.key, trigger.timer_type).await?;
-    let old_times = if state == TimerState::Overflow {
-        clear_overflow_and_schedule_key(store, &segment_id, &trigger, &new_state).await?
+    if state == TimerState::Overflow {
+        clear_overflow_and_schedule_key(store, &segment_id, &trigger, &new_state, replaced).await?;
     } else {
         // Fast path: at most one prior timer, in the state column. A plain
         // UPDATE replaces it without a tombstone.
+        if let TimerState::Inline(old) = state
+            && old.time != trigger.time
+        {
+            replaced.extend([old.time]);
+        }
         store
             .set_state_inline(&segment_id, &trigger.key, trigger.timer_type, &new_state)
             .await?;
-        match state {
-            TimerState::Inline(old) if old.time != trigger.time => SmallVec::from_buf([old.time]),
-            _ => SmallVec::new(),
-        }
-    };
+    }
 
     slot.put(new_state);
-    Ok(old_times)
+    Ok(())
 }
 
 #[instrument(
@@ -237,11 +239,12 @@ async fn clear_overflow_and_schedule_key(
     segment_id: &SegmentId,
     trigger: &Trigger,
     new_state: &TimerState,
-) -> Result<SmallVec<[CompactDateTime; 1]>, CassandraTriggerStoreError> {
+    replaced: &mut (impl Extend<CompactDateTime> + Send),
+) -> Result<(), CassandraTriggerStoreError> {
     // Overflow: fetch clustering times directly while the caller holds the
     // per-key state lock. State is known Overflow, so skip take_state to
     // avoid a self-deadlock. Reuses the get_key_times prepared statement.
-    let times = store
+    let times: SmallVec<[CompactDateTime; 2]> = store
         .session()
         .execute_iter(
             store.queries().get_key_times.clone(),
@@ -256,14 +259,13 @@ async fn clear_overflow_and_schedule_key(
         .try_filter(|&time| ready(time != trigger.time))
         .try_collect()
         .await?;
+    replaced.extend(times);
 
     // BATCH (DELETE clustering + UPDATE state). Runs after the SELECT while
     // the lock is still held, so there is no TOCTOU window.
     store
         .batch_clear_and_set_inline(segment_id, &trigger.key, trigger.timer_type, new_state)
-        .await?;
-
-    Ok(times)
+        .await
 }
 
 #[derive(Debug)]

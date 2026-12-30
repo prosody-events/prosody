@@ -148,18 +148,17 @@ async fn apply_op_and_verify_tags(
             expected_tags.retain(|(k, ..), _| k != key);
         }
         KeyTriggerOperation::ClearAndSchedule { trigger } => {
-            let replaced =
-                write(store, lost, store.clear_and_schedule_key(trigger.clone())).await?;
-            if let Some(replaced) = replaced {
-                let stored = expected_tags.keys().filter(|(k, tt, time)| {
-                    (k, *tt) == (&trigger.key, trigger.timer_type) && *time != trigger.time
-                });
-                assert_eq!(
-                    replaced.into_iter().collect::<BTreeSet<_>>(),
-                    stored.map(|(.., time)| *time).collect(),
-                    "a replace must report every timer that it removes",
-                );
-            }
+            let mut replaced = Vec::new();
+            let replace = store.clear_and_schedule_key(trigger.clone(), &mut replaced);
+            write(store, lost, replace).await?;
+            let stored = expected_tags.keys().filter(|(k, tt, time)| {
+                (k, *tt) == (&trigger.key, trigger.timer_type) && *time != trigger.time
+            });
+            assert_eq!(
+                replaced.into_iter().collect::<BTreeSet<_>>(),
+                stored.map(|(.., time)| *time).collect(),
+                "a replace must report every timer that it removes, even when its reply is lost",
+            );
             expected_tags.retain(|(k, tt, _), _| !(k == &trigger.key && *tt == trigger.timer_type));
             snapshot_tag(
                 store,
@@ -179,20 +178,19 @@ async fn apply_op_and_verify_tags(
     Ok(())
 }
 
-/// Runs a write of `store`. A `lost` write runs, but its caller gets an error,
-/// and this returns `None`.
-async fn write<T>(
+/// Runs a write of `store`. A `lost` write runs, but its caller gets an error.
+async fn write(
     store: &CassandraTriggerStore,
     lost: bool,
-    write: impl Future<Output = Result<T, CassandraTriggerStoreError>>,
-) -> Result<Option<T>> {
+    write: impl Future<Output = Result<(), CassandraTriggerStoreError>>,
+) -> Result<()> {
     store.lose_reply.store(lost, Ordering::Relaxed);
     let result = write.await;
     if lost && !store.lose_reply.swap(false, Ordering::Relaxed) {
         ensure!(result.is_err(), "a lost reply must fail the write");
-        return Ok(None);
+        return Ok(());
     }
-    Ok(Some(result?))
+    Ok(result?)
 }
 
 /// Reads the store's current tag for `(key, timer_type, time)` and

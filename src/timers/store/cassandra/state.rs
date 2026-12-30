@@ -44,9 +44,8 @@ pub(super) type PeekedTrigger = (CompactDateTime, HashMap<String, String>, Optio
 ///
 /// Sized to hold the active working set of keys within a single partition.
 /// Cache misses fall back to a DB read, so undersizing only costs an extra
-/// query. On eviction of a hot key, the placeholder guard mechanism in
-/// `quick_cache` ensures the next two concurrent accessors still serialize
-/// correctly via the re-created mutex.
+/// query. After an eviction, a new caller gets a new mutex, which does not
+/// wait for a caller that still holds the old one.
 pub(super) const STATE_CACHE_CAPACITY: usize = 8_192;
 
 /// The timer state that memory knows for one `(key, timer_type)`, and the lock
@@ -56,9 +55,9 @@ pub(super) type CachedState = Arc<AsyncMutex<Option<TimerState>>>;
 
 /// The lock of a [`CachedState`] whose state an operation took.
 ///
-/// The cache holds no state until [`Self::put`]. So a write that fails, or
-/// whose caller stops, never leaves a state that the write made old. The next
-/// operation reads the stored state again.
+/// The cache holds no state until [`Self::put`]. So after a write that fails,
+/// or whose caller stops, the next operation reads the stored state again. It
+/// does not see a write that Cassandra applies after that read.
 #[must_use]
 pub(super) struct StateSlot(OwnedMutexGuard<Option<TimerState>>);
 
