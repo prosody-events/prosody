@@ -94,7 +94,7 @@ where
     /// the queue until `after_commit` consumes its [`Completion`].
     pub(super) async fn handle_deferred_timer<C>(
         &self,
-        mut context: TimerDeferContext<C, S>,
+        context: TimerDeferContext<C, S>,
         trigger: Trigger,
         demand: DemandType,
     ) -> Result<TimerDeferOutput<T::Output, T::Error>, DeferError<S::Error, T::Error>>
@@ -145,14 +145,14 @@ where
         );
 
         // The retry runs the stored timer, so its sends derive from that timer,
-        // as on its first fire. See `MarkerIdentity::send_source`.
+        // as on its first fire. No timer call of the retry removes its entry. See
+        // `MarkerIdentity`.
         if let Ok(marker) = context.marker_identity() {
             let timer = &stored_trigger;
             let event = TimerEventRef::new(timer.timer_type, timer.time, timer.tag);
             marker.set_reload(Reload::Timer(event));
         }
 
-        context.begin_retry(stored_trigger.time);
         let demand = demand.retried(retry_count.saturating_add(1));
 
         // Emit dispatched for the DeferredTimer that actually fired.

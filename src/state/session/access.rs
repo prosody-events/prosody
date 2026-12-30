@@ -1,6 +1,7 @@
 //! Descriptor access to the lifecycle and marker of an event session.
 
 use super::sealed::{MarkerIdentity, MessageMarker, Reload};
+use crate::Key;
 use crate::consumer::event_context::EventContext;
 use crate::state::CollectionKindId;
 use crate::state::access::StateAccessError;
@@ -9,6 +10,7 @@ use crate::state::descriptor::{
     DescriptorIdentity, Registered, SealedDescriptor, StateDescriptor, StructuralIdentity,
 };
 use crate::state::registry::CollectionDef;
+use crate::timers::datetime::CompactDateTime;
 use uuid::Uuid;
 
 /// Crate-private descriptor reaching a session through the one public
@@ -92,6 +94,12 @@ impl<S: MarkerIdentity> MarkerHandle<S> {
     /// [`MarkerIdentity::send_source`].
     pub(crate) fn send_source(&self) -> Uuid {
         self.0.send_source()
+    }
+
+    /// The key and the delivered timer of this event — see
+    /// [`MarkerIdentity::delivered_timer`].
+    pub(crate) fn delivered_timer(&self) -> (Key, Option<CompactDateTime>) {
+        self.0.delivered_timer()
     }
 }
 

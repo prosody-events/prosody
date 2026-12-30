@@ -34,6 +34,8 @@ pub(super) struct Step {
     /// Whether the handler commits after `calls` and then makes `later`.
     pub(super) commits: bool,
     pub(super) later: Vec<Call>,
+    /// The calls of the hook, which apply at once.
+    pub(super) hook: Vec<Call>,
     pub(super) end: End,
 }
 
@@ -71,8 +73,8 @@ pub(super) struct Model {
 pub(super) struct Seen {
     /// The time of the timer that the handler ran.
     pub(super) ran: Option<CompactDateTime>,
-    /// The timers that `scheduled` gave at the start, after `calls`, and after
-    /// `later`.
+    /// The timers that `scheduled` gave at the start, after `calls`, after
+    /// `later`, and after `hook`.
     pub(super) listed: Vec<Vec<CompactDateTime>>,
     /// Whether the hook was `after_commit`.
     pub(super) applied: Option<bool>,
@@ -144,13 +146,17 @@ impl Model {
                 self.queue.insert(time);
                 checkpoint
             }
-            End::Abandons | End::Stops | End::Recovers(_) => {
-                if retried.is_none() {
-                    self.timers.insert(time);
-                }
-                checkpoint
-            }
+            End::Abandons | End::Stops | End::Recovers(_) => checkpoint,
         };
+
+        for call in &step.hook {
+            self.call(instants, Some(time), &[*call]);
+        }
+        seen.listed.push(self.listed(Some(time)));
+        // The source of a first fire fires again after redelivery.
+        if retried.is_none() && matches!(step.end, End::Abandons | End::Stops | End::Recovers(_)) {
+            self.timers.insert(time);
+        }
         seen.applied = Some(matches!(
             step.end,
             End::Commits | End::Rejects | End::DequeueFails(..)
@@ -219,23 +225,26 @@ impl Arbitrary for Step {
             let calls = usize::arbitrary(g) % 4;
             (0..calls).map(|_| Call::arbitrary(g)).collect()
         };
-        let (calls, later) = (calls(), calls());
+        let (calls, later, hook) = (calls(), calls(), calls());
         Self {
             fires: (u8::arbitrary(g) % 3 == 0).then(|| u8::arbitrary(g) % TIMES as u8),
             calls,
             commits: bool::arbitrary(g),
             later,
+            hook,
             end: End::arbitrary(g),
         }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
         let step = self.clone();
-        let calls = (self.calls.clone(), self.commits, self.later.clone()).shrink();
-        Box::new(calls.map(move |(calls, commits, later)| Self {
+        let hook = self.hook.clone();
+        let calls = (self.calls.clone(), self.commits, self.later.clone(), hook).shrink();
+        Box::new(calls.map(move |(calls, commits, later, hook)| Self {
             calls,
             commits,
             later,
+            hook,
             ..step.clone()
         }))
     }

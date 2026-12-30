@@ -147,7 +147,9 @@ impl EventContext for KeyedMockContext {
     where
         DESC: StateDescriptor,
     {
-        registered.descriptor().bind(&UnavailableState::new())
+        registered
+            .descriptor()
+            .bind(&UnavailableState::new().delivering(self.key.clone(), None))
     }
 
     fn redispatch(&self, proof: DispatchProof) -> Self {

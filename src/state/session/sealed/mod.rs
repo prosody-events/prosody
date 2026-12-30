@@ -1,3 +1,4 @@
+use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, EarlierCalls, Sends};
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
 use crate::coordinator::Completes;
@@ -9,6 +10,7 @@ use crate::state::backend::AdmissionChecks;
 use crate::state::identity::CollectionRef;
 use crate::state::marker::{FrozenStage, LaterIds};
 use crate::state::store::CellStore;
+use crate::timers::datetime::CompactDateTime;
 use std::future::Future;
 use uuid::Uuid;
 
@@ -345,4 +347,9 @@ pub trait MarkerIdentity {
     /// the [`timer_source`](crate::record::timer_source) of the timer that a
     /// [`Reload::Timer`] loaded, else of the timer that fired.
     fn send_source(&self) -> Uuid;
+
+    /// The key of this event, and the time of the application timer that the
+    /// event delivers. A [`Reload::Timer`] names that timer, else the timer
+    /// that fired is it. A message delivers none.
+    fn delivered_timer(&self) -> (Key, Option<CompactDateTime>);
 }

@@ -2,9 +2,9 @@
 //!
 //! Each trace fires application timers and retry timers of one key. The
 //! handler changes its timers, writes keyed state, and can commit in the
-//! middle of its call. Each call runs through the real leaf, the defer
-//! handler, and the real settle boundary. A model of the queue, the timer
-//! store, and the keyed state follows each step.
+//! middle of its call. Its hook changes the timers again. Each call runs
+//! through the real leaf, the defer handler, and the real settle boundary. A
+//! model of the queue, the timer store, and the keyed state follows each step.
 //!
 //! A store that rejects the first write of `dequeue` leaves the durable state
 //! of a process that stops between the commit and the removal.
@@ -68,8 +68,8 @@ struct Fixture {
     timers: MockEventContext,
 }
 
-/// A retry keeps its queue entry until its commit, whatever the handler does
-/// to the timers and however the call ends.
+/// A retry keeps its queue entry until its commit, whatever the handler and its
+/// hook do to the timers and however the call ends.
 ///
 /// - Each retry runs the head. An entry runs again after each end that does not
 ///   commit its retry.
@@ -78,6 +78,7 @@ struct Fixture {
 /// - A queue with an entry always has a retry timer. A failed removal delays
 ///   that timer. A retry that ends with no outcome leaves only its own timer.
 /// - A failed `dequeue` keeps the promoted state.
+/// - The hook sees the same timers as the handler, and its calls change them.
 #[test]
 fn prop_a_retry_keeps_its_entry_until_its_commit() {
     fn property(trace: Trace) -> Result<()> {
@@ -298,6 +299,11 @@ impl Script {
         self.seen.lock().listed.push(listed);
         Ok(())
     }
+
+    async fn hook<C: EventContext>(&self, context: &C, committed: bool) {
+        let changed = self.change(context, &self.step.hook).await;
+        self.seen.lock().applied = changed.is_ok().then_some(committed);
+    }
 }
 
 impl FallibleHandler for Script {
@@ -373,18 +379,18 @@ impl FallibleHandler for Script {
         }
     }
 
-    async fn after_commit<C>(&self, _: C, _: Result<(), TestError>)
+    async fn after_commit<C>(&self, context: C, _: Result<(), TestError>)
     where
         C: EventContext<Payload = Value>,
     {
-        self.seen.lock().applied = Some(true);
+        self.hook(&context, true).await;
     }
 
-    async fn after_abort<C>(&self, _: C, _: Result<(), TestError>)
+    async fn after_abort<C>(&self, context: C, _: Result<(), TestError>)
     where
         C: EventContext<Payload = Value>,
     {
-        self.seen.lock().applied = Some(false);
+        self.hook(&context, false).await;
     }
 
     async fn shutdown(self) {}
