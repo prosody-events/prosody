@@ -9,14 +9,10 @@ use std::thread::{available_parallelism, scope};
 /// What a trace holds: whether a load read the unowned slab, and for each
 /// coordinate its row, whether a delivery kept it, and its entry. The entry
 /// is the tag of the waiting attempt and whether that attempt is queued, and
-/// the tag of a running delivery and whether its row is deleted.
+/// the tag of a running delivery.
 type State = (
     bool,
-    Vec<(
-        Stored,
-        bool,
-        Option<(Option<(i32, bool)>, Option<(i32, bool)>)>,
-    )>,
+    Vec<(Stored, bool, Option<(Option<(i32, bool)>, Option<i32>)>)>,
 );
 
 /// Checks every operation from every state that operations on three
@@ -135,10 +131,8 @@ fn swap_tags((loaded, held): &State) -> State {
             row => row,
         };
         let entry = entry.map(|(next, firing)| {
-            (
-                next.map(|(tag, queued)| (swap(tag), queued)),
-                firing.map(|(tag, deleted)| (swap(tag), deleted)),
-            )
+            let next = next.map(|(tag, queued)| (swap(tag), queued));
+            (next, firing.map(swap))
         });
         (row, kept, entry)
     });
@@ -204,13 +198,8 @@ fn state(trace: &Trace) -> State {
     let held = coordinates().map(|(time, ty)| {
         let entry = trace.entry(At(time, ty)).map(|entry| {
             let next = entry.next.as_ref();
-            let firing = entry
-                .firing
-                .map(|delivery| (delivery.tag, delivery.row == Row::Deleted));
-            (
-                next.map(|next| (next.trigger.tag, next.queued.is_some())),
-                firing,
-            )
+            let next = next.map(|next| (next.trigger.tag, next.queued.is_some()));
+            (next, entry.firing)
         });
         (trace.rows[time][ty], trace.kept[time][ty], entry)
     });
@@ -239,10 +228,7 @@ fn rebuild(trace: &mut Trace, (loaded, held): &State) {
             }
             next
         });
-        trace.delivering[time][ty] = firing.map(|(tag, _)| tag);
-        slot.firing = firing.map(|(tag, deleted)| Delivery {
-            tag,
-            row: if deleted { Row::Deleted } else { Row::Stored },
-        });
+        trace.delivering[time][ty] = firing;
+        slot.firing = firing;
     }
 }

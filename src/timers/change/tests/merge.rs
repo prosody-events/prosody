@@ -6,75 +6,53 @@ use crate::timers::datetime::CompactDateTime;
 use color_eyre::eyre::{Result, ensure};
 use opentelemetry::Context;
 use quickcheck::QuickCheck;
+use std::collections::BTreeMap;
 
 /// The position of a call in its sequence, as a value of its trace context.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Tag(usize);
 
-/// A scheduled time and the [`Tag`] of its trace context.
-type Tagged = (CompactDateTime, Option<Tag>);
-
-/// The times, flags, and trace tags of a change. A `NoClear` entry has a tag
-/// only for a schedule. A replace has a tag only when no later call
-/// unscheduled its time.
+/// What a change does: whether it clears, and the call at each time. A schedule
+/// has the [`Tag`] of its trace context, and an unschedule has none. A replace
+/// does the same as a clear and a schedule, at a lower cost.
 #[derive(Debug, PartialEq)]
-enum Shape {
-    NoClear(Vec<(CompactDateTime, bool, Option<Tag>)>),
-    ClearScheduled(Vec<Tagged>),
-    ClearAndSchedule(Tagged, bool, Vec<Tagged>),
+struct Meaning {
+    clears: bool,
+    calls: BTreeMap<CompactDateTime, Option<Tag>>,
 }
 
-/// The shape of `change`.
-fn shape(change: &TimerChange) -> Shape {
+/// The meaning of `change`.
+fn meaning(change: &TimerChange) -> Meaning {
     let tag = |context: &Context| context.get::<Tag>().copied();
-    let tagged = |others: &[(CompactDateTime, Context)]| {
-        (others.iter())
-            .map(|(at, context)| (*at, tag(context)))
-            .collect()
-    };
+    let mut calls = BTreeMap::new();
     match &change.0 {
-        Change::NoClear(entries) => Shape::NoClear(
-            (entries.iter())
-                .map(|(at, entry)| match entry {
-                    Entry::Schedule(context) => (*at, true, tag(context)),
-                    Entry::Unschedule => (*at, false, None),
-                })
-                .collect(),
-        ),
-        Change::ClearScheduled(others) => Shape::ClearScheduled(tagged(others)),
-        Change::ClearAndSchedule {
-            time,
-            context,
-            unscheduled,
-            others,
-        } => {
-            // The apply deletes the row of an unscheduled replace, so its
-            // context does not count. A clear forgets the schedules before
-            // it, so a merge keeps the context of the replace call there.
-            let context = (!*unscheduled).then(|| tag(context)).flatten();
-            Shape::ClearAndSchedule((*time, context), *unscheduled, tagged(others))
+        Change::NoClear(entries) => calls.extend(entries.iter().map(|(at, entry)| match entry {
+            Entry::Schedule(context) => (*at, tag(context)),
+            Entry::Unschedule => (*at, None),
+        })),
+        Change::ClearScheduled(others) | Change::ClearAndSchedule { others, .. } => {
+            calls.extend(others.iter().map(|(at, context)| (*at, tag(context))));
         }
+    }
+    if let Change::ClearAndSchedule { time, context, .. } = &change.0 {
+        calls.insert(*time, tag(context));
+    }
+    Meaning {
+        clears: !matches!(change.0, Change::NoClear(_)),
+        calls,
     }
 }
 
-/// The merge of the changes of two call sequences equals the change of both
-/// sequences in order. Each schedule keeps the trace context of its own
-/// call. A merged change then reads and applies as those calls.
+/// The merge of the changes of two call sequences does the same as the change
+/// of both sequences in order. Each schedule keeps the trace context of its own
+/// call. A merge also keeps the cheap replace when the calls in order do.
 #[test]
 fn prop_merge_equals_the_calls_in_order() {
     QuickCheck::new().quickcheck(merge_equals_the_calls as fn(Vec<Call>, Vec<Call>) -> Result<()>);
 }
 
-/// A later change schedules the time of a replace, and then clears. Its
-/// change forgets the schedule, so the merge keeps the context of the
-/// replace. The apply deletes that row.
-#[test]
-fn a_cleared_replace_merges_as_the_calls_in_order() -> Result<()> {
-    merge_equals_the_calls(vec![Call::Replace(1)], vec![Call::Schedule(1), Call::Clear])
-}
-
 /// Checks that the merge of the changes of `first` and `second` has the
-/// [`Shape`] of the change of both in order.
+/// [`Meaning`] of the change of both in order.
 fn merge_equals_the_calls(first: Vec<Call>, second: Vec<Call>) -> Result<()> {
     let instants = instants()?;
     let held = |calls: &[(usize, Call)]| {
@@ -96,8 +74,13 @@ fn merge_equals_the_calls(first: Vec<Call>, second: Vec<Call>) -> Result<()> {
     merged.merge(&held(after));
     let whole = held(&calls);
     ensure!(
-        shape(&merged) == shape(&whole),
+        meaning(&merged) == meaning(&whole),
         "the merge gave {merged:?}, not {whole:?}"
+    );
+    let replaces = |change: &TimerChange| matches!(change.0, Change::ClearAndSchedule { .. });
+    ensure!(
+        replaces(&merged) || !replaces(&whole),
+        "the merge {merged:?} lost the replace of {whole:?}"
     );
     Ok(())
 }
