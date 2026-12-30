@@ -1,5 +1,6 @@
 use super::*;
 use crate::batch::{AttemptError, Flushed};
+use crate::consumer::middleware::defer::Covered;
 use crate::consumer::middleware::defer::message::handler::tests::store::StoreOp;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, retry};
 use std::convert::Infallible;
@@ -224,7 +225,7 @@ fn settlement_classification_table() {
             "Reloaded(Some) delegates through dedup to the leaf's Final",
             Ok(MessageDeferOutput::Reloaded(
                 Some(Flushed::default()),
-                Completion::new(Key::from(KEY), 0),
+                Completion::new(Covered(()), Key::from(KEY), 0),
             )),
             Settlement::Final,
         ),
@@ -232,7 +233,7 @@ fn settlement_classification_table() {
             "Reloaded(None) delegates to dedup's Bypassed (a recorded reload)",
             Ok(MessageDeferOutput::Reloaded(
                 None,
-                Completion::new(Key::from(KEY), 0),
+                Completion::new(Covered(()), Key::from(KEY), 0),
             )),
             Settlement::Bypassed,
         ),

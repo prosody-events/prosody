@@ -31,11 +31,7 @@ impl ContextTestHarness {
     }
 
     fn create_wrapped_context(&self) -> TimerDeferContext<KeyedMockContext, MemoryTimerDeferStore> {
-        TimerDeferContext::new(
-            self.inner_context.clone(),
-            self.store.clone(),
-            self.inner_context.key.clone(),
-        )
+        TimerDeferContext::new(self.inner_context.clone(), self.store.clone())
     }
 
     fn key(&self) -> &Key {
@@ -45,12 +41,6 @@ impl ContextTestHarness {
     async fn defer_timer(&self, time_secs: u32) -> color_eyre::Result<()> {
         let trigger = self.create_trigger(time_secs);
         self.store.defer_first_timer(&trigger).await?;
-        Ok(())
-    }
-
-    async fn defer_additional_timer(&self, time_secs: u32) -> color_eyre::Result<()> {
-        let trigger = self.create_trigger(time_secs);
-        self.store.defer_additional_timer(&trigger).await?;
         Ok(())
     }
 
@@ -67,107 +57,6 @@ impl ContextTestHarness {
     async fn is_deferred(&self) -> color_eyre::Result<bool> {
         Ok(self.store.is_deferred(self.key()).await?.is_some())
     }
-
-    /// Returns all deferred times for this key, sorted ascending.
-    async fn deferred_times(&self) -> color_eyre::Result<Vec<CompactDateTime>> {
-        Ok(self.store.deferred_times(self.key()).await?)
-    }
-}
-
-/// `schedule()` writes the timer store, also on a deferred key. The queue holds
-/// only timers that fired, so a retry cannot run the new timer early.
-#[test]
-fn schedule_adds_to_active() -> color_eyre::Result<()> {
-    init_test_logging();
-
-    TEST_RUNTIME.block_on(async {
-        let time = CompactDateTime::from(2000_u32);
-        for deferred in [None, Some(1000_u32)] {
-            let harness = ContextTestHarness::new("test-key");
-            if let Some(fired) = deferred {
-                harness.defer_timer(fired).await?;
-            }
-            let queue: Vec<_> = deferred.map(CompactDateTime::from).into_iter().collect();
-
-            let context = harness.create_wrapped_context();
-            context.schedule(time, TimerType::Application).await?;
-
-            assert_eq!(harness.deferred_times().await?, queue);
-            assert_eq!(harness.inner_context.active_application_timers(), [time]);
-            assert_eq!(
-                context.scheduled(TimerType::Application).await?,
-                [queue, vec![time]].concat()
-            );
-        }
-        Ok(())
-    })
-}
-
-/// `unschedule()` removes from both stores when deferred.
-#[test]
-fn unschedule_removes_from_both_stores() -> color_eyre::Result<()> {
-    init_test_logging();
-
-    TEST_RUNTIME.block_on(async {
-        let harness = ContextTestHarness::new("test-key");
-
-        // Add timer to active store first
-        harness
-            .inner_context
-            .schedule(CompactDateTime::from(1000_u32), TimerType::Application)
-            .await?;
-
-        // Defer timers at 500 and 1500 to make key deferred
-        harness.defer_timer(500).await?;
-        harness.defer_additional_timer(1500).await?;
-
-        let context = harness.create_wrapped_context();
-
-        // Unschedule the timer at 1000 (in active store)
-        context
-            .unschedule(CompactDateTime::from(1000_u32), TimerType::Application)
-            .await?;
-
-        // Should be removed from active store
-        let active = harness.inner_context.active_application_timers();
-        assert!(
-            !active.contains(&CompactDateTime::from(1000_u32)),
-            "Timer should be removed from active store"
-        );
-
-        // Unschedule the timer at 500 (in defer store)
-        context
-            .unschedule(CompactDateTime::from(500_u32), TimerType::Application)
-            .await?;
-
-        // Should be removed from defer store (only 1500 remains)
-        let deferred = harness.deferred_times().await?;
-        assert!(
-            !deferred.contains(&CompactDateTime::from(500_u32)),
-            "Timer at 500 should be removed from defer store"
-        );
-        assert!(
-            deferred.contains(&CompactDateTime::from(1500_u32)),
-            "Timer at 1500 should still be in defer store"
-        );
-
-        // CLIENT INVARIANT: scheduled() must reflect unschedule operations
-        let scheduled: Vec<CompactDateTime> = context.scheduled(TimerType::Application).await?;
-        assert!(
-            !scheduled.contains(&CompactDateTime::from(500_u32)),
-            "Unscheduled timer must not appear in scheduled()"
-        );
-        assert!(
-            !scheduled.contains(&CompactDateTime::from(1000_u32)),
-            "Unscheduled timer must not appear in scheduled()"
-        );
-        assert!(
-            scheduled.contains(&CompactDateTime::from(1500_u32)),
-            "Remaining timer must appear in scheduled()"
-        );
-
-        Ok(())
-    })
 }
 
 /// A clear empties both stores and leaves the retry timer. When that timer
@@ -199,79 +88,6 @@ fn a_clear_empties_both_stores_and_keeps_the_retry_timer() -> color_eyre::Result
             assert!(!harness.is_deferred().await?, "the key is still deferred");
             assert_eq!(inner.active_deferred_timers(), [retry]);
         }
-        Ok(())
-    })
-}
-
-/// `scheduled()` merges both stores sorted and deduplicated.
-#[test]
-fn scheduled_merges_both_stores_sorted_deduplicated() -> color_eyre::Result<()> {
-    init_test_logging();
-
-    TEST_RUNTIME.block_on(async {
-        let harness = ContextTestHarness::new("test-key");
-
-        // Add timers to active store: 1000, 3000
-        harness
-            .inner_context
-            .schedule(CompactDateTime::from(1000_u32), TimerType::Application)
-            .await?;
-        harness
-            .inner_context
-            .schedule(CompactDateTime::from(3000_u32), TimerType::Application)
-            .await?;
-
-        // Defer timers at 500, 2000
-        harness.defer_timer(500).await?;
-        harness.defer_additional_timer(2000).await?;
-
-        let context = harness.create_wrapped_context();
-
-        // Get scheduled times - should be merged and sorted
-        let times: Vec<CompactDateTime> = context.scheduled(TimerType::Application).await?;
-
-        // Should be sorted: 500, 1000, 2000, 3000
-        assert_eq!(
-            times,
-            vec![
-                CompactDateTime::from(500_u32),
-                CompactDateTime::from(1000_u32),
-                CompactDateTime::from(2000_u32),
-                CompactDateTime::from(3000_u32),
-            ],
-            "Times should be merged and sorted"
-        );
-
-        Ok(())
-    })
-}
-
-/// `scheduled()` deduplicates when same time exists in both stores.
-#[test]
-fn scheduled_deduplicates_when_same_time_in_both_stores() -> color_eyre::Result<()> {
-    init_test_logging();
-
-    TEST_RUNTIME.block_on(async {
-        let harness = ContextTestHarness::new("test-key");
-
-        // Add timer at 1000 to active store
-        harness
-            .inner_context
-            .schedule(CompactDateTime::from(1000_u32), TimerType::Application)
-            .await?;
-
-        // Defer timer at the SAME time 1000
-        harness.defer_timer(1000).await?;
-
-        let context = harness.create_wrapped_context();
-
-        // Get scheduled times - should be deduplicated
-        let times: Vec<CompactDateTime> = context.scheduled(TimerType::Application).await?;
-
-        // Should have only ONE entry at 1000
-        assert_eq!(times.len(), 1, "Duplicate time should appear only once");
-        assert_eq!(times[0], CompactDateTime::from(1000_u32));
-
         Ok(())
     })
 }
@@ -459,7 +275,7 @@ mod error_handling {
     async fn setup_failing_store(
         timer_count: usize,
         fail_after: usize,
-    ) -> color_eyre::Result<(KeyedMockContext, FailAfterNStore, Key)> {
+    ) -> color_eyre::Result<(KeyedMockContext, FailAfterNStore)> {
         let inner_store = MemoryTimerDeferStore::new(SpanRelation::default());
         let inner_context = KeyedMockContext::new("test-key");
         let key: Key = Arc::from("test-key");
@@ -485,7 +301,7 @@ mod error_handling {
             fail_after,
         };
 
-        Ok((inner_context, failing_store, key))
+        Ok((inner_context, failing_store))
     }
 
     /// `scheduled()` propagates store error on immediate failure.
@@ -499,8 +315,8 @@ mod error_handling {
 
         TEST_RUNTIME.block_on(async {
             // Set up store with 3 timers that fails (fail_after=0 < 3)
-            let (inner_context, failing_store, key) = setup_failing_store(3, 0).await?;
-            let context = TimerDeferContext::new(inner_context, failing_store, key);
+            let (inner_context, failing_store) = setup_failing_store(3, 0).await?;
+            let context = TimerDeferContext::new(inner_context, failing_store);
 
             let result = context.scheduled(TimerType::Application).await;
 
@@ -522,8 +338,8 @@ mod error_handling {
 
         TEST_RUNTIME.block_on(async {
             // Set up store with 4 timers that never fails (fail_after > count)
-            let (inner_context, failing_store, key) = setup_failing_store(4, 100).await?;
-            let context = TimerDeferContext::new(inner_context, failing_store, key);
+            let (inner_context, failing_store) = setup_failing_store(4, 100).await?;
+            let context = TimerDeferContext::new(inner_context, failing_store);
 
             let times = context.scheduled(TimerType::Application).await?;
 

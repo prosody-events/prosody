@@ -21,27 +21,9 @@ pub(super) type Coordinates = SmallVec<[(CompactDateTime, TimerType, Entry); 1]>
 pub(super) struct Entry {
     /// The attempt that fires next.
     pub(super) next: Option<Next>,
-    /// The delivery of this coordinate that a handler runs.
-    pub(super) firing: Option<Delivery>,
-}
-
-/// A delivery that a handler runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Delivery {
-    /// The tag of the attempt that the delivery runs. Only an abort with this
-    /// tag ends it.
-    pub(super) tag: i32,
-    pub(super) row: Row,
-}
-
-/// The row of a coordinate while its delivery runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Row {
-    /// The row may exist.
-    Stored,
-    /// A clear deleted the row, and no write followed. The delivery has no
-    /// row to keep or to delete.
-    Deleted,
+    /// The tag of the attempt whose delivery a handler runs. Only a commit or
+    /// an abort with this tag ends the delivery.
+    pub(super) firing: Option<i32>,
 }
 
 /// An attempt that fires next.
@@ -59,16 +41,6 @@ impl Entry {
     /// Takes the waiting attempt out of the queue.
     pub(super) fn take_next(&mut self, queue: &mut DelayQueue<Trigger>) -> Option<Trigger> {
         self.next.take().map(|next| next.dequeue(queue))
-    }
-
-    /// Forgets the row of this coordinate. Returns whether the entry stays: a
-    /// running delivery stays, with its row marked deleted.
-    pub(super) fn drop_row(&mut self, queue: &mut DelayQueue<Trigger>) -> bool {
-        self.take_next(queue);
-        self.firing
-            .as_mut()
-            .map(|delivery| delivery.row = Row::Deleted)
-            .is_some()
     }
 }
 

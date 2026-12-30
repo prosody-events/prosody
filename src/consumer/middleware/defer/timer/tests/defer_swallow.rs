@@ -1,5 +1,6 @@
 use super::*;
 use crate::consumer::EventHandler;
+use crate::consumer::middleware::defer::Covered;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::defer::timer::handler::{Completion, TimerDeferOutput};
 use crate::consumer::middleware::providers::LeafHandler;
@@ -195,7 +196,7 @@ type TableErr = DeferError<TestError, TestError>;
 /// The output of a successful retry.
 fn reloaded() -> TableOut {
     let time = CompactDateTime::from(1000_u32);
-    TimerDeferOutput::Reloaded((), Completion::new(Arc::from("key"), time, 0))
+    TimerDeferOutput::Reloaded((), Completion::new(Covered(()), Arc::from("key"), time))
 }
 
 /// The settlement classification table for the timer-defer wrapper:

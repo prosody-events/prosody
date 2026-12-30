@@ -6,16 +6,20 @@ use crate::Key;
 use crate::consumer::Uncommitted;
 use crate::telemetry::Telemetry;
 use crate::timers::datetime::CompactDateTime;
+use crate::timers::duration::CompactDuration;
 use crate::timers::scheduler::actor::load::load_step;
-use crate::timers::store::TriggerStore;
+use crate::timers::slab::Slab;
 use crate::timers::store::memory::memory_store;
+use crate::timers::store::{Segment, TriggerStore};
 use crate::timers::test_support::test_segment;
 use crate::timers::uncommitted::PendingTimer;
 use crate::timers::{TimerManager, TimerRequest, TimerType, Trigger};
 use color_eyre::eyre::{Result, ensure};
+use futures::TryStreamExt;
 use futures::future::try_join_all;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::Arc;
@@ -113,10 +117,11 @@ impl Arbitrary for Call {
 }
 
 /// Calls that run at the same time on one key and type keep memory exact, in
-/// any order of their commands and when some of them stop early. Each stored
-/// row has a waiting attempt with the tag of the row, unless a delivery at its
-/// time aborted: an abort leaves the row to a restart. Each waiting attempt
-/// has its row, and no attempt fires twice.
+/// any order of their commands and when some of them stop early. Each slab row
+/// has a waiting attempt with the tag of the row, unless a delivery at its time
+/// aborted: an abort leaves the row to a restart. Each waiting attempt has its
+/// slab row, each key row too, and no attempt fires twice. After a restart, a
+/// clear cancels every timer, so a second restart loads none of them.
 #[test]
 fn prop_concurrent_operations_keep_memory_exact() {
     fn property(calls: Vec<(Call, Option<u8>)>, order: Vec<u8>) -> Result<()> {
@@ -132,15 +137,15 @@ fn prop_concurrent_operations_keep_memory_exact() {
 /// Seeds a row at each of two times and takes their attempts from the queue.
 /// Then it runs `calls` at the same time. The actor takes the waiting
 /// commands in an order from `order`. A call with a stop drops after that
-/// many polls, modulo 4.
+/// many polls, modulo 4. The length of `order` picks the clear after the
+/// restart.
 async fn concurrent(calls: Vec<(Call, Option<u8>)>, order: Vec<u8>) -> Result<()> {
     let segment = test_segment("concurrent", SLAB_SIZE_SECS);
     let store = memory_store(segment.clone());
     store.insert_segment().await?;
     let now = CompactDateTime::now()?.epoch_seconds();
     let times = [601, 600].map(|ago| CompactDateTime::from(now.saturating_sub(ago)));
-    let mut actor = Actor::new(fresh_state(store.clone(), segment));
-    load_step(&mut actor.state, &mut actor.timers).await;
+    let mut actor = restart(&store, &segment).await;
 
     let shared = Shared {
         manager: actor.manager(&store, &Telemetry::new()),
@@ -180,6 +185,7 @@ async fn concurrent(calls: Vec<(Call, Option<u8>)>, order: Vec<u8>) -> Result<()
             call.run(&shared, pending),
         ));
     }
+    let replaces = order.len().is_multiple_of(2);
     let mut order = order.into_iter().cycle();
     let pick = |_| order.next().map_or(0, usize::from);
     actor.serve_in(try_join_all(runs), pick).await?;
@@ -190,12 +196,7 @@ async fn concurrent(calls: Vec<(Call, Option<u8>)>, order: Vec<u8>) -> Result<()
         aborted,
         ..
     } = shared;
-    let ty = TimerType::Application;
-    let mut stored = Vec::new();
-    for time in times {
-        let row = store.current_trigger(&key, time, ty).await?;
-        stored.extend(row.map(|trigger| (time, trigger.tag)));
-    }
+    let mut stored = slab_rows(&store, &key, times).await?;
     let held = fire_held(&mut actor, popped).await?;
     let mut fired = fired.into_inner();
     fired.extend(&held);
@@ -204,21 +205,86 @@ async fn concurrent(calls: Vec<(Call, Option<u8>)>, order: Vec<u8>) -> Result<()
         fired.windows(2).all(|pair| pair[0] != pair[1]),
         "an attempt fired twice: {fired:?}"
     );
+    for row in &held {
+        ensure!(
+            stored.contains(row),
+            "memory fires {row:?}, but the store holds {stored:?}"
+        );
+    }
     let aborted = aborted.into_inner();
     stored.retain(|row| !held.contains(row) && !aborted.contains(&row.0));
     ensure!(
         stored.is_empty(),
         "memory holds no attempt for the stored rows {stored:?}"
     );
-    for (time, tag) in held {
-        let row = store.current_trigger(&key, time, ty).await?;
-        let stored = row.map(|row| row.tag);
+    clear_after_restart(&store, &segment, key, replaces).await
+}
+
+/// Restarts, and clears `key`, with a new timer later if it `replaces`. Then a
+/// second restart must load no timer.
+async fn clear_after_restart(
+    store: &TestStore,
+    segment: &Segment,
+    key: Key,
+    replaces: bool,
+) -> Result<()> {
+    let mut actor = restart(store, segment).await;
+    let manager = actor.manager(store, &Telemetry::new());
+    let ty = TimerType::Application;
+    let later = CompactDuration::new(SLAB_SIZE_SECS * 10);
+    let later = CompactDateTime::now()?.add_duration(later)?;
+    let clear = async {
+        if replaces {
+            let request = TimerRequest::new(key, later, ty, Span::current());
+            manager.clear_and_schedule(request).await
+        } else {
+            manager.unschedule_all(&key, ty).await
+        }
+    };
+    actor.serve(Box::pin(clear)).await?;
+    let mut actor = restart(store, segment).await;
+    let loaded = actor.timers.next().await;
+    ensure!(
+        loaded.is_none(),
+        "a restart loaded the cancelled {loaded:?}"
+    );
+    Ok(())
+}
+
+/// Starts an actor over `store`, and loads the slabs that are due.
+async fn restart(store: &TestStore, segment: &Segment) -> Actor {
+    let mut actor = Actor::new(fresh_state(store.clone(), segment.clone()));
+    load_step(&mut actor.state, &mut actor.timers).await;
+    actor
+}
+
+/// The time and tag of each slab row at `times`, in time order. Each key row of
+/// `key` must have a slab row.
+async fn slab_rows(
+    store: &TestStore,
+    key: &Key,
+    times: [CompactDateTime; 2],
+) -> Result<Vec<(CompactDateTime, i32)>> {
+    let slabs = times.map(|time| Slab::from_time(store.slab_size(), time).id());
+    let mut rows = Vec::new();
+    for slab in BTreeSet::from(slabs) {
+        let triggers: Vec<_> = store
+            .get_slab_triggers_all_types(slab)
+            .try_collect()
+            .await?;
+        rows.extend(triggers.iter().map(|trigger| (trigger.time, trigger.tag)));
+    }
+    rows.sort_unstable();
+    for time in times {
+        let row = store
+            .current_trigger(key, time, TimerType::Application)
+            .await?;
         ensure!(
-            stored == Some(tag),
-            "memory fires {tag} at {time}, but the store holds {stored:?}"
+            row.is_none_or(|row| rows.contains(&(time, row.tag))),
+            "the key row at {time} has no slab row in {rows:?}"
         );
     }
-    Ok(())
+    Ok(rows)
 }
 
 /// Fires each attempt that memory holds, after every delivery ended. These are

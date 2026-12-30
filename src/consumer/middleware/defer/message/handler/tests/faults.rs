@@ -4,18 +4,20 @@ use super::handler::OutcomeHandler;
 use super::harness::TestHarness;
 use super::store::StoreOp;
 use super::types::{MessageEvent, MessageOutcome, TimerOutcome, Trace, TraceEvent};
+use crate::Key;
 use crate::consumer::DemandType;
 use crate::consumer::EventHandler;
 use crate::consumer::message::{ConsumerRecord, UncommittedMessage};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 pub use crate::consumer::middleware::tests::test_support::faults::Pass;
 use crate::consumer::middleware::tests::test_support::faults::{Fault as StoreFault, FaultKind};
-use crate::consumer::middleware::tests::test_support::faults::{retry, verify_passes};
+use crate::consumer::middleware::tests::test_support::faults::{retry, set_fault, verify_passes};
 use crate::consumer::middleware::tests::test_support::{RecordingTimer, paused};
 use crate::consumer::middleware::{Settlement, SettlementHandler};
 use crate::consumer::partition::Assignment;
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::loader::MessageLoader;
+use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerType, Trigger};
 use color_eyre::eyre::WrapErr;
 use color_eyre::eyre::{bail, ensure, eyre};
@@ -85,11 +87,8 @@ pub(super) async fn execute_faulted(
     };
     let key = harness.key(index).clone();
     let phase = harness.capture().next_fault.phase().clone();
-    phase.reassign();
     let handler = retry(harness.handler.clone())?;
     harness.loader.set_next_failure(None);
-    harness.failable_store.next_fault.set(None);
-    harness.capture().next_fault.set(None);
 
     let trigger = match event {
         TraceEvent::Message(e) => {
@@ -114,22 +113,17 @@ pub(super) async fn execute_faulted(
         }
     };
     let context = harness.context_for_key(&key);
-    match fault {
-        Some(Fault::Store(op, kind)) => harness.failable_store.next_fault.set(Some((op, kind))),
-        Some(Fault::Timer(op, kind)) => harness.capture().next_fault.set(Some((op, kind))),
-        // The source already fired. The trace removes the timer outside the
-        // handler.
-        Some(Fault::LostTimer) => harness.capture().drop_timers(&key),
-        Some(Fault::Revoke(calls)) => phase.arm(calls),
-        None => {}
-    }
+    let timers = &harness.capture().next_fault;
+    set_fault(fault, &harness.failable_store.next_fault, timers, || {
+        harness.capture().drop_timers(&key);
+    });
 
     let mut passes = Vec::with_capacity(2);
     for _ in 0_u8..2 {
         phase.fire(trigger.as_ref().map(|source| source.time));
         let before = harness.store().get_next_deferred_message(&key).await?;
-        let mut tracker = None;
-        let mut timer_commits = None;
+        let started = CompactDateTime::now()?;
+        let (mut tracker, mut timer_commits) = (None, None);
         match event {
             TraceEvent::Message(e) => {
                 let (source, offsets) = message_source(harness, e).await?;
@@ -162,6 +156,9 @@ pub(super) async fn execute_faulted(
         }
         if !committed && let Some((prior, _)) = before {
             check_head(event, prior, head)?;
+        }
+        if consumed.is_some() && matches!(fault, Some(Fault::Store(StoreOp::Remove, _))) {
+            check_delay(harness, &key, [before, head], started)?;
         }
         passes.push(Pass {
             consumed,
@@ -200,6 +197,23 @@ fn check_head(event: &TraceEvent, prior: i64, head: Option<(i64, u32)>) -> color
     Ok(())
 }
 
+/// A rejected removal that keeps the queue head delays its next run. `heads`
+/// is the head before and after a dispatch that began at `started`.
+fn check_delay(
+    harness: &TestHarness,
+    key: &Key,
+    heads: [Option<(i64, u32)>; 2],
+    started: CompactDateTime,
+) -> color_eyre::Result<()> {
+    let [before, after] = heads.map(|head| head.map(|(offset, _)| offset));
+    let due = harness.capture().get_timer_time(key);
+    ensure!(
+        before != after || due.is_some_and(|time| time > started),
+        "A rejected removal left the retry timer at {due:?}, with no delay"
+    );
+    Ok(())
+}
+
 /// Attaches a real offset guard to the message source.
 async fn message_source(
     harness: &TestHarness,
@@ -227,10 +241,10 @@ async fn message_source(
 
 /// Every settlement preserves coverage. A committed source leaves the key's
 /// queue empty or its timer live, unless the consumed fault was permanent.
-/// Every queue write leaves a retry timer that fires again. A consumed
-/// permanent fault commits. Runs through the real retry handler and the real
-/// settle boundary, under store faults, timer faults, lost timers, and
-/// revocation after the n-th call.
+/// Every queue write leaves a retry timer that fires again. A rejected removal
+/// delays the retry timer. A consumed permanent fault commits. Runs through the
+/// real retry handler and the real settle boundary, under store faults, timer
+/// faults, both in turn, lost timers, and revocation after the n-th call.
 #[quickcheck]
 fn prop_settlement_preserves_coverage(trace: FaultedTrace) -> TestResult {
     let mut skipped = 0;

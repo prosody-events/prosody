@@ -42,6 +42,8 @@ mod context;
 mod defer_swallow;
 mod faults;
 mod integration;
+/// A retry with a terminal error on a live timer manager.
+mod live;
 mod properties;
 /// A retry keeps its queue entry until its commit.
 mod retry;

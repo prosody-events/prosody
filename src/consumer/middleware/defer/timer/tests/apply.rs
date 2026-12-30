@@ -56,26 +56,23 @@ async fn held_apply_after_cancel(deferred: bool, retries: bool, calls: Vec<Call>
         Key::from(format!("immediate-{id}")),
         Key::from(format!("held-{id}")),
     ];
-    let [mut immediate, mut held] = keys.clone().map(|key| {
+    let instants = instants()?;
+    let time = instants[0];
+    let delivered = (deferred && retries).then_some(time);
+    let [immediate, held] = keys.clone().map(|key| {
         let inner = PartitionEventContext::new(
             key.clone(),
             shutdown.subscribe(),
             watch::channel(false),
             manager.clone(),
-            UnavailableState::<Value>::new(),
+            UnavailableState::<Value>::new().delivering(key, delivered),
         );
-        TimerDeferContext::new(inner, store.clone(), key)
+        TimerDeferContext::new(inner, store.clone())
     });
-    let instants = instants()?;
-    let time = instants[0];
     if deferred {
         for key in &keys {
             let trigger = Trigger::new(key.clone(), time, APPLICATION, Span::none());
             store.defer_first_timer(&trigger).await?;
-        }
-        if retries {
-            immediate.begin_retry(time);
-            held.begin_retry(time);
         }
     }
 

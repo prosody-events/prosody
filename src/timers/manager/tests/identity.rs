@@ -26,11 +26,14 @@ struct IdentityHarness<S> {
     permits: Arc<Semaphore>,
 }
 
+/// The timer at one coordinate, and the tags of its attempt and of its rows. A
+/// clear during its delivery removes the key row and keeps the slab row.
 #[derive(Clone, Copy, Debug, Default)]
 struct IdentityModel {
     memory: Option<Memory>,
     tag: Option<i32>,
     row: Option<i32>,
+    slab: Option<i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,7 +50,7 @@ enum IdentityOp {
 }
 
 impl IdentityModel {
-    /// Removes the timer. A delivery that runs keeps its row and identity.
+    /// Removes the timer. A delivery that runs keeps its rows and identity.
     fn unschedule(&mut self) {
         self.memory = after(self.memory, Step::Unschedule);
         if self.memory.is_none() {
@@ -116,9 +119,8 @@ where
         if matches!(op, Clear(_)) {
             self.manager.clear_and_schedule(request).await?;
             let other = &mut self.models[1 - index];
-            if other.row.take().is_some() {
-                other.unschedule();
-            }
+            other.row = None;
+            other.unschedule();
         } else {
             self.manager.schedule(request).await?;
         }
@@ -146,6 +148,7 @@ where
             model.memory = after(model.memory, Step::Schedule);
         }
         model.row = Some(written.tag);
+        model.slab = model.row;
         Ok(())
     }
 
@@ -222,8 +225,7 @@ where
                     self.permits.clone().acquire_owned().await?,
                 );
                 assert!(pending.fire().await.is_none());
-            } else if model.memory.is_none() || model.row.is_none() {
-                // A clear that deleted the row leaves an abort nothing to keep.
+            } else if model.memory.is_none() {
                 *model = IdentityModel::default();
             }
         }
@@ -277,7 +279,7 @@ where
             });
             assert_eq!(
                 row.map(|trigger| trigger.tag),
-                model.row,
+                model.slab,
                 "slab row after {op:?}"
             );
         }

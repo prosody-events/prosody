@@ -1,6 +1,7 @@
 //! Descriptor access to the lifecycle and marker of an event session.
 
 use super::sealed::{MarkerIdentity, MessageMarker, Reload};
+use crate::Key;
 use crate::consumer::event_context::EventContext;
 use crate::state::CollectionKindId;
 use crate::state::access::StateAccessError;
@@ -9,6 +10,7 @@ use crate::state::descriptor::{
     DescriptorIdentity, Registered, SealedDescriptor, StateDescriptor, StructuralIdentity,
 };
 use crate::state::registry::CollectionDef;
+use crate::timers::datetime::CompactDateTime;
 use uuid::Uuid;
 
 /// Crate-private descriptor reaching a session through the one public
@@ -69,8 +71,8 @@ impl StateDescriptor for LifecycleAccess {
     }
 }
 
-/// The marker-identity handle of the defer reload, the dedup filter, and the
-/// failure topic. It wraps a session clone but exposes only the
+/// The marker-identity handle of the defer reload, the timer defer context, the
+/// dedup filter, and the failure topic. It wraps a session clone but exposes only the
 /// [`MarkerIdentity`] methods. It never gives the raw session, so it cannot call the
 /// settlement methods.
 pub(crate) struct MarkerHandle<S>(S);
@@ -92,6 +94,12 @@ impl<S: MarkerIdentity> MarkerHandle<S> {
     /// [`MarkerIdentity::send_source`].
     pub(crate) fn send_source(&self) -> Uuid {
         self.0.send_source()
+    }
+
+    /// The key and the delivered timer of this event — see
+    /// [`MarkerIdentity::delivered_timer`].
+    pub(crate) fn delivered_timer(&self) -> (Key, Option<CompactDateTime>) {
+        self.0.delivered_timer()
     }
 }
 
@@ -143,9 +151,8 @@ impl StateDescriptor for MarkerAccess {
     }
 }
 
-/// Crate-private extension giving the defer reload and the dedup filter
-/// one-call access to their event's [`MarkerHandle`]
-/// through the public [`EventContext::state`] method.
+/// Crate-private extension giving the users of a [`MarkerHandle`] one-call
+/// access to the handle of their event through the public [`EventContext::state`] method.
 pub(crate) trait MarkerAccessExt: EventContext {
     /// Binds the event's marker-identity handle. Fails with
     /// [`StateAccessError`] only when the context is terminated;
