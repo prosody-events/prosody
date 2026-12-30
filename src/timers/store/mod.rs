@@ -460,15 +460,18 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
     /// and type with the row of `trigger` in one write.
     ///
     /// This is the core primitive for tombstone-free singleton timer
-    /// overwrites. Returns the times of the replaced key rows, without the new
-    /// time. Their slab rows stay. After this write, the caller deletes them
-    /// with [`remove_trigger`](Self::remove_trigger), except the slab row of a
-    /// timer whose delivery runs. A crash between the two can leave both
-    /// timers, but it never loses one.
+    /// overwrites. Adds the times of the replaced key rows to `replaced`,
+    /// without the new time. It adds them also when the slab write then fails,
+    /// because no key row names them any more. Their slab rows stay. After this
+    /// write, the caller deletes them with
+    /// [`remove_trigger`](Self::remove_trigger), except the slab row of a timer
+    /// whose delivery runs. A crash between the two can leave both timers, but
+    /// it never loses one.
     fn replace(
         &self,
         trigger: Trigger,
-    ) -> impl Future<Output = Result<SmallVec<[CompactDateTime; 1]>, Self::Error>> + Send;
+        replaced: &mut (impl Extend<CompactDateTime> + Send),
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     // ===================================================================
     // Timer identity read

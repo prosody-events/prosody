@@ -8,12 +8,12 @@ use crate::error::Release;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
-use crate::timers::active::{Clear, Insert, Listed, TimerSnapshot};
+use crate::timers::active::{Insert, Listed, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Partition, Topic};
 
 pub use crate::timers::error::TimerManagerError;
-use crate::timers::scheduler::{Inserted, Ticket, TriggerScheduler};
+use crate::timers::scheduler::{Inserted, RowChange, TriggerScheduler};
 use crate::timers::segment::get_or_create_segment;
 use crate::timers::store::{SegmentVersion, TriggerStore};
 use crate::timers::{
@@ -23,7 +23,6 @@ use async_stream::stream;
 use educe::Educe;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
 use smallvec::SmallVec;
-use std::pin::{Pin, pin};
 use std::sync::Arc;
 use tokio::task::coop::cooperative;
 use tokio_stream::wrappers::ReceiverStream;
@@ -269,14 +268,18 @@ where
         kept: SmallVec<[CompactDateTime; 1]>,
     ) -> Result<(), TimerManagerError<T::Error>> {
         let inner = &self.0;
-        let (ticket, clear) = inner
+        let ticket = inner
             .scheduler
             .unschedule_all(key.clone(), timer_type, kept)
             .await?;
         // The read runs in the operation, so it sees the rows of the
         // operations before it on the key and type.
-        let stored = pin!(inner.store.get_key_times(timer_type, key).try_collect());
-        inner.clear(key, timer_type, ticket, clear, stored).await
+        let stored: SmallVec<[_; 2]> = (inner.store.get_key_times(timer_type, key).try_collect())
+            .await
+            .map_err(TimerManagerError::Store)?;
+        let mut rows = ticket.start();
+        rows.extend(stored);
+        inner.clear(key, timer_type, rows).await
     }
 
     /// Clears the key's other timers of the type and schedules a new one.
@@ -297,18 +300,16 @@ where
     ) -> Result<(), TimerManagerError<T::Error>> {
         let inner = &self.0;
         let Inserted {
-            trigger,
-            ticket,
-            clear,
-            ..
+            trigger, ticket, ..
         } = inner
             .scheduler
             .insert(request.into_trigger(), Insert::Clear)
             .await?;
-        let replaced = pin!(inner.store.replace(trigger.clone()));
-        inner
-            .clear(&trigger.key, trigger.timer_type, ticket, clear, replaced)
-            .await?;
+        let mut rows = ticket.start();
+        (inner.store.replace(trigger.clone(), &mut rows))
+            .await
+            .map_err(TimerManagerError::Store)?;
+        inner.clear(&trigger.key, trigger.timer_type, rows).await?;
         inner.scheduled(&trigger);
         Ok(())
     }
@@ -461,29 +462,23 @@ impl<T: TriggerStore> TimerManagerInner<T> {
         Ok(true)
     }
 
-    /// Runs the row change of a clear, and reports each cancel.
-    ///
-    /// `stored` gives the times of the key rows. The deletes run up to
-    /// [`DELETE_CONCURRENCY`] at once. `stored` comes pinned, because this
-    /// future would otherwise hold it twice.
+    /// Deletes the rows of a clear that started, ends it, and reports each
+    /// cancel. The deletes run up to [`DELETE_CONCURRENCY`] at once.
     async fn clear(
         &self,
         key: &Key,
         timer_type: TimerType,
-        ticket: Ticket<T::Error>,
-        clear: Clear,
-        stored: Pin<&mut impl Future<Output = Result<SmallVec<[CompactDateTime; 1]>, T::Error>>>,
+        rows: RowChange<T::Error>,
     ) -> Result<(), TimerManagerError<T::Error>> {
-        let rows = async {
-            let times = clear.deletes(stored.await?);
-            stream::iter(times.iter().copied())
-                .map(|time| cooperative(self.store.remove_trigger(key, time, timer_type)))
-                .buffer_unordered(DELETE_CONCURRENCY)
-                .try_collect::<()>()
-                .await?;
-            Ok(times)
-        };
-        for time in ticket.run(rows).await.map_err(TimerManagerError::Store)? {
+        let times = rows.deletes();
+        stream::iter(times.iter().copied())
+            .map(|time| cooperative(self.store.remove_trigger(key, time, timer_type)))
+            .buffer_unordered(DELETE_CONCURRENCY)
+            .try_collect::<()>()
+            .await
+            .map_err(TimerManagerError::Store)?;
+        rows.done();
+        for time in times {
             self.cancelled(key, time, timer_type);
         }
         Ok(())

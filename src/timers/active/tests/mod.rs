@@ -133,12 +133,12 @@ impl Trace {
         let mut ended = None;
         match op {
             Op::Insert(at, insert, tag, outcome, during) => {
-                let stored = self.unowned();
-                let (trigger, change, clear, _) =
-                    self.timers.start_insert(trigger(at, tag), insert);
+                let stored = self.unowned(at.1);
+                let (trigger, mut change, _) = self.timers.start_insert(trigger(at, tag), insert);
                 self.during(during);
                 if matches!(insert, Insert::Clear) {
-                    self.clear_rows(at.1, &clear.deletes(stored), outcome);
+                    change.extend(stored);
+                    self.clear_rows(at.1, Some(at.0), &change, outcome)?;
                 }
                 write(&mut self.rows[at.0][at.1], trigger.tag, outcome);
                 self.end(change, outcome);
@@ -260,6 +260,10 @@ impl Trace {
             );
         }
         ensure!(
+            !self.loaded || self.timers.unread.is_empty(),
+            "memory notes a row of a slab that a load read"
+        );
+        ensure!(
             queued == self.timers.queue.len(),
             "the queue and the entries disagree"
         );
@@ -277,11 +281,12 @@ impl Trace {
         during: During,
     ) -> Result<()> {
         let before: [_; TIMES.len()] = from_fn(|time| self.waiting(At(time, ty)));
-        let kept = kept.map(time_of).into_iter().collect();
-        let stored = self.unowned();
-        let (change, clear) = self.timers.start_unschedule_all(key(), TYPES[ty], kept);
+        let times = kept.map(time_of).into_iter().collect();
+        let stored = self.unowned(ty);
+        let mut change = self.timers.start_unschedule_all(key(), TYPES[ty], times);
         self.during(during);
-        self.clear_rows(ty, &clear.deletes(stored), outcome);
+        change.extend(stored);
+        self.clear_rows(ty, kept, &change, outcome)?;
         self.end(change, outcome);
         for (time, before) in before.into_iter().enumerate() {
             self.kept_attempt(At(time, ty), before, outcome)?;
@@ -289,26 +294,38 @@ impl Trace {
         Ok(())
     }
 
-    /// The time that a clear reads from the key rows. A clear must find the
-    /// timers of the owned slabs in memory, because a replace can have removed
-    /// their key rows.
-    ///
-    /// A row in the unowned slab has a key row here. Only a replace leaves a
-    /// slab row alone, during a delivery or before its deletes end. A delivery
-    /// runs only in an owned slab. A replace whose deletes fail, or that a crash
-    /// stops, can still leave such a row in an unowned slab. No clear finds that
-    /// timer until a load reads its slab.
-    fn unowned(&self) -> Option<CompactDateTime> {
-        (!self.loaded).then(|| time_of(UNOWNED))
+    /// The time that a clear reads from the key rows. Only a known row in the
+    /// unowned slab has a key row here. A replace, or a row change with an
+    /// unknown result, can leave a slab row alone. So a clear must find every
+    /// other row in memory.
+    fn unowned(&self, ty: usize) -> Option<CompactDateTime> {
+        let stored = matches!(self.rows[UNOWNED][ty], Stored::Present(_));
+        (!self.loaded && stored).then(|| time_of(UNOWNED))
     }
 
-    /// Deletes the rows of type `ty` at the times that a clear picked.
-    fn clear_rows(&mut self, ty: usize, picked: &[CompactDateTime], outcome: Outcome) {
+    /// Deletes the rows of type `ty` that a clear picked. A done clear leaves
+    /// only the row at `kept` and the rows of running deliveries.
+    fn clear_rows(
+        &mut self,
+        ty: usize,
+        kept: Option<usize>,
+        change: &Change,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let picked = change.deletes();
         for (time, row) in self.rows.iter_mut().enumerate() {
             if picked.contains(&time_of(time)) {
                 delete(&mut row[ty], outcome);
             }
+            ensure!(
+                outcome != Outcome::Done
+                    || row[ty] == Stored::Absent
+                    || kept == Some(time)
+                    || self.delivering[time][ty].is_some(),
+                "a clear missed a row that may exist"
+            );
         }
+        Ok(())
     }
 
     /// Runs what the actor does while a row change runs.
@@ -337,7 +354,7 @@ impl Trace {
 
     /// The delay queue releases the attempt that waits at `at`.
     fn pop(&mut self, At(time, ty): At) {
-        let Timers { entries, queue } = &mut self.timers;
+        let Timers { entries, queue, .. } = &mut self.timers;
         if let Some(next) =
             get_mut(entries, &key(), time_of(time), TYPES[ty]).and_then(|entry| entry.next.as_mut())
             && let Some(item) = next.queued.take()
@@ -360,12 +377,13 @@ impl Trace {
                 Stored::Absent => {}
             }
         }
+        self.timers.end_load(|time| owned(true, time));
     }
 
     /// Ends an operation in memory.
     fn end(&mut self, change: Change, outcome: Outcome) {
         let loaded = self.loaded;
-        self.timers.end(change, outcome, |time| owned(loaded, time));
+        (self.timers).end(change, outcome, |time| owned(loaded, time));
     }
 
     /// Checks that a removal that is not done leaves the attempt that waited.

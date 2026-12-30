@@ -208,12 +208,15 @@ where
     async fn replace(
         &self,
         trigger: Trigger,
-    ) -> Result<SmallVec<[CompactDateTime; 1]>, Self::Error> {
+        replaced: &mut (impl Extend<CompactDateTime> + Send),
+    ) -> Result<(), Self::Error> {
         let slab = Slab::from_time(self.slab_size(), trigger.time);
-        let ((), replaced) = try_join!(
-            self.operations.insert_slab_trigger(slab, trigger.clone()),
-            self.operations.clear_and_schedule_key(trigger),
-        )?;
-        Ok(replaced)
+        let slab_row = self.operations.insert_slab_trigger(slab, trigger.clone());
+        let key_row = async {
+            replaced.extend(self.operations.clear_and_schedule_key(trigger).await?);
+            Ok(())
+        };
+        try_join!(slab_row, key_row)?;
+        Ok(())
     }
 }

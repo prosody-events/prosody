@@ -820,8 +820,8 @@ where
         .map(|(_, time, _)| time)
         .filter(|&time| time != new_trigger.time)
         .collect();
-    let replaced = store.replace(new_trigger.clone()).await?;
-    let replaced: BTreeSet<_> = replaced.into_iter().collect();
+    let mut replaced = BTreeSet::new();
+    store.replace(new_trigger.clone(), &mut replaced).await?;
     ensure!(
         replaced == expected,
         "returned {replaced:?}, not {expected:?}"

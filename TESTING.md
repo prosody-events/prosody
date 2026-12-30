@@ -54,6 +54,7 @@ homes — per-file scaffolding clones are how this test tree once doubled:
 | Transactional sends (the promotion `Fixture` with a gate for each collection, the committed-state oracle) | `src/tests/transactional/` |
 | Timers (segment/trigger factories, in-memory `TimerManager` harness) | `src/timers/test_support.rs` |
 | Timer stores (store helpers, `KEY_POOL`, suite macros) | `src/timers/store/tests/` |
+| Timer store failures (`FaultyStore`: each call can fail before or after it runs, or stall) | `src/timers/store/tests/faulty.rs` |
 | Timer scheduler actor (hand-stepped `Actor`; `serve_in` takes concurrent commands in a chosen order) | `src/timers/scheduler/tests/support.rs` |
 | Integration (keyspace/runtime in `mod.rs`; handlers, Kafka fixtures, channel helpers in children) | `tests/common/` |
 
