@@ -12,6 +12,7 @@ use crate::timers::{TimerType, Trigger};
 use ahash::HashMap;
 use futures::TryStreamExt;
 use quickcheck::{Arbitrary, Gen};
+use std::array::from_fn;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Debug;
@@ -96,6 +97,8 @@ impl Arbitrary for KeyTriggerTestInput {
         // Generate 10-50 operations
         let op_count = (usize::arbitrary(g) % 40) + 10;
         let mut operations = Vec::with_capacity(op_count);
+        // A small pool of times makes a delete hit a stored timer.
+        let times: [CompactDateTime; 4] = from_fn(|_| CompactDateTime::arbitrary(g));
 
         for _ in 0..op_count {
             let key_idx = usize::from(u8::arbitrary(g)) % KEY_POOL.len();
@@ -104,7 +107,7 @@ impl Arbitrary for KeyTriggerTestInput {
             let timer_type =
                 TimerType::VARIANTS[usize::from(u8::arbitrary(g)) % TimerType::VARIANTS.len()];
 
-            let time = CompactDateTime::arbitrary(g);
+            let time = times[usize::from(u8::arbitrary(g)) % times.len()];
 
             let op = match u8::arbitrary(g) % 8 {
                 0 => {

@@ -113,7 +113,7 @@ banned:
   before writing the claim.
 - **Fabricated verification inputs** — drive assertions with the system's real
   identifiers, never values the model invented for its own bookkeeping (a
-  fabricated segment id fed to `resolve_state` was masked by an always-warm
+  fabricated segment id fed to a state read was masked by an always-warm
   cache and would have read the wrong partition the day the cache shrank).
 
 When you write or convert a test, spot-check it: break the invariant once

@@ -103,7 +103,7 @@ async fn test_pre_migration_reads_and_migration() -> Result<()> {
 #[tokio::test]
 async fn test_pre_migration_mutations() -> Result<()> {
     init_test_logging();
-    let (store, segment_id) = setup_test_store("pre_mig_mutations").await?;
+    let (store, _) = setup_test_store("pre_mig_mutations").await?;
 
     let tt = TimerType::Application;
     let t1 = CompactDateTime::from(1_000_000u32);
@@ -121,9 +121,8 @@ async fn test_pre_migration_mutations() -> Result<()> {
         .await?;
     store.clear_key_triggers(tt, &key_d).await?;
     assert_key_reads(&store, tt, &key_d, &[], "D cleared").await?;
-    let (handle, _) = store.resolve_state(&segment_id, &key_d, tt).await?;
     assert_eq!(
-        *handle.lock().await,
+        store.state(&key_d, tt).await?,
         TimerState::Absent,
         "D: state should be Absent after clear"
     );
@@ -144,8 +143,7 @@ async fn test_pre_migration_mutations() -> Result<()> {
     assert_key_reads(&store, tt, &key_e, &[t2, t3], "E delete one").await?;
     store.delete_key_trigger(tt, &key_e, t2).await?;
     assert_key_reads(&store, tt, &key_e, &[t3], "E demote to inline").await?;
-    let (handle, _) = store.resolve_state(&segment_id, &key_e, tt).await?;
-    let state = handle.lock().await.clone();
+    let state = store.state(&key_e, tt).await?;
     assert!(
         matches!(&state, TimerState::Inline(t) if t.time == t3),
         "E: expected Inline(t3) after demotion, got {state:?}"

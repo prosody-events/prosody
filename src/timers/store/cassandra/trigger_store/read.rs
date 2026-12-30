@@ -27,14 +27,7 @@ pub(super) fn times<'a>(
     let segment_id = store.segment.id;
 
     try_stream! {
-        let (handle, cached) = store.resolve_state(&segment_id, key, timer_type).await?;
-        Span::current().record("state_cached", cached);
-
-        // Snapshot the state and release the lock before any DB I/O — a
-        // concurrent transition would just shift the snapshot, which is
-        // fine for a read-only stream.
-        let state = handle.lock().await.clone();
-        match state {
+        match store.state(key, timer_type).await? {
             TimerState::Inline(timer) => {
                 // Inline: yield time from cache (0 clustering query).
                 yield timer.time;
@@ -77,14 +70,7 @@ pub(super) fn triggers<'a>(
     let segment_id = store.segment.id;
 
     try_stream! {
-        let (handle, cached) = store.resolve_state(&segment_id, key, timer_type).await?;
-        Span::current().record("state_cached", cached);
-
-        // Snapshot the state and release the lock before any DB I/O — a
-        // concurrent transition would just shift the snapshot, which is
-        // fine for a read-only stream.
-        let state = handle.lock().await.clone();
-        match state {
+        match store.state(key, timer_type).await? {
             TimerState::Inline(timer) => {
                 // Inline: yield trigger from cache (0 clustering query).
                 let context = store.propagator().extract(&timer.span);
@@ -152,7 +138,7 @@ pub(super) fn triggers_all_types<'a>(
         for (&tt, state) in &state_map {
             let cache_key = (key.clone(), tt);
             if let Err(guard) = store.state_cache.get_value_or_guard_async(&cache_key).await {
-                let _ = guard.insert(Arc::new(AsyncMutex::new(state.clone())));
+                let _ = guard.insert(Arc::new(AsyncMutex::new(Some(state.clone()))));
             }
         }
 
@@ -250,19 +236,16 @@ pub(super) async fn current(
     timer_type: TimerType,
 ) -> Result<Option<Trigger>, CassandraTriggerStoreError> {
     let segment_id = store.segment.id;
-    let (handle, cached) = store.resolve_state(&segment_id, key, timer_type).await?;
-    Span::current().record("state_cached", cached);
-
-    let guard = handle.lock().await;
-    match &*guard {
-        TimerState::Inline(timer) if timer.time == time => Ok(Some(Trigger::restored(
+    let (state, slot) = store.take_state(key, timer_type).await?;
+    let trigger = match &state {
+        TimerState::Inline(timer) if timer.time == time => Some(Trigger::restored(
             key.clone(),
             time,
             timer_type,
             timer.tag,
             store.propagator().extract(&timer.span),
-        ))),
-        TimerState::Inline(_) | TimerState::Absent => Ok(None),
+        )),
+        TimerState::Inline(_) | TimerState::Absent => None,
         TimerState::Overflow => {
             let row = store
                 .session()
@@ -276,7 +259,7 @@ pub(super) async fn current(
                 .map_err(CassandraStoreError::from)?
                 .maybe_first_row::<(Option<i32>, HashMap<String, String>)>()
                 .map_err(CassandraStoreError::from)?;
-            Ok(row.map(|(tag, span)| {
+            row.map(|(tag, span)| {
                 Trigger::restored(
                     key.clone(),
                     time,
@@ -284,9 +267,11 @@ pub(super) async fn current(
                     tag.unwrap_or(0_i32),
                     store.propagator().extract(&span),
                 )
-            }))
+            })
         }
-    }
+    };
+    slot.put(state);
+    Ok(trigger)
 }
 
 /// Returns the next inline trigger in type order, or `None` when exhausted.
