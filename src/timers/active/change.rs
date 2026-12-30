@@ -44,7 +44,8 @@ pub(crate) struct Change {
 /// The rows of the key and type that an operation changes.
 #[derive(Debug)]
 pub(super) enum Rows {
-    /// Writes the row of `trigger`. A clear also deletes every other row.
+    /// Writes the row of `trigger`. A clear also deletes every other row whose
+    /// delivery does not run.
     Write {
         trigger: Trigger,
         insert: Insert,
@@ -58,6 +59,37 @@ pub(super) enum Rows {
     /// these times. A slab load during the change can add entries for the
     /// deleted rows, so the end of a done change drops each of them.
     RemoveAll(SmallVec<[CompactDateTime; 1]>),
+}
+
+/// Which rows of a key and type a clear deletes.
+///
+/// The key rows alone do not decide this. A replace during a delivery removes
+/// the key row of the timer that fires and keeps its slab row. After a crash,
+/// or a delete that failed, only memory knows such a slab row.
+#[derive(Debug, Default)]
+pub(crate) struct Clear {
+    /// The times that keep their rows: the ones that the caller keeps, and each
+    /// one whose delivery runs.
+    pub(super) spared: SmallVec<[CompactDateTime; 2]>,
+    /// The other times in memory, those of aborted deliveries included.
+    pub(super) held: SmallVec<[CompactDateTime; 2]>,
+}
+
+impl Clear {
+    /// The times whose rows the clear deletes, where `stored` holds the times
+    /// of the key rows.
+    pub(crate) fn deletes(
+        self,
+        stored: impl IntoIterator<Item = CompactDateTime>,
+    ) -> SmallVec<[CompactDateTime; 2]> {
+        let Self { spared, held } = self;
+        let mut times = held;
+        times.extend(stored);
+        times.retain(|time| !spared.contains(time));
+        times.sort_unstable();
+        times.dedup();
+        times
+    }
 }
 
 impl Change {
