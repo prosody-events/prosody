@@ -16,6 +16,8 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use quick_cache::sync::Cache;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+#[cfg(test)]
+use tokio::sync::Notify;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::time::{interval, timeout};
 use tonic::{
@@ -81,7 +83,7 @@ pub(crate) struct Reads {
     #[educe(Debug(ignore))]
     pub(crate) pending: Mutex<Option<Owner>>,
     #[cfg(test)]
-    pub(crate) ready: tokio::sync::Notify,
+    pub(crate) ready: Notify,
     hash: ahash::RandomState,
     stripes: [RwLock<()>; 32],
 }
