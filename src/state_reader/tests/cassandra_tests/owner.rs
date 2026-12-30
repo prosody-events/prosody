@@ -166,6 +166,20 @@ fn remote_point_fallback() -> Result<()> {
                 cache.get::<Values>(&id, value_cell().as_ref()).await?,
                 CacheRead::Hit(_)
             ));
+
+            let retired = CollectionId::new(
+                state_key.clone(),
+                StateType::Application,
+                state_name("retired")?,
+            );
+            let rejected = deps
+                .routes
+                .as_ref()
+                .ok_or_else(|| eyre!("missing routes"))?
+                .read::<Values>(&retired, value_cell().as_ref(), FallbackPolicy::OwnerOnly)
+                .await;
+            ensure!(rejected == Err(tonic::Code::PermissionDenied));
+
             let (dispatch, admission) = services.admit(key.clone()).await;
             ensure!(matches!(admission, Admission::Fresh));
             ensure!(owner.stripe(&key).try_write().is_err());

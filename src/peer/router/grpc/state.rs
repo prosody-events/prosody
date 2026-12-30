@@ -7,7 +7,7 @@ use crate::peer::router::cache_config::PeerCacheConfiguration;
 use crate::peer::router::directory::cache::AddressResolver;
 use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
 use crate::peer::router::directory::{NetworkId, PeerRegistration};
-use crate::peer::router::{PeerId, choose_route};
+use crate::peer::router::{EndpointKind, PeerId, choose_route};
 use crate::state::cached::Cached;
 use crate::state::cassandra::{CassandraCellResources, CassandraStore};
 use crate::state::cell::{Presence, Projection, Values};
@@ -74,7 +74,7 @@ impl state_service_server::StateService for Owners {
             .assignments
             .get(&token)
             .and_then(Weak::upgrade)
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| Status::not_found("unknown assignment"))?;
         // Keep the stripe until the fjall write ends, even if the RPC stops.
         spawn(async move {
             owner.check()?;
@@ -166,6 +166,7 @@ impl Owner {
                 .await
             {
                 warn!(%error, "Could not publish the partition owner");
+                refresh.reset_after(Duration::from_secs(1));
             }
         }
         owners.write().assignments.remove(&token);
@@ -198,7 +199,7 @@ impl Owner {
                 .peer_read::<Values>(&self.cell, stripe, &id, cell)
                 .await
         }
-        .map_err(|_| unavailable())?;
+        .map_err(|_| Status::internal("state read failed"))?;
         Ok(ReadResponse { value })
     }
 }
@@ -253,6 +254,10 @@ impl Routes {
             .map_err(|_| Code::Internal)?
             .ok_or(Code::NotFound)?;
         let route = choose_route(self.network.as_ref(), &registration).ok_or(Code::Unavailable)?;
+        // An advertised endpoint can balance requests across multiple owners.
+        if route.kind != EndpointKind::Direct {
+            return Err(Code::Unavailable);
+        }
         Ok((self.channels.channel(&route.endpoint).await, token))
     }
 
@@ -298,7 +303,8 @@ impl Routes {
                 .await
                 .map_err(|_| Code::DeadlineExceeded)
                 .and_then(|reply| reply.map_err(|s| s.code()));
-            if let Err(code) = &response {
+            // A slow cell or a private collection must not block other keys.
+            if let Err(code @ (Code::Unavailable | Code::NotFound)) = &response {
                 // A late failure must not replace a newer assignment.
                 drop(
                     self.segments

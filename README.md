@@ -386,8 +386,10 @@ There is no ordering guarantee across sources.
 Point reads use `FallbackPolicy::PreferOwner` by default. The partition owner
 shares its fjall cache with event handlers. A miss reads Cassandra. A successful
 answer, including absence, ends the lookup. The reader needs network access
-to the owner's peer port. Prosody uses the peer directory to select the
-endpoint.
+to the owner's direct peer port. Set `PROSODY_PEER_NETWORK_NAME` on a
+standalone reader to identify its network. If the network names differ,
+the reader applies its fallback policy. Shared endpoints cannot route
+state reads to a specific process.
 
 If the owner cannot answer, the reader uses the standalone path. This can
 return an older value, even after a successful owner read. Use
