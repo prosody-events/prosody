@@ -6,16 +6,19 @@ use crate::consumer::partition::Assignment;
 use crate::peer::router::grpc::state::Owner;
 use crate::peer::{GrpcRouter, PeerConfiguration, Router};
 use crate::state::StateKey;
-use crate::state::backend::AdmissionChecks;
 use crate::state::cached::Cached;
 use crate::state::cell::Values;
-use crate::state::fjall::{CacheRead, CacheSlot, MarkerCheckSet, test_db};
+use crate::state::fjall::{CacheRead, CacheSlot, test_db};
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::{CollectionId, StateVisibility};
 use crate::state_reader::FallbackPolicy;
 use crate::state_reader::tests::support::registry_of;
+use std::array;
 use std::net::SocketAddr;
+use std::ptr;
 use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::sync::RwLock;
 use tokio::time::timeout;
 
 type Deps = StateReaderDependencies<JsonCodec, CoreCassandraReaderBackend<JsonCodec, ()>>;
@@ -75,36 +78,42 @@ fn remote_point_fallback() -> Result<()> {
 
         let cache = test_db::cache("remote_read")?;
         let slot = CacheSlot::from(cache.clone());
-        let checks = MarkerCheckSet::from(slot.clone());
-        checks.mark(&key).await?;
         let cell = Cached::new(slot, backend.owner_cell());
         let mut def = CollectionDef::new(None);
         def.visibility = StateVisibility::Published;
         let registry = registry_of(&descriptor, def)?;
-        let owner = Owner {
+        let assignment = Assignment::default();
+        let owner = Arc::new(Owner {
+            phase: assignment.subscribe(),
+            hash: ahash::RandomState::new(),
+            stripes: array::from_fn(|_| RwLock::new(())),
+            ready: Notify::new(),
             segment: state_key.segment_id,
             resources: backend.cells.clone(),
             cell: cell.clone(),
-            checks,
             registry: registry.clone(),
-        };
+        });
         let config = PeerConfiguration::builder()
             .bind_address("127.0.0.1:0".parse::<SocketAddr>()?)
             .build()?;
         let router = GrpcRouter::new(&config, backend.cells.session.clone()).await?;
-        let assignment = Assignment::default();
-        let gates = assignment.reads.get_or_init(Default::default);
-        let task = tokio::spawn(owner.serve(gates.clone(), assignment.subscribe()));
+        let task = tokio::spawn(owner.clone().serve());
         let outcome: Result<()> = async {
-            timeout(Duration::from_secs(10), gates.ready.notified()).await?;
+            timeout(Duration::from_secs(10), owner.ready.notified()).await?;
             ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
             let id = CollectionId::new(state_key.clone(), StateType::Application, name);
             ensure!(matches!(
                 cache.get::<Values>(&id, value_cell().as_ref()).await?,
                 CacheRead::Hit(_)
             ));
-            let dispatch = gates.stripe(&key).read().await;
+            let dispatch = owner.stripe(&key).read().await;
             ensure!(strict.get(key.clone()).await.is_err());
+            let independent = (0_u8..128)
+                .map(|index| format!("other-{index}"))
+                .find(|other| !ptr::eq(owner.stripe(&key), owner.stripe(other)))
+                .ok_or_else(|| eyre!("no independent stripe"))?;
+            ensure!(strict.get(independent).await?.is_none());
+
             owner_commit_cell(
                 cell,
                 &registry,

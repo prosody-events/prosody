@@ -1,5 +1,6 @@
 use super::*;
 use crate::state::cell::Values;
+use crate::state::fjall::CacheRead;
 use crate::state::marker::{EventEvidence, LaterIds, StageId};
 use crate::state::store::CellRead;
 use crate::state::tests::support::evidence;
@@ -32,6 +33,21 @@ async fn rolled_back_staged_clear_reports_finite_co_expiry() -> Result<()> {
     store
         .write_provisional(&c, listed(&marker, &writes)?)
         .await?;
+
+    let resources = CassandraCellResources::new(fx.cassandra.clone(), fx.queries.clone());
+    let cache = test_db::cache("peer_stage")?;
+    let owner = Cached::new(cache.clone(), store.clone());
+    let answer = resources
+        .peer_read::<Values>(&owner, c.id(), cell.as_ref())
+        .await?;
+    assert_eq!(answer.as_ref(), Some(&old));
+    assert!(
+        matches!(
+            cache.get::<Values>(c.id(), cell.as_ref()).await?,
+            CacheRead::Miss
+        ),
+        "a staged clear must not populate the assignment cache"
+    );
 
     let (committed, co_expiry) = CellRead::<Values>::read(&store, c.id(), cell.as_ref()).await?;
     assert_eq!(

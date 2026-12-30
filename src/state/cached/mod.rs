@@ -12,11 +12,10 @@
 //!   result, including absence.
 //! - **KV3 — scans bypass the cache.** A scan uses durable storage and does not
 //!   change the cache.
-//! - **KV4 — a fill cannot overwrite a newer write.** Per-key dispatch and the
-//!   session operation gate serialize reads and writes. Admission and
-//!   settlement do not overlap handler operations. The gate is an exclusive
-//!   hold, so two fills of one cell never overlap either. This is what keeps a
-//!   presence fill from replacing a concurrent value fill.
+//! - **KV4 — a fill cannot overwrite a newer write.** The session gate
+//!   serializes handler operations for a key. Peer reads hold the key's stripe
+//!   exclusively through the fill. Dispatch holds it from admission through
+//!   settlement. A presence fill cannot replace a concurrent value fill.
 //! - **KV5 — a successful update retains warmth.** Expiry, reassignment,
 //!   clears, and cache errors can force a durable read.
 //!
@@ -41,12 +40,13 @@
 
 pub(crate) mod metrics;
 mod read;
+pub(crate) use read::read_through;
 mod store;
 
 use self::metrics::CellMetrics;
 use super::cell::{Committed, Values};
 use super::cell_key::CellKey;
-use super::fjall::{CacheSlot, FjallCellCache, FjallCellCacheError};
+use super::fjall::{CacheSlot, FjallCellCache, FjallCellCacheError, MarkerCheckSet};
 use super::identity::{CollectionId, CollectionRef};
 use super::marker::EventMarker;
 use super::store::CellBackend;
@@ -76,6 +76,10 @@ pub struct Cached<L> {
 }
 
 impl<L> Cached<L> {
+    pub(crate) fn checks(&self) -> MarkerCheckSet {
+        self.slot.clone().into()
+    }
+
     /// Constructs a cache for committed projections over `lower`.
     #[must_use]
     pub fn new<S: Into<CacheSlot>>(slot: S, lower: L) -> Self {

@@ -23,6 +23,7 @@ use crate::state_reader::backend::{
 use crate::state_reader::cache::ReaderCache;
 use crate::state_reader::error::StateReaderError;
 use crate::state_reader::publication_cache::PublicationCache;
+use educe::Educe;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -41,6 +42,8 @@ fn next_instance_id() -> u64 {
 }
 
 /// One backend family, cache, and heartbeat registry shared by every reader.
+#[derive(Educe)]
+#[educe(Clone(bound = ""))]
 pub struct StateReaderDependencies<C: Codec, B = MemoryReaderBackend<C>> {
     pub(crate) routes: Option<Arc<Routes>>,
     backend: Arc<B>,
@@ -51,25 +54,6 @@ pub struct StateReaderDependencies<C: Codec, B = MemoryReaderBackend<C>> {
     default_read_cache_ttl: Option<Duration>,
     #[cfg(test)]
     instance_id: u64,
-}
-
-impl<C, B> Clone for StateReaderDependencies<C, B>
-where
-    C: Codec,
-{
-    fn clone(&self) -> Self {
-        Self {
-            routes: self.routes.clone(),
-            backend: self.backend.clone(),
-            codec: PhantomData,
-            cache: self.cache.clone(),
-            publications: self.publications.clone(),
-            heartbeats: self.heartbeats.clone(),
-            default_read_cache_ttl: self.default_read_cache_ttl,
-            #[cfg(test)]
-            instance_id: self.instance_id,
-        }
-    }
 }
 
 impl<C> StateReaderDependencies<C, MemoryReaderBackend<C>>

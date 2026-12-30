@@ -68,8 +68,8 @@ pub enum FallbackPolicy {
 /// Each operation reads one source. Positive collection evidence makes a
 /// committed provisional value visible before the owner applies it.
 /// Committed clears restrict scans to their frozen survivors.
-/// The read-cache TTL bounds cached value age. Store reads use evidence without
-/// an owner admission.
+/// The owner shares its cache with event handlers. The read-cache TTL
+/// applies only to the standalone reader.
 ///
 /// The reader is generic over the collection descriptor `D` and the message
 /// codec `C`. The read methods live in descriptor-specialized impl blocks for

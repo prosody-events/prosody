@@ -20,6 +20,11 @@ use crate::state::{MemoryBackend, PartitionBackend, StateBackendFactory};
 use crate::timers::store::TriggerStore;
 use crate::{Partition, Topic};
 use educe::Educe;
+use std::array;
+use std::sync::Arc;
+#[cfg(test)]
+use tokio::sync::Notify;
+use tokio::sync::RwLock;
 
 mod transactional;
 
@@ -87,30 +92,34 @@ where
         _triggers: S,
         assignment: Assignment,
     ) -> Self::Backend {
-        let slot = self.client.slot();
         let dedup = self.dedup.create_store(topic, partition, &self.sends.group);
-        let CassandraCellResources { session, queries } = &self.cell;
-        let cassandra = CassandraStore::new(
-            session.clone(),
-            queries.clone(),
-            self.sends.registry.clone(),
-        );
-        let cell = Cached::new(slot.clone(), cassandra);
-        if self.sends.registry.has_published() {
-            *assignment
-                .reads
-                .get_or_init(Default::default)
-                .pending
-                .lock() = Some(Owner {
-                segment: partition_segment_id(topic, partition, &self.sends.group),
-                resources: self.cell.clone(),
-                cell: cell.clone(),
-                checks: slot.clone().into(),
-                registry: self.sends.registry.clone(),
+        let registry = &self.sends.registry;
+        let store = || {
+            let CassandraCellResources { session, queries } = &self.cell;
+            let lower = CassandraStore::new(session.clone(), queries.clone(), registry.clone());
+            Cached::new(self.client.slot(), lower)
+        };
+        let cell = if registry.has_published() {
+            let owner = assignment.reads.get_or_init(|| {
+                Arc::new(Owner {
+                    segment: partition_segment_id(topic, partition, &self.sends.group),
+                    resources: self.cell.clone(),
+                    cell: store(),
+                    registry: registry.clone(),
+                    phase: assignment.subscribe(),
+                    hash: ahash::RandomState::new(),
+                    stripes: array::from_fn(|_| RwLock::new(())),
+                    #[cfg(test)]
+                    ready: Notify::new(),
+                })
             });
-        }
+            owner.cell.clone()
+        } else {
+            store()
+        };
+        let checks = cell.checks();
         let routes = self.routes.clone();
-        PartitionBackend::new(dedup, self.identity.clone(), cell, slot.into(), routes)
+        PartitionBackend::new(dedup, self.identity.clone(), cell, checks, routes)
             .with_transactional(self.sends.for_partition(topic, partition, assignment))
     }
 }

@@ -243,10 +243,8 @@ where
         }
     }
 
-    if let Some(reads) = assignment.reads.get()
-        && let Some(owner) = reads.pending.lock().take()
-    {
-        spawn(owner.serve(reads.clone(), assignment.subscribe()));
+    if let Some(owner) = assignment.reads.get() {
+        spawn(owner.clone().serve());
     }
 
     spawn(metrics::run(
