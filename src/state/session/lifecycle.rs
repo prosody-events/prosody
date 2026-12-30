@@ -8,6 +8,7 @@ use super::sealed::{
     StateLifecycle, restore,
 };
 use super::stage::{new_evidence, stage};
+use crate::Key;
 use crate::batch::{AttemptView, CallScope, CancelSignal, CommitKind, HandleScope, Sends};
 use crate::consumer::middleware::deduplication::DeduplicationStore;
 use crate::consumer::middleware::{DispatchProof, MarkerWrite};
@@ -21,6 +22,8 @@ use crate::state::identity::CollectionId;
 use crate::state::marker::LaterIds;
 use crate::state::retry::Step;
 use crate::state::{EventRef, StateBackend, StateKey};
+use crate::timers::TimerType;
+use crate::timers::datetime::CompactDateTime;
 use futures::future::join;
 use smallvec::SmallVec;
 use std::future::Future;
@@ -357,6 +360,16 @@ where
         };
         let StateKey { segment_id, key } = &self.inner.state_key;
         timer_source(*segment_id, key, timer)
+    }
+
+    fn delivered_timer(&self) -> (Key, Option<CompactDateTime>) {
+        let time = match (self.inner.event, *self.inner.reload.lock()) {
+            (EventRef::Timer(_), Some(Reload::Timer(timer))) | (EventRef::Timer(timer), _) => {
+                (timer.timer_type == TimerType::Application).then_some(timer.time)
+            }
+            (EventRef::Message { .. }, _) => None,
+        };
+        (self.inner.state_key.key.clone(), time)
     }
 }
 

@@ -6,6 +6,7 @@ use crate::consumer::middleware::{
 };
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::timers::datetime::CompactDateTime;
+use color_eyre::eyre::ensure;
 use parking_lot::Mutex;
 use quickcheck::{Arbitrary, Gen};
 use std::sync::Arc;
@@ -31,6 +32,8 @@ pub struct Phase {
     revoked: AtomicBool,
     calls_until_revoke: AtomicUsize,
     consumed: Mutex<Option<FaultKind>>,
+    /// The fault of the first `ClearAndSchedule` after a store fault.
+    next_arm: Mutex<Option<FaultKind>>,
     /// The retry timer that already fired. It does not fire again, so a queue
     /// write cannot count it. A schedule call for the same time clears it.
     fired: Mutex<Option<CompactDateTime>>,
@@ -157,15 +160,25 @@ impl<Op: Copy + PartialEq> FaultSlot<Op> {
             None
         }
     }
+}
 
+impl FaultSlot<TimerOp> {
     /// Rejects timer calls after revocation. Stores still accept calls.
-    pub fn check_timer(&self, op: Op) -> Option<FaultKind> {
-        if self.phase.is_revoked() {
-            *self.phase.consumed.lock() = Some(FaultKind::Terminal);
+    pub fn check_timer(&self, op: TimerOp) -> Option<FaultKind> {
+        let mut consumed = self.phase.consumed.lock();
+        let kind = if self.phase.is_revoked() {
             Some(FaultKind::Terminal)
+        } else if op == TimerOp::ClearAndSchedule && consumed.is_some() {
+            self.phase.next_arm.lock().take()
         } else {
-            self.check(op)
+            None
+        };
+        if kind.is_some() {
+            *consumed = kind;
+            return kind;
         }
+        drop(consumed);
+        self.check(op)
     }
 }
 
@@ -196,6 +209,8 @@ pub enum Fault<Op> {
     Store(Op, FaultKind),
     /// Fails one timer call.
     Timer(TimerOp, FaultKind),
+    /// Fails one store call, and then the next write of the retry timer.
+    Both(Op, FaultKind),
     /// The timer vanished outside the handler.
     LostTimer,
     /// Revokes after the selected store or timer call.
@@ -205,7 +220,7 @@ pub enum Fault<Op> {
 impl<Op: Arbitrary> Arbitrary for Fault<Op> {
     fn arbitrary(g: &mut Gen) -> Self {
         let kind = FaultKind::arbitrary(g);
-        match u8::arbitrary(g) % 4 {
+        match u8::arbitrary(g) % 5 {
             0 => Self::Store(Op::arbitrary(g), kind),
             1 => {
                 let ops = [
@@ -216,9 +231,37 @@ impl<Op: Arbitrary> Arbitrary for Fault<Op> {
                 ];
                 Self::Timer(ops[usize::arbitrary(g) % ops.len()], kind)
             }
-            2 => Self::LostTimer,
+            2 => Self::Both(Op::arbitrary(g), kind),
+            3 => Self::LostTimer,
             _ => Self::Revoke(u8::arbitrary(g) % 8),
         }
+    }
+}
+
+/// Replaces the pending faults of one key with `fault`. The slots share a
+/// phase. `drop_timers` removes the retry timers outside the handler.
+pub fn set_fault<Op: Copy + PartialEq>(
+    fault: Option<Fault<Op>>,
+    store: &FaultSlot<Op>,
+    timers: &FaultSlot<TimerOp>,
+    drop_timers: impl FnOnce(),
+) {
+    let phase = store.phase();
+    phase.reassign();
+    store.set(None);
+    timers.set(None);
+    *phase.next_arm.lock() = None;
+
+    match fault {
+        Some(Fault::Store(op, kind)) => store.set(Some((op, kind))),
+        Some(Fault::Timer(op, kind)) => timers.set(Some((op, kind))),
+        Some(Fault::Both(op, kind)) => {
+            store.set(Some((op, kind)));
+            *phase.next_arm.lock() = Some(kind);
+        }
+        Some(Fault::LostTimer) => drop_timers(),
+        Some(Fault::Revoke(calls)) => phase.arm(calls),
+        None => {}
     }
 }
 
@@ -279,7 +322,6 @@ pub struct Pass {
 /// exempts the key: the settle boundary commits the rejection, so the queue
 /// keeps its head with no timer.
 pub fn verify_passes(passes: &[Pass]) -> color_eyre::Result<()> {
-    use color_eyre::eyre::ensure;
     for (index, pass) in passes.iter().enumerate() {
         ensure!(
             !pass.committed

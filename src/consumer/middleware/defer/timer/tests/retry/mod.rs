@@ -2,9 +2,9 @@
 //!
 //! Each trace fires application timers and retry timers of one key. The
 //! handler changes its timers, writes keyed state, and can commit in the
-//! middle of its call. Each call runs through the real leaf, the defer
-//! handler, and the real settle boundary. A model of the queue, the timer
-//! store, and the keyed state follows each step.
+//! middle of its call. Its hook changes the timers again. Each call runs
+//! through the real leaf, the defer handler, and the real settle boundary. A
+//! model of the queue, the timer store, and the keyed state follows each step.
 //!
 //! A store that rejects the first write of `dequeue` leaves the durable state
 //! of a process that stops between the commit and the removal.
@@ -68,16 +68,17 @@ struct Fixture {
     timers: MockEventContext,
 }
 
-/// A retry keeps its queue entry until its commit, whatever the handler does
-/// to the timers and however the call ends.
+/// A retry keeps its queue entry until its commit, whatever the handler and its
+/// hook do to the timers and however the call ends.
 ///
 /// - Each retry runs the head. An entry runs again after each end that does not
 ///   commit its retry.
 /// - A timer that the handler schedules stays in the timer store until it
 ///   fires. It never joins the queue early.
 /// - A queue with an entry always has a retry timer. A failed removal delays
-///   that timer.
+///   that timer. A retry that ends with no outcome leaves only its own timer.
 /// - A failed `dequeue` keeps the promoted state.
+/// - The hook sees the same timers as the handler, and its calls change them.
 #[test]
 fn prop_a_retry_keeps_its_entry_until_its_commit() {
     fn property(trace: Trace) -> Result<()> {
@@ -193,8 +194,12 @@ impl Fixture {
         context.reassign();
 
         let committed = committed.load(Ordering::SeqCst) == 1;
-        if !committed {
-            // The source fires again after redelivery.
+        let replaced = trigger.timer_type == TimerType::DeferredTimer
+            && !(self.timers.durable_scheduled(TimerType::DeferredTimer)).is_empty();
+        // The source fires again after redelivery, unless the retry replaced it.
+        // The mock drops a timer when it fires, so this trace does not check a
+        // hook that cancels the source of an aborted first fire.
+        if !committed && !replaced {
             context.schedule(trigger.time, trigger.timer_type).await?;
         }
         let (seen, value) = model.apply(&self.instants, &step, &trigger, index);
@@ -205,7 +210,8 @@ impl Fixture {
         );
         ensure!(
             committed
-                == (seen.ran.is_none() || !matches!(step.end, End::Abandons | End::Recovers(_))),
+                == (seen.ran.is_none()
+                    || !matches!(step.end, End::Abandons | End::Stops | End::Recovers(_))),
             "the source has the wrong end: committed {committed}"
         );
         let state = committed_json_value(&cells, state_key, COUNT).await?;
@@ -221,6 +227,14 @@ impl Fixture {
         ensure!(
             !rejected || step.fires.is_some() || retries.iter().all(|time| *time > started),
             "a rejected removal left the retry timer at {retries:?}, with no delay"
+        );
+        // The source of a retry with no outcome stays the only retry timer.
+        ensure!(
+            committed
+                || step.fires.is_some()
+                || matches!(step.end, End::Abandons)
+                || retries == [trigger.time],
+            "a retry with no outcome left the retry timers {retries:?}"
         );
         Ok(())
     }
@@ -287,6 +301,11 @@ impl Script {
         self.seen.lock().listed.push(listed);
         Ok(())
     }
+
+    async fn hook<C: EventContext>(&self, context: &C, committed: bool) {
+        let changed = self.change(context, &self.step.hook).await;
+        self.seen.lock().applied = changed.is_ok().then_some(committed);
+    }
 }
 
 impl FallibleHandler for Script {
@@ -350,6 +369,7 @@ impl FallibleHandler for Script {
                 .send(Topic::from("out"), "key", json!({ "tag": 0_u8 }))
                 .map_err(terminal),
             End::Rejects => Err(TestError(ErrorCategory::Permanent)),
+            End::Stops => Err(TestError(ErrorCategory::Terminal)),
             End::Recovers(category) => {
                 let lifecycle = context
                     .state(Registered::new(LifecycleAccess))
@@ -361,18 +381,18 @@ impl FallibleHandler for Script {
         }
     }
 
-    async fn after_commit<C>(&self, _: C, _: Result<(), TestError>)
+    async fn after_commit<C>(&self, context: C, _: Result<(), TestError>)
     where
         C: EventContext<Payload = Value>,
     {
-        self.seen.lock().applied = Some(true);
+        self.hook(&context, true).await;
     }
 
-    async fn after_abort<C>(&self, _: C, _: Result<(), TestError>)
+    async fn after_abort<C>(&self, context: C, _: Result<(), TestError>)
     where
         C: EventContext<Payload = Value>,
     {
-        self.seen.lock().applied = Some(false);
+        self.hook(&context, false).await;
     }
 
     async fn shutdown(self) {}

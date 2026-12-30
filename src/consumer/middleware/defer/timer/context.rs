@@ -17,11 +17,11 @@
 use super::store::TimerDeferStore;
 use crate::Key;
 use crate::batch::BatchAccessError;
-use crate::consumer::Keyed;
 use crate::consumer::event_context::{EventContext, StateAccessError, TerminationSignals};
 use crate::consumer::middleware::DispatchProof;
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::state::descriptor::{Registered, StateDescriptor};
+use crate::state::session::MarkerAccessExt;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::{TimerChange, TimerType};
 use futures::TryFutureExt;
@@ -30,10 +30,12 @@ use thiserror::Error;
 
 /// Context wrapper that unifies active and deferred timer operations.
 ///
-/// **Invariant:** no call through this context removes the entry that a retry
-/// runs. Only the defer handler removes it. As for a live timer during its
-/// delivery, `scheduled()` does not list its time unless the handler schedules
-/// it again.
+/// The handler and its apply hooks get this same view.
+///
+/// **Invariant:** no call through this context removes the entry of the timer
+/// that the event delivers. Only the defer handler removes it. As for a live
+/// timer during its delivery, `scheduled()` does not list its time unless the
+/// handler schedules it again.
 ///
 /// # Timer Operations
 ///
@@ -56,9 +58,6 @@ use thiserror::Error;
 pub struct TimerDeferContext<C, S> {
     inner: C,
     store: S,
-    key: Key,
-    /// The time of the entry that a retry runs. `None` outside a retry.
-    retry: Option<CompactDateTime>,
 }
 
 impl<C, S> TimerDeferContext<C, S>
@@ -68,60 +67,54 @@ where
 {
     /// Creates a new timer defer context wrapping the inner context.
     #[must_use]
-    pub fn new(inner: C, store: S, key: Key) -> Self {
-        Self {
-            inner,
-            store,
-            key,
-            retry: None,
-        }
+    pub fn new(inner: C, store: S) -> Self {
+        Self { inner, store }
     }
 
-    /// Marks the entry at `time` as the entry that this dispatch retries.
-    pub(super) fn begin_retry(&mut self, time: CompactDateTime) {
-        self.retry = Some(time);
+    /// The key, and the time of the timer that the event delivers. A retry
+    /// names that timer during its dispatch, so each call reads it again.
+    fn delivered(&self) -> Result<(Key, Option<CompactDateTime>), StateAccessError> {
+        Ok(self.inner.marker_identity()?.delivered_timer())
     }
 
-    /// Removes the deferred timer at `time`, but never the entry that a retry
-    /// runs.
-    async fn unschedule_deferred(&self, time: CompactDateTime) -> Result<(), S::Error> {
-        if self.retry == Some(time) || self.store.is_deferred(&self.key).await?.is_none() {
-            return Ok(());
-        }
-        self.store.remove_deferred_timer(&self.key, time).await
-    }
-
-    /// Removes every deferred timer, except the entry that a retry runs.
-    ///
-    /// A retry removes one timer at a time. A context clone can call this
-    /// after the retry removed its own entry. Another entry is then the head,
-    /// and its removal writes the next head, which must still exist.
-    async fn clear_deferred(&self) -> Result<(), S::Error> {
-        let Some(retried) = self.retry else {
-            if self.store.is_deferred(&self.key).await?.is_some() {
-                self.store.delete_key(&self.key).await?;
+    /// Removes the deferred timer at `time`, but never the entry of the
+    /// delivered timer.
+    async fn unschedule_deferred(
+        &self,
+        time: CompactDateTime,
+    ) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
+        let (key, delivered) = self.delivered()?;
+        let removal = async {
+            if delivered == Some(time) || self.store.is_deferred(&key).await?.is_none() {
+                return Ok(());
             }
-            return Ok(());
+            self.store.remove_deferred_timer(&key, time).await
         };
-
-        for time in self.store.deferred_times(&self.key).await? {
-            if time != retried {
-                self.store.remove_deferred_timer(&self.key, time).await?;
-            }
-        }
-        Ok(())
+        removal.await.map_err(TimerDeferContextError::Store)
     }
-}
 
-impl<C, S> Keyed for TimerDeferContext<C, S>
-where
-    C: EventContext,
-    S: TimerDeferStore,
-{
-    type Key = Key;
-
-    fn key(&self) -> &Self::Key {
-        &self.key
+    /// Removes every deferred timer, except the entry of the delivered timer.
+    ///
+    /// An event that delivers a timer removes one entry at a time. A hook can
+    /// call this after the retry removed its own entry. Another entry is then
+    /// the head, and its removal writes the next head, which must still exist.
+    async fn clear_deferred(&self) -> Result<(), TimerDeferContextError<C::Error, S::Error>> {
+        let (key, delivered) = self.delivered()?;
+        let removal = async {
+            if self.store.is_deferred(&key).await?.is_none() {
+                return Ok(());
+            }
+            if delivered.is_none() {
+                return self.store.delete_key(&key).await;
+            }
+            for time in self.store.deferred_times(&key).await? {
+                if Some(time) != delivered {
+                    self.store.remove_deferred_timer(&key, time).await?;
+                }
+            }
+            Ok(())
+        };
+        removal.await.map_err(TimerDeferContextError::Store)
     }
 }
 
@@ -172,12 +165,10 @@ where
 
     fn redispatch(&self, proof: DispatchProof) -> Self {
         // Forward the redispatch to the inner context (compiler-enforced, like
-        // `state`); the store/key are cheap clones this wrapper owns.
+        // `state`); the store is a cheap clone this wrapper owns.
         Self {
             inner: self.inner.redispatch(proof),
             store: self.store.clone(),
-            key: self.key.clone(),
-            retry: self.retry,
         }
     }
 
@@ -219,9 +210,7 @@ where
             .await
             .map_err(TimerDeferContextError::Context)?;
         if timer_type == TimerType::Application {
-            self.clear_deferred()
-                .await
-                .map_err(TimerDeferContextError::Store)?;
+            self.clear_deferred().await?;
         }
         Ok(())
     }
@@ -236,9 +225,7 @@ where
             .await
             .map_err(TimerDeferContextError::Context)?;
         if timer_type == TimerType::Application {
-            self.unschedule_deferred(time)
-                .await
-                .map_err(TimerDeferContextError::Store)?;
+            self.unschedule_deferred(time).await?;
         }
         Ok(())
     }
@@ -249,9 +236,7 @@ where
             .await
             .map_err(TimerDeferContextError::Context)?;
         if timer_type == TimerType::Application {
-            self.clear_deferred()
-                .await
-                .map_err(TimerDeferContextError::Store)?;
+            self.clear_deferred().await?;
         }
         Ok(())
     }
@@ -268,16 +253,11 @@ where
             .await
             .map_err(TimerDeferContextError::Context)?;
         let Some(unscheduled) = change.unscheduled() else {
-            return self
-                .clear_deferred()
-                .await
-                .map_err(TimerDeferContextError::Store);
+            return self.clear_deferred().await;
         };
 
         for time in unscheduled {
-            self.unschedule_deferred(time)
-                .await
-                .map_err(TimerDeferContextError::Store)?;
+            self.unschedule_deferred(time).await?;
         }
         Ok(())
     }
@@ -288,8 +268,7 @@ where
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static {
         let inner = self.inner.clone();
         let store = self.store.clone();
-        let key = self.key().clone();
-        let retried = self.retry;
+        let delivered = self.delivered();
 
         async move {
             // Non-Application timers pass through to inner context unchanged
@@ -300,6 +279,7 @@ where
                     .map_err(TimerDeferContextError::Context);
             }
 
+            let (key, delivered) = delivered?;
             // Application timers: merge active and deferred, then sort+dedup
             let (mut active, deferred) = tokio::try_join!(
                 inner
@@ -310,7 +290,7 @@ where
                     .map_err(TimerDeferContextError::Store),
             )?;
 
-            active.extend(deferred.into_iter().filter(|time| Some(*time) != retried));
+            active.extend(deferred.into_iter().filter(|time| Some(*time) != delivered));
             active.sort_unstable();
             active.dedup();
             Ok(active)
@@ -328,6 +308,10 @@ pub enum TimerDeferContextError<CE, SE> {
     /// Error from timer defer store operations.
     #[error("store error: {0}")]
     Store(#[source] SE),
+
+    /// The context ended.
+    #[error(transparent)]
+    State(#[from] StateAccessError),
 }
 
 impl<CE, SE> ClassifyError for TimerDeferContextError<CE, SE>
@@ -339,6 +323,7 @@ where
         match self {
             Self::Context(e) => e.classify_error(),
             Self::Store(e) => e.classify_error(),
+            Self::State(e) => e.classify_error(),
         }
     }
 }

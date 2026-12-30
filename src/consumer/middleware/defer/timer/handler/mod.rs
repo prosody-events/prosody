@@ -35,6 +35,7 @@
 
 use super::context::TimerDeferContext;
 use super::store::TimerDeferStore;
+use crate::consumer::DemandType;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
@@ -42,7 +43,6 @@ use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
 use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
-use crate::consumer::{DemandType, Keyed};
 use crate::error::RetryAlert;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::{TimerType, Trigger};
@@ -122,12 +122,9 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Wrap context so inner handlers see unified timer state
-        let wrapped_context =
-            TimerDeferContext::new(context, self.store.clone(), message.key().clone());
-
+        let context = TimerDeferContext::new(context, self.store.clone());
         self.handler
-            .on_message(wrapped_context, message, demand_type)
+            .on_message(context, message, demand_type)
             .await
             .map(TimerDeferOutput::Inner)
             .map_err(DeferError::Handler)
@@ -142,8 +139,7 @@ where
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let key = message.key().clone();
-        let context = TimerDeferContext::new(context, self.store.clone(), key);
+        let context = TimerDeferContext::new(context, self.store.clone());
         self.handler
             .on_excise(context, message, demand_type)
             .await
@@ -160,17 +156,14 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        // Wrap context so inner handlers see unified timer state
-        let wrapped_context =
-            TimerDeferContext::new(context, self.store.clone(), trigger.key.clone());
-
+        let context = TimerDeferContext::new(context, self.store.clone());
         match trigger.timer_type {
             TimerType::DeferredTimer => {
-                self.handle_deferred_timer(wrapped_context, trigger, demand_type)
+                self.handle_deferred_timer(context, trigger, demand_type)
                     .await
             }
             TimerType::Application => {
-                self.handle_application_timer(wrapped_context, trigger, demand_type)
+                self.handle_application_timer(context, trigger, demand_type)
                     .await
             }
             // `DeferredMessage` is owned by the message-defer middleware:
@@ -181,7 +174,7 @@ where
             // pass-through.
             TimerType::DeferredMessage | TimerType::StateRecovery => self
                 .handler
-                .on_timer(wrapped_context, trigger, demand_type)
+                .on_timer(context, trigger, demand_type)
                 .await
                 .map(TimerDeferOutput::Inner)
                 .map_err(DeferError::Handler),
@@ -192,6 +185,7 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
+        let context = TimerDeferContext::new(context, self.store.clone());
         // Apply-hook routing (see module docs):
         // - Inner(o):     inner ran and succeeded         -> after_commit(Ok)
         // - Reloaded(o):  a retry succeeded               -> dequeue, after_commit(Ok)
@@ -223,6 +217,7 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
+        let context = TimerDeferContext::new(context, self.store.clone());
         // Symmetric to after_commit. The only twist: Deferred(e) still
         // routes to after_abort(Err(e)) on the inner — the inner's prior
         // dispatch is being rolled back regardless of whether the outer
@@ -265,8 +260,7 @@ where
     {
         match self.store.is_deferred(run.key()).await {
             Ok(None) => {
-                let context =
-                    TimerDeferContext::new(context, self.store.clone(), run.key().clone());
+                let context = TimerDeferContext::new(context, self.store.clone());
                 let ran = self.handler.on_run(context, run).await;
                 ran.map(TimerDeferOutput::Inner, DeferError::Handler)
             }
