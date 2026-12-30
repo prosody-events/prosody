@@ -200,7 +200,6 @@ where
             trigger,
             ticket,
             idle,
-            ..
         } = inner.scheduler.insert(trigger, Insert::Schedule).await?;
         ticket
             .run(inner.store.add_trigger(trigger.clone()))

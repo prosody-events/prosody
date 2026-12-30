@@ -28,7 +28,6 @@ use crate::{Key, Partition, Topic};
 use educe::Educe;
 use futures::Stream;
 use opentelemetry::Context;
-use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;

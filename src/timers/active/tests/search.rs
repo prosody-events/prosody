@@ -220,8 +220,8 @@ fn rebuild(trace: &mut Trace, ((loaded, notes), held): &State) {
     } = &mut trace.timers;
     entries.clear();
     queue.clear();
-    let noted = TYPES.into_iter().zip(notes).filter(|&(_, noted)| *noted);
-    *unread = noted.map(|(ty, _)| (key(), ty, time_of(UNOWNED))).collect();
+    let types = TYPES.into_iter().zip(notes).filter(|&(_, noted)| *noted);
+    *unread = types.map(|(ty, _)| (key(), ty, time_of(UNOWNED))).collect();
     for ((time, ty), &(row, kept, entry)) in coordinates().zip(held) {
         trace.rows[time][ty] = row;
         trace.kept[time][ty] = kept;

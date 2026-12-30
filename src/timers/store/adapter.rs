@@ -13,7 +13,6 @@ use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::operations::TriggerOperations;
 use crate::timers::store::{Segment, SegmentId, SegmentVersion, StoredSegment, TriggerStore};
 use futures::Stream;
-use smallvec::SmallVec;
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -204,7 +203,7 @@ where
         self.operations.current_trigger(key, time, timer_type).await
     }
 
-    #[instrument(level = "debug", skip(self, trigger), err(level = "warn"))]
+    #[instrument(level = "debug", skip(self, trigger, replaced), err(level = "warn"))]
     async fn replace(
         &self,
         trigger: Trigger,

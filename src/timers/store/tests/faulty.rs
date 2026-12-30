@@ -225,8 +225,7 @@ impl Arbitrary for Fault {
 
 /// An item of a stream read, which never fails.
 fn read<R>(item: Result<R, Infallible>) -> Result<R, FaultError> {
-    let Ok(item) = item;
-    Ok(item)
+    item.map_err(|error| match error {})
 }
 
 #[derive(Debug, Error)]
