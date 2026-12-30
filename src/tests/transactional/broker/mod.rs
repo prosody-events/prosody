@@ -230,6 +230,17 @@ impl Broker {
         PROOFS - self.log.permits.0.available_permits()
     }
 
+    /// Only the record of the failed commit may remain open.
+    pub(super) fn only_pending(&self, key: &str) -> bool {
+        self.log
+            .entries
+            .lock()
+            .iter()
+            .filter(|entry| entry.state != State::Aborted)
+            .map(|entry| (entry.state, entry.raw.key.as_deref()))
+            .eq([(State::Open, Some(key.as_bytes()))])
+    }
+
     /// The count of the transactions that began.
     pub(super) fn begins(&self) -> usize {
         self.log.begins.load(Ordering::SeqCst)

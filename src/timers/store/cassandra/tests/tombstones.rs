@@ -17,6 +17,7 @@ use crate::timers::store::operations::TriggerOperations;
 use crate::timers::{TimerType, Trigger};
 use crate::tracing::init_test_logging;
 use color_eyre::eyre::{Result, bail, eyre};
+use futures::future::try_join_all;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use scylla::client::session::Session;
 use scylla::response::query_result::QueryRowsResult;
@@ -170,7 +171,9 @@ async fn replay(store: &CassandraTriggerStore, trace: Vec<Step>) -> Result<bool>
                 times.remove(&at.into());
             }
             Action::Reschedule(at) => {
-                store.clear_and_schedule_key(trigger(at)).await?;
+                store
+                    .clear_and_schedule_key(trigger(at), &mut Vec::new())
+                    .await?;
                 *times = BTreeSet::from([at.into()]);
             }
             Action::Clear => {
@@ -183,11 +186,14 @@ async fn replay(store: &CassandraTriggerStore, trace: Vec<Step>) -> Result<bool>
             }
         }
 
-        for &timer_type in TimerType::VARIANTS {
-            let times = model.get(&timer_type).cloned().unwrap_or_default();
-            if !check(store, &key, timer_type, &times).await? {
-                return Ok(false);
-            }
+        // Read each type concurrently. Finish every check before the next
+        // mutation.
+        let empty = BTreeSet::new();
+        let checks = TimerType::VARIANTS
+            .iter()
+            .map(|&ty| check(store, &key, ty, model.get(&ty).unwrap_or(&empty)));
+        if try_join_all(checks).await?.contains(&false) {
+            return Ok(false);
         }
     }
 
@@ -218,8 +224,7 @@ async fn check(
         .and_then(|(state,)| state)
         .unwrap_or(TimerState::Absent);
 
-    let (cached, _) = store.resolve_state(&segment_id, key, timer_type).await?;
-    let cached = cached.lock().await.clone();
+    let cached = store.state(key, timer_type).await?;
 
     // The static read crosses one gap of every type, from its end to its
     // latest row, and one static cell tombstone.

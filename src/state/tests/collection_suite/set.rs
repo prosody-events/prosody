@@ -1,98 +1,124 @@
-//! Set membership follows the model through each event and query.
+//! Set membership and stored keyset bytes match the model across commits and
+//! recovery.
 
 use super::*;
 use crate::state::KeyQuery;
 use crate::state::descriptor::{SetHandle, set_state};
 use crate::test_util::TEST_RUNTIME;
-use quickcheck::QuickCheck;
+use quickcheck_macros::quickcheck;
 use std::collections::BTreeSet;
+
+#[quickcheck]
+fn prop_set_collection(trace: MapTrace, constraints: StreamConstraints) -> Result<bool> {
+    TEST_RUNTIME.block_on(run_set_trace(trace, constraints, CommitMode::ReadCommitted))
+}
+
+#[quickcheck]
+fn prop_set_collection_read_uncommitted(
+    trace: MapTrace,
+    constraints: StreamConstraints,
+) -> Result<bool> {
+    TEST_RUNTIME.block_on(run_set_trace(
+        trace,
+        constraints,
+        CommitMode::ReadUncommitted,
+    ))
+}
 
 async fn run_set_trace(
     trace: MapTrace,
     constraints: StreamConstraints,
-    batch: MapGetManyInput,
+    commit_mode: CommitMode,
 ) -> Result<bool> {
-    assert_batch(&batch, constraints).await?;
-
-    for commit_mode in [CommitMode::ReadCommitted, CommitMode::ReadUncommitted] {
-        for keyset_limit in [0, 3, 8] {
-            let passed = run_collection_trace(
-                trace.clone(),
-                set_state::<I64KeyCodec>("st"),
-                "st",
-                CollectionDef {
-                    commit_mode,
-                    keyset_limit,
-                    ..CollectionDef::new(None)
-                },
-                async |handle, op, model: &mut BTreeSet<i64>| {
-                    let outcome = match op {
-                        MapOp::Set(key, _) => {
-                            handle.insert(&key).await?;
-                            model.insert(key);
-                            OpOutcome::Continue
-                        }
-                        MapOp::Remove(key) => {
-                            handle.remove(&key).await?;
-                            model.remove(&key);
-                            OpOutcome::Continue
-                        }
-                        MapOp::Get(key) => {
-                            mismatch_unless(handle.contains(&key).await? == model.contains(&key))
-                        }
-                        MapOp::IsEmpty => {
-                            mismatch_unless(handle.is_empty().await? == model.is_empty())
-                        }
-                        MapOp::Clear => {
-                            handle.clear().await?;
-                            model.clear();
-                            OpOutcome::Continue
-                        }
-                        MapOp::Commit => {
-                            handle.commit().await?;
-                            OpOutcome::Committed
-                        }
-                    };
-                    assert_set(handle, model, constraints, &batch.queries).await?;
-                    Ok(outcome)
-                },
-                async |handle, model, backing: &Backing<'_>| {
-                    assert_set(handle, model, constraints, &batch.queries).await?;
-                    if keyset_limit == 8 {
-                        let id = CollectionId::new(
-                            backing.state_key.clone(),
-                            StateType::Application,
-                            StateName::try_new("st")?,
-                        );
-                        let store = MemoryCellStore::new(backing.cells.clone());
-                        let stored = CellRead::<Values>::read(&store, &id, keyset_cell().as_ref())
-                            .await?
-                            .0
-                            .into_inner();
-                        let live: Vec<_> = model.iter().copied().collect();
-                        assert!(
-                            match stored {
-                                Some(bytes) => bytes[..] == tracked_frame(&live)[..],
-                                None => live.is_empty(),
-                            },
-                            "keyset bytes must equal committed membership"
-                        );
+    // Include every trace key, one duplicate and one key outside the pool.
+    let mut queries = [i64::MAX; KEY_POOL.len() + 2];
+    queries[..KEY_POOL.len()].copy_from_slice(&KEY_POOL);
+    queries[KEY_POOL.len()] = KEY_POOL[0];
+    for keyset_limit in [0, 3, 8] {
+        let passed = run_collection_trace(
+            trace.clone(),
+            set_state::<I64KeyCodec>("st"),
+            "st",
+            CollectionDef {
+                commit_mode,
+                keyset_limit,
+                ..CollectionDef::new(None)
+            },
+            async |handle, op, model: &mut BTreeSet<i64>| {
+                let outcome = match op {
+                    MapOp::Set(key, _) => {
+                        handle.insert(&key).await?;
+                        model.insert(key);
+                        OpOutcome::Continue
                     }
-                    Ok(true)
-                },
-            )
-            .await?;
-            if !passed {
-                return Ok(false);
-            }
+                    MapOp::Remove(key) => {
+                        handle.remove(&key).await?;
+                        model.remove(&key);
+                        OpOutcome::Continue
+                    }
+                    MapOp::Get(key) => {
+                        return Ok(mismatch_unless(
+                            handle.contains(&key).await? == model.contains(&key),
+                        ));
+                    }
+                    MapOp::IsEmpty => {
+                        return Ok(mismatch_unless(
+                            handle.is_empty().await? == model.is_empty(),
+                        ));
+                    }
+                    MapOp::Clear => {
+                        handle.clear().await?;
+                        model.clear();
+                        OpOutcome::Continue
+                    }
+                    MapOp::Commit => {
+                        handle.commit().await?;
+                        OpOutcome::Committed
+                    }
+                };
+                assert_set(handle, model, constraints, &queries).await?;
+                Ok(outcome)
+            },
+            async |handle, model, backing: &Backing<'_>| {
+                assert_set(handle, model, constraints, &queries).await?;
+                if keyset_limit == 8 {
+                    let id = CollectionId::new(
+                        backing.state_key.clone(),
+                        StateType::Application,
+                        StateName::try_new("st")?,
+                    );
+                    let store = MemoryCellStore::new(backing.cells.clone());
+                    let stored = CellRead::<Values>::read(&store, &id, keyset_cell().as_ref())
+                        .await?
+                        .0
+                        .into_inner();
+                    let live: Vec<_> = model.iter().copied().collect();
+                    assert!(
+                        match stored {
+                            Some(bytes) => bytes[..] == tracked_frame(&live)[..],
+                            None => live.is_empty(),
+                        },
+                        "keyset bytes must equal committed membership"
+                    );
+                }
+                Ok(true)
+            },
+        )
+        .await?;
+        if !passed {
+            return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Exercises arbitrary populations and batches across the storage batch
-/// boundary.
-async fn assert_batch(input: &MapGetManyInput, constraints: StreamConstraints) -> Result<()> {
+/// Check duplicates and absent keys in batches that can span storage requests.
+#[quickcheck]
+fn prop_set_batch(input: MapGetManyInput, constraints: StreamConstraints) -> Result<()> {
+    TEST_RUNTIME.block_on(assert_batch(input, constraints))
+}
+
+async fn assert_batch(input: MapGetManyInput, constraints: StreamConstraints) -> Result<()> {
     let cells = MemoryCells::new();
     let dedup = MemoryDeduplicationStore::default();
     let state_key = StateKey::new(Uuid::new_v4(), Arc::from("batch"));
@@ -103,7 +129,7 @@ async fn assert_batch(input: &MapGetManyInput, constraints: StreamConstraints) -
     let session = make_session(&cells, &dedup, &registry, &state_key, event);
     let handle = descriptor.bind(&session)?;
     let mut model = BTreeSet::new();
-    for &(member, _) in &input.entries {
+    for (member, _) in input.entries {
         handle.insert(&member).await?;
         model.insert(member);
     }
@@ -166,19 +192,4 @@ async fn assert_set<S: StateSession>(
         );
     }
     Ok(())
-}
-
-/// Set membership and keyset bytes agree through queries, commits, and
-/// recovery.
-#[test]
-fn prop_set_collection() {
-    fn property(
-        trace: MapTrace,
-        constraints: StreamConstraints,
-        batch: MapGetManyInput,
-    ) -> Result<bool> {
-        TEST_RUNTIME.block_on(run_set_trace(trace, constraints, batch))
-    }
-    QuickCheck::new()
-        .quickcheck(property as fn(MapTrace, StreamConstraints, MapGetManyInput) -> Result<bool>);
 }

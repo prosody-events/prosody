@@ -5,14 +5,13 @@
 //! operation: a plain `UPDATE` for the common inline path, or a tombstone-free
 //! BATCH only when clustering rows actually need to change.
 //!
-//! **Locking contract.** State-mutating methods call `resolve_state` to obtain
-//! the per-`(key, timer_type)` [`CachedState`](super::state::CachedState) mutex
-//! (see [`crate::timers::store::cassandra::state`]) and hold it from the state
-//! check through the DB write — that is what makes the read-decide-write
-//! sequence linearisable against concurrent callers on the same
-//! `(key, timer_type)`. Read-only stream methods take the same lock briefly
-//! to snapshot the state, then release before any DB I/O: a concurrent
-//! transition just shifts the snapshot, which is acceptable for a stream.
+//! **Locking contract.** State-mutating methods call `take_state` and hold the
+//! returned [`StateSlot`](super::state::StateSlot) through the DB write. That
+//! makes the read-decide-write sequence linearisable against concurrent
+//! callers on the same `(key, timer_type)`. Read-only stream methods copy the
+//! state and release the lock before they scan the clustering rows: a
+//! concurrent transition just shifts the copy, which is acceptable for a
+//! stream.
 //!
 //! `get_key_triggers_all_types` is the most complex method: it reads the full
 //! `state` map in one query, then merges inline entries (sorted by
@@ -48,7 +47,6 @@ use crate::timers::{TimerType, Trigger};
 use async_stream::try_stream;
 use futures::{Stream, TryStreamExt, pin_mut};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
-use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::RangeInclusive;
@@ -349,8 +347,9 @@ impl TriggerOperations for CassandraTriggerStore {
     fn clear_and_schedule_key(
         &self,
         trigger: Trigger,
-    ) -> impl Future<Output = Result<SmallVec<[CompactDateTime; 1]>, Self::Error>> + Send {
-        write::clear_and_schedule(self, trigger)
+        replaced: &mut (impl Extend<CompactDateTime> + Send),
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        write::clear_and_schedule(self, trigger, replaced)
     }
 
     fn clear_key_triggers_all_types(

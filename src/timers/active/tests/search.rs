@@ -9,9 +9,10 @@ use std::thread::{available_parallelism, scope};
 /// What a trace holds: whether a load read the unowned slab, and for each
 /// coordinate its row, whether a delivery kept it, and its entry. The entry
 /// is the tag of the waiting attempt and whether that attempt is queued, and
-/// the tag of a running delivery.
+/// the tag of a running delivery. It also holds the types whose row in the
+/// unowned slab has a note.
 type State = (
-    bool,
+    (bool, Vec<bool>),
     Vec<(Stored, bool, Option<(Option<(i32, bool)>, Option<i32>)>)>,
 );
 
@@ -26,11 +27,10 @@ fn every_reachable_state_keeps_the_invariants() -> Result<()> {
 
 /// Searches the states breadth first, and the workers share each level.
 ///
-/// Memory compares tags only for equality, and it treats the two owned times
-/// alike. So a swap of the tags, or of the owned times when the universe holds
-/// both, maps the reachable states and the alphabet onto themselves. One state
-/// of each orbit stands for the others. A failure names the state, which
-/// [`rebuild`] makes again.
+/// Each coordinate compares only its own tags. Both tags occur in every
+/// operation that takes a tag. Thus each coordinate can rename its tags
+/// independently. The two owned times can also swap if both have the same
+/// timer types. A failure names the state that [`rebuild`] makes again.
 fn explore(coordinates: &[At]) -> Result<()> {
     let ops = alphabet(coordinates);
     let times = coordinates
@@ -95,7 +95,7 @@ fn successors(
 /// Whether `op` from `state` does what another operation of the alphabet does.
 /// A load after the load of the unowned slab does nothing, and so does a pop
 /// when no attempt is queued.
-fn repeats(op: Op, (loaded, held): &State) -> bool {
+fn repeats(op: Op, ((loaded, _), held): &State) -> bool {
     let during = match op {
         Op::Insert(.., during) | Op::Unschedule(.., during) | Op::UnscheduleAll(.., during) => {
             during
@@ -112,40 +112,35 @@ fn repeats(op: Op, (loaded, held): &State) -> bool {
     }
 }
 
-/// The least state in the orbit of `state`.
-fn orbit(state: State, times: bool) -> State {
-    let least = swap_tags(&state).min(state);
-    if !times {
-        return least;
+/// Use tag zero for the first tag at each coordinate. Preserve equality
+/// between the row, the waiting attempt and the delivery. Sort interchangeable
+/// owned times last. Comparisons across coordinates would invalidate the
+/// rename.
+fn orbit(mut state: State, times: bool) -> State {
+    let held = &mut state.1;
+    for (row, _, entry) in held.iter_mut() {
+        let mut first = None;
+        let mut rename = |tag: &mut i32| *tag ^= *first.get_or_insert(*tag);
+        if let Stored::Present(tag) = row {
+            rename(tag);
+        }
+        if let Some((next, firing)) = entry {
+            if let Some((tag, _)) = next {
+                rename(tag);
+            }
+            if let Some(tag) = firing {
+                rename(tag);
+            }
+        }
     }
-    let swapped = swap_times(&least);
-    least.min(swap_tags(&swapped)).min(swapped)
-}
-
-/// `state` with the two tags swapped.
-fn swap_tags((loaded, held): &State) -> State {
-    let swap = |tag: i32| 1_i32 - tag;
-    let held = held.iter().map(|&(row, kept, entry)| {
-        let row = match row {
-            Stored::Present(tag) => Stored::Present(swap(tag)),
-            row => row,
-        };
-        let entry = entry.map(|(next, firing)| {
-            let next = next.map(|(tag, queued)| (swap(tag), queued));
-            (next, firing.map(swap))
-        });
-        (row, kept, entry)
-    });
-    (*loaded, held.collect())
-}
-
-/// `state` with the two owned times swapped.
-fn swap_times((loaded, held): &State) -> State {
-    let mut held = held.clone();
-    for ty in 0..TYPES.len() {
-        held.swap(ty, TYPES.len() + ty);
+    if times {
+        let (earlier, rest) = held.split_at_mut(TYPES.len());
+        let later = &mut rest[..TYPES.len()];
+        if earlier > later {
+            earlier.swap_with_slice(later);
+        }
     }
-    (*loaded, held)
+    state
 }
 
 /// The owned time that a swap of the owned times maps `time` to.
@@ -203,16 +198,24 @@ fn state(trace: &Trace) -> State {
         });
         (trace.rows[time][ty], trace.kept[time][ty], entry)
     });
-    (trace.loaded, held.collect())
+    let row = |ty| (key(), ty, time_of(UNOWNED));
+    let unread = TYPES.map(|ty| trace.timers.unread.contains(&row(ty)));
+    ((trace.loaded, unread.to_vec()), held.collect())
 }
 
 /// Makes `trace` the trace that `state` describes. It reuses the memory of
 /// `trace`, because a new delay queue costs more than a cleared one.
-fn rebuild(trace: &mut Trace, (loaded, held): &State) {
+fn rebuild(trace: &mut Trace, ((loaded, notes), held): &State) {
     trace.loaded = *loaded;
-    let Timers { entries, queue } = &mut trace.timers;
+    let Timers {
+        entries,
+        queue,
+        unread,
+    } = &mut trace.timers;
     entries.clear();
     queue.clear();
+    let types = TYPES.into_iter().zip(notes).filter(|&(_, noted)| *noted);
+    *unread = types.map(|(ty, _)| (key(), ty, time_of(UNOWNED))).collect();
     for ((time, ty), &(row, kept, entry)) in coordinates().zip(held) {
         trace.rows[time][ty] = row;
         trace.kept[time][ty] = kept;

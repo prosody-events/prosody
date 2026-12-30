@@ -31,7 +31,7 @@ use crate::consumer::partition::{Assignment, ShutdownPhase};
 use crate::error::{ClassifyError, ErrorCategory};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::producer::transaction::Ownership;
-use crate::timers::active::{Change, Clear, Insert, Listed, Outcome, TimerSnapshot};
+use crate::timers::active::{Change, Insert, Listed, Outcome, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::{StoredSegment, TriggerStore};
 use crate::timers::{TimerType, Trigger, TriggerId};
@@ -105,7 +105,7 @@ pub(super) enum Start<E> {
         key: Key,
         timer_type: TimerType,
         kept: SmallVec<[CompactDateTime; 1]>,
-        reply: oneshot::Sender<(Ticket<E>, Clear)>,
+        reply: oneshot::Sender<Ticket<E>>,
     },
     /// Starts the commit of the delivery of the attempt with `tag`.
     Complete {
@@ -129,19 +129,21 @@ pub(crate) struct Inserted<E> {
     /// The attempt to write. It keeps the tag of an attempt that waits.
     pub(crate) trigger: Trigger,
     pub(crate) ticket: Ticket<E>,
-    /// The rows that the insert replaces. Only an [`Insert::Clear`] has any.
-    pub(crate) clear: Clear,
     /// Whether the timer held no attempt and no delivery.
     pub(crate) idle: bool,
 }
 
-/// An operation that the actor started.
-///
-/// It ends when it drops. Before [`Ticket::run`], the row is unchanged. During
-/// it, the row change has an unknown result. After it succeeds, the row change
-/// is done.
+/// An operation that the actor started, whose row is unchanged.
 #[derive(Debug)]
-pub(crate) struct Ticket<E> {
+pub(crate) struct Ticket<E>(RowChange<E>);
+
+/// An operation whose rows change.
+///
+/// It ends when it drops. Until [`RowChange::done`], the result is unknown, and
+/// the end notes each row that may stay. So a caller that fails or stops cannot
+/// lose track of a row.
+#[derive(Debug)]
+pub(crate) struct RowChange<E> {
     change: Option<Change>,
     outcome: Outcome,
     /// The actor makes each ticket, so the reply holds an end even if the
@@ -228,13 +230,13 @@ where
     }
 
     /// Starts the removal of every timer of a key and type, except the timers
-    /// at `kept`. Also returns the rows that it deletes.
+    /// at `kept`.
     pub(crate) async fn unschedule_all(
         &self,
         key: Key,
         timer_type: TimerType,
         kept: SmallVec<[CompactDateTime; 1]>,
-    ) -> Result<(Ticket<E>, Clear), TimerSchedulerError<E>> {
+    ) -> Result<Ticket<E>, TimerSchedulerError<E>> {
         self.request(|reply| {
             Command::Start(Start::UnscheduleAll {
                 key,
@@ -331,32 +333,59 @@ impl<E> Start<E> {
 
 impl<E> Ticket<E> {
     fn new(change: Change, commands: WeakUnboundedSender<Command<E>>) -> Self {
-        Self {
+        Self(RowChange {
             change: Some(change),
             outcome: Outcome::Unchanged,
             commands,
-        }
+        })
+    }
+
+    /// Starts the row change.
+    pub(crate) fn start(mut self) -> RowChange<E> {
+        self.0.outcome = Outcome::Unknown;
+        self.0
     }
 
     /// Runs `change`, the row change of the operation, and then ends the
     /// operation.
     pub(crate) async fn run<R, X>(
-        mut self,
+        self,
         change: impl Future<Output = Result<R, X>>,
     ) -> Result<R, X> {
-        self.outcome = Outcome::Unknown;
+        let rows = self.start();
         let result = change.await?;
-        self.outcome = Outcome::Done;
+        rows.done();
         Ok(result)
     }
 
     /// Takes the change back, so that the ticket sends no end.
     fn into_change(mut self) -> Option<Change> {
-        self.change.take()
+        self.0.change.take()
     }
 }
 
-impl<E> Drop for Ticket<E> {
+impl<E> RowChange<E> {
+    /// The times whose rows the operation deletes.
+    pub(crate) fn deletes(&self) -> SmallVec<[CompactDateTime; 2]> {
+        self.change.iter().flat_map(Change::deletes).collect()
+    }
+
+    /// Ends the operation after its row change succeeded.
+    pub(crate) fn done(mut self) {
+        self.outcome = Outcome::Done;
+    }
+}
+
+/// Adds the times of key rows to a clear.
+impl<E> Extend<CompactDateTime> for RowChange<E> {
+    fn extend<I: IntoIterator<Item = CompactDateTime>>(&mut self, times: I) {
+        if let Some(change) = &mut self.change {
+            change.extend(times);
+        }
+    }
+}
+
+impl<E> Drop for RowChange<E> {
     fn drop(&mut self) {
         if let Some(change) = self.change.take()
             && let Some(commands) = self.commands.upgrade()
