@@ -5,6 +5,7 @@ use tracing::warn;
 use super::MessageDeferHandler;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::middleware::FallibleHandler;
+use crate::consumer::middleware::defer::Covered;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::loader::MessageLoader;
@@ -14,14 +15,14 @@ use crate::{Key, Offset};
 /// the inner hooks run. An abandoned attempt keeps the entire queue.
 #[derive(Debug)]
 pub struct Completion {
-    key: Key,
-    last: Offset,
+    pub(super) key: Key,
+    pub(super) last: Offset,
     pub(super) retry: Option<Offset>,
 }
 
 impl Completion {
     /// The committed prefix through `last`.
-    pub(super) fn new(key: Key, last: Offset) -> Self {
+    pub(super) fn new(_: Covered, key: Key, last: Offset) -> Self {
         Self {
             key,
             last,
@@ -47,7 +48,7 @@ impl Completion {
             return;
         }
         let key = &self.key;
-        if let Err(error) = handler.dequeue(context, key, self.last, self.retry).await {
+        if let Err(error) = handler.dequeue(context, &self).await {
             warn!(%key, offset = self.last, topic = %handler.topic, partition = handler.partition,
                 "Prosody cannot remove the deferred prefix. The retry timer covers it. {error:#}");
         }

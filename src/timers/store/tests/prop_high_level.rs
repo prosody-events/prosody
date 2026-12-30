@@ -1,7 +1,9 @@
 //! Property-based tests for the high-level dual-index trigger operations.
 //!
 //! Tests the high-level operations that coordinate updates across both slab
-//! and key indices, verifying dual-index consistency.
+//! and key indices. After each operation, both indices must equal the model. A
+//! `replace` removes key rows and leaves their slab rows, so a slab row can have
+//! no key row.
 
 use super::common::derive_tag;
 use crate::Key;
@@ -11,6 +13,7 @@ use crate::timers::slab::{Slab, SlabId};
 use crate::timers::store::{Segment, SegmentId, SegmentVersion, TriggerStore};
 use crate::timers::{TimerType, Trigger};
 use ahash::HashMap;
+use color_eyre::eyre::ensure;
 use futures::TryStreamExt;
 use quickcheck::{Arbitrary, Gen};
 use std::collections::{BTreeSet, HashSet};
@@ -87,13 +90,16 @@ pub enum HighLevelOperation {
         /// The range of slab IDs.
         range: RangeInclusive<SlabId>,
     },
-    /// Atomically clear all triggers for a key/type and schedule a new one
-    /// (`clear_and_schedule`).
-    ClearAndSchedule {
+    /// Replace all key rows of a key/type with a new trigger (`replace`), and
+    /// check the replaced times that it returns.
+    Replace {
         /// The segment.
         segment: Segment,
         /// The replacement trigger.
         new_trigger: Trigger,
+        /// Whether to delete the slab rows of the replaced times
+        /// (`remove_trigger`).
+        clean: bool,
     },
     /// Query the current tag for a trigger (`current_trigger`).
     CurrentTrigger {
@@ -122,15 +128,6 @@ pub struct HighLevelTestInput {
 /// Helper type for tracking existing triggers during operation generation.
 type TriggerKey = (SegmentId, SlabId, Key, CompactDateTime, TimerType);
 type ExistingTriggers = HashSet<TriggerKey>;
-
-/// Tracks trigger times per `(SegmentId, Key, TimerType)`.
-///
-/// NOT modified by `delete_slab` because trigger data persists in the store
-/// after slab metadata deletion. Used by `generate_clear_and_schedule` to
-/// avoid generating new times that collide with existing entries — the
-/// adapter's Step 3 would self-delete the new trigger if the new time matches
-/// an old entry still in the slab index.
-type KeyTriggerTimes = HashMap<(SegmentId, Key, TimerType), HashSet<CompactDateTime>>;
 
 /// Generates a random test key (key-0 through key-4).
 fn random_key(g: &mut Gen) -> Key {
@@ -228,47 +225,34 @@ fn generate_delete_slab(
     }
 }
 
-/// Generates a `ClearAndSchedule` operation.
-fn generate_clear_and_schedule(
+/// Generates a `Replace` operation. Half of them hit a key and type with a
+/// trigger, and some of those also reuse its time. The replaced triggers stay
+/// in `existing_triggers`, because their slab rows can stay.
+fn generate_replace(
     g: &mut Gen,
     segment: &Segment,
     existing_triggers: &mut ExistingTriggers,
-    key_trigger_times: &mut KeyTriggerTimes,
 ) -> HighLevelOperation {
-    let key = random_key(g);
-    let timer_type = random_timer_type(g);
-
-    // Use the durable time tracker (survives delete_slab) to check for
-    // collisions. The adapter's Step 3 deletes old entries by exact
-    // (key, time). If new_time == old_time, Step 3 would remove the
-    // just-written new entry.
-    let map_key = (segment.id, key.clone(), timer_type);
-    let existing_times = key_trigger_times.get(&map_key).cloned().unwrap_or_default();
-
-    // Generate a new_time that doesn't collide with any existing trigger.
-    let mut new_time = CompactDateTime::arbitrary(g);
-    while existing_times.contains(&new_time) {
-        new_time = CompactDateTime::arbitrary(g);
+    let mut key = random_key(g);
+    let mut time = CompactDateTime::arbitrary(g);
+    let mut timer_type = random_timer_type(g);
+    if !existing_triggers.is_empty() && bool::arbitrary(g) {
+        let keys: Vec<_> = existing_triggers.iter().cloned().collect();
+        let (_, _, held, at, ty) = &keys[usize::arbitrary(g) % keys.len()];
+        (key, timer_type) = (held.clone(), *ty);
+        if u8::arbitrary(g).is_multiple_of(4) {
+            time = *at;
+        }
     }
 
-    let new_slab_id = Slab::from_time(segment.slab_size, new_time).id();
+    let slab_id = Slab::from_time(segment.slab_size, time).id();
+    existing_triggers.insert((segment.id, slab_id, key.clone(), time, timer_type));
 
-    // Remove old triggers from existing_triggers
-    existing_triggers
-        .retain(|(seg_id, _, k, _, tt)| !(*seg_id == segment.id && *k == key && *tt == timer_type));
-
-    // Track the new trigger in existing_triggers
-    existing_triggers.insert((segment.id, new_slab_id, key.clone(), new_time, timer_type));
-
-    // Reset time tracker to only the new time
-    let time_set = key_trigger_times.entry(map_key).or_default();
-    time_set.clear();
-    time_set.insert(new_time);
-
-    let tag = derive_tag(&key, new_time, timer_type);
-    HighLevelOperation::ClearAndSchedule {
+    let tag = derive_tag(&key, time, timer_type);
+    HighLevelOperation::Replace {
         segment: segment.clone(),
-        new_trigger: Trigger::with_tag(key, new_time, timer_type, tag, Span::current()),
+        new_trigger: Trigger::with_tag(key, time, timer_type, tag, Span::current()),
+        clean: bool::arbitrary(g),
     }
 }
 
@@ -356,51 +340,15 @@ impl Arbitrary for HighLevelTestInput {
 
         // Track which triggers exist to generate valid removes
         let mut existing_triggers = ExistingTriggers::default();
-        // Track trigger times per (segment, key, type) — survives delete_slab
-        let mut key_trigger_times = KeyTriggerTimes::default();
 
         for _ in 0..op_count {
             let segment = &segment;
 
             let op = match u8::arbitrary(g) % 9 {
-                0 => {
-                    let op = generate_add_trigger(g, segment, &mut existing_triggers);
-                    if let HighLevelOperation::AddTrigger { ref trigger, .. } = op {
-                        let map_key = (segment.id, trigger.key.clone(), trigger.timer_type);
-                        key_trigger_times
-                            .entry(map_key)
-                            .or_default()
-                            .insert(trigger.time);
-                    }
-                    op
-                }
-                1 => {
-                    let op = generate_remove_trigger(g, segment, &mut existing_triggers);
-                    if let HighLevelOperation::RemoveTrigger {
-                        ref segment,
-                        ref key,
-                        timer_type,
-                        time,
-                        ..
-                    } = op
-                    {
-                        let map_key = (segment.id, key.clone(), timer_type);
-                        let has_time = existing_triggers.iter().any(|(seg, _, k, t, tt)| {
-                            *seg == segment.id && k == key && *tt == timer_type && *t == time
-                        });
-                        if !has_time && let Some(time_set) = key_trigger_times.get_mut(&map_key) {
-                            time_set.remove(&time);
-                        }
-                    }
-                    op
-                }
+                0 => generate_add_trigger(g, segment, &mut existing_triggers),
+                1 => generate_remove_trigger(g, segment, &mut existing_triggers),
                 2 => generate_delete_slab(g, segment, &mut existing_triggers),
-                3 => generate_clear_and_schedule(
-                    g,
-                    segment,
-                    &mut existing_triggers,
-                    &mut key_trigger_times,
-                ),
+                3 => generate_replace(g, segment, &mut existing_triggers),
                 4 => generate_get_slab_triggers_all_types(g, segment),
                 5 => generate_get_key_times(g, segment),
                 6 => generate_get_key_triggers(g, segment),
@@ -535,12 +483,11 @@ impl HighLevelModel {
                 }
                 self.remove_tag(segment.id, key, *timer_type, *time);
             }
-            HighLevelOperation::ClearAndSchedule {
+            HighLevelOperation::Replace {
                 segment,
                 new_trigger,
-            } => {
-                self.apply_clear_and_schedule(segment, new_trigger);
-            }
+                clean,
+            } => self.apply_replace(segment, new_trigger, *clean),
             HighLevelOperation::DeleteSlab {
                 segment_id,
                 slab_id,
@@ -557,7 +504,7 @@ impl HighLevelModel {
         }
     }
 
-    fn apply_clear_and_schedule(&mut self, segment: &Segment, new_trigger: &Trigger) {
+    fn apply_replace(&mut self, segment: &Segment, new_trigger: &Trigger, clean: bool) {
         let key = &new_trigger.key;
         let timer_type = new_trigger.timer_type;
         let new_slab_id = Slab::from_time(segment.slab_size, new_trigger.time).id();
@@ -577,6 +524,9 @@ impl HighLevelModel {
 
         for (_, old_time, _) in &old_entry {
             self.remove_tag(segment.id, key, timer_type, *old_time);
+            if !clean || *old_time == new_trigger.time {
+                continue;
+            }
             let old_slab_id = Slab::from_time(segment.slab_size, *old_time).id();
             if let Some(s) = self
                 .slab_index
@@ -671,16 +621,7 @@ where
                     "Op #{op_idx} GetSlabTriggersAllTypes current_trigger failed: {e:?}"
                 )
             })?;
-        let Some(key_tag) = key_tag else {
-            return Err(color_eyre::eyre::eyre!(
-                "Op #{op_idx} GetSlabTriggersAllTypes returned slab trigger without key tag: \
-                 key={:?} time={:?} type={:?}",
-                trigger.key,
-                trigger.time,
-                trigger.timer_type
-            ));
-        };
-        if trigger.tag != key_tag {
+        if key_tag.is_some_and(|key_tag| trigger.tag != key_tag) {
             return Err(color_eyre::eyre::eyre!(
                 "Op #{op_idx} GetSlabTriggersAllTypes tag mismatch: key={:?} time={:?} type={:?} \
                  expected key tag {key_tag:?}, got {:?}",
@@ -864,6 +805,35 @@ where
     Ok(())
 }
 
+/// Replaces the `old` key rows with `new_trigger`, and checks that the store
+/// returns their times. With `clean`, it then deletes their slab rows.
+async fn apply_replace<S>(
+    store: &S,
+    old: Vec<TriggerTuple>,
+    new_trigger: &Trigger,
+    clean: bool,
+) -> color_eyre::Result<()>
+where
+    S: TriggerStore + Send + Sync,
+{
+    let expected: BTreeSet<_> = (old.into_iter())
+        .map(|(_, time, _)| time)
+        .filter(|&time| time != new_trigger.time)
+        .collect();
+    let replaced = store.replace(new_trigger.clone()).await?;
+    let replaced: BTreeSet<_> = replaced.into_iter().collect();
+    ensure!(
+        replaced == expected,
+        "returned {replaced:?}, not {expected:?}"
+    );
+    for time in replaced.into_iter().filter(|_| clean) {
+        store
+            .remove_trigger(&new_trigger.key, time, new_trigger.timer_type)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Applies high-level operations with inline verification.
 async fn apply_high_level_operations<S>(
     store: &S,
@@ -880,7 +850,7 @@ where
             HighLevelOperation::AddTrigger { .. }
                 | HighLevelOperation::RemoveTrigger { .. }
                 | HighLevelOperation::DeleteSlab { .. }
-                | HighLevelOperation::ClearAndSchedule { .. }
+                | HighLevelOperation::Replace { .. }
         );
 
         match op {
@@ -910,14 +880,17 @@ where
                     color_eyre::eyre::eyre!("Op #{op_idx} DeleteSlab failed: {e:?}")
                 })?;
             }
-            HighLevelOperation::ClearAndSchedule { new_trigger, .. } => {
+            HighLevelOperation::Replace {
+                segment,
+                new_trigger,
+                clean,
+            } => {
+                let old =
+                    model.get_key_triggers(&segment.id, &new_trigger.key, new_trigger.timer_type);
                 model.apply(op);
-                store
-                    .clear_and_schedule(new_trigger.clone())
+                apply_replace(store, old, new_trigger, *clean)
                     .await
-                    .map_err(|e| {
-                        color_eyre::eyre::eyre!("Op #{op_idx} ClearAndSchedule failed: {e:?}")
-                    })?;
+                    .map_err(|e| color_eyre::eyre::eyre!("Op #{op_idx} Replace: {e:?}"))?;
             }
             HighLevelOperation::GetSlabTriggersAllTypes { slab_id } => {
                 verify_slab_triggers_all_types(store, model, *slab_id, op_idx).await?;
@@ -995,11 +968,7 @@ where
     Ok(())
 }
 
-/// Verifies dual-index consistency by comparing all triggers in slab and key
-/// indices.
-///
-/// This is the critical verification that high-level operations maintain
-/// consistency across both indices.
+/// Reads every slab row of the slabs in the model.
 async fn collect_slab_trigger_set<S>(
     store: &S,
     model: &HighLevelModel,
@@ -1068,41 +1037,35 @@ where
     Ok(key_triggers)
 }
 
-fn collect_model_trigger_set(model: &HighLevelModel) -> HashSet<StoreTriggerTuple> {
-    let mut model_triggers = HashSet::new();
-    for ((segment_id, _slab_id, _timer_type), trigger_set) in &model.slab_index {
-        for (key, time, timer_type) in trigger_set {
-            model_triggers.insert((key.clone(), *time, *timer_type, *segment_id));
-        }
-    }
-    model_triggers
+/// The triggers of one index of the model.
+fn collect_model_trigger_set<'a, I>(
+    index: impl IntoIterator<Item = (&'a (SegmentId, I, TimerType), &'a BTreeSet<TriggerTuple>)>,
+) -> HashSet<StoreTriggerTuple>
+where
+    I: 'a,
+{
+    let triggers = index.into_iter().flat_map(|((segment_id, ..), triggers)| {
+        triggers
+            .iter()
+            .map(|(key, time, timer_type)| (key.clone(), *time, *timer_type, *segment_id))
+    });
+    triggers.collect()
 }
 
-fn verify_trigger_sets(
-    slab_triggers: &HashSet<StoreTriggerTuple>,
-    key_triggers: &HashSet<StoreTriggerTuple>,
-    model_triggers: &HashSet<StoreTriggerTuple>,
+/// Checks that an index of the store equals the same index of the model.
+fn verify_trigger_set(
+    index: &str,
+    stored: &HashSet<StoreTriggerTuple>,
+    model: &HashSet<StoreTriggerTuple>,
 ) -> color_eyre::Result<()> {
-    if slab_triggers != key_triggers {
-        let slab_only: Vec<_> = slab_triggers.difference(key_triggers).collect();
-        let key_only: Vec<_> = key_triggers.difference(slab_triggers).collect();
-
+    if stored != model {
+        let store_only: Vec<_> = stored.difference(model).collect();
+        let model_only: Vec<_> = model.difference(stored).collect();
         return Err(color_eyre::eyre::eyre!(
-            "Dual-index consistency violation!\nTriggers in slab index but not key index: \
-             {slab_only:?}\nTriggers in key index but not slab index: {key_only:?}"
-        ));
-    }
-
-    if slab_triggers != model_triggers {
-        let store_only: Vec<_> = slab_triggers.difference(model_triggers).collect();
-        let model_only: Vec<_> = model_triggers.difference(slab_triggers).collect();
-
-        return Err(color_eyre::eyre::eyre!(
-            "Store does not match model!\nTriggers in store but not model: \
+            "The {index} index does not match the model!\nTriggers in store but not model: \
              {store_only:?}\nTriggers in model but not store: {model_only:?}"
         ));
     }
-
     Ok(())
 }
 
@@ -1186,13 +1149,15 @@ where
 {
     let slab_triggers = collect_slab_trigger_set(store, model).await?;
     let key_triggers = collect_key_trigger_set(store, model).await?;
-    let model_triggers = collect_model_trigger_set(model);
+    let model_slabs = collect_model_trigger_set(&model.slab_index);
+    let model_keys = collect_model_trigger_set(&model.key_index);
 
-    verify_trigger_sets(&slab_triggers, &key_triggers, &model_triggers)?;
+    verify_trigger_set("slab", &slab_triggers, &model_slabs)?;
+    verify_trigger_set("key", &key_triggers, &model_keys)?;
     verify_tag_consistency(store, model).await
 }
 
-/// Verifies that high-level operations maintain dual-index consistency.
+/// Verifies that high-level operations leave both indices as the model.
 ///
 /// # Errors
 ///

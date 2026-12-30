@@ -158,8 +158,7 @@ where
         RunOutcome::Ended(outputs, _) => {
             let ran = outputs.calls();
             let last = run.records[ran - 1].offset();
-            let mut completion = Completion::new(key.clone(), last);
-            completion.retry = match &outputs.discarded {
+            let next = match &outputs.discarded {
                 Some(error) if error.classify_error() == ErrorCategory::Transient => {
                     Some(run.records[ran].offset())
                 }
@@ -170,12 +169,14 @@ where
                     .map(|failed| failed.offset),
             };
             drop(run);
-            let delay = u32::from(completion.retry.is_some());
+            let delay = u32::from(next.is_some());
             let replace = || handler.schedule_retry_timer(&context, delay);
-            if retry(&context, attempt.alert, replace).await.is_none() {
+            let Some(covered) = retry(&context, attempt.alert, replace).await else {
                 abandon(&handler.handler, context, abort([timer], outputs.results())).await;
                 return None;
-            }
+            };
+            let mut completion = Completion::new(covered, key, last);
+            completion.retry = next;
             let (_, guard) = timer.into_inner();
             let hook = completion.finish(handler, &context);
             let sources = Many(guard, outputs);
@@ -188,21 +189,24 @@ where
                 let permanent = error.classify_error() == ErrorCategory::Permanent;
                 let replace = || async {
                     if permanent {
-                        handler.schedule_retry_timer(&context, 0).await
+                        handler.schedule_retry_timer(&context, 0).await.map(Some)
                     } else {
-                        handler.re_defer(&context, &key, count).await.map(drop)
+                        handler.re_defer(&context, &key, count).await.map(|_| None)
                     }
                 };
-                if recovery_owns(&context)
-                    || retry(&context, attempt.alert, replace).await.is_none()
-                {
+                let covered = if recovery_owns(&context) {
+                    None
+                } else {
+                    retry(&context, attempt.alert, replace).await
+                };
+                let Some(covered) = covered else {
                     abandon(&handler.handler, context, abort([timer], [Err(error)])).await;
                     return None;
-                }
+                };
                 let (_, guard) = timer.into_inner();
-                if permanent {
+                if let Some(covered) = covered {
                     error!(%key,offset,"Prosody rejected a deferred message. {error:#}");
-                    let hook = Completion::new(key, offset).finish(handler, &context);
+                    let hook = Completion::new(covered, key, offset).finish(handler, &context);
                     let source = One(guard, Err(error));
                     settle_with(&handler.handler, context.clone(), source, hook).await;
                 } else {

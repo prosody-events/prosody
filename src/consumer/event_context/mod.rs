@@ -145,8 +145,10 @@ pub trait EventContext: TerminationSignals + Clone + Send + Sync + 'static {
     ///
     /// The call writes the timer at `time` first, then removes the key's other
     /// timers of this type. A crash between the two steps can keep an old
-    /// timer, so a timer can fire twice, but the new one is never lost. See
-    /// [`schedule`](Self::schedule) for a held call.
+    /// timer, so a timer can fire twice, but the new one is never lost. A timer
+    /// that fires now stays stored until its event commits, so a crash before
+    /// the commit runs it again. See [`schedule`](Self::schedule) for a held
+    /// call.
     ///
     /// # Errors
     ///

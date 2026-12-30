@@ -142,8 +142,8 @@ impl<E: ClassifyError + Display> Failure<'_, E> {
                      partition. Fix the cause, then restart the consumer.",
                 ),
                 (Next::Abort, _, Event::Timer) => f.write_str(
-                    "A retry cannot fix this error, so the timer fires again only after a \
-                     restart. Fix the cause, then restart the consumer.",
+                    "A retry cannot fix this error, so Prosody stops this attempt and keeps the \
+                     timer. Fix the cause, then restart the consumer to run the timer again.",
                 ),
             }
         })

@@ -21,21 +21,31 @@ use crate::state::tests::support::{promote_fully, seed_commit_evidence, stage_on
 use crate::state::{
     CollectionId, CollectionRef, EventRef, StateKey, StateName, StateType, TimerEventRef,
 };
+use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::duration::CompactDuration;
-use crate::timers::test_support::setup_timer_manager;
-use color_eyre::eyre::{Result, ensure, eyre};
+use crate::timers::store::TriggerStore;
+use crate::timers::store::memory::memory_store;
+use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
+use crate::timers::{PendingTimer, TimerManager, TimerRequest};
+use color_eyre::eyre::{OptionExt, Result, ensure, eyre};
+use futures::{Stream, StreamExt, pin_mut};
 use quickcheck::QuickCheck;
 use serde_json::{Value, json};
 use std::future::Future;
+use std::time::Duration;
 use tokio::sync::watch::channel;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 mod admission;
 mod rejection;
 
 /// Replays a source at a selected durable cut, with a new event on either side.
-async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
+/// A timer source fires, and its handler can replace it with a `next` timer.
+/// The admission runs after a restart. The restart must load the source again
+/// exactly when it did not commit, and it must load the `next` timer.
+async fn run(kind: u8, cut: u8, value: u8, replaces: bool) -> Result<()> {
     let cell = MemoryCellStore::new(MemoryCells::new());
     let dedup = MemoryDeduplicationStore::new();
     let key = StateKey::new(Uuid::new_v4(), Arc::from("user-1"));
@@ -57,25 +67,27 @@ async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
         cold_marker_checks()?,
         MemoryLoader::<Value>::new(),
     );
-    let (_stream, timers, shutdown) = setup_timer_manager().await?;
+    let store = memory_store(test_segment("boundary-crash", 300_u32));
+    let past = own_past_slabs(&store).await?;
+    let telemetry = Telemetry::new();
+    let start =
+        || setup_timer_manager_with_store(store.clone(), ShutdownPhase::default(), &telemetry);
+    let (stream, timers, shutdown) = start().await?;
     let id = Uuid::new_v4();
     let kind = kind % 3;
     let cut = cut % 6;
+    let next = CompactDateTime::now()?.add_duration(CompactDuration::new(3_600))?;
     let trigger = Trigger::new(
         key.key.clone(),
-        CompactDateTime::now()?.add_duration(CompactDuration::new(30))?,
+        past,
         TimerType::Application,
         tracing::Span::current(),
     );
+    let replaces = replaces && kind != 0;
     let event = if kind == 0 {
         EventRef::Message { dedup_id: id }
     } else {
-        timers.schedule_trigger(trigger.clone()).await?;
-        EventRef::Timer(TimerEventRef::new(
-            trigger.timer_type,
-            trigger.time,
-            trigger.tag,
-        ))
+        deliver(stream, &timers, &trigger, replaces.then_some(next)).await?
     };
     let (_cancel, cancel) = channel(false);
     let termination = TerminationWatch::new(shutdown.subscribe(), cancel);
@@ -88,6 +100,7 @@ async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
     crash(&session, context, &cell, &collection, cut, value).await?;
     drop(session);
     drop(scope);
+    let (_stream, timers, _assignment) = start().await?;
     let committed = cut >= 2;
     ensure!(
         manager
@@ -95,18 +108,15 @@ async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
             .await
             == Admission::Fresh
     );
-    let live = match event {
-        EventRef::Message { .. } => true,
-        EventRef::Timer(_) => {
-            timers
-                .current_timer_tag(&key.key, trigger.time, trigger.timer_type)
-                .await?
-                == Some(trigger.tag)
-        }
-    };
+    let scheduled = timers
+        .scheduled_times(&key.key, TimerType::Application)
+        .await?;
+    let live = kind == 0 || !committed;
+    let source = (kind != 0 && live).then_some(trigger.time);
+    let expected: Vec<_> = source.into_iter().chain(replaces.then_some(next)).collect();
     ensure!(
-        live == (kind == 0 || !committed),
-        "admit did not retire the timer source"
+        scheduled == expected,
+        "the restart loaded {scheduled:?}, not {expected:?}"
     );
     if kind != 1 {
         ensure!(
@@ -132,6 +142,36 @@ async fn run(kind: u8, cut: u8, value: u8) -> Result<()> {
     ensure!(cell.marker_state(collection.id()).await?.staged.is_none());
     shutdown.advance(ShutdownPhase::Cancelling);
     Ok(())
+}
+
+/// Schedules and fires `trigger`. Its handler replaces it with a timer at
+/// `next`, and then the delivery ends without a commit, as in a crash. Returns
+/// the fired event.
+async fn deliver<T: TriggerStore>(
+    stream: impl Stream<Item = PendingTimer<T>>,
+    timers: &TimerManager<T>,
+    trigger: &Trigger,
+    next: Option<CompactDateTime>,
+) -> Result<EventRef> {
+    timers.schedule_trigger(trigger.clone()).await?;
+    pin_mut!(stream);
+    let pending = timeout(Duration::from_secs(10), stream.next()).await?;
+    let pending = pending.ok_or_eyre("the timer stream ended")?;
+    let _firing = pending.fire().await.ok_or_eyre("the timer did not fire")?;
+    if let Some(next) = next {
+        let request = TimerRequest::new(
+            trigger.key.clone(),
+            next,
+            trigger.timer_type,
+            trigger.span(),
+        );
+        timers.clear_and_schedule(request).await?;
+    }
+    Ok(EventRef::Timer(TimerEventRef::new(
+        trigger.timer_type,
+        trigger.time,
+        trigger.tag,
+    )))
 }
 
 struct Delivery {
@@ -316,8 +356,8 @@ async fn redeliver<
 
 #[test]
 fn prop_boundary_crash_exactly_once() {
-    fn property(kind: u8, cut: u8, value: u8) -> Result<()> {
-        TEST_RUNTIME.block_on(run(kind, cut, value))
+    fn property(kind: u8, cut: u8, value: u8, replaces: bool) -> Result<()> {
+        TEST_RUNTIME.block_on(run(kind, cut, value, replaces))
     }
-    QuickCheck::new().quickcheck(property as fn(u8, u8, u8) -> Result<()>);
+    QuickCheck::new().quickcheck(property as fn(u8, u8, u8, bool) -> Result<()>);
 }

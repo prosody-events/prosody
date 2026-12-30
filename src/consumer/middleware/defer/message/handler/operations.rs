@@ -5,12 +5,12 @@ use super::{Completion, MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::ConsumerRecord;
-use crate::consumer::middleware::defer::calculate_backoff;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::{DeferError, DeferResult};
 use crate::consumer::middleware::defer::message::store::{
     MessageDeferStore, MessageRetryCompletionResult,
 };
+use crate::consumer::middleware::defer::{Covered, calculate_backoff};
 use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -42,7 +42,7 @@ where
         &self,
         context: &C,
         retry_count: u32,
-    ) -> DeferResult<(), M::Error, T::Error, L::Error>
+    ) -> DeferResult<Covered, M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
@@ -61,7 +61,7 @@ where
             "Scheduled defer retry timer"
         );
 
-        Ok(())
+        Ok(Covered(()))
     }
 
     /// Removes the message from the queue after a permanent failure or a
@@ -76,27 +76,34 @@ where
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.schedule_retry_timer(context, 0).await?;
-        self.dequeue(context, message_key, offset, None).await
+        let covered = self.schedule_retry_timer(context, 0).await?;
+        let completion = Completion::new(covered, message_key.clone(), offset);
+        self.dequeue(context, &completion).await
     }
 
-    /// Remove the committed prefix. Clear the covering timer only when
-    /// the queue is empty. A stray timer can safely fire on an empty queue.
+    /// Removes a finished message from the queue. An empty queue clears its
+    /// retry timer, so a drained queue pays one timer insert and one clear. A
+    /// stray retry timer on an empty queue reloads nothing. The fire consumes
+    /// it, and the handler deletes the key.
+    ///
+    /// After a store error, the message can still be in the queue, so the
+    /// retry timer moves to a backoff. The delay does not grow while the
+    /// removal keeps failing, because the same store holds the retry count.
     pub(super) async fn dequeue<C>(
         &self,
         context: &C,
-        message_key: &Key,
-        last: Offset,
-        retry: Option<Offset>,
+        Completion { key, last, retry }: &Completion,
     ) -> DeferResult<(), M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let result = self
-            .store
-            .complete_through(message_key, last, retry)
-            .await
-            .map_err(DeferError::Store)?;
+        let result = match self.store.complete_through(key, *last, *retry).await {
+            Ok(result) => result,
+            Err(error) => {
+                self.schedule_retry_timer(context, 1).await?;
+                return Err(DeferError::Store(error));
+            }
+        };
 
         if matches!(result, MessageRetryCompletionResult::Completed) {
             context
@@ -422,12 +429,12 @@ where
                 });
                 self.sender
                     .message_succeeded(key.clone(), offset, demand, self.source.clone());
-                self.schedule_retry_timer(&context, 0).await?;
+                let covered = self.schedule_retry_timer(&context, 0).await?;
                 info!(%key, offset, retry_count, topic = %self.topic, partition = self.partition,
                     "A deferred message succeeded on retry");
                 Ok(MessageDeferOutput::Reloaded(
                     output,
-                    Completion::new(key.clone(), offset),
+                    Completion::new(covered, key.clone(), offset),
                 ))
             }
             Err(error) => {

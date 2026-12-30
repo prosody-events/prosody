@@ -456,21 +456,16 @@ pub trait TriggerStore: Clone + Send + Sync + 'static {
         timer_type: TimerType,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Clears existing timers for a key/type and schedules a new one.
+    /// Writes the slab row of `trigger`, and replaces every key row of its key
+    /// and type with the row of `trigger` in one write.
     ///
     /// This is the core primitive for tombstone-free singleton timer
-    /// overwrites. Reads existing trigger times from the key index, writes
-    /// the new timer to both indexes (new slab + singleton key slot), then
-    /// deletes old slab entries.
-    ///
-    /// # Write Ordering
-    ///
-    /// New timer is written FIRST, then old entries are deleted. This ensures
-    /// at-least-once delivery: if a crash occurs, both timers may exist
-    /// temporarily, but the timer will never be lost.
-    ///
-    /// Returns the times of the deleted timers, without the new time.
-    fn clear_and_schedule(
+    /// overwrites. Returns the times of the replaced key rows, without the new
+    /// time. Their slab rows stay. After this write, the caller deletes them
+    /// with [`remove_trigger`](Self::remove_trigger), except the slab row of a
+    /// timer whose delivery runs. A crash between the two can leave both
+    /// timers, but it never loses one.
+    fn replace(
         &self,
         trigger: Trigger,
     ) -> impl Future<Output = Result<SmallVec<[CompactDateTime; 1]>, Self::Error>> + Send;

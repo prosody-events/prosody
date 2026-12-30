@@ -11,14 +11,14 @@
 //!
 //! During each application, the timer events must show all timers from before
 //! or all timers from after. So a crash between two writes loses none. A
-//! `clear_and_schedule` deletes in its own write, so it is the one exception.
+//! `clear_and_schedule` deletes before the other schedules of its change write,
+//! so it is the one exception.
 //!
-//! In some cases, a delivery of each key runs through all attempts. Then the
-//! first key keeps the row of the delivery until a `clear_and_schedule` at
-//! another time deletes it, and only a schedule writes it again. The held
-//! keys must store no row that the first key does not store. The first key
-//! can store one more row, at the firing time. After the deliveries commit,
-//! the three keys must store equal rows.
+//! In some cases, a delivery of each key runs through all attempts. Then each
+//! key must keep the slab row of the firing time until the delivery commits.
+//! The key rows of the firing time can differ until then. Every other time has
+//! a slab row exactly when it has a key row, and after the commits the firing
+//! time does too. The three keys must store equal key rows.
 
 use super::{APPLICATION, Change, TimerChange, apply, apply_by_calls, request};
 use crate::Key;
@@ -31,15 +31,17 @@ use crate::telemetry::event::{Data, TelemetryEvent, TimerEventType};
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::duration::CompactDuration;
+use crate::timers::slab::Slab;
 use crate::timers::store::TriggerStore;
 use crate::timers::store::memory::memory_store;
 use crate::timers::test_support::{own_past_slabs, setup_timer_manager_with_store, test_segment};
 use crate::timers::{FiringTimer, PendingTimer, TimerManager};
-use color_eyre::eyre::{OptionExt, Result, bail, ensure, eyre};
+use color_eyre::eyre::{OptionExt, Result, WrapErr, bail, ensure, eyre};
 use futures::{Stream, StreamExt, TryStreamExt, pin_mut};
 use opentelemetry::Context;
 use quickcheck::{Arbitrary, Gen, QuickCheck};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -66,7 +68,9 @@ pub(crate) enum Call {
 }
 
 /// The timer calls of each attempt, in order. With `firing`, the first time
-/// is past, and its delivery runs on each key through all attempts.
+/// is past, and its delivery runs on each key through all attempts. Half of
+/// those cases end with a replace and one more schedule before the commit. That
+/// schedule often writes the firing time again.
 #[derive(Clone, Debug)]
 pub(crate) struct Attempts {
     firing: bool,
@@ -88,15 +92,18 @@ impl Arbitrary for Call {
 impl Arbitrary for Attempts {
     fn arbitrary(g: &mut Gen) -> Self {
         let attempts = 1 + usize::arbitrary(g) % 4;
-        Self {
-            firing: bool::arbitrary(g),
-            calls: (0..attempts)
-                .map(|_| {
-                    let calls = usize::arbitrary(g) % 7;
-                    (0..calls).map(|_| Call::arbitrary(g)).collect()
-                })
-                .collect(),
+        let mut calls: Vec<Vec<_>> = (0..attempts)
+            .map(|_| {
+                let calls = usize::arbitrary(g) % 7;
+                (0..calls).map(|_| Call::arbitrary(g)).collect()
+            })
+            .collect();
+        let firing = bool::arbitrary(g);
+        if firing && bool::arbitrary(g) {
+            let second = if bool::arbitrary(g) { 0 } else { 2 };
+            calls.push(vec![Call::Replace(1), Call::Schedule(second)]);
         }
+        Self { firing, calls }
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
@@ -149,17 +156,10 @@ where
         UnavailableState::<Value>::new(),
     );
 
-    // Whether the first key stores the row of the running delivery.
-    let mut firing_row = firing.is_some();
     for calls in attempts.calls {
         let mut change = TimerChange::default();
         for call in calls {
             write(manager, &immediate, &instants, call).await?;
-            firing_row = match call {
-                Call::Schedule(0) | Call::Replace(0) => firing.is_some(),
-                Call::Replace(_) => false,
-                Call::Schedule(_) | Call::Unschedule(_) | Call::Clear => firing_row,
-            };
             hold(&mut change, &instants, call, &Context::new());
             let expected = scheduled(manager, &immediate).await?;
             let mut read = manager.scheduled_times(&held, APPLICATION).await?;
@@ -187,33 +187,58 @@ where
             read == expected,
             "the calls gave {read:?}, not {expected:?}"
         );
-        let rows = stored(store, &immediate).await?;
-        ensure!(
-            firing.is_none_or(|time| rows.contains(&time) == firing_row),
-            "{immediate} stores {rows:?}, but the firing row is stored: {firing_row}"
-        );
-        for key in [&held, &replayed] {
-            let theirs = stored(store, key).await?;
-            ensure!(
-                theirs.iter().all(|time| rows.contains(time))
-                    && rows
-                        .iter()
-                        .all(|time| theirs.contains(time) || Some(*time) == firing),
-                "{key} stores {theirs:?} after {change:?}, and {immediate} stores {rows:?}"
-            );
-        }
+        equal_rows(store, keys, &instants, firing)
+            .await
+            .wrap_err_with(|| format!("after {change:?}"))?;
     }
 
+    let expected = scheduled(manager, &immediate).await?;
     for delivery in deliveries {
         delivery.commit().await;
     }
-    let rows = stored(store, &immediate).await?;
-    for key in [&held, &replayed] {
-        let theirs = stored(store, key).await?;
+    equal_rows(store, keys, &instants, None)
+        .await
+        .wrap_err("after the commits")?;
+    let mut rows: Vec<_> = (store.get_key_times(APPLICATION, &immediate))
+        .try_collect()
+        .await?;
+    rows.sort_unstable();
+    ensure!(
+        rows == expected,
+        "the commits left {rows:?}, not {expected:?}"
+    );
+    Ok(())
+}
+
+/// Checks that each of `keys` stores equal key rows, except at the `firing`
+/// time, and a slab row for each key row and for the `firing` time.
+async fn equal_rows<T: TriggerStore>(
+    store: &T,
+    keys: [&Key; 3],
+    instants: &[CompactDateTime; TIMES],
+    firing: Option<CompactDateTime>,
+) -> Result<()> {
+    let mut expected = None;
+    for key in keys {
+        let mut rows: BTreeSet<_> = store.get_key_times(APPLICATION, key).try_collect().await?;
+        rows.extend(firing);
+        let mut slabs = BTreeSet::new();
+        for &time in instants {
+            let slab = Slab::from_time(store.slab_size(), time);
+            let triggers = store.get_slab_triggers_all_types(slab.id());
+            let triggers: Vec<_> = triggers.try_collect().await?;
+            slabs.extend(
+                (triggers.iter())
+                    .filter(|trigger| trigger.key == *key)
+                    .map(|trigger| trigger.time),
+            );
+        }
         ensure!(
-            theirs == rows,
-            "after the commits, {key} stores {theirs:?}, and {immediate} stores {rows:?}"
+            slabs == rows,
+            "{key} has slab rows at {slabs:?}, not at {rows:?}"
         );
+        let expected = expected.get_or_insert_with(|| rows.clone());
+        ensure!(rows == *expected, "{key} stores {rows:?}, not {expected:?}");
     }
     Ok(())
 }
@@ -253,10 +278,11 @@ where
 /// Checks that the timers of `key` hold all of `before` or all of `after` at
 /// each timer event that the apply caused. So the apply writes new rows before
 /// it deletes old ones, and a crash between two writes loses no timer. A
-/// `clear_and_schedule` deletes the old timers in one write. After it, only
-/// the timers in both `before` and `after` must stay, except its other
-/// schedules. The check skips the `firing` time, because its row stays
-/// while its delivery runs, and a schedule of it causes no event.
+/// `clear_and_schedule` deletes the old timers before the other schedules
+/// write theirs. So only the timers in both `before` and `after` must stay,
+/// except its other schedules. The check skips the `firing` time, because its
+/// slab row stays while its delivery runs, and a schedule of it causes no
+/// event.
 fn kept_throughout(
     change: &TimerChange,
     key: &Key,
@@ -371,13 +397,6 @@ pub(crate) fn hold(
         Call::Clear => change.clear(),
         Call::Replace(index) => change.clear_and_schedule(time(index), context.clone()),
     }
-}
-
-/// The sorted application timer rows of `key` in `store`.
-async fn stored<T: TriggerStore>(store: &T, key: &Key) -> Result<Vec<CompactDateTime>> {
-    let mut sorted: Vec<_> = store.get_key_times(APPLICATION, key).try_collect().await?;
-    sorted.sort_unstable();
-    Ok(sorted)
 }
 
 /// The sorted application timers of `key`.
