@@ -383,6 +383,10 @@ A reader observes only **committed** state — never an in-flight value and neve
 the reader's own writes — read from a single publication source per operation.
 There is no ordering guarantee across sources.
 
+Only the high-level client serves point reads for its partitions. For groups
+that use low-level consumers, `PreferOwner` falls back to the standalone path
+and `OwnerOnly` returns an error.
+
 Point reads use `FallbackPolicy::PreferOwner` by default. The partition owner
 shares its fjall cache with event handlers. A miss reads Cassandra. A successful
 answer, including absence, ends the lookup. The reader needs network access
