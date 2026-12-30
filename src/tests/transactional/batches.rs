@@ -228,7 +228,8 @@ fn a_failed_commit_keeps_its_decision_over_the_next_batch() -> Result<()> {
         );
         // Revocation can close the producer before checkout returns a lease.
         ensure!(timeout(GUARD, dispatch.coordinator.inner().transactions().idle()).await?);
-        ensure!(broker.commits() == 1, "expected one commit request");
+        let commits = broker.commits();
+        ensure!(commits == 1, "expected one commit request, got {commits}");
         ensure!(broker.only_pending(KEY), "only A may have an open record");
         let state = expect([&later_call]);
         let committed = dispatch.fixture.committed(state.keys()).await?;
