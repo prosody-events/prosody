@@ -5,6 +5,12 @@ use crate::consumer::KeyedStateConfiguration;
 use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::partition::Assignment;
 use crate::consumer::partition::dispatch::Services;
+use crate::peer::router::PeerId;
+use crate::peer::router::directory::tests::{
+    suite::STABLE_LEASE,
+    support::{cassandra_directory, registration},
+};
+use crate::peer::router::directory::{DirectAddress, PeerDirectory};
 use crate::peer::router::grpc::state::Owner;
 use crate::peer::{GrpcRouter, PeerConfiguration, Router};
 use crate::state::StateKey;
@@ -21,9 +27,11 @@ use futures::FutureExt;
 use serde_json::from_slice;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::task::yield_now;
 use tokio::time::timeout;
 use tokio::try_join;
+use tonic::Code;
 
 type Deps = StateReaderDependencies<JsonCodec, CoreCassandraReaderBackend<JsonCodec, ()>>;
 
@@ -106,6 +114,39 @@ async fn commit(
     .await
 }
 
+/// A silent peer must not prevent the next read from finding its successor.
+async fn silent_owner(
+    backend: &CassandraReaderBackend,
+    deps: &Deps,
+    id: &CollectionId,
+) -> Result<Uuid> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut peer = registration(PeerId::from_bytes(Uuid::new_v4().into_bytes()));
+    peer.direct = DirectAddress::new(listener.local_addr()?)?;
+    peer.network = None;
+    let directory = cassandra_directory(STABLE_LEASE).await?;
+    directory.register(&peer).await?;
+    let token = Uuid::new_v4();
+    backend
+        .cells
+        .advertise(id.state_key().segment_id, &peer.peer.to_string(), token)
+        .await?;
+    assert_failure(deps, id, Code::DeadlineExceeded).await?;
+    directory.deregister(&peer).await?;
+    Ok(token)
+}
+
+async fn assert_failure(deps: &Deps, id: &CollectionId, code: Code) -> Result<()> {
+    let result = deps
+        .routes
+        .as_ref()
+        .ok_or_else(|| eyre!("missing routes"))?
+        .read::<Values>(id, value_cell().as_ref(), FallbackPolicy::OwnerOnly)
+        .await;
+    ensure!(result == Err(code), "expected {code:?}, got {result:?}");
+    Ok(())
+}
+
 #[test]
 fn remote_point_fallback() -> Result<()> {
     TEST_RUNTIME.block_on(async {
@@ -151,17 +192,23 @@ fn remote_point_fallback() -> Result<()> {
             .reads
             .get()
             .ok_or_else(|| eyre!("missing assignment owner"))?;
+        let id = CollectionId::new(state_key.clone(), StateType::Application, name);
+        let stale = silent_owner(backend, &deps, &id).await?;
         assignment.serve_reads();
         let outcome: Result<()> = async {
             timeout(Duration::from_secs(10), async {
-                while backend.cells.owner(state_key.segment_id).await?.is_none() {
+                while backend
+                    .cells
+                    .owner(state_key.segment_id)
+                    .await?
+                    .is_none_or(|(_, token)| token == stale)
+                {
                     yield_now().await;
                 }
                 Ok::<_, color_eyre::Report>(())
             })
             .await??;
             ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
-            let id = CollectionId::new(state_key.clone(), StateType::Application, name);
             ensure!(matches!(
                 cache.get::<Values>(&id, value_cell().as_ref()).await?,
                 CacheRead::Hit(_)
@@ -172,13 +219,7 @@ fn remote_point_fallback() -> Result<()> {
                 StateType::Application,
                 state_name("retired")?,
             );
-            let rejected = deps
-                .routes
-                .as_ref()
-                .ok_or_else(|| eyre!("missing routes"))?
-                .read::<Values>(&retired, value_cell().as_ref(), FallbackPolicy::OwnerOnly)
-                .await;
-            ensure!(rejected == Err(tonic::Code::PermissionDenied));
+            assert_failure(&deps, &retired, Code::PermissionDenied).await?;
 
             let (dispatch, admission) = services.admit(key.clone()).await;
             ensure!(matches!(admission, Admission::Fresh));

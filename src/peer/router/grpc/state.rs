@@ -280,6 +280,26 @@ impl Routes {
         target
     }
 
+    /// A late failure must not replace a newer assignment. A timeout can
+    /// mean a slow cell, so retry discovery without blocking other keys.
+    fn failed(&self, segment: Uuid, token: Uuid, code: Code) {
+        drop(
+            self.segments
+                .entry(&segment, Some(Duration::ZERO), |_, entry| {
+                    if matches!(&entry.1, Ok((_, current)) if *current == token) {
+                        match code {
+                            Code::DeadlineExceeded => return EntryAction::Remove,
+                            Code::Unavailable | Code::NotFound => {
+                                *entry = (Instant::now() + Duration::from_secs(1), Err(code));
+                            }
+                            _ => {}
+                        }
+                    }
+                    EntryAction::Retain(())
+                }),
+        );
+    }
+
     pub(crate) async fn read<P: Projection>(
         &self,
         id: &CollectionId,
@@ -303,18 +323,8 @@ impl Routes {
                 .await
                 .map_err(|_| Code::DeadlineExceeded)
                 .and_then(|reply| reply.map_err(|s| s.code()));
-            // A slow cell or a private collection must not block other keys.
-            if let Err(code @ (Code::Unavailable | Code::NotFound)) = &response {
-                // A late failure must not replace a newer assignment.
-                drop(
-                    self.segments
-                        .entry(&segment, Some(Duration::ZERO), |_, entry| {
-                            if matches!(&entry.1, Ok((_, current)) if *current == token) {
-                                *entry = (Instant::now() + Duration::from_secs(1), Err(*code));
-                            }
-                            EntryAction::Retain(())
-                        }),
-                );
+            if let Err(code) = &response {
+                self.failed(segment, token, *code);
             }
             Ok(response?.into_inner().value.map(P::from_value))
         }
