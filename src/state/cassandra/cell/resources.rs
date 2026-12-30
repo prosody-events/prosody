@@ -1,4 +1,5 @@
 use super::CassandraStore;
+use super::decode::PointRow;
 use super::projection::CassandraProjection;
 use super::read::{decode_point, fetch_batch, fetch_marker_state, fetch_point, page, take_row};
 use super::ttl_seconds_to_duration;
@@ -7,6 +8,7 @@ use super::{
     CollectionId, Scan, Section, Stream, TryStreamExt, distinct, pin_mut, try_stream,
 };
 use crate::cassandra::errors::CassandraStoreError;
+use crate::peer::router::grpc::state::Owners;
 use crate::state::StateAccessError;
 use crate::state::cached::{Cached, read_through};
 use crate::state::cell::{Committed, resolve_outside};
@@ -15,9 +17,9 @@ use crate::state::marker::ReaderEvidence;
 use crate::state::resolve::sibling_committed;
 use crate::state::store::{Answers, Durable, ReadBatch};
 use crate::state_reader::{CellSource, CommittedCellSource};
-use crate::timers::duration::CompactDuration;
 use futures::try_join;
 use std::future::ready;
+use tokio::sync::TryLockError;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
 
@@ -25,7 +27,11 @@ impl CassandraCellResources {
     /// Bundles the shared session and prepared cell statements.
     #[must_use]
     pub fn new(session: CassandraSession, queries: Arc<CellQueries>) -> Self {
-        Self { session, queries }
+        Self {
+            session,
+            queries,
+            owners: Owners::default(),
+        }
     }
 
     pub(crate) async fn advertise(
@@ -74,47 +80,49 @@ impl CassandraCellResources {
         })
     }
 
-    /// Bound the Cassandra lookup. A fjall write must finish under the stripe.
-    pub(crate) async fn peer_read<P: CassandraProjection, G, F: FnOnce() -> Option<G>>(
+    /// Probe without a lock. A busy stripe or an unresolved stage permits
+    /// a committed read but no fill. Bound the lookup, never the fjall write.
+    pub(crate) async fn peer_read<
+        P: CassandraProjection,
+        G,
+        A: FnOnce() -> Result<G, TryLockError>,
+    >(
         &self,
         cache: &Cached<CassandraStore>,
+        acquire: A,
         id: &CollectionId,
         cell: CellRef<'_>,
-        acquire: F,
     ) -> Result<Option<P::Payload>, StateAccessError> {
-        // Query hits need no stripe. A busy stripe permits an uncached read.
-        let mut guard = None;
-        let hold = &mut guard;
         let load = || async move {
-            *hold = acquire();
-            let lookup = self.read_committed::<P>(id, cell);
-            let mut answer = timeout(Duration::from_millis(250), lookup)
+            let row = fetch_point::<P>(&self.session, &self.queries, id, cell);
+            let lookup = self.peer_miss::<P, _, _>(acquire(), id, cell, row);
+            timeout(Duration::from_millis(250), lookup)
                 .await
                 .map_err(|_| StateAccessError::Unavailable)?
-                .map_err(|e| StateAccessError::store(&e))?;
-            if hold.is_none() {
-                answer.1 = Some(CompactDuration::new(0));
-            }
-            Ok::<_, StateAccessError>(answer)
+                .map_err(|e| StateAccessError::store(&e))
         };
         Ok(read_through(cache, id, cell, load).await?.0.into_inner())
     }
 
-    /// Reads one projection through commit evidence without a durable write.
-    async fn read_committed<P: CassandraProjection>(
+    /// A late promotion deletes the stage last. Read evidence first so an
+    /// earlier cell cannot enter fjall with a later, empty marker snapshot.
+    pub(super) async fn peer_miss<P: CassandraProjection, F, G>(
         &self,
+        guard: Result<G, TryLockError>,
         id: &CollectionId,
         cell: CellRef<'_>,
-    ) -> Result<Durable<P>, CassandraCellStoreError> {
-        let (row, evidence) = try_join!(
-            fetch_point::<P>(&self.session, &self.queries, id, cell),
-            self.reader_evidence(id),
-        )?;
-        let (value, ttl) = row.map(decode_point::<P>).transpose()?.unzip();
-        let committed = value.and_then(|v| resolve_outside(cell, &v, &evidence).cloned());
-        // Admission can reverse a staged clear. Do not cache its answer.
-        let ttl = evidence.state.staged.map_or(ttl.flatten(), |_| Some(0_i32));
-        Ok((Committed::new(committed), ttl_seconds_to_duration(ttl)))
+        row: F,
+    ) -> Result<(Durable<P>, Option<G>), CassandraCellStoreError>
+    where
+        F: Future<Output = Result<Option<PointRow<P>>, CassandraCellStoreError>>,
+    {
+        let evidence = self.reader_evidence(id).await?;
+        let value = project::<P>(cell, row.await?, &evidence)?;
+        let fill = match guard {
+            Ok(guard) if evidence.state.staged.is_none() => Some(guard),
+            _ => None,
+        };
+        Ok((value, fill))
     }
 
     /// Reads one section's coordinates and returns answers in input order.
@@ -178,7 +186,11 @@ impl<P: CassandraProjection> CommittedCellSource<P> for CassandraCellResources {
         id: &CollectionId,
         cell: CellRef<'_>,
     ) -> Result<Option<P::Payload>, Self::Error> {
-        Ok(self.read_committed::<P>(id, cell).await?.0.into_inner())
+        let (row, evidence) = try_join!(
+            fetch_point::<P>(&self.session, &self.queries, id, cell),
+            self.reader_evidence(id),
+        )?;
+        Ok(project::<P>(cell, row, &evidence)?.0.into_inner())
     }
 
     async fn load_many(
@@ -197,4 +209,17 @@ impl<P: CassandraProjection> CommittedCellSource<P> for CassandraCellResources {
     ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
         self.scan_committed::<P>(id, scan)
     }
+}
+
+fn project<P: CassandraProjection>(
+    cell: CellRef<'_>,
+    row: Option<PointRow<P>>,
+    evidence: &ReaderEvidence,
+) -> Result<Durable<P>, CassandraCellStoreError> {
+    let Some(row) = row else {
+        return Ok((Committed::new(None), None));
+    };
+    let (value, ttl) = decode_point::<P>(row)?;
+    let committed = resolve_outside(cell, &value, evidence).cloned();
+    Ok((Committed::new(committed), ttl_seconds_to_duration(ttl)))
 }

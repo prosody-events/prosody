@@ -8,6 +8,7 @@ use crate::peer::router::directory::cache::AddressResolver;
 use crate::peer::router::directory::{PeerDirectory, PeerRegistration, RegistrationTtl};
 use crate::peer::router::grpc::client::GrpcSender;
 use crate::peer::router::grpc::service::PeerService;
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::grpc::{BoundListener, serve};
 use crate::peer::router::relay::Relay;
 use crate::peer::router::{LocalTarget, NetworkRoute, PeerId};
@@ -150,7 +151,10 @@ impl<D: PeerDirectory> PreparedPeerRuntime<D> {
     ///
     /// Returns [`PeerRuntimeError`] when the configuration, discovery, the
     /// registry, the peer caches, or the listener refuses to start.
-    pub(crate) async fn start(inputs: PeerInputs<'_, D>) -> Result<Self, PeerRuntimeError> {
+    pub(crate) async fn start(
+        inputs: PeerInputs<'_, D>,
+        mut owners: Owners,
+    ) -> Result<Self, PeerRuntimeError> {
         inputs.router.validate()?;
         inputs
             .cache
@@ -180,17 +184,20 @@ impl<D: PeerDirectory> PreparedPeerRuntime<D> {
             pending.metrics().clone(),
         );
         let (stop_listener, stopped) = oneshot::channel();
-        let mut service = PeerService::new(local.clone(), Relay::new(network.clone()));
-        service.owners = directory.owners();
-        service.owners.inbox.clone_from(&inputs.router.queries);
-        let listener =
-            match serve(inputs.listener, service, async move { drop(stopped.await) }).await {
-                Ok(listener) => listener,
-                Err(error) => {
-                    pending.terminate();
-                    return Err(PeerRuntimeError::Listener(error));
-                }
-            };
+        let service = PeerService::new(local.clone(), Relay::new(network.clone()));
+        owners.listen(&registration);
+        owners.inbox.clone_from(&inputs.router.queries);
+        let listener = match serve(inputs.listener, service, owners, async move {
+            drop(stopped.await);
+        })
+        .await
+        {
+            Ok(listener) => listener,
+            Err(error) => {
+                pending.terminate();
+                return Err(PeerRuntimeError::Listener(error));
+            }
+        };
         Ok(Self {
             local,
             network,

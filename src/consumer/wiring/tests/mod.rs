@@ -34,6 +34,7 @@ use crate::peer::PeerBackend;
 use crate::peer::router::PeerId;
 use crate::peer::router::directory::tests::support::TestDirectory;
 use crate::peer::router::directory::{PeerDirectory, PeerRegistration, RegistrationTtl};
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::runtime::PreparedPeerRuntime;
 use crate::peer::runtime::prepare_network;
 use crate::state::config::KeyedStateConfiguration;
@@ -197,7 +198,7 @@ impl PeerBackend for RecordingBackend {
 
     async fn prepare(&self, config: &PeerConfiguration) -> Result<Self::Runtime, ConsumerError> {
         let parts = config.parts().map_err(PeerInitError::from)?;
-        prepare_network(parts, self.directory.clone()).await
+        prepare_network(parts, self.directory.clone(), Owners::default()).await
     }
 }
 
@@ -255,7 +256,7 @@ impl PeerBackend for RecordingMemoryBackend {
 
     async fn prepare(&self, config: &PeerConfiguration) -> Result<Self::Runtime, ConsumerError> {
         let parts = config.parts().map_err(PeerInitError::from)?;
-        prepare_network(parts, self.directory.clone()).await
+        prepare_network(parts, self.directory.clone(), Owners::default()).await
     }
 }
 

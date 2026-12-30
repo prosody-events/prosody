@@ -45,6 +45,14 @@ pub struct Assignment {
 }
 
 impl Assignment {
+    /// Publish only after recovery. Finish the last route update before
+    /// reassignment.
+    pub(crate) fn serve_reads(&self) {
+        if let Some(owner) = self.reads.get() {
+            self.tasks.spawn(owner.clone().serve());
+        }
+    }
+
     /// A receiver of the phase of the assignment.
     pub(crate) fn subscribe(&self) -> watch::Receiver<ShutdownPhase> {
         self.phase.subscribe()

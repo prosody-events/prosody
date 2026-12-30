@@ -20,11 +20,6 @@ use crate::state::{MemoryBackend, PartitionBackend, StateBackendFactory};
 use crate::timers::store::TriggerStore;
 use crate::{Partition, Topic};
 use educe::Educe;
-use std::array;
-use std::sync::Arc;
-#[cfg(test)]
-use tokio::sync::Notify;
-use tokio::sync::Semaphore;
 
 mod transactional;
 
@@ -95,29 +90,14 @@ where
         let dedup = self.dedup.create_store(topic, partition, &self.sends.group);
         let registry = &self.sends.registry;
         let store = || {
-            let CassandraCellResources { session, queries } = &self.cell;
+            let CassandraCellResources {
+                session, queries, ..
+            } = &self.cell;
             let lower = CassandraStore::new(session.clone(), queries.clone(), registry.clone());
             Cached::new(self.client.slot(), lower)
         };
-        let cell = if registry.has_published() {
-            let owner = assignment.reads.get_or_init(|| {
-                Arc::new(Owner {
-                    segment: partition_segment_id(topic, partition, &self.sends.group),
-                    resources: self.cell.clone(),
-                    cell: store(),
-                    registry: registry.clone(),
-                    phase: assignment.subscribe(),
-                    hash: ahash::RandomState::new(),
-                    limit: Arc::new(Semaphore::new(256)),
-                    stripes: array::from_fn(|_| Arc::default()),
-                    #[cfg(test)]
-                    ready: Notify::new(),
-                })
-            });
-            owner.cell.clone()
-        } else {
-            store()
-        };
+        let segment = partition_segment_id(topic, partition, &self.sends.group);
+        let cell = Owner::install(&assignment, segment, &self.cell, registry, store);
         let checks = cell.checks();
         let routes = self.routes.clone();
         PartitionBackend::new(dedup, self.identity.clone(), cell, checks, routes)

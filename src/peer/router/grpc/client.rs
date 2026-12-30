@@ -14,7 +14,7 @@ use opentelemetry_semantic_conventions::attribute::{
     RPC_METHOD, RPC_SYSTEM_NAME, SERVER_ADDRESS, SERVER_PORT,
 };
 use quick_cache::sync::Cache;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::time::Instant;
 use tonic::GrpcMethod;
@@ -40,7 +40,7 @@ pub(super) static DELIVER_RESULT: LazyLock<PathAndQuery> =
     LazyLock::new(|| PathAndQuery::from_static("/prosody.peer.v1.PeerService/DeliverResult"));
 
 /// One channel per live destination, keyed by the address a peer published.
-type ChannelCache = Cache<Uri, Channel>;
+pub(super) struct Channels(Cache<Uri, Channel>);
 
 /// The production [`ResponseSender`]: it dials the address a peer published and
 /// delivers one frame per call.
@@ -54,18 +54,23 @@ type ChannelCache = Cache<Uri, Channel>;
 /// because a peer can publish a new address. The old entry goes cold and is
 /// evicted.
 pub(crate) struct GrpcSender {
-    channels: Arc<ChannelCache>,
+    channels: Channels,
     propagator: TextMapCompositePropagator,
 }
 
 impl GrpcSender {
     /// A sender with the configured cache bound.
     pub(crate) fn new(config: PeerCacheConfiguration) -> Self {
-        let capacity = config.peer_capacity;
         Self {
-            channels: Arc::new(Cache::new(capacity)),
+            channels: Channels::new(config),
             propagator: new_propagator(),
         }
+    }
+}
+
+impl Channels {
+    pub(super) fn new(config: PeerCacheConfiguration) -> Self {
+        Self(Cache::new(config.peer_capacity))
     }
 
     /// The channel for `address`, dialling one on a miss.
@@ -73,13 +78,13 @@ impl GrpcSender {
     /// The connect is lazy, so a dead peer surfaces as the call's own status.
     /// Tonic parsed the address before it entered the directory. A cache hit
     /// allocates nothing. A miss clones Tonic's endpoint configuration.
-    async fn channel(&self, address: &Endpoint) -> Result<Channel, SendFailure> {
-        match self.channels.get_value_or_guard_async(address.uri()).await {
-            Ok(channel) => Ok(channel),
+    pub(super) async fn channel(&self, address: &Endpoint) -> Channel {
+        match self.0.get_value_or_guard_async(address.uri()).await {
+            Ok(channel) => channel,
             Err(guard) => {
                 let channel = address.connect_lazy();
                 drop(guard.insert(channel.clone()));
-                Ok(channel)
+                channel
             }
         }
     }
@@ -104,7 +109,7 @@ impl ResponseSender for GrpcSender {
         if let Some(port) = address.uri().port_u16() {
             span.record(SERVER_PORT, i64::from(port));
         }
-        let channel = self.channel(address).await?;
+        let channel = self.channels.channel(address).await;
         let bytes = frame.bytes();
         let mut request = Request::new(frame.clone());
         request

@@ -10,7 +10,8 @@ use crate::consumer::{ConsumerError, KeyedStateInputs};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::LoaderConfiguration;
 use crate::loader::{KafkaLoader, MemoryLoader};
-use crate::peer::router::grpc::state::Routes;
+use crate::peer::router::directory::{RegistrationTtl, cassandra::CassandraPeerDirectory};
+use crate::peer::router::grpc::state::{Owners, Routes};
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
     CellQueries, IdentityQueries, PublicationQueries,
@@ -98,20 +99,16 @@ where
         let store = CassandraStore::new(cassandra)
             .await
             .map_err(|error| StateReaderError::store(&error))?;
-        let backend = cassandra_components(store, async { Ok(()) }).await?;
-
-        // No heartbeat can register on this family (see `heartbeats`), so the
-        // name and the threshold have no effect.
         let heartbeats = HeartbeatRegistry::new(String::new(), Duration::ZERO);
-        let routes = Arc::new(Routes::new(backend.cells().clone()));
-        let mut deps = Self::build(
-            backend,
-            ReaderCache::with_budget(keyed_state.reader_cache_size().get()),
+        let deps = cassandra_components(
+            store,
+            Owners::default(),
+            keyed_state.reader_cache_size(),
             heartbeats,
+            async { Ok(()) },
         )
-        .with_default_read_cache_ttl(keyed_state.read_cache_ttl);
-        deps.routes = Some(routes);
-        Ok(deps)
+        .await?;
+        Ok(deps.with_default_read_cache_ttl(keyed_state.read_cache_ttl))
     }
 }
 
@@ -156,27 +153,24 @@ where
         let store = CassandraStore::new(cassandra)
             .await
             .map_err(|error| StateReaderError::store(&error))?;
-        Self::cassandra_with_store(store, loader, budget, stall_threshold).await
+        Self::cassandra_with_store(store, Owners::default(), loader, budget, stall_threshold).await
     }
 
     pub(crate) async fn cassandra_with_store(
         store: CassandraStore,
+        owners: Owners,
         loader: LoaderConfiguration,
         budget: NonZeroU64,
         stall_threshold: Duration,
     ) -> Result<Self, StateReaderError> {
         let heartbeats = HeartbeatRegistry::new(loader.group_id.clone(), stall_threshold);
         let loader = KafkaLoader::new(loader, store.clone(), &heartbeats);
-        let backend = cassandra_components(store, async {
+        cassandra_components(store, owners, budget, heartbeats.clone(), async {
             loader
                 .await
                 .map_err(|error| StateReaderError::store(&error))
         })
-        .await?;
-        let routes = Arc::new(Routes::new(backend.cells().clone()));
-        let mut deps = Self::build(backend, ReaderCache::with_budget(budget.get()), heartbeats);
-        deps.routes = Some(routes);
-        Ok(deps)
+        .await
     }
 }
 
@@ -272,24 +266,38 @@ where
 /// concurrently.
 ///
 /// A failure in either drops the other, together with any loader it started.
-async fn cassandra_components<C, L>(
+async fn cassandra_components<C: Codec, L: Clone + Send + Sync + 'static>(
     store: CassandraStore,
+    owners: Owners,
+    budget: NonZeroU64,
+    heartbeats: HeartbeatRegistry,
     loader: impl Future<Output = Result<L, StateReaderError>>,
-) -> Result<CassandraReaderBackend<C, L>, StateReaderError> {
+) -> Result<StateReaderDependencies<C, CassandraReaderBackend<C, L>>, StateReaderError> {
     let keyspace = store.keyspace();
     let queries = async {
         try_join!(
             CellQueries::new(store.session(), keyspace),
             IdentityQueries::new(store.session(), keyspace),
             PublicationQueries::new(store.session(), keyspace),
+            CassandraPeerDirectory::new(store.clone(), RegistrationTtl::DEFAULT),
         )
         .map_err(|error| StateReaderError::store(&error))
     };
-    let ((cells, identities, publications), loader) = try_join!(queries, loader)?;
-    Ok(ReaderComponents::new(
-        CassandraCellResources::new(store.clone(), Arc::new(cells)),
+    let ((cells, identities, publications, directory), loader) = try_join!(queries, loader)?;
+    let cells = CassandraCellResources {
+        session: store.clone(),
+        queries: Arc::new(cells),
+        owners,
+    };
+    let routes = Routes::new(cells.clone(), directory);
+    let backend = ReaderComponents::new(
+        cells,
         CassandraPublicationStore::new(store.clone(), Arc::new(publications)),
         CassandraDescriptorIdentityStore::new(store, Arc::new(identities)),
         loader,
-    ))
+    );
+    let mut deps =
+        StateReaderDependencies::build(backend, ReaderCache::with_budget(budget.get()), heartbeats);
+    deps.routes = Some(Arc::new(routes));
+    Ok(deps)
 }

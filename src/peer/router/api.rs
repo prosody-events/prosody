@@ -12,6 +12,7 @@ use crate::peer::response::sender::{
 };
 use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
 use crate::peer::router::grpc::client::GrpcSender;
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::{LocalTarget, NetworkRoute};
 use crate::peer::runtime::{
     LocalRoute, PeerRouter, ProducerHandle, start_local_router, start_router,
@@ -93,8 +94,16 @@ impl GrpcRouter {
         config: &PeerConfiguration,
         store: CassandraStore,
     ) -> Result<Self, ConsumerError> {
+        Self::with_owners(config, store, Owners::default()).await
+    }
+
+    pub(crate) async fn with_owners(
+        config: &PeerConfiguration,
+        store: CassandraStore,
+        owners: Owners,
+    ) -> Result<Self, ConsumerError> {
         Ok(Self {
-            inner: start_router(prepare_cassandra(config, store).await?).await?,
+            inner: start_router(prepare_cassandra(config, store, owners).await?).await?,
         })
     }
 }
