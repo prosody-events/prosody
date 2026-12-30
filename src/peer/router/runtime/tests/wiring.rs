@@ -25,6 +25,7 @@ use crate::peer::router::directory::{
 };
 use crate::peer::router::grpc::client::GrpcSender;
 use crate::peer::router::grpc::service::PeerService;
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::grpc::{BoundListener, serve};
 use crate::peer::router::loopback::{
     HANG_GUARD, TestRouter, config as fleet_config, direct_address,
@@ -221,6 +222,7 @@ impl Elsewhere {
                 LocalTarget::new(peer, Arc::clone(&registry)),
                 Relay::new(unused),
             ),
+            Owners::default(),
             async move { stopped.await.unwrap_or(()) },
         )
         .await?;

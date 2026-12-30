@@ -12,13 +12,15 @@ use futures::Stream;
 use quanta::Instant;
 
 /// Use the assignment cache for both handler and peer reads. On a miss,
-/// the caller supplies the committed projection and its durable TTL.
+/// the caller returns a guard if the answer can populate fjall.
+/// Keep that guard until the write completes. Handlers already hold the key.
 pub(crate) async fn read_through<
     L,
     P: Projection,
     E: ClassifyError,
+    G,
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Durable<P>, E>>,
+    Fut: Future<Output = Result<(Durable<P>, Option<G>), E>>,
 >(
     cache: &Cached<L>,
     collection: &CollectionId,
@@ -32,8 +34,13 @@ pub(crate) async fn read_through<
             .point(P::NAME, started, source, result, &answer);
         answer
     };
+    let bypass = |(value, _)| value;
     let Some(fjall) = cache.slot.active() else {
-        return finish(Source::Store, CacheResult::Disabled, load().await);
+        return finish(
+            Source::Store,
+            CacheResult::Disabled,
+            load().await.map(bypass),
+        );
     };
     let cache_result = match fjall.get::<P>(collection, cell).await {
         Ok(CacheRead::Hit(hit)) => return finish(Source::Cache, CacheResult::Hit, Ok(hit)),
@@ -46,13 +53,12 @@ pub(crate) async fn read_through<
         Err(error) => {
             warn_skip("read", &error);
             cache.metrics.cache_error("get", "lookup");
-            return finish(Source::Store, CacheResult::Error, load().await);
+            return finish(Source::Store, CacheResult::Error, load().await.map(bypass));
         }
     };
     let stamped_at = fjall.clock().now_ms();
     let loaded = load().await;
-    if let Ok((committed, remaining)) = &loaded
-        && remaining.is_none_or(|ttl| ttl.seconds() > 0)
+    if let Ok(((committed, remaining), Some(_))) = &loaded
         && let Err(error) = fjall
             .put::<P>(
                 collection,
@@ -65,7 +71,7 @@ pub(crate) async fn read_through<
         warn_skip("populate", &error);
         cache.metrics.cache_error("get", "fill");
     }
-    finish(Source::Store, cache_result, loaded)
+    finish(Source::Store, cache_result, loaded.map(bypass))
 }
 
 impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
@@ -74,7 +80,12 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
         collection: &'a CollectionId,
         cell: CellRef<'a>,
     ) -> Result<Durable<P>, Self::Error> {
-        let load = || CellRead::<P>::read(&self.lower, collection, cell);
+        let load = || async {
+            Ok((
+                CellRead::<P>::read(&self.lower, collection, cell).await?,
+                Some(()),
+            ))
+        };
         read_through(self, collection, cell, load).await
     }
 

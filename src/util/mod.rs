@@ -304,7 +304,7 @@ where
 
 /// The variable's value, or `None` when it is unset, blank, or `none`
 /// (case-insensitive).
-fn option_value(env_var: &str) -> Option<String> {
+pub(crate) fn option_value(env_var: &str) -> Option<String> {
     env_value(env_var).filter(|value| !value.trim().eq_ignore_ascii_case("none"))
 }
 

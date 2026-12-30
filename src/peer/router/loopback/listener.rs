@@ -7,6 +7,7 @@ use crate::peer::router::cache_config::PeerCacheConfiguration;
 use crate::peer::router::directory::{Endpoint, NetworkId, PeerRegistration};
 use crate::peer::router::grpc::client::GrpcSender;
 use crate::peer::router::grpc::service::PeerService;
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::grpc::{BoundListener, serve};
 use crate::peer::router::{NetworkRouter, PeerId, RelayHop, Route, choose_route};
 use color_eyre::Result;
@@ -51,7 +52,7 @@ impl Served {
         service: PeerService<R>,
     ) -> Result<Self> {
         let (stop, stopped) = channel();
-        let task = serve(bound, service, async move {
+        let task = serve(bound, service, Owners::default(), async move {
             stopped.await.unwrap_or(());
         })
         .await?;

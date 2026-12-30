@@ -95,10 +95,6 @@ pub(crate) trait PeerDirectory: Clone + Send + Sync + 'static {
     /// classification constraint here would be unused.
     type Error: Error + Send + Sync + 'static;
 
-    fn owners(&self) -> super::grpc::state::Owners {
-        super::grpc::state::Owners::default()
-    }
-
     /// The lease every write this directory issues publishes.
     ///
     /// It is the single source of the lease. The process runtime paces its

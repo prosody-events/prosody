@@ -243,9 +243,7 @@ where
         }
     }
 
-    if let Some(owner) = assignment.reads.get() {
-        spawn(owner.clone().serve());
-    }
+    assignment.serve_reads();
 
     spawn(metrics::run(
         timer_manager.clone(),

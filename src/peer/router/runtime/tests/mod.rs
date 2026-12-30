@@ -16,6 +16,7 @@ use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
 use crate::peer::router::directory::tests::support::cassandra_directory;
 use crate::peer::router::directory::{Endpoint, PeerDirectory};
 use crate::peer::router::grpc::BoundListener;
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::loopback::listener::endpoint as listener_endpoint;
 use crate::subsystem::SubsystemName;
 use color_eyre::Result;
@@ -117,7 +118,7 @@ pub(in crate::peer::router) async fn start_runtime<D>(
 where
     D: PeerDirectory,
 {
-    let prepared = PreparedPeerRuntime::start(inputs).await?;
+    let prepared = PreparedPeerRuntime::start(inputs, Owners::default()).await?;
     match prepared.activate().await {
         Ok(runtime) => Ok(runtime),
         Err((prepared, error)) => {

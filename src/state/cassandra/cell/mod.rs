@@ -15,6 +15,7 @@ mod serialization;
 mod store;
 mod write;
 
+use crate::peer::router::grpc::state::Owners;
 use batch::{extend_gap_units, gap_count};
 use helpers::{blob_weight, decode_provisional_batch, encode_cell_blobs, ttl_seconds_to_duration};
 pub use queries::CellQueries;
@@ -140,6 +141,7 @@ pub type CellStoreError = ResolveCellError<CassandraCellStoreError>;
 /// Shares a Cassandra session and prepared cell statements across partitions.
 #[derive(Clone)]
 pub struct CassandraCellResources {
+    pub(crate) owners: Owners,
     pub(crate) session: CassandraSession,
     pub(crate) queries: Arc<CellQueries>,
 }

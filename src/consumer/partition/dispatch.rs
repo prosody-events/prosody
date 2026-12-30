@@ -38,9 +38,10 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
     /// Exclude remote fills from admission through settlement.
-    pub(super) async fn admit(&self, key: Key) -> (Option<RwLockReadGuard<'_, ()>>, Admission) {
+    pub(crate) async fn admit(&self, key: Key) -> (Option<RwLockReadGuard<'_, ()>>, Admission) {
         let guard = match self.assignment.reads.get() {
             Some(reads) => tokio::select! {
+                biased;
                 guard = reads.stripe(&key).read() => Some(guard),
                 () = self.assignment.revoked() => return (None, Admission::Abandoned),
             },

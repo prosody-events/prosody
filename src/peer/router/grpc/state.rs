@@ -1,31 +1,35 @@
 //! Point reads on the peer listener. Each assignment publishes a fresh token.
 //! Revocation removes its route. A stale route cannot reach a new assignment.
 
-use crate::consumer::partition::ShutdownPhase;
+use super::client::Channels;
+use crate::consumer::partition::{Assignment, ShutdownPhase};
+use crate::peer::router::cache_config::PeerCacheConfiguration;
+use crate::peer::router::directory::cache::AddressResolver;
+use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
+use crate::peer::router::directory::{NetworkId, PeerRegistration};
+use crate::peer::router::{PeerId, choose_route};
 use crate::state::cached::Cached;
 use crate::state::cassandra::{CassandraCellResources, CassandraStore};
 use crate::state::cell::{Presence, Projection, Values};
 use crate::state::cell_key::CellRef;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::{CollectionId, Section, StateKey, StateName, StateType};
+use crate::state_reader::FallbackPolicy;
+use crate::util::option_value;
 use bytes::Bytes;
-use parking_lot::{Mutex, RwLock as RegistryLock};
-use quick_cache::sync::Cache;
+use opentelemetry::{KeyValue, global::meter, metrics::Counter};
+use parking_lot::RwLock as RegistryLock;
+use quick_cache::sync::{Cache, EntryAction};
+use std::array;
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::spawn;
-#[cfg(test)]
-use tokio::sync::Notify;
 use tokio::sync::{RwLock, watch};
-use tokio::time::{interval, timeout};
-use tonic::{
-    Code, Request, Response, Status,
-    transport::{Channel, Endpoint},
-};
+use tokio::time::{Instant, interval, timeout_at};
+use tonic::{Code, Request, Response, Status, transport::Channel};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -43,15 +47,18 @@ mod wire {
 pub(super) use wire::state_service_server;
 use wire::{ReadRequest, ReadResponse, state_service_client::StateServiceClient};
 
-#[derive(Default, Clone, Debug)]
-pub(crate) struct Owners {
-    address: Arc<Mutex<Option<SocketAddr>>>,
-    assignments: Arc<RegistryLock<HashMap<Uuid, Weak<Owner>>>>,
+#[derive(Default, Clone)]
+pub(crate) struct Owners(Arc<RegistryLock<Registry>>);
+
+#[derive(Default)]
+struct Registry {
+    local: Option<(PeerId, Option<NetworkId>)>,
+    assignments: HashMap<Uuid, Weak<Owner>>,
 }
 
 impl Owners {
-    pub(crate) fn listen(&self, address: SocketAddr) {
-        *self.address.lock() = Some(address);
+    pub(crate) fn listen(&self, registration: &PeerRegistration) {
+        self.0.write().local = Some((registration.peer, registration.network.clone()));
     }
 }
 
@@ -62,18 +69,15 @@ impl state_service_server::StateService for Owners {
         let token = Uuid::from_slice(&point.assignment)
             .map_err(|_| Status::invalid_argument("assignment"))?;
         let owner = self
-            .assignments
+            .0
             .read()
+            .assignments
             .get(&token)
             .and_then(Weak::upgrade)
             .ok_or_else(unavailable)?;
         // Keep the stripe until the fjall write ends, even if the RPC stops.
         spawn(async move {
             owner.check()?;
-            let _guard = owner
-                .stripe(&point.key)
-                .try_write()
-                .map_err(|_| Status::resource_exhausted("key busy"))?;
             let answer = owner.read(point).await?;
             owner.check()?;
             Ok(Response::new(answer))
@@ -89,18 +93,41 @@ fn unavailable() -> Status {
 
 /// Dispatches share a stripe. One exclusive fill per stripe bounds concurrency.
 pub(crate) struct Owner {
-    pub(crate) phase: watch::Receiver<ShutdownPhase>,
-    pub(crate) stripes: [RwLock<()>; 256],
-    pub(crate) hash: ahash::RandomState,
-    #[cfg(test)]
-    pub(crate) ready: Notify,
-    pub(crate) segment: Uuid,
-    pub(crate) resources: CassandraCellResources,
-    pub(crate) cell: Cached<CassandraStore>,
-    pub(crate) registry: Arc<CollectionDefRegistry>,
+    phase: watch::Receiver<ShutdownPhase>,
+    stripes: [RwLock<()>; 256],
+    hash: ahash::RandomState,
+    segment: Uuid,
+    resources: CassandraCellResources,
+    cell: Cached<CassandraStore>,
+    registry: Arc<CollectionDefRegistry>,
 }
 
 impl Owner {
+    /// Retries of partition startup must use the same cache and locks.
+    pub(crate) fn install<F: FnOnce() -> Cached<CassandraStore>>(
+        assignment: &Assignment,
+        segment: Uuid,
+        resources: &CassandraCellResources,
+        registry: &Arc<CollectionDefRegistry>,
+        store: F,
+    ) -> Cached<CassandraStore> {
+        if !registry.has_published() {
+            return store();
+        }
+        let owner = assignment.reads.get_or_init(|| {
+            Arc::new(Self {
+                segment,
+                resources: resources.clone(),
+                registry: registry.clone(),
+                cell: store(),
+                phase: assignment.subscribe(),
+                hash: ahash::RandomState::new(),
+                stripes: array::from_fn(|_| RwLock::new(())),
+            })
+        });
+        owner.cell.clone()
+    }
+
     pub(crate) fn stripe(&self, key: &str) -> &RwLock<()> {
         &self.stripes[self.hash.hash_one(key) as usize % self.stripes.len()]
     }
@@ -114,11 +141,17 @@ impl Owner {
     }
 
     pub(crate) async fn serve(self: Arc<Self>) {
-        let owners = self.resources.session.owners();
+        let owners = &self.resources.owners.0;
+        let Some((peer, _)) = owners.read().local.clone() else {
+            return;
+        };
+        // The address is the directory id. Only the reader can select the
+        // endpoint.
+        let address = peer.to_string();
         let token = Uuid::new_v4();
         owners
-            .assignments
             .write()
+            .assignments
             .insert(token, Arc::downgrade(&self));
         let mut refresh = interval(Duration::from_secs(20));
         let mut phase = self.phase.clone();
@@ -127,21 +160,15 @@ impl Owner {
                 _ = phase.changed() => break,
                 _ = refresh.tick() => {}
             }
-            let Some(address) = *owners.address.lock() else {
-                continue;
-            };
             if let Err(error) = self
                 .resources
-                .advertise(self.segment, &address.to_string(), token)
+                .advertise(self.segment, &address, token)
                 .await
             {
-                warn!(%error,"Could not publish the partition owner");
-            } else {
-                #[cfg(test)]
-                self.ready.notify_one();
+                warn!(%error, "Could not publish the partition owner");
             }
         }
-        owners.assignments.write().remove(&token);
+        owners.write().assignments.remove(&token);
     }
 
     async fn read(&self, point: ReadRequest) -> Result<ReadResponse, Status> {
@@ -160,14 +187,15 @@ impl Owner {
             ),
             coordinate: &point.coordinate,
         };
+        let stripe = self.stripe(&id.state_key().key);
         let value = if point.presence {
             self.resources
-                .peer_read::<Presence>(&self.cell, &id, cell)
+                .peer_read::<Presence>(&self.cell, stripe, &id, cell)
                 .await
                 .map(|v| v.map(|()| Bytes::new()))
         } else {
             self.resources
-                .peer_read::<Values>(&self.cell, &id, cell)
+                .peer_read::<Values>(&self.cell, stripe, &id, cell)
                 .await
         }
         .map_err(|_| unavailable())?;
@@ -175,60 +203,127 @@ impl Owner {
     }
 }
 
+type Destination = Result<(Channel, Uuid), Code>;
+
 pub(crate) struct Routes {
     resources: CassandraCellResources,
-    routes: Cache<Uuid, (Channel, Uuid)>,
+    network: Option<NetworkId>,
+    peers: AddressResolver<CassandraPeerDirectory>,
+    channels: Channels,
+    segments: Cache<Uuid, (Instant, Destination)>,
+    reads: Counter<u64>,
 }
 
 impl Routes {
-    pub(crate) fn new(resources: CassandraCellResources) -> Self {
+    pub(crate) fn new(
+        resources: CassandraCellResources,
+        directory: CassandraPeerDirectory,
+    ) -> Self {
+        let config = PeerCacheConfiguration::default();
+        let network = match &resources.owners.0.read().local {
+            Some((_, network)) => network.clone(),
+            None => option_value("PROSODY_PEER_NETWORK_NAME")
+                .as_deref()
+                .map(NetworkId::make),
+        };
         Self {
             resources,
-            routes: Cache::new(1024),
+            network,
+            peers: AddressResolver::new(config.peer_capacity, directory),
+            channels: Channels::new(config),
+            segments: Cache::new(1024),
+            reads: meter("prosody")
+                .u64_counter("prosody.state.owner.reads")
+                .build(),
         }
+    }
+
+    async fn lookup(&self, segment: Uuid) -> Destination {
+        let (address, token) = self
+            .resources
+            .owner(segment)
+            .await
+            .map_err(|_| Code::Internal)?
+            .ok_or(Code::NotFound)?;
+        let peer = Uuid::parse_str(&address).map_err(|_| Code::InvalidArgument)?;
+        let registration = self
+            .peers
+            .resolve(PeerId::from_bytes(peer.into_bytes()))
+            .await
+            .map_err(|_| Code::Internal)?
+            .ok_or(Code::NotFound)?;
+        let route = choose_route(self.network.as_ref(), &registration).ok_or(Code::Unavailable)?;
+        Ok((self.channels.channel(&route.endpoint).await, token))
+    }
+
+    /// Share one lookup per segment. Back off for one second after failure.
+    async fn destination(&self, segment: Uuid, deadline: Instant) -> Destination {
+        let guard = loop {
+            match self.segments.get_value_or_guard_async(&segment).await {
+                Ok((until, target)) if Instant::now() < until => return target,
+                Ok((until, _)) => {
+                    self.segments.remove_if(&segment, |(now, _)| *now == until);
+                }
+                Err(guard) => break guard,
+            }
+        };
+        let target = timeout_at(deadline, self.lookup(segment))
+            .await
+            .unwrap_or(Err(Code::DeadlineExceeded));
+        let ttl = Duration::from_secs(if target.is_ok() { 30 } else { 1 });
+        drop(guard.insert((Instant::now() + ttl, target.clone())));
+        target
     }
 
     pub(crate) async fn read<P: Projection>(
         &self,
         id: &CollectionId,
         cell: CellRef<'_>,
-    ) -> Result<Option<P::Payload>, Status> {
+        policy: FallbackPolicy,
+    ) -> Result<Option<P::Payload>, Code> {
         let segment = id.state_key().segment_id;
-        let mut used = None;
-        let reply = timeout(Duration::from_millis(250), async {
-            let (channel, token) = self
-                .routes
-                .get_or_insert_async(&segment, async {
-                    let (address, token) = self
-                        .resources
-                        .owner(segment)
-                        .await
-                        .map_err(|_| unavailable())?
-                        .ok_or_else(unavailable)?;
-                    let endpoint = Endpoint::from_shared(format!("http://{address}"))
-                        .map_err(|_| unavailable())?;
-                    Ok::<_, Status>((endpoint.connect_lazy(), token))
-                })
-                .await?;
-            used = Some(token);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let reply = async {
+            let (channel, token) = self.destination(segment, deadline).await?;
             let point = ReadRequest {
                 assignment: Bytes::copy_from_slice(token.as_bytes()),
                 key: id.state_key().key.to_string(),
                 name: id.name().as_str().to_owned(),
                 section: i8::from(cell.section).into(),
                 coordinate: Bytes::copy_from_slice(cell.coordinate),
-                presence: P::NAME == Presence::NAME,
+                presence: P::PRESENCE_ONLY,
             };
-            StateServiceClient::new(channel).read(point).await
-        })
-        .await
-        .unwrap_or_else(|_| Err(unavailable()));
-        if matches!(&reply, Err(error) if error.code() != Code::ResourceExhausted)
-            && let Some(token) = used
-        {
-            self.routes
-                .remove_if(&segment, |(_, current)| *current == token);
+            let mut client = StateServiceClient::new(channel).max_decoding_message_size(usize::MAX);
+            let response = timeout_at(deadline, client.read(point))
+                .await
+                .map_err(|_| Code::DeadlineExceeded)
+                .and_then(|reply| reply.map_err(|s| s.code()));
+            if let Err(code) = &response {
+                // A late failure must not replace a newer assignment.
+                drop(
+                    self.segments
+                        .entry(&segment, Some(Duration::ZERO), |_, entry| {
+                            if matches!(&entry.1, Ok((_, current)) if *current == token) {
+                                *entry = (Instant::now() + Duration::from_secs(1), Err(*code));
+                            }
+                            EntryAction::Retain(())
+                        }),
+                );
+            }
+            Ok(response?.into_inner().value.map(P::from_value))
         }
-        Ok(reply?.into_inner().value.map(P::from_value))
+        .await;
+        let code = reply.as_ref().err().copied().unwrap_or(Code::Ok);
+        self.reads.add(
+            1,
+            &[
+                KeyValue::new("rpc.grpc.status_code", i64::from(code as i32)),
+                KeyValue::new(
+                    "fallback",
+                    reply.is_err() && policy == FallbackPolicy::PreferOwner,
+                ),
+            ],
+        );
+        reply
     }
 }

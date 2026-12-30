@@ -145,6 +145,7 @@ impl BoundListener {
 pub(in crate::peer::router) async fn serve<R, F>(
     bound: BoundListener,
     service: PeerService<R>,
+    owners: state::Owners,
     shutdown: F,
 ) -> Result<JoinHandle<()>, TransportError>
 where
@@ -162,9 +163,7 @@ where
     let router = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-        .add_service(state::state_service_server::StateServiceServer::new(
-            service.owners.clone(),
-        ))
+        .add_service(state::state_service_server::StateServiceServer::new(owners))
         .add_service(PeerServiceServer::new(service))
         .add_service(health)
         .add_service(reflection);

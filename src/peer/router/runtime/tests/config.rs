@@ -11,6 +11,7 @@ use crate::peer::router::PeerId;
 use crate::peer::router::cache_config::PeerCacheConfiguration;
 use crate::peer::router::directory::tests::support::{registration, test_directory};
 use crate::peer::router::directory::{PeerDirectory, RegistrationTtl};
+use crate::peer::router::grpc::state::Owners;
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::Result;
@@ -37,13 +38,16 @@ fn start_refuses_an_invalid_configuration() -> Result<()> {
         };
         // `start` refuses before it publishes anything, so an in-process
         // directory is enough and this case needs no cluster.
-        let outcome = PreparedPeerRuntime::start(PeerInputs {
-            directory: test_directory(REFUSED_LEASE)?,
-            listener: listener().await?,
-            heartbeats: HeartbeatRegistry::test(),
-            router: &router,
-            cache: PeerCacheConfiguration::default(),
-        })
+        let outcome = PreparedPeerRuntime::start(
+            PeerInputs {
+                directory: test_directory(REFUSED_LEASE)?,
+                listener: listener().await?,
+                heartbeats: HeartbeatRegistry::test(),
+                router: &router,
+                cache: PeerCacheConfiguration::default(),
+            },
+            Owners::default(),
+        )
         .await;
         assert!(
             matches!(outcome, Err(PeerRuntimeError::Configuration(_))),

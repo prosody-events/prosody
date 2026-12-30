@@ -15,6 +15,7 @@ use crate::peer::router::config::PeerParts;
 use crate::peer::router::directory::PeerDirectory;
 use crate::peer::router::grpc::BoundListener;
 use crate::peer::router::grpc::client::GrpcSender;
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::router::runtime::{
     LocalPeerRuntime, PeerInputs, PeerRuntime, PreparedLocalPeerRuntime, PreparedPeerRuntime,
 };
@@ -207,6 +208,7 @@ impl RunningRuntime for LocalPeerRuntime {
 pub(crate) async fn prepare_network<D: PeerDirectory>(
     parts: PeerParts,
     directory: D,
+    owners: Owners,
 ) -> Result<PreparedPeerRuntime<D>, ConsumerError> {
     // An advertised entry point forwards to the configured port, so that port
     // must not move.
@@ -218,13 +220,16 @@ pub(crate) async fn prepare_network<D: PeerDirectory>(
     let listener = bound.map_err(|error| PeerInitError::Listener {
         message: format!("{error:#}"),
     })?;
-    PreparedPeerRuntime::start(PeerInputs {
-        directory,
-        listener,
-        heartbeats: heartbeat_registry(),
-        router: &parts.router,
-        cache: parts.cache,
-    })
+    PreparedPeerRuntime::start(
+        PeerInputs {
+            directory,
+            listener,
+            heartbeats: heartbeat_registry(),
+            router: &parts.router,
+            cache: parts.cache,
+        },
+        owners,
+    )
     .await
     .map_err(PeerInitError::from)
     .map_err(Into::into)

@@ -1,11 +1,14 @@
+use super::super::read::fetch_point;
 use super::*;
 use crate::state::cell::Values;
 use crate::state::fjall::CacheRead;
 use crate::state::marker::{EventEvidence, LaterIds, StageId};
+use crate::state::resolve::ResolveCellError;
 use crate::state::store::CellRead;
 use crate::state::tests::support::evidence;
 use crate::state::tests::support::listed;
 use crate::timers::duration::CompactDuration;
+use tokio::sync::RwLock;
 
 /// An uncommitted clear reads prev with the provisional row's finite expiry.
 /// The cache entry must expire no later than the durable value it contains.
@@ -38,7 +41,7 @@ async fn rolled_back_staged_clear_reports_finite_co_expiry() -> Result<()> {
     let cache = test_db::cache("peer_stage")?;
     let owner = Cached::new(cache.clone(), store.clone());
     let answer = resources
-        .peer_read::<Values>(&owner, c.id(), cell.as_ref())
+        .peer_read::<Values>(&owner, &RwLock::new(()), c.id(), cell.as_ref())
         .await?;
     assert_eq!(answer.as_ref(), Some(&old));
     assert!(
@@ -61,6 +64,28 @@ async fn rolled_back_staged_clear_reports_finite_co_expiry() -> Result<()> {
     assert!(
         co_expiry <= ttl,
         "co-expiry {co_expiry:?} must not exceed the stage TTL {ttl:?}"
+    );
+    // Promote after the cell read. Reading evidence last would allow a
+    // fill of the previous value after the clear has committed.
+    let stripe = RwLock::new(());
+    let promote = async {
+        let row = fetch_point::<Values>(&fx.cassandra, &fx.queries, c.id(), cell.as_ref()).await?;
+        store
+            .commit_provisional(&c, &marker, &writes)
+            .await
+            .map_err(|ResolveCellError::Store(error)| error)?;
+        Ok(row)
+    };
+    let ((value, _), fill) = resources
+        .peer_miss::<Values, _>(&stripe, c.id(), cell.as_ref(), promote)
+        .await?;
+    assert_eq!(value.into_inner(), Some(old));
+    assert!(fill.is_none());
+    assert!(
+        resources
+            .peer_read::<Values>(&owner, &stripe, c.id(), cell.as_ref())
+            .await?
+            .is_none()
     );
     Ok(())
 }

@@ -383,20 +383,22 @@ A reader observes only **committed** state — never an in-flight value and neve
 the reader's own writes — read from a single publication source per operation.
 There is no ordering guarantee across sources.
 
-Reads are cached for 5 seconds by default. Override the default per process
-with `PROSODY_STATE_READ_CACHE_TTL` (`none` disables caching), or per
-collection with `.read_cache(...)`, which always wins over the process
-default. `PROSODY_STATE_OWNED_CACHE_SIZE` and
-`PROSODY_STATE_READ_CACHE_SIZE` accept human-readable values such as `64 MiB`;
-the read cache uses `PROSODY_STATE_OWNED_CACHE_SIZE` when set, or 1 MiB when
-both size variables are unset. Pass
-`ReadCachePolicy::Disabled` to `.read_cache(...)` when one
-collection must always read the store despite an enabled process default. A
-cached value was the store's committed answer within the last cache TTL. The
-two TTLs never interact: `.ttl` bounds how long the owner's written state is
-**retained** (Cassandra `USING TTL`, seconds granularity); `.read_cache` bounds
-how **stale** this read-only client tolerates a cached value (sub-second
-`Duration`s are fine).
+Point reads use `FallbackPolicy::PreferOwner` by default. The partition owner
+shares its fjall cache with event handlers. A miss reads Cassandra. A successful
+answer, including absence, ends the lookup. The reader needs network access
+to the owner's peer port. Prosody uses the peer directory to select the
+endpoint.
+
+If the owner cannot answer, the reader uses the standalone path. This can
+return an older value, even after a successful owner read. Use
+`.with_fallback_policy(FallbackPolicy::OwnerOnly)` to require the owner.
+Use `FallbackPolicy::Standalone` to skip the owner. Batches and scans keep
+the standalone path.
+
+The standalone cache retains answers for five seconds by default. Set
+`PROSODY_STATE_READ_CACHE_TTL` or override it per collection with
+`.read_cache(...)`. Use `ReadCachePolicy::Disabled` to bypass this cache.
+These settings do not change the owner's cache or the durable TTL.
 
 **Standalone readers.** A process with no consumer of its own can build
 `StateReaderDependencies::cassandra`, then pass it to `StateReaderClient::new`.

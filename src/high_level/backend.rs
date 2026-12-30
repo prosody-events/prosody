@@ -5,6 +5,7 @@ use crate::codec::Codec;
 use crate::consumer::ConsumerError;
 use crate::high_level::deps::ReaderConfiguration;
 use crate::loader::MemoryLoader;
+use crate::peer::router::grpc::state::Owners;
 use crate::peer::{GrpcRouter, LocalRouter, PeerConfiguration, Router};
 use crate::state::memory::{MemoryCells, MemoryDescriptorIdentityStore, MemoryPublicationStore};
 use crate::state_reader::{
@@ -134,6 +135,7 @@ where
 
 /// Cassandra high-level client backend.
 pub struct CassandraClientBackend<C> {
+    owners: Owners,
     store: CassandraStore,
     codec: PhantomData<fn() -> C>,
 }
@@ -144,6 +146,7 @@ impl<C> CassandraClientBackend<C> {
     pub fn new(store: CassandraStore) -> Self {
         Self {
             store,
+            owners: Owners::default(),
             codec: PhantomData,
         }
     }
@@ -151,7 +154,11 @@ impl<C> CassandraClientBackend<C> {
 
 impl<C> Clone for CassandraClientBackend<C> {
     fn clone(&self) -> Self {
-        Self::new(self.store.clone())
+        Self {
+            owners: self.owners.clone(),
+            store: self.store.clone(),
+            codec: PhantomData,
+        }
     }
 }
 
@@ -171,6 +178,7 @@ where
     ) -> Result<StateReaderDependencies<C, Self::Reader>, StateReaderError> {
         Ok(StateReaderDependencies::cassandra_with_store(
             self.store.clone(),
+            self.owners.clone(),
             config.loader.clone(),
             config.cache_size,
             config.stall_threshold,
@@ -183,6 +191,6 @@ where
         &self,
         config: &PeerConfiguration,
     ) -> Result<Self::Router, ConsumerError> {
-        GrpcRouter::new(config, self.store.clone()).await
+        GrpcRouter::with_owners(config, self.store.clone(), self.owners.clone()).await
     }
 }

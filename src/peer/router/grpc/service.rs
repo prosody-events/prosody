@@ -30,7 +30,6 @@ use tracing::{Instrument, Span, debug_span};
 /// frame can supply that id.
 pub(crate) struct PeerService<R> {
     local: LocalTarget,
-    pub(in crate::peer::router) owners: super::state::Owners,
     relay: Relay<R>,
     propagator: TextMapCompositePropagator,
 }
@@ -40,7 +39,6 @@ impl<R> PeerService<R> {
     pub(crate) fn new(local: LocalTarget, relay: Relay<R>) -> Self {
         Self {
             local,
-            owners: super::state::Owners::default(),
             relay,
             propagator: new_propagator(),
         }

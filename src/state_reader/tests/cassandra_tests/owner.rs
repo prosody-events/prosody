@@ -2,24 +2,28 @@
 //! value.
 use super::*;
 use crate::consumer::KeyedStateConfiguration;
+use crate::consumer::middleware::deduplication::MemoryDeduplicationStore;
 use crate::consumer::partition::Assignment;
+use crate::consumer::partition::dispatch::Services;
 use crate::peer::router::grpc::state::Owner;
 use crate::peer::{GrpcRouter, PeerConfiguration, Router};
 use crate::state::StateKey;
 use crate::state::cached::Cached;
 use crate::state::cell::Values;
-use crate::state::fjall::{CacheRead, CacheSlot, test_db};
+use crate::state::fjall::{CacheRead, FjallCellCache, test_db};
+use crate::state::manager::{Admission, PartitionStateManager, test_manager};
 use crate::state::tests::cell_suite::value_cell;
 use crate::state::{CollectionId, StateVisibility};
 use crate::state_reader::FallbackPolicy;
 use crate::state_reader::tests::support::registry_of;
-use std::array;
+use crate::timers::test_support::setup_timer_manager;
+use futures::FutureExt;
+use serde_json::from_slice;
 use std::net::SocketAddr;
-use std::ptr;
 use std::time::Duration;
-use tokio::sync::Notify;
-use tokio::sync::RwLock;
+use tokio::task::yield_now;
 use tokio::time::timeout;
+use tokio::try_join;
 
 type Deps = StateReaderDependencies<JsonCodec, CoreCassandraReaderBackend<JsonCodec, ()>>;
 
@@ -54,6 +58,54 @@ async fn seed(backend: &CassandraReaderBackend) -> Result<(SubsystemName, StateK
     Ok((sub, state_key))
 }
 
+fn install(
+    backend: &CassandraReaderBackend,
+    assignment: &Assignment,
+    registry: &Arc<CollectionDefRegistry>,
+    key: &StateKey,
+    cache: &FjallCellCache,
+) -> (
+    Cached<CassandraCellStore>,
+    impl PartitionStateManager + use<>,
+) {
+    let cell = Owner::install(assignment, key.segment_id, &backend.cells, registry, || {
+        Cached::new(cache.clone(), backend.owner_cell())
+    });
+    let manager = test_manager(
+        cell.clone(),
+        MemoryDeduplicationStore::new(),
+        registry.clone(),
+        key.segment_id,
+        cell.checks(),
+        (),
+    );
+    (cell, manager)
+}
+
+async fn commit(
+    cell: &Cached<CassandraCellStore>,
+    registry: &Arc<CollectionDefRegistry>,
+    key: &StateKey,
+    event: u128,
+    value: Option<Value>,
+) -> Result<()> {
+    owner_commit_cell(
+        cell.clone(),
+        registry,
+        key,
+        value_state::<JsonCodec>(VALUE_NAME),
+        event,
+        |handle| async move {
+            match value {
+                Some(payload) => handle.set(payload).await?,
+                None => handle.clear().await?,
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
 #[test]
 fn remote_point_fallback() -> Result<()> {
     TEST_RUNTIME.block_on(async {
@@ -73,68 +125,69 @@ fn remote_point_fallback() -> Result<()> {
         let standalone = reader
             .clone()
             .with_fallback_policy(FallbackPolicy::Standalone);
-        ensure!(reader.get(key.clone()).await? == Some(Value::from("old")));
-        ensure!(strict.get(key.clone()).await.is_err());
+        ensure!(standalone.get(key.clone()).await? == Some(Value::from("old")));
 
         let cache = test_db::cache("remote_read")?;
-        let slot = CacheSlot::from(cache.clone());
-        let cell = Cached::new(slot, backend.owner_cell());
         let mut def = CollectionDef::new(None);
         def.visibility = StateVisibility::Published;
         let registry = registry_of(&descriptor, def)?;
-        let assignment = Assignment::default();
-        let owner = Arc::new(Owner {
-            phase: assignment.subscribe(),
-            hash: ahash::RandomState::new(),
-            stripes: array::from_fn(|_| RwLock::new(())),
-            ready: Notify::new(),
-            segment: state_key.segment_id,
-            resources: backend.cells.clone(),
-            cell: cell.clone(),
-            registry: registry.clone(),
-        });
+        let (_stream, timers, assignment) = setup_timer_manager().await?;
+        let (cell, manager) = install(backend, &assignment, &registry, &state_key, &cache);
+        let services = Services {
+            timer_manager: &timers,
+            state_manager: &manager,
+            assignment: &assignment,
+        };
         let config = PeerConfiguration::builder()
             .bind_address("127.0.0.1:0".parse::<SocketAddr>()?)
             .build()?;
-        let router = GrpcRouter::new(&config, backend.cells.session.clone()).await?;
-        let task = tokio::spawn(owner.clone().serve());
+        let router = GrpcRouter::with_owners(
+            &config,
+            backend.cells.session.clone(),
+            backend.cells.owners.clone(),
+        )
+        .await?;
+        let owner = assignment
+            .reads
+            .get()
+            .ok_or_else(|| eyre!("missing assignment owner"))?;
+        assignment.serve_reads();
         let outcome: Result<()> = async {
-            timeout(Duration::from_secs(10), owner.ready.notified()).await?;
+            timeout(Duration::from_secs(10), async {
+                while backend.cells.owner(state_key.segment_id).await?.is_none() {
+                    yield_now().await;
+                }
+                Ok::<_, color_eyre::Report>(())
+            })
+            .await??;
             ensure!(strict.get(key.clone()).await? == Some(Value::from("old")));
             let id = CollectionId::new(state_key.clone(), StateType::Application, name);
             ensure!(matches!(
                 cache.get::<Values>(&id, value_cell().as_ref()).await?,
                 CacheRead::Hit(_)
             ));
-            let dispatch = owner.stripe(&key).read().await;
-            ensure!(strict.get(key.clone()).await.is_err());
-            let independent = (0_u8..128)
-                .map(|index| format!("other-{index}"))
-                .find(|other| !ptr::eq(owner.stripe(&key), owner.stripe(other)))
-                .ok_or_else(|| eyre!("no independent stripe"))?;
+            let (dispatch, admission) = services.admit(key.clone()).await;
+            ensure!(matches!(admission, Admission::Fresh));
+            ensure!(owner.stripe(&key).try_write().is_err());
+            let (first, second) = try_join!(strict.get(key.clone()), strict.get(key.clone()))?;
+            ensure!(first == Some(Value::from("old")) && second == first);
+            let independent = format!("{key}-absent");
             ensure!(strict.get(independent).await?.is_none());
 
-            owner_commit_cell(
-                cell,
-                &registry,
-                &state_key,
-                descriptor,
-                2,
-                |handle| async move {
-                    handle.clear().await?;
-                    Ok(())
-                },
-            )
-            .await?;
+            commit(&cell, &registry, &state_key, 2, None).await?;
             drop(dispatch);
             ensure!(standalone.get(key.clone()).await? == Some(Value::from("old")));
             ensure!(reader.get(key.clone()).await?.is_none());
             ensure!(!strict.contains(key.clone()).await?);
+            let large = Value::from("x".repeat(4 * 1024 * 1024 + 1));
+            let (dispatch, _) = services.admit(key.clone()).await;
+            commit(&cell, &registry, &state_key, 3, Some(large.clone())).await?;
+            drop(dispatch);
+            ensure!(strict.get(key.clone()).await? == Some(large));
             Ok(())
         }
         .await;
         assignment.finish().await;
-        task.await?;
         let after = strict.get(key.clone()).await;
         let fallback = reader.get(key).await;
         router.shutdown().await?;
@@ -143,4 +196,88 @@ fn remote_point_fallback() -> Result<()> {
         ensure!(fallback? == Some(Value::from("old")));
         Ok(())
     })
+}
+
+/// A miss under dispatch must never populate the cache. A fresh assignment
+/// must observe the last commit even if the caller dropped a read.
+#[test]
+fn owner_fills_follow_commits() {
+    fn property(trace: &Trace<Option<u8>>) -> Result<bool> {
+        TEST_RUNTIME.block_on(async {
+            let backend = cassandra_backend().await?;
+            let (_, state_key) = seed(backend).await?;
+            let descriptor = value_state::<JsonCodec>(VALUE_NAME);
+            let id = CollectionId::new(
+                state_key.clone(),
+                StateType::Application,
+                state_name(VALUE_NAME)?,
+            );
+            let key = &state_key.key;
+            let mut expected = Some(Value::from("old"));
+            let mut event = 1_u128;
+            let mut def = CollectionDef::new(None);
+            def.visibility = StateVisibility::Published;
+            let registry = registry_of(&descriptor, def)?;
+            let point = value_cell();
+            for operations in trace.events_ops().chain([&[][..]]) {
+                let (_stream, timers, assignment) = setup_timer_manager().await?;
+                let cache = test_db::cold_cache("owner_model")?;
+                let (cell, manager) = install(backend, &assignment, &registry, &state_key, &cache);
+                let owner = assignment
+                    .reads
+                    .get()
+                    .ok_or_else(|| eyre!("missing owner"))?;
+                let stripe = owner.stripe(key);
+                let services = Services {
+                    timer_manager: &timers,
+                    state_manager: &manager,
+                    assignment: &assignment,
+                };
+                let read = || {
+                    backend
+                        .cells
+                        .peer_read::<Values>(&cell, stripe, &id, point.as_ref())
+                };
+                let (dispatch, _) = services.admit(key.clone()).await;
+                let busy = read().await?;
+                if !matches!(
+                    cache.get::<Values>(&id, point.as_ref()).await?,
+                    CacheRead::Miss
+                ) {
+                    return Ok(false);
+                }
+                drop(dispatch);
+                if let Some(answer) = read().now_or_never() {
+                    answer?;
+                }
+                let fresh = read().await?;
+                if fresh != busy
+                    || fresh.as_deref().map(from_slice::<Value>).transpose()? != expected
+                {
+                    return Ok(false);
+                }
+                for op in operations {
+                    event += 1;
+                    let (dispatch, _) = services.admit(key.clone()).await;
+                    commit(&cell, &registry, &state_key, event, op.map(Value::from)).await?;
+                    drop(dispatch);
+                    expected = op.map(Value::from);
+                    if read()
+                        .await?
+                        .as_deref()
+                        .map(from_slice::<Value>)
+                        .transpose()?
+                        != expected
+                    {
+                        return Ok(false);
+                    }
+                }
+                assignment.finish().await;
+            }
+            Ok(true)
+        })
+    }
+    QuickCheck::new()
+        .tests(integration_test_count(5))
+        .quickcheck(ModelProperty(|trace| property(&trace)));
 }

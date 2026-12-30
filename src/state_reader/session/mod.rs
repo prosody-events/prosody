@@ -155,7 +155,7 @@ impl<C: Codec, B: ReaderBackend<C>> ReadSession<C, B> {
         if self.context.policy != FallbackPolicy::Standalone {
             if let Some(routes) = &self.context.routes {
                 let id = self.resolved_id(selected, source)?;
-                if let Ok(answer) = routes.read::<P>(&id, cell).await {
+                if let Ok(answer) = routes.read::<P>(&id, cell, self.context.policy).await {
                     return Ok(answer);
                 }
                 routed = Some(id);
