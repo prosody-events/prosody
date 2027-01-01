@@ -170,7 +170,9 @@ async fn replay(store: &CassandraTriggerStore, trace: Vec<Step>) -> Result<bool>
                 times.remove(&at.into());
             }
             Action::Reschedule(at) => {
-                store.clear_and_schedule_key(trigger(at)).await?;
+                store
+                    .clear_and_schedule_key(trigger(at), &mut Vec::new())
+                    .await?;
                 *times = BTreeSet::from([at.into()]);
             }
             Action::Clear => {
@@ -218,8 +220,7 @@ async fn check(
         .and_then(|(state,)| state)
         .unwrap_or(TimerState::Absent);
 
-    let (cached, _) = store.resolve_state(&segment_id, key, timer_type).await?;
-    let cached = cached.lock().await.clone();
+    let cached = store.state(key, timer_type).await?;
 
     // The static read crosses one gap of every type, from its end to its
     // latest row, and one static cell tombstone.

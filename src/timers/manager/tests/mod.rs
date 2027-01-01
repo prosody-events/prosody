@@ -347,5 +347,6 @@ async fn dropped_timer_ends_its_delivery() -> Result<()> {
 
 mod cancel;
 mod crud;
+mod faults;
 mod identity;
 mod lifecycle;
