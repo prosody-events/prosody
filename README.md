@@ -266,14 +266,15 @@ read sees committed data under the configured commit mode. Ingestion can
 commit between reads, even within one collection operation. Timer reads
 include deferred application timers. They omit a timer while it runs unless
 the scheduler has another delivery for it. A timer change can precede the
-Kafka acknowledgement. During promotion a scan can see a new value before
-a later point read sees it in Fjall.
+Kafka acknowledgement. During promotion a scan or cache miss can return a
+new value. A later cache hit can still return the previous value.
 
 Use one consumer group per subsystem and topic. A directory lookup rejects
 multiple groups. A cached route can still reach the previous group until
 the route expires. Each partition runs up to 16 queries and queues up to
 16 more. Excess calls return `Unavailable`. Each encoded request and reply
-has a 4 MiB limit. Larger messages return `ResponseError::TooLarge`. A timeout or partition revoke can cancel the handler.
+has a 4 MiB limit. Larger messages return `ResponseError::TooLarge`.
+A timeout or partition revoke can cancel the handler.
 
 ## Keyed State
 

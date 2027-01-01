@@ -52,7 +52,7 @@ pub(crate) async fn query_times(
                 if !rows.is_empty() {
                     return Ok(rows);
                 }
-                // A removal can move the survivor inline. Limit retries.
+                // A removal can move the survivor inline. Pace retries.
                 sleep(Duration::from_millis(1)).await;
             }
         }

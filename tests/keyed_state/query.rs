@@ -247,6 +247,12 @@ async fn scenario(
         "{replies:?}"
     );
 
+    let oversized = Value::String("x".repeat(4 * 1024 * 1024));
+    let replies = caller
+        .query([], topic, KEY, oversized, &targets[..1], GUARD)
+        .await?;
+    ensure!(replies.get(&targets[0]) == Some(&Err(ResponseError::TooLarge)));
+
     // Revoke the assignment while the handler waits for a second update.
     let blocked = caller.query([], topic, KEY, json!("cart"), &targets, GUARD);
     let (replies, stopped) = tokio::join!(blocked, async {
