@@ -269,8 +269,8 @@ different commits in one call. During promotion a scan or cache miss can
 return a new value. A later cache hit can still return the previous value.
 
 The scheduler omits a timer while it runs unless it has another delivery
-for that timer. Deferred application timers stay visible until the retry
-commits. A timer change can precede the Kafka acknowledgement.
+for that timer. Queries list deferred application timers while they remain
+in the retry queue. A timer change can precede the Kafka acknowledgement.
 
 Use one consumer group per subsystem and topic. A directory lookup rejects
 multiple groups. A cached route can still reach the previous group until

@@ -282,6 +282,7 @@ impl FjallCellCache {
     /// the cache unchanged. A durable write caller removes old entries
     /// after a failed cache update. A read fill caller retains old entries
     /// because durable state did not change.
+    /// A disabled cache skips publication and returns `Ok(())`.
     pub(crate) async fn put_batch<'a, P: Projection>(
         &self,
         collection: &CollectionId,
@@ -337,6 +338,7 @@ impl FjallCellCache {
     /// them from the durable store.
     ///
     /// Any failure returns `Err` so the caller removes the affected entries.
+    /// A disabled cache skips publication and returns `Ok(())`.
     pub(crate) async fn commit_batch(
         &self,
         collection: &CollectionId,
