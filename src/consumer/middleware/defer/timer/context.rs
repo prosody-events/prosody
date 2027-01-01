@@ -281,7 +281,7 @@ where
 
             let (key, delivered) = delivered?;
             // Application timers: merge active and deferred, then sort+dedup
-            let (mut active, deferred) = tokio::try_join!(
+            let (active, deferred) = tokio::try_join!(
                 inner
                     .scheduled(timer_type)
                     .map_err(TimerDeferContextError::Context),
@@ -290,12 +290,22 @@ where
                     .map_err(TimerDeferContextError::Store),
             )?;
 
-            active.extend(deferred.into_iter().filter(|time| Some(*time) != delivered));
-            active.sort_unstable();
-            active.dedup();
-            Ok(active)
+            Ok(merged_times(active, deferred, delivered))
         }
     }
+}
+
+/// A delivery hides its own queued time. An explicit reschedule stays visible.
+pub(crate) fn merged_times(
+    mut active: Vec<CompactDateTime>,
+    deferred: Vec<CompactDateTime>,
+    delivered: Option<CompactDateTime>,
+) -> Vec<CompactDateTime> {
+    active.reserve(deferred.len());
+    active.extend(deferred.into_iter().filter(|time| Some(*time) != delivered));
+    active.sort_unstable();
+    active.dedup();
+    active
 }
 
 /// Errors from timer defer context operations.

@@ -11,6 +11,7 @@ use async_stream::try_stream;
 use futures::{Stream, TryStreamExt, pin_mut};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use std::collections::HashMap;
+use std::future::ready;
 use std::sync::Arc;
 use strum::VariantArray;
 use tokio::sync::Mutex as AsyncMutex;
@@ -24,12 +25,51 @@ pub(super) fn times<'a>(
     timer_type: TimerType,
     key: &'a Key,
 ) -> impl Stream<Item = Result<CompactDateTime, CassandraTriggerStoreError>> + Send + use<'a> {
+    times_from(store, timer_type, key, store.state(key, timer_type))
+}
+
+/// A query can overlap the writer after its slot leaves the cache.
+/// Never insert a second slot with an earlier state.
+pub(crate) async fn query_times(
+    store: &CassandraTriggerStore,
+    timer_type: TimerType,
+    key: &Key,
+) -> Result<Vec<CompactDateTime>, CassandraTriggerStoreError> {
+    loop {
+        match store
+            .fetch_state(&store.segment.id, key, timer_type)
+            .await?
+        {
+            TimerState::Absent => return Ok(Vec::new()),
+            TimerState::Inline(timer) => return Ok(vec![timer.time]),
+            TimerState::Overflow => {
+                let rows: Vec<_> =
+                    times_from(store, timer_type, key, ready(Ok(TimerState::Overflow)))
+                        .try_collect()
+                        .await?;
+                if !rows.is_empty() {
+                    return Ok(rows);
+                }
+                // A removal can move the survivor inline. Read the index again.
+            }
+        }
+    }
+}
+
+fn times_from<'a, F>(
+    store: &'a CassandraTriggerStore,
+    timer_type: TimerType,
+    key: &'a Key,
+    state: F,
+) -> impl Stream<Item = Result<CompactDateTime, CassandraTriggerStoreError>> + Send + use<'a, F>
+where
+    F: Future<Output = Result<TimerState, CassandraTriggerStoreError>> + Send,
+{
     let segment_id = store.segment.id;
 
     try_stream! {
-        match store.state(key, timer_type).await? {
+        match state.await? {
             TimerState::Inline(timer) => {
-                // Inline: yield time from cache (0 clustering query).
                 yield timer.time;
             }
             TimerState::Overflow => {

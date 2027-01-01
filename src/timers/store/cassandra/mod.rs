@@ -48,6 +48,7 @@ mod mutators;
 mod provider;
 mod state;
 mod trigger_store;
+pub(crate) use trigger_store::query_times;
 
 mod queries;
 

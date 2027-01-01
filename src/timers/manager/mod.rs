@@ -3,12 +3,14 @@
 //! Each [`TimerType`] has its own limit on deliveries in progress.
 //! The stream waits for a permit and ends if the semaphore closes.
 
+mod scheduled;
+
 use crate::consumer::partition::Assignment;
 use crate::error::Release;
 use crate::heartbeat::HeartbeatRegistry;
 use crate::state::TimerEventRef;
 use crate::telemetry::partition::TelemetryPartitionSender;
-use crate::timers::active::{Insert, Listed, TimerSnapshot};
+use crate::timers::active::{Insert, TimerSnapshot};
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, Partition, Topic};
 
@@ -21,7 +23,7 @@ use crate::timers::{
 };
 use async_stream::stream;
 use educe::Educe;
-use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, try_join};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use tokio::task::coop::cooperative;
@@ -153,20 +155,13 @@ where
         key: &Key,
         timer_type: TimerType,
     ) -> Result<Vec<CompactDateTime>, TimerManagerError<T::Error>> {
-        let stored = self
-            .0
-            .store
-            .get_key_times(timer_type, key)
-            .map_err(TimerManagerError::Store)
-            .try_collect::<Vec<_>>();
-        let listed = self.0.scheduler.list(key.clone(), timer_type).err_into();
-        let (mut times, listed) = try_join!(stored, listed)?;
-
-        times.extend(listed.iter().map(|&(time, _)| time));
-        times.retain(|&time| !listed.contains(&(time, Listed::Firing { again: false })));
-        times.sort_unstable();
-        times.dedup();
-        Ok(times)
+        scheduled::listed_times(
+            self,
+            key,
+            timer_type,
+            self.0.store.get_key_times(timer_type, key).try_collect(),
+        )
+        .await
     }
 
     /// Schedules a new timer for future execution.

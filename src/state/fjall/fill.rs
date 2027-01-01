@@ -4,13 +4,14 @@
 use crate::state::CollectionId;
 use ahash::RandomState;
 use std::array;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
 
 #[derive(Default)]
 struct Stripe {
-    version: Mutex<u64>,
+    gate: Mutex<()>,
+    version: AtomicU64,
     writers: AtomicUsize,
 }
 
@@ -23,54 +24,65 @@ pub(crate) struct Fill {
     version: u64,
 }
 
-struct Write<'a>(&'a AtomicUsize);
+pub(crate) struct Write<'a> {
+    writers: &'a AtomicUsize,
+    pub(crate) version: u64,
+}
 
 impl Stripes {
     pub(crate) fn enabled() -> Self {
         Self(Some(Arc::new(array::from_fn(|_| Stripe::default()))))
     }
 
-    pub(crate) async fn write(&self, id: &CollectionId) -> Option<impl Drop + '_> {
+    /// A hit requires only a version read. A miss rechecks it before a fill.
+    pub(crate) fn version(&self, id: &CollectionId) -> Option<u64> {
+        Some(self.0.as_ref()?[index(id)].version.load(Ordering::Acquire))
+    }
+
+    pub(crate) async fn write(&self, id: &CollectionId) -> Option<Write<'_>> {
         let stripe = &self.0.as_ref()?[index(id)];
-        let mut version = stripe.version.lock().await;
-        *version += 1;
+        let _gate = stripe.gate.lock().await;
         stripe.writers.fetch_add(1, Ordering::Relaxed);
-        Some(Write(&stripe.writers))
+        let version = stripe.version.fetch_add(1, Ordering::Release);
+        Some(Write {
+            writers: &stripe.writers,
+            version,
+        })
     }
 
     pub(crate) fn probe(&self, id: &CollectionId) -> Option<Fill> {
         let index = index(id);
         let stripes = self.0.as_ref()?;
         let stripe = &stripes[index];
-        let Ok(version) = stripe.version.try_lock() else {
-            return None;
-        };
+        let version = stripe.version.load(Ordering::Acquire);
         (stripe.writers.load(Ordering::Acquire) == 0).then(|| Fill {
             stripes: stripes.clone(),
             index,
-            version: *version,
+            version,
         })
     }
 }
 
 impl Drop for Write<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.writers.fetch_sub(1, Ordering::Release);
     }
 }
 
 impl Fill {
     /// Check on the blocking thread so cancellation cannot detach a stale
     /// write.
-    pub(super) fn publish(&self) -> Option<impl Drop + '_> {
-        let Ok(mut version) = self.stripes[self.index].version.try_lock() else {
-            return None;
+    pub(super) fn publish(&self, batch: fjall::OwnedWriteBatch) -> fjall::Result<()> {
+        let stripe = &self.stripes[self.index];
+        let Ok(_gate) = stripe.gate.try_lock() else {
+            return Ok(());
         };
-        if *version != self.version {
-            return None;
+        if stripe.version.load(Ordering::Relaxed) != self.version {
+            return Ok(());
         }
-        *version += 1;
-        Some(version)
+        batch.commit()?;
+        stripe.version.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 }
 

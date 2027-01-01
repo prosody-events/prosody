@@ -1,8 +1,7 @@
-//! Compiles the peer wire contract in `proto/prosody/peer/v1/peer.proto`.
+//! Compiles the peer and query services.
 //!
 //! `protoc` must be on `PATH` — see the build prerequisites in `README.md`.
-//! The generated descriptor set is written beside the generated code. gRPC
-//! reflection embeds that set to publish the same schema.
+//! gRPC reflection publishes both descriptor sets.
 
 use std::env::var;
 use std::io::{Error, Result};
@@ -29,6 +28,7 @@ fn main() -> Result<()> {
 
     let out_dir = PathBuf::from(var("OUT_DIR").map_err(Error::other)?);
     tonic_prost_build::configure()
+        .file_descriptor_set_path(out_dir.join("query_descriptor.bin"))
         .bytes(".prosody.query.v1")
         .compile_protos(&["proto/prosody/query/v1/query.proto"], &["proto"])?;
     tonic_prost_build::configure()

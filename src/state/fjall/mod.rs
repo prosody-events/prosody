@@ -60,7 +60,7 @@ use crate::state::cell::{Committed, Projection, ProvisionalWrite, Values};
 use crate::state::store::Durable;
 use bytes::Bytes;
 use educe::Educe;
-use fjall::{Database, Keyspace};
+use fjall::{Database, Keyspace, Readable};
 use opentelemetry::global::meter;
 use opentelemetry::metrics::Counter;
 use smallvec::SmallVec;
@@ -230,18 +230,19 @@ impl FjallCellCache {
         });
         let handle = self.keyspace.clone();
         let clock = self.clock.clone();
+        let database = self.database.clone();
         #[cfg(test)]
         let faults = self.faults.clone();
-        // ONE blocking hop reads every key exhaustively; a per-key engine error
-        // (or the injected fault) fails the whole hop, mirroring how
-        // `read_cell` surfaces one via `??`. As in `get`, each expiry
-        // check reads the clock after its read.
+        // A commit or an expiry between probes must not split a batch.
+        // Each occurrence of a coordinate uses the same snapshot and time.
         spawn_blocking(move || {
             #[cfg(test)]
             faults.probe()?;
+            let snapshot = database.snapshot();
+            let now = clock.now_ms();
             keys.try_map(|key| {
-                let raw = handle.get(key.as_slice())?;
-                Ok(io::probe::<P>(raw.as_deref(), clock.now_ms()))
+                let raw = snapshot.get(&handle, key.as_slice())?;
+                Ok(io::probe::<P>(raw.as_deref(), now))
             })
         })
         .await?

@@ -1,13 +1,17 @@
 //! A query can read two private collections and observe a commit between reads.
 
 use crate::cart::CartHandlerError;
-use crate::common::client::{pipeline_client, pipeline_client_for};
+use crate::common::client::pipeline_client_for;
 use crate::common::kafka::create_topic_with_partitions;
+use crate::common::{TEST_KEYSPACE, test_cassandra_config};
 use crate::{KEY, fresh_subsystem};
 use color_eyre::eyre::{Result, ensure};
 use prosody::Topic;
+use prosody::cassandra::{CassandraStore, TABLE_DEFERRED_TIMERS};
+use prosody::consumer::middleware::defer::segment::Segment;
 use prosody::prelude::*;
 use prosody::state::descriptor::{Registered, ValueDescriptor, value_state};
+use prosody::state_reader::{PartitionCount, partition_for_key};
 use prosody::timers::duration::CompactDuration;
 use serde_json::{Value, json};
 use std::future::ready;
@@ -23,6 +27,7 @@ const GUARD: Duration = Duration::from_mins(1);
 struct Cart {
     item: Registered<ValueDescriptor>,
     count: Registered<ValueDescriptor>,
+    deferred: CompactDateTime,
     fire: CompactDateTime,
     committed: Arc<Notify>,
     read: Arc<Notify>,
@@ -101,6 +106,9 @@ impl ClientHandler for Cart {
         let item = ctx.state(self.item)?;
         let first = item.get().await?;
         self.read.notify_one();
+        if request.payload == "item" {
+            return Ok(json!(first));
+        }
         self.dirty.notified().await;
         let during = item.get().await;
         self.release.notify_one();
@@ -118,7 +126,7 @@ impl ClientHandler for Cart {
             during?,
             next,
             count,
-            timers == [self.fire]
+            timers == [self.deferred, self.fire]
         ]))
     }
 }
@@ -132,8 +140,12 @@ async fn private_state_and_timers() -> Result<()> {
         let owner = pipeline_client_for::<Cart>(&[topic], None, &group, Some(name.clone())).await?;
         let outcome: Result<()> = async {
             let caller =
-                pipeline_client::<Cart>(&[topic], None, &Uuid::new_v4().to_string()).await?;
-            let result = timeout(GUARD, Box::pin(scenario(&owner, &caller, topic, name))).await;
+                pipeline_client_for::<Cart>(&[topic], None, &group, Some(name.clone())).await?;
+            let result = timeout(
+                GUARD,
+                Box::pin(scenario(&owner, &caller, topic, name, &group)),
+            )
+            .await;
             caller.shutdown().await?;
             result?
         }
@@ -146,15 +158,11 @@ async fn private_state_and_timers() -> Result<()> {
     outcome
 }
 
-async fn scenario(
-    owner: &CassandraHighLevelClient<Cart>,
-    caller: &CassandraHighLevelClient<Cart>,
-    topic: Topic,
-    name: SubsystemName,
-) -> Result<()> {
+async fn subscribe(owner: &CassandraHighLevelClient<Cart>) -> Result<Cart> {
     let cart = Cart {
         item: owner.register(value_state("item")).await?,
         count: owner.register(value_state("count")).await?,
+        deferred: CompactDateTime::now()?,
         fire: CompactDateTime::now()?.add_duration(CompactDuration::new(600))?,
         committed: Arc::default(),
         read: Arc::default(),
@@ -162,10 +170,23 @@ async fn scenario(
         release: Arc::default(),
     };
     owner.subscribe(cart.clone()).await?;
+    Ok(cart)
+}
+
+async fn scenario(
+    owner: &CassandraHighLevelClient<Cart>,
+    caller: &CassandraHighLevelClient<Cart>,
+    topic: Topic,
+    name: SubsystemName,
+    group: &str,
+) -> Result<()> {
+    let cart = subscribe(owner).await?;
     caller
         .send(topic, KEY, json!({"item":"apple","count":1_i32}))
         .await?;
     cart.committed.notified().await;
+
+    seed_deferred(topic, group, cart.deferred).await?;
 
     let targets = [name, fresh_subsystem()?];
     let expired = caller
@@ -180,10 +201,17 @@ async fn scenario(
     ));
 
     // The owner can advertise its route after the first commit.
-    let query = async {
+    let query = async |payload: &str| {
         loop {
             let replies = caller
-                .query([("lang", "en")], topic, KEY, json!("cart"), &targets, GUARD)
+                .query(
+                    [("lang", "en")],
+                    topic,
+                    KEY,
+                    json!(payload),
+                    &targets,
+                    GUARD,
+                )
                 .await?;
             if replies.get(&targets[0]) == Some(&Err(ResponseError::Unavailable)) {
                 continue;
@@ -192,22 +220,7 @@ async fn scenario(
                 replies.get(&targets[1]) == Some(&Err(ResponseError::Unavailable)),
                 "{replies:?}"
             );
-            let expected = json!([
-                topic.to_string(),
-                KEY,
-                [["lang", "en"]],
-                "cart",
-                "apple",
-                "apple",
-                "banana",
-                2_i32,
-                true
-            ]);
-            ensure!(
-                replies.get(&targets[0]) == Some(&Ok(expected)),
-                "{replies:?}"
-            );
-            return Ok(());
+            return Ok::<_, color_eyre::Report>(replies);
         }
     };
     let update = async {
@@ -217,6 +230,64 @@ async fn scenario(
             .await?;
         Ok::<_, color_eyre::Report>(())
     };
-    tokio::try_join!(query, update)?;
+    let (replies, ()) = tokio::try_join!(query("cart"), update)?;
+    let expected = json!([
+        topic.to_string(),
+        KEY,
+        [["lang", "en"]],
+        "cart",
+        "apple",
+        "apple",
+        "banana",
+        2_i32,
+        true
+    ]);
+    ensure!(
+        replies.get(&targets[0]) == Some(&Ok(expected)),
+        "{replies:?}"
+    );
+
+    // Revoke the assignment while the handler waits for a second update.
+    let blocked = caller.query([], topic, KEY, json!("cart"), &targets, GUARD);
+    let (replies, stopped) = tokio::join!(blocked, async {
+        cart.read.notified().await;
+        owner.unsubscribe().await
+    });
+    stopped?;
+    let replies = replies?;
+    ensure!(
+        replies.get(&targets[0]) == Some(&Err(ResponseError::Unavailable)),
+        "{replies:?}"
+    );
+
+    // The caller takes ownership. A no-op excise signals that it can process
+    // events.
+    let successor = subscribe(caller).await?;
+    caller.excise(topic, "probe").await?;
+    successor.committed.notified().await;
+    let replies = query("item").await?;
+    ensure!(
+        replies.get(&targets[0]) == Some(&Ok(json!("banana"))),
+        "{replies:?}"
+    );
+    successor.read.notified().await;
+    Ok(())
+}
+
+async fn seed_deferred(topic: Topic, group: &str, deferred: CompactDateTime) -> Result<()> {
+    // A deferred timer remains in the queue after its original row completes.
+    let partition = partition_for_key(KEY.as_bytes(), PartitionCount::try_from(2_i32)?)?;
+    let segment = Segment::new(topic, partition, Arc::from(group));
+    CassandraStore::new(&test_cassandra_config())
+        .await?
+        .session()
+        .query_unpaged(
+            format!(
+                "INSERT INTO {TEST_KEYSPACE}.{TABLE_DEFERRED_TIMERS} (segment_id, key, \
+                 original_time, tag) VALUES (?, ?, ?, 1) USING TTL 600"
+            ),
+            (segment.id(), KEY, deferred.epoch_seconds().cast_signed()),
+        )
+        .await?;
     Ok(())
 }

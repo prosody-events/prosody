@@ -19,6 +19,7 @@ use crate::decision::store::MemoryDecisionStore;
 use crate::error::ClassifyError;
 use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::otel::SpanRelation;
+use crate::query::Subscriptions;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -287,6 +288,10 @@ where
 
     fn query_loader(&self) -> Option<KafkaLoader<C>> {
         Some(self.loader.clone())
+    }
+
+    fn query_timers(queries: &Subscriptions, timers: &Self::Timers) {
+        queries.deferred.get_or_init(|| timers.reader());
     }
 
     async fn build_consumer_components(

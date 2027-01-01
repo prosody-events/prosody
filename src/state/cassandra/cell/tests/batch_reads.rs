@@ -382,7 +382,7 @@ fn query_fills_follow_commits() {
     use crate::state::tests::support::batch_of;
     use crate::state_reader::CommittedCellSource;
 
-    async fn run((x, old, delete): (u8, Option<u8>, bool)) -> Result<bool> {
+    async fn run((x, old, delete, commit): (u8, Option<u8>, bool, bool)) -> Result<bool> {
         let store = fixture().await?.bottom_store();
         let c = collection("queries")?;
         let key = cell_in(0, x);
@@ -395,8 +395,12 @@ fn query_fills_follow_commits() {
         let cached = Cached::new(cache.clone(), store).with_queries();
         let reader = cached.query_cells();
         let id = c.id();
-        let value = CommittedCellSource::<Values>::load(&reader, id, key.as_ref()).await?;
-        assert_eq!(value, old);
+        let read = || CommittedCellSource::<Values>::load(&reader, id, key.as_ref());
+        let active = cached.stripes.write(id).await;
+        assert_eq!(read().await?, old);
+        assert_eq!(cached.stored_expiry(id, &key).await?, None);
+        drop(active);
+        assert_eq!(read().await?, old);
         assert_eq!(cached.stored_expiry(id, &key).await?, Some(0));
 
         let batch = batch_of([x, !x, x])?;
@@ -413,12 +417,58 @@ fn query_fills_follow_commits() {
             .ok_or_else(|| eyre!("idle stripe"))?;
         let next = (!delete).then(|| bytes(x));
         cached
-            .write_resolved(&c, &[(key.clone(), next.clone())], &[])
+            .write_resolved(
+                &c,
+                &[(key.clone(), next.clone()), (other.clone(), Some(bytes(x)))],
+                &[],
+            )
             .await?;
         cache
             .put_batch::<Values>(id, [(key.as_ref(), Committed::new(old), 0)], Some(delayed))
             .await?;
-        Ok(CommittedCellSource::<Values>::load(&reader, id, key.as_ref()).await? == next)
+        assert_eq!(read().await?, next);
+
+        let proposed = Some(bytes(!x));
+        let writes = [(
+            key.clone(),
+            ProvisionalWrite::new(proposed.clone(), Committed::new(next.clone()), event(1)),
+        )];
+        let clear = SectionClear::frozen(key.section, &writes);
+        let marker =
+            EventMarker::frozen(event(1), &writes, vec![clear], &evidence([].into(), None));
+        let delayed = cached
+            .stripes
+            .probe(id)
+            .ok_or_else(|| eyre!("idle stripe"))?;
+        cached
+            .write_provisional(&c, listed(&marker, &writes)?)
+            .await?;
+        cache.delete_batch(id, [key.as_ref()]).await?;
+        assert_eq!(read().await?, next);
+        assert_eq!(cached.stored_expiry(id, &key).await?, None);
+
+        if commit {
+            cached.commit_provisional(&c, &marker, &writes).await?;
+        } else {
+            cached.abort_provisional(&c, &writes).await?;
+        }
+        cache
+            .put_batch::<Values>(
+                id,
+                [(other.as_ref(), Committed::new(Some(bytes(x))), 0)],
+                Some(delayed),
+            )
+            .await?;
+        let expected = if commit { proposed } else { next };
+        let survivor = (!commit).then(|| bytes(x));
+        assert_eq!(
+            CommittedCellSource::<Values>::load(&reader, id, other.as_ref()).await?,
+            survivor
+        );
+        let values =
+            CommittedCellSource::<Values>::load_many(&reader, id, key.section, &batch.as_ref())
+                .await?;
+        Ok(*values == [expected.clone(), survivor, expected])
     }
 
     QuickCheck::new()

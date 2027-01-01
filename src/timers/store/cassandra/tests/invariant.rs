@@ -243,7 +243,14 @@ async fn prop_timer_state_invariant(
     // store's real partition (its own segment).
     for key in &model.all_keys() {
         for &timer_type in TimerType::VARIANTS {
-            let expected_count = model.get_times(timer_type, key).len();
+            let expected = model.get_times(timer_type, key);
+            store.state_cache.remove(&(key.clone(), timer_type));
+            let observed = super::super::query_times(store, timer_type, key).await?;
+            ensure!(
+                observed == expected,
+                "query times {observed:?}, expected {expected:?}"
+            );
+            let expected_count = expected.len();
             let timer_state = store.state(key, timer_type).await?;
 
             match expected_count {

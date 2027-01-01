@@ -383,6 +383,14 @@ async fn test_provider_creates_independent_stores() -> Result<()> {
     let cached_b = ops_b.state_cache.get(&cache_key);
     assert!(cached_b.is_none(), "store B cache should be cold (None)");
 
+    // Evict the writer's slot. A query must not fill a replacement slot.
+    let (_, slot) = ops_b.take_state(&key, tt).await?;
+    ops_b.state_cache.remove(&cache_key);
+    let times: Vec<_> = super::query_times(&ops_b, tt, &key).await?;
+    assert_eq!(times, [t1]);
+    assert!(ops_b.state_cache.get(&cache_key).is_none());
+    drop(slot);
+
     // Store B can still read the data via shared keyspace (same segment ID).
     let times: Vec<CompactDateTime> = ops_b.get_key_times(tt, &key).try_collect().await?;
     assert_eq!(times, vec![t1], "store B should read t1 via shared session");

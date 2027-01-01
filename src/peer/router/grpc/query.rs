@@ -2,21 +2,30 @@
 
 use super::client::{GrpcSender, outbound_timeout};
 use super::deadline::inbound_deadline;
+use super::inject::{MetadataExtractor, MetadataInjector};
+use crate::consumer::partition_count;
+use crate::otel::context_with_parent;
 use crate::peer::router::directory::PeerDirectory;
 use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
 use crate::peer::router::runtime::refresh_delay;
 use crate::peer::router::{EndpointKind, LocalTarget, NetworkRoute, NetworkRouter, PeerId};
+use crate::producer::ProsodyProducer;
+use crate::propagator::new_propagator;
 use crate::state_reader::{PartitionCount, partition_for_key};
 use crate::subsystem::SubsystemName;
-use crate::{Partition, Topic};
+use crate::{Codec, METADATA_TIMEOUT, Partition, Topic};
+use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use parking_lot::RwLock;
+use prost::Message;
 use quick_cache::sync::Cache;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::spawn_blocking;
 use tokio::time::{Instant, interval, timeout_at};
 use tonic::{Code, Request, Response, Status};
-use tracing::warn;
+use tracing::{Span, debug_span, warn};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 #[expect(
@@ -32,14 +41,22 @@ mod wire {
 }
 
 pub(super) use wire::query_service_server::QueryServiceServer;
-pub(crate) use wire::{QueryHeader, QueryReply, QueryRequest};
+pub(crate) use wire::{QueryHeader, QueryRequest, QueryResponse};
 use wire::{query_service_client::QueryServiceClient, query_service_server::QueryService};
 
+/// Tonic rejects larger messages on receipt. Check before it allocates an
+/// encode buffer.
+const MESSAGE_LIMIT: usize = 4 * 1024 * 1024;
+
+static PROPAGATOR: LazyLock<TextMapCompositePropagator> = LazyLock::new(new_propagator);
+
 pub(crate) struct Call {
+    pub(crate) span: Span,
     pub(crate) request: QueryRequest,
-    pub(crate) reply: oneshot::Sender<Result<QueryReply, Code>>,
+    pub(crate) reply: oneshot::Sender<Result<QueryResponse, Code>>,
 }
 
+/// One read guard covers lookup and enqueue so revocation cannot separate them.
 #[derive(Clone, Default)]
 pub(crate) struct Registry(Arc<RwLock<HashMap<Uuid, Assignment>>>);
 
@@ -84,9 +101,22 @@ impl Drop for Registration<'_> {
 
 #[tonic::async_trait]
 impl QueryService for Registry {
-    async fn query(&self, request: Request<QueryRequest>) -> Result<Response<QueryReply>, Status> {
+    async fn query(
+        &self,
+        request: Request<QueryRequest>,
+    ) -> Result<Response<QueryResponse>, Status> {
         let deadline = inbound_deadline(request.metadata())
             .ok_or_else(|| Status::invalid_argument("deadline"))?;
+        let span = debug_span!(
+            "query.receive",
+            otel.kind = "server",
+            rpc.system.name = "grpc",
+            rpc.method = "prosody.query.v1.QueryService/Query"
+        );
+        context_with_parent(
+            &span,
+            PROPAGATOR.extract(&MetadataExtractor::new(request.metadata())),
+        );
         let request = request.into_inner();
         let token = Uuid::from_u64_pair(request.assignment_high, request.assignment_low);
         let answer = {
@@ -101,7 +131,11 @@ impl QueryService for Registry {
             let (reply, answer) = oneshot::channel();
             owner
                 .sender
-                .try_send(Call { request, reply })
+                .try_send(Call {
+                    span,
+                    request,
+                    reply,
+                })
                 .map_err(|error| match error {
                     mpsc::error::TrySendError::Closed(_) => Status::not_found("assignment"),
                     mpsc::error::TrySendError::Full(_) => Status::resource_exhausted("query queue"),
@@ -112,6 +146,7 @@ impl QueryService for Registry {
             .await
             .map_err(|_| Status::deadline_exceeded("query"))?
             .map_err(|_| Status::unavailable("assignment"))?
+            .and_then(bounded)
             .map_err(|code| Status::new(code, code.description()))?;
         Ok(Response::new(result))
     }
@@ -133,31 +168,57 @@ impl Routes {
 
     /// Drop this future on revocation. A stale route then fails even if the
     /// same process acquires this partition again.
-    pub(crate) async fn serve(
+    pub(crate) async fn serve<C: Codec>(
         &self,
         subsystem: SubsystemName,
+        group: &str,
         topic: Topic,
         partition: Partition,
-        count: PartitionCount,
+        producer: Arc<ProsodyProducer<C>>,
         sender: mpsc::Sender<Call>,
     ) {
+        let directory = &self.network.addresses.directory;
+        let mut refresh = interval(refresh_delay(directory.ttl()));
+        // A pattern subscription learns its concrete topic only on assignment.
+        // Coalesce lookups across partitions. A broker outage need not delay
+        // ingestion.
+        let count = loop {
+            refresh.tick().await;
+            let result = self
+                .counts
+                .get_or_insert_async(&(subsystem.clone(), topic), async {
+                    let producer = producer.clone();
+                    spawn_blocking(move || {
+                        let metadata = producer
+                            .kafka_client()
+                            .fetch_metadata(Some(topic.as_ref()), METADATA_TIMEOUT)
+                            .map_err(|_| Code::Unavailable)?;
+                        partition_count(&metadata, topic.as_ref()).map_err(|_| Code::Unavailable)
+                    })
+                    .await
+                    .map_err(|_| Code::Internal)?
+                })
+                .await;
+            match result {
+                Ok(count) => break count,
+                Err(error) => warn!(%error,%topic,"Cannot get partition count for queries"),
+            }
+        };
         let registration = self.local.queries.register(Assignment {
             partition,
             count,
             sender,
         });
         let token = registration.token;
-        let directory = &self.network.addresses.directory;
         let peer = self.local.peer();
-        let mut refresh = interval(refresh_delay(directory.ttl()));
         loop {
-            refresh.tick().await;
             if let Err(error) = directory
-                .advertise(&subsystem, topic, partition, count, peer, token)
+                .advertise(&subsystem, group, topic, partition, count, (peer, token))
                 .await
             {
                 warn!(%error, %topic, %subsystem, partition, "Failed to advertise query owner");
             }
+            refresh.tick().await;
         }
     }
 
@@ -167,7 +228,7 @@ impl Routes {
         topic: Topic,
         request: &QueryRequest,
         deadline: Instant,
-    ) -> Result<QueryReply, Code> {
+    ) -> Result<QueryResponse, Code> {
         let directory = &self.network.addresses.directory;
         let count = self
             .counts
@@ -185,7 +246,8 @@ impl Routes {
         let key = (target.clone(), topic, partition);
         // A dead peer can time out every call before the client sees a status.
         // Expire the route even when the caller cancels the RPC.
-        let (peer, token) = loop {
+        let mut retried = false;
+        loop {
             let (peer, token, until) = self
                 .owners
                 .get_or_insert_async(&key, async {
@@ -199,21 +261,26 @@ impl Routes {
                         .ok_or(Code::NotFound)
                 })
                 .await?;
-            if Instant::now() < until {
-                break (peer, token);
+            if Instant::now() >= until {
+                self.owners
+                    .remove_if(&key, |(_, _, current)| *current == until);
+                continue;
             }
-            self.owners
-                .remove_if(&key, |(_, _, current)| *current == until);
-        };
-        let result = self.send(peer, token, request, deadline).await;
-        if matches!(
-            result,
-            Err(Code::Unavailable | Code::NotFound | Code::Unimplemented)
-        ) {
-            self.owners
-                .remove_if(&key, |(_, current, _)| *current == token);
+            let result = self.send(peer, token, request, deadline).await;
+            if matches!(
+                result,
+                Err(Code::Unavailable | Code::NotFound | Code::Unimplemented)
+            ) {
+                self.owners
+                    .remove_if(&key, |(_, current, _)| *current == token);
+            }
+            // Only a missing assignment proves that no handler received this
+            // call.
+            if retried || !matches!(result, Err(Code::NotFound)) {
+                return result;
+            }
+            retried = true;
         }
-        result
     }
 
     async fn send(
@@ -222,7 +289,7 @@ impl Routes {
         token: Uuid,
         query: &QueryRequest,
         deadline: Instant,
-    ) -> Result<QueryReply, Code> {
+    ) -> Result<QueryResponse, Code> {
         let route = self
             .network
             .route(peer)
@@ -239,11 +306,15 @@ impl Routes {
             .await
             .map_err(|_| Code::Unavailable)?;
         let (assignment_high, assignment_low) = token.as_u64_pair();
-        let mut request = Request::new(QueryRequest {
+        let mut request = Request::new(bounded(QueryRequest {
             assignment_high,
             assignment_low,
             ..query.clone()
-        });
+        })?);
+        PROPAGATOR.inject_context(
+            &Span::current().context(),
+            &mut MetadataInjector::new(request.metadata_mut()),
+        );
         request.set_timeout(outbound_timeout(deadline).map_err(|_| Code::DeadlineExceeded)?);
         QueryServiceClient::new(channel)
             .query(request)
@@ -253,14 +324,41 @@ impl Routes {
     }
 }
 
+fn bounded<M: Message>(message: M) -> Result<M, Code> {
+    if message.encoded_len() > MESSAGE_LIMIT {
+        return Err(Code::OutOfRange);
+    }
+    Ok(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::TEST_RUNTIME;
+    use bytes::Bytes;
     use color_eyre::Result;
     use futures::FutureExt;
     use quickcheck_macros::quickcheck;
     use std::time::Duration;
+
+    #[test]
+    fn query_wire_limit() {
+        static BODY: [u8; 4 * 1024 * 1024] = [0; 4 * 1024 * 1024];
+        // One tag byte and four length bytes precede the payload.
+        for (offset, expected) in [(5, Ok(())), (4, Err(Code::OutOfRange))] {
+            let payload = Bytes::from_static(&BODY[offset..]);
+            let request = QueryRequest {
+                payload: payload.clone(),
+                ..QueryRequest::default()
+            };
+            let response = QueryResponse {
+                payload,
+                ..QueryResponse::default()
+            };
+            assert_eq!(bounded(request).map(drop), expected, "request limit");
+            assert_eq!(bounded(response).map(drop), expected, "response limit");
+        }
+    }
 
     /// Only a live assignment accepts its keys. Dropping the RPC cancels the
     /// reply.

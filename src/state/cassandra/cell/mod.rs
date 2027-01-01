@@ -143,7 +143,14 @@ pub type CellStoreError = ResolveCellError<CassandraCellStoreError>;
 pub struct CassandraCellResources {
     pub(crate) session: CassandraSession,
     pub(crate) queries: Arc<CellQueries>,
-    cache: Option<(CacheSlot, Stripes)>,
+    source: ReadSource,
+}
+
+#[derive(Clone)]
+enum ReadSource {
+    Standalone,
+    Query(CacheSlot, Stripes),
+    QueryScan,
 }
 
 /// Counts cell, marker, and batch reads inside one store method, which no

@@ -22,6 +22,7 @@ use crate::decision::store::MemoryDecisionStore;
 use crate::loader::MessageLoader;
 use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::otel::SpanRelation;
+use crate::query::Subscriptions;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -70,6 +71,9 @@ where
     fn query_loader(&self) -> Option<KafkaLoader<C>> {
         None
     }
+
+    /// Gives pipeline queries access to the deferred timer queue.
+    fn query_timers(_queries: &Subscriptions, _timers: &Self::Timers) {}
 
     fn build_consumer_components(
         &self,

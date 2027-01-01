@@ -76,8 +76,8 @@ fn checksums_match_baseline() -> Result<()> {
             "43790b1f546d8cab1709b8760f50dae14062df20e316ec3b48a1da83b1702ac8",
         ),
         (
-            "20270101_create_query_owners.cql",
-            "404aee5425b527772c3a61e6554e05fc36bb59e7b9c320481d355635b0182d7c",
+            "20270101_create_partition_owners.cql",
+            "1c493b0a2f110ae5747464ef26e182590f20fd7e948d7d5dbd1adefce9dbb80e",
         ),
     ]
     .into();

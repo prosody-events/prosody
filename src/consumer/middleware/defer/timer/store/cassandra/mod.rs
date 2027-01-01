@@ -39,6 +39,8 @@ pub(crate) mod queries;
 
 mod ops;
 
+pub(crate) use ops::DeferredTimers;
+
 /// The `original_time`, `span`, and `tag` of a probed clustering row.
 type ProbedRow = (
     Option<CompactDateTime>,
@@ -394,6 +396,10 @@ pub struct CassandraTimerDeferStoreProvider {
 }
 
 impl CassandraTimerDeferStoreProvider {
+    pub(crate) fn reader(&self) -> DeferredTimers {
+        DeferredTimers::new(&self.store, &self.queries)
+    }
+
     /// Creates a provider with shared Cassandra resources and a shared cache
     /// of at most `cache_size` entries.
     #[must_use]

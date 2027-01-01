@@ -273,6 +273,9 @@ where
             .backend()
             .defer_providers(defer.store_cache_size, setup.consumer.timer_spans)
             .await?;
+        if let Some(queries) = &setup.deps.queries {
+            B::query_timers(queries, &timers);
+        }
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,

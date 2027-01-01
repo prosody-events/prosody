@@ -4,23 +4,25 @@ mod context;
 
 pub use context::{QueryContext, QuerySession};
 
+use crate::consumer::middleware::defer::timer::store::cassandra::DeferredTimers;
 use crate::consumer::partition::Assignment;
 use crate::high_level::{ClientHandler, MessageCodec, ResponseCodec};
 use crate::loader::KafkaLoader;
-use crate::peer::{Call, Queries, QueryReply, QueryRequest};
+use crate::peer::{Call, Queries, QueryRequest, QueryResponse};
+use crate::producer::ProsodyProducer;
 use crate::producer::transaction::Ownership;
 use crate::state::cassandra::CassandraCellResources;
 use crate::state::registry::CollectionDefRegistry;
-use crate::state_reader::PartitionCount;
 use crate::subsystem::SubsystemName;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
-use crate::{Codec, Key, Partition, SegmentId, Topic};
-use std::sync::Arc;
+use crate::{Codec, ConsumerGroup, Key, Partition, SegmentId, Topic};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tonic::Code;
+use tracing::{Instrument, warn};
 
 /// A request for one key. The owner receives it directly over gRPC.
 pub struct Query<P> {
@@ -35,21 +37,29 @@ pub struct Query<P> {
 }
 
 pub(crate) type Store = <CassandraTriggerStoreProvider as TriggerStoreProvider>::Store;
-pub(crate) type Subscriptions = mpsc::Sender<Owner>;
+#[derive(Clone)]
+pub(crate) struct Subscriptions {
+    pub(crate) tx: mpsc::Sender<Owner>,
+    /// Pipeline mode prepares this reader after state setup and before
+    /// assignment.
+    pub(crate) deferred: Arc<OnceLock<DeferredTimers>>,
+}
 
 pub(crate) struct Owner {
+    pub(crate) group: ConsumerGroup,
     pub(crate) topic: Topic,
-    pub partition: Partition,
-    pub count: PartitionCount,
-    pub segment: SegmentId,
-    pub cells: CassandraCellResources,
-    pub registry: Arc<CollectionDefRegistry>,
-    pub timers: TimerManager<Store>,
-    pub assignment: Assignment,
+    pub(crate) partition: Partition,
+    pub(crate) segment: SegmentId,
+    pub(crate) cells: CassandraCellResources,
+    pub(crate) registry: Arc<CollectionDefRegistry>,
+    pub(crate) timers: TimerManager<Store>,
+    pub(crate) deferred: Option<DeferredTimers>,
+    pub(crate) assignment: Assignment,
 }
 
 pub(crate) fn subscribe<T: ClientHandler>(
     handler: T,
+    producer: Arc<ProsodyProducer<MessageCodec<T>>>,
     loader: KafkaLoader<MessageCodec<T>>,
     routes: Queries,
     subsystem: SubsystemName,
@@ -64,6 +74,7 @@ where
             let assignment = owner.assignment.clone();
             let work = Arc::new(owner).serve(
                 handler.clone(),
+                producer.clone(),
                 loader.clone(),
                 routes.clone(),
                 subsystem.clone(),
@@ -71,13 +82,17 @@ where
             tokio::spawn(assignment.track(work));
         }
     });
-    tx
+    Subscriptions {
+        tx,
+        deferred: Arc::default(),
+    }
 }
 
 impl Owner {
     async fn serve<T: ClientHandler>(
         self: Arc<Self>,
         handler: Arc<T>,
+        producer: Arc<ProsodyProducer<MessageCodec<T>>>,
         loader: KafkaLoader<MessageCodec<T>>,
         routes: Queries,
         subsystem: SubsystemName,
@@ -85,7 +100,14 @@ impl Owner {
         T::Payload: Clone,
     {
         let (tx, mut rx) = mpsc::channel(16);
-        let serve = routes.serve(subsystem, self.topic, self.partition, self.count, tx);
+        let serve = routes.serve(
+            subsystem,
+            &self.group,
+            self.topic,
+            self.partition,
+            producer,
+            tx,
+        );
         tokio::pin!(serve);
         let mut active = JoinSet::new();
         loop {
@@ -95,14 +117,14 @@ impl Owner {
                 () = &mut serve => break,
                 _ = active.join_next(), if !active.is_empty() => (),
                 call = rx.recv(), if active.len() < 16 => {
-                    let Some(Call { request, mut reply }) = call else { break };
+                    let Some(Call { request, mut reply, span }) = call else { break };
                     let (owner, handler, loader) = (self.clone(), handler.clone(), loader.clone());
                     active.spawn(async move {
                         tokio::select! {
                             biased;
                             () = owner.assignment.revoked() => (),
                             () = reply.closed() => (),
-                            result = owner.dispatch(&*handler, loader, request) => {
+                            result = owner.dispatch(&*handler, loader, request).instrument(span) => {
                                 let _ = reply.send(result);
                             }
                         }
@@ -118,7 +140,7 @@ impl Owner {
         handler: &T,
         loader: KafkaLoader<MessageCodec<T>>,
         request: QueryRequest,
-    ) -> Result<QueryReply, Code>
+    ) -> Result<QueryResponse, Code>
     where
         T::Payload: Clone,
     {
@@ -139,11 +161,11 @@ impl Owner {
             payload,
         };
         let result = {
-            let (context, _guard) = QueryContext::new(self.clone(), query.key.clone(), loader);
+            let (context, _guard) = QueryContext::new(self, query.key.clone(), loader);
             handler.on_query(context, query).await
         };
         match result {
-            Ok(output) => Ok(QueryReply {
+            Ok(output) => Ok(QueryResponse {
                 payload: ResponseCodec::<T>::with_cached_local(|codec| {
                     codec.serialize_bytes(output)
                 })
@@ -151,10 +173,13 @@ impl Owner {
                 format: ResponseCodec::<T>::FORMAT_ID.to_owned(),
                 error: None,
             }),
-            Err(error) => Ok(QueryReply {
-                error: Some(error.to_string()),
-                ..QueryReply::default()
-            }),
+            Err(error) => {
+                warn!(%error, topic=%self.topic, partition=self.partition,"Query handler failed");
+                Ok(QueryResponse {
+                    error: Some(error.to_string()),
+                    ..QueryResponse::default()
+                })
+            }
         }
     }
 }

@@ -33,12 +33,12 @@ cassandra_queries! {
             TABLE_PEER_DIRECTORY
         ),
 
-        advertise: ("INSERT INTO $keyspace.query_owners (subsystem, topic, partition_id, \
-                     partition_count, peer_id, assignment) VALUES (?, ?, ?, ?, ?, ?) USING TTL ?"),
-        count: ("SELECT partition_count FROM $keyspace.query_owners \
+        advertise: ("INSERT INTO $keyspace.partition_owners (subsystem, topic, partition_id, \
+                     group_id, partition_count, peer_id, assignment) VALUES (?, ?, ?, ?, ?, ?, ?) USING TTL ?"),
+        count: ("SELECT partition_count FROM $keyspace.partition_owners \
                  WHERE subsystem = ? AND topic = ? LIMIT 1"),
-        owner: ("SELECT peer_id, assignment FROM $keyspace.query_owners \
-                 WHERE subsystem = ? AND topic = ? AND partition_id = ?"),
+        owner: ("SELECT peer_id, assignment FROM $keyspace.partition_owners \
+                 WHERE subsystem = ? AND topic = ? AND partition_id = ? LIMIT 2"),
 
         /// Removes one peer's row on a clean shutdown.
         remove: (
@@ -102,11 +102,11 @@ impl CassandraPeerDirectory {
     pub(in crate::peer::router) async fn advertise(
         &self,
         system: &SubsystemName,
+        group: &str,
         topic: Topic,
         partition: Partition,
         count: PartitionCount,
-        peer: PeerId,
-        assignment: Uuid,
+        (peer, assignment): (PeerId, Uuid),
     ) -> Result<(), CassandraStoreError> {
         self.store
             .execute_unpaged_discard(
@@ -115,6 +115,7 @@ impl CassandraPeerDirectory {
                     system.as_str(),
                     topic.as_ref(),
                     partition,
+                    group,
                     i32::from(count),
                     Uuid::from(peer),
                     assignment,
@@ -145,7 +146,7 @@ impl CassandraPeerDirectory {
         topic: Topic,
         partition: Partition,
     ) -> Result<Option<(PeerId, Uuid)>, CassandraStoreError> {
-        Ok(self
+        let rows = self
             .store
             .session()
             .execute_unpaged(
@@ -153,7 +154,13 @@ impl CassandraPeerDirectory {
                 (system.as_str(), topic.as_ref(), partition),
             )
             .await?
-            .into_rows_result()?
+            .into_rows_result()?;
+        // Two groups can share a subsystem. A query has no group selector.
+        if rows.rows_num() > 1 {
+            warn!(%system, %topic, partition, "Several groups own this query partition");
+            return Ok(None);
+        }
+        Ok(rows
             .maybe_first_row::<(Uuid, Uuid)>()?
             .map(|(peer, token)| (PeerId(peer), token)))
     }

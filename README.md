@@ -260,9 +260,18 @@ starts the handler for a configured subsystem. Use
 Private collections need no publication. Use
 `context.scheduled(TimerType::Application).await?` to list timers for the key.
 
-The context permits only reads. Point and batch reads share the local Fjall
-cache with ingestion. A query can observe a commit between reads, even
-for the same key. A timeout or a partition revoke can cancel the handler.
+The context permits only reads. Point and batch reads use and populate
+the same local Fjall cache as ingestion. Scans read Cassandra. Each state
+read sees committed data under the configured commit mode. Ingestion can
+commit between reads, even within one collection operation. Timer reads
+include deferred application timers. A timer change can precede the Kafka
+acknowledgement.
+
+Use one consumer group per subsystem and topic. A directory lookup rejects
+multiple groups. A cached route can still reach the previous group until
+the route expires. Each partition runs up to 16 queries and queues up to
+16 more. Excess calls return `Unavailable`. Each encoded request and reply
+has a 4 MiB limit. A timeout or partition revoke can cancel the handler.
 
 ## Keyed State
 

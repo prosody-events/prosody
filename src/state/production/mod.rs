@@ -89,18 +89,18 @@ where
         timers: &TimerManager<query::Store>,
         assignment: &Assignment,
     ) {
-        if let Some(tx) = &self.queries
-            && let Some(count) = self.routes.count(topic)
-        {
-            let _ = tx
+        if let Some(queries) = &self.queries {
+            let _ = queries
+                .tx
                 .send(query::Owner {
+                    group: self.sends.group.clone(),
                     topic,
                     partition,
-                    count,
                     segment: partition_segment_id(topic, partition, &self.sends.group),
                     cells: cells.query_cells(),
                     registry: self.sends.registry.clone(),
                     timers: timers.clone(),
+                    deferred: queries.deferred.get().cloned(),
                     assignment: assignment.clone(),
                 })
                 .await;

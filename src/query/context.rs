@@ -1,20 +1,22 @@
 //! Read-only access to one key on the partition owner.
 
 use super::Owner;
+use crate::consumer::middleware::defer::timer::context::merged_times;
 use crate::loader::KafkaLoader;
+use crate::producer::transaction::Ownership;
 use crate::state::cassandra::CassandraCellResources;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::collection::{StateSession, sealed};
 use crate::state::descriptor::{Registered, StateDescriptor, StructuralIdentity};
-use crate::state::registry::CollectionDef;
+use crate::state::registry::{CollectionDef, CollectionDefRegistry};
 use crate::state::store::{Answers, ReadBatch};
 use crate::state::{CollectionId, StateAccessError, StateKey, StateName, StateType};
 use crate::state_reader::CommittedCellSource;
 use crate::timers::{CompactDateTime, TimerType};
 use crate::{Codec, JsonCodec, Key};
 use educe::Educe;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryFutureExt};
 use std::sync::{Arc, Weak};
 use tokio::task::coop::cooperative;
 
@@ -27,8 +29,10 @@ pub struct QueryContext<C: Codec = JsonCodec>(QuerySession<C>);
 #[derive(Educe)]
 #[educe(Clone(bound()))]
 pub struct QuerySession<C: Codec = JsonCodec> {
-    owner: Arc<Owner>,
-    key: Key,
+    /// An expired handle must never keep the partition cache or timers alive.
+    owner: Weak<Owner>,
+    registry: Arc<CollectionDefRegistry>,
+    state_key: StateKey,
     loader: KafkaLoader<C>,
     /// Only the dispatcher holds a strong reference. No handle extends the
     /// call.
@@ -36,12 +40,13 @@ pub struct QuerySession<C: Codec = JsonCodec> {
 }
 
 impl<C: Codec> QueryContext<C> {
-    pub(crate) fn new(owner: Arc<Owner>, key: Key, loader: KafkaLoader<C>) -> (Self, Arc<()>) {
+    pub(crate) fn new(owner: &Arc<Owner>, key: Key, loader: KafkaLoader<C>) -> (Self, Arc<()>) {
         let guard = Arc::new(());
         (
             Self(QuerySession {
-                owner,
-                key,
+                owner: Arc::downgrade(owner),
+                registry: owner.registry.clone(),
+                state_key: StateKey::new(owner.segment, key),
                 loader,
                 scope: Arc::downgrade(&guard),
             }),
@@ -62,6 +67,7 @@ impl<C: Codec> QueryContext<C> {
     }
 
     /// Returns scheduled times for this key in ascending order.
+    /// Pipeline queries include deferred application timers.
     ///
     /// # Errors
     ///
@@ -70,35 +76,43 @@ impl<C: Codec> QueryContext<C> {
         &self,
         timer_type: TimerType,
     ) -> Result<Vec<CompactDateTime>, StateAccessError> {
-        self.0.check()?;
-        self.0
-            .owner
+        let owner = self.0.owner()?;
+        let key = &self.0.state_key.key;
+        let active = owner
             .timers
-            .scheduled_times(&self.0.key, timer_type)
-            .await
-            .map_err(|e| StateAccessError::store(&e))
+            .query_times(key, timer_type)
+            .map_err(|e| StateAccessError::store(&e));
+        let times = if let (TimerType::Application, Some(reader)) = (timer_type, &owner.deferred) {
+            let deferred = reader
+                .clone()
+                .times(owner.segment, key)
+                .map_err(|e| StateAccessError::store(&e));
+            let (active, deferred) = tokio::try_join!(active, deferred)?;
+            merged_times(active, deferred, None)
+        } else {
+            active.await?
+        };
+        self.0.check(&owner)?;
+        Ok(times)
     }
 }
 
 impl<C: Codec> QuerySession<C> {
-    fn check(&self) -> Result<(), StateAccessError> {
-        if self.scope.strong_count() == 0 {
+    fn owner(&self) -> Result<Arc<Owner>, StateAccessError> {
+        let owner = self.owner.upgrade().ok_or(StateAccessError::Terminated)?;
+        self.check(&owner)?;
+        Ok(owner)
+    }
+
+    fn check(&self, owner: &Owner) -> Result<(), StateAccessError> {
+        if self.scope.strong_count() == 0 || !owner.assignment.owned() {
             return Err(StateAccessError::Terminated);
         }
         Ok(())
     }
 
-    fn id(
-        &self,
-        state_type: StateType,
-        name: &StateName,
-    ) -> Result<CollectionId, StateAccessError> {
-        self.check()?;
-        Ok(CollectionId::new(
-            StateKey::new(self.owner.segment, self.key.clone()),
-            state_type,
-            name.clone(),
-        ))
+    fn id(&self, state_type: StateType, name: &StateName) -> CollectionId {
+        CollectionId::new(self.state_key.clone(), state_type, name.clone())
     }
 }
 
@@ -124,15 +138,14 @@ impl<C: Codec> sealed::ReadEngine<Self> for QuerySession<C> {
         state_type: StateType,
         identity: &StructuralIdentity,
     ) -> Result<StateName, StateAccessError> {
-        session.check()?;
+        session.owner()?;
         session
-            .owner
             .registry
             .verify_state_registration(name, state_type, identity)
     }
 
     fn collection_def(session: &Self, state_type: StateType, name: &StateName) -> CollectionDef {
-        session.owner.registry.def_for(state_type, name)
+        session.registry.def_for(state_type, name)
     }
 
     async fn begin_read(_: &Self) {}
@@ -142,7 +155,7 @@ impl<C: Codec> sealed::ReadEngine<Self> for QuerySession<C> {
     async fn resume(_: &Self, (): &()) {}
 
     fn fence(session: &Self) -> Result<(), StateAccessError> {
-        session.check()
+        session.owner().map(drop)
     }
 }
 
@@ -157,9 +170,13 @@ where
         name: &StateName,
         cell: CellRef<'_>,
     ) -> Result<Option<P::Payload>, StateAccessError> {
-        CommittedCellSource::<P>::load(&session.owner.cells, &session.id(state_type, name)?, cell)
-            .await
-            .map_err(|e| StateAccessError::store(&e))
+        let owner = session.owner()?;
+        let value =
+            CommittedCellSource::<P>::load(&owner.cells, &session.id(state_type, name), cell)
+                .await
+                .map_err(|e| StateAccessError::store(&e))?;
+        session.check(&owner)?;
+        Ok(value)
     }
 
     async fn read_batch(
@@ -170,14 +187,17 @@ where
         section: Section,
         batch: &ReadBatch<'_>,
     ) -> Result<Answers<Option<P::Payload>>, StateAccessError> {
-        CommittedCellSource::<P>::load_many(
-            &session.owner.cells,
-            &session.id(state_type, name)?,
+        let owner = session.owner()?;
+        let values = CommittedCellSource::<P>::load_many(
+            &owner.cells,
+            &session.id(state_type, name),
             section,
             batch,
         )
         .await
-        .map_err(|e| StateAccessError::store(&e))
+        .map_err(|e| StateAccessError::store(&e))?;
+        session.check(&owner)?;
+        Ok(values)
     }
 
     fn page<'a>(
@@ -189,11 +209,13 @@ where
     ) -> impl Stream<Item = Result<(CellKey, P::Payload), StateAccessError>> + Send + use<'a, C, P>
     {
         async_stream::try_stream! {
-            let id = session.id(state_type, name)?;
-            let rows = CommittedCellSource::<P>::scan(&session.owner.cells, &id, scan);
+            let cells = session.owner()?.cells.detached();
+            let id = session.id(state_type, name);
+            let rows = CommittedCellSource::<P>::scan(&cells, &id, scan);
             futures::pin_mut!(rows);
             while let Some(row) = cooperative(rows.next()).await {
                 yield row.map_err(|error| StateAccessError::store(&error))?;
+                session.owner()?;
             }
         }
     }

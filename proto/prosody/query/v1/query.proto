@@ -2,7 +2,7 @@ syntax = "proto3";
 package prosody.query.v1;
 
 service QueryService {
-  rpc Query(QueryRequest) returns (QueryReply);
+  rpc Query(QueryRequest) returns (QueryResponse);
 }
 
 message QueryHeader {
@@ -19,7 +19,7 @@ message QueryRequest {
   bytes payload = 5;
 }
 
-message QueryReply {
+message QueryResponse {
   string format = 1;
   bytes payload = 2;
   optional string error = 3;

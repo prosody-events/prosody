@@ -4,7 +4,7 @@ use super::{
     Arc, CassandraCellResources, CassandraCellStoreError, CassandraSession, CellKey, CellQueries,
     CollectionId, Scan, Section, Stream, TryStreamExt, distinct, pin_mut, try_stream,
 };
-use super::{CassandraStore, Committed, ttl_seconds_to_duration};
+use super::{CassandraStore, Committed, ReadSource, ttl_seconds_to_duration};
 use crate::state::cached::{Cached, expiry_at, warn_skip};
 use crate::state::cell::resolve_outside;
 use crate::state::cell_key::CellRef;
@@ -14,7 +14,6 @@ use crate::state::resolve::sibling_committed;
 use crate::state::store::{Answers, CellBuffer, ReadBatch};
 use crate::state_reader::{CellSource, CommittedCellSource};
 use futures::try_join;
-use std::convert::identity;
 use std::future::ready;
 
 impl Cached<CassandraStore> {
@@ -23,7 +22,7 @@ impl Cached<CassandraStore> {
         CassandraCellResources {
             session: self.lower.session.clone(),
             queries: self.lower.queries.clone(),
-            cache: Some((self.slot.clone(), self.stripes.clone())),
+            source: ReadSource::Query(self.slot.clone(), self.stripes.clone()),
         }
     }
 }
@@ -35,7 +34,16 @@ impl CassandraCellResources {
         Self {
             session,
             queries,
-            cache: None,
+            source: ReadSource::Standalone,
+        }
+    }
+
+    /// Query scans can outlive the assignment. Never retain its keyspace.
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            session: self.session.clone(),
+            queries: self.queries.clone(),
+            source: ReadSource::QueryScan,
         }
     }
 
@@ -62,7 +70,9 @@ impl CassandraCellResources {
     }
 
     fn probe(&self, id: &CollectionId) -> Option<(&FjallCellCache, Option<Fill>, u64)> {
-        let (slot, stripes) = self.cache.as_ref()?;
+        let ReadSource::Query(slot, stripes) = &self.source else {
+            return None;
+        };
         let cache = slot.active()?;
         Some((cache, stripes.probe(id), cache.clock().now_ms()))
     }
@@ -74,10 +84,11 @@ impl CassandraCellResources {
     ) -> Result<(ReaderEvidence, T), CassandraCellStoreError> {
         // A promotion can clear a cell and remove its marker. Owner queries
         // must read the evidence before the cell to observe that clear.
-        if self.cache.is_some() {
-            Ok((self.reader_evidence(id).await?, rows.await?))
-        } else {
-            try_join!(self.reader_evidence(id), rows)
+        match self.source {
+            ReadSource::Standalone => try_join!(self.reader_evidence(id), rows),
+            ReadSource::Query(..) | ReadSource::QueryScan => {
+                Ok((self.reader_evidence(id).await?, rows.await?))
+            }
         }
     }
 
@@ -123,51 +134,38 @@ impl CassandraCellResources {
         section: Section,
         batch: &ReadBatch<'_>,
     ) -> Result<Answers<Option<P::Payload>>, CassandraCellStoreError> {
+        // Never combine a cache hit with a row from a later commit.
+        let mut fill = None;
         if let Some((cache, ticket, now)) = self.probe(id) {
             match cache.get_batch::<P>(id, section, batch).await {
                 Ok(probes) => {
-                    let mut probes = probes.into_iter();
-                    let fill = ticket.map(|ticket| (cache, ticket, now));
-                    return batch
-                        .merge(
-                            |_| match probes.next() {
-                                Some(CacheRead::Hit((value, _))) => Some(value.into_inner()),
-                                _ => None,
-                            },
-                            |misses| async move {
-                                self.fetch_many::<P>(id, section, &misses, fill).await
-                            },
-                            identity,
-                        )
-                        .await;
+                    if let Ok(hits) = probes.try_map(|probe| match probe {
+                        CacheRead::Hit((value, _)) => Ok(value.get().cloned()),
+                        _ => Err(()),
+                    }) {
+                        return Ok(hits);
+                    }
+                    fill = ticket.map(|ticket| (cache, ticket, now, probes));
                 }
                 Err(error) => warn_skip("read batch", &error),
             }
         }
-        self.fetch_many::<P>(id, section, batch, None).await
-    }
-
-    async fn fetch_many<P: CassandraProjection>(
-        &self,
-        id: &CollectionId,
-        section: Section,
-        batch: &ReadBatch<'_>,
-        fill: Option<(&FjallCellCache, Fill, u64)>,
-    ) -> Result<Answers<Option<P::Payload>>, CassandraCellStoreError> {
         let coordinates = distinct(batch);
         let rows = fetch_batch::<P>(&self.session, &self.queries, id, section, &coordinates);
         let (evidence, mut rows) = self.projected(id, rows).await?;
         let mut missing =
             CellBuffer::with_capacity(if fill.is_some() { coordinates.len() } else { 0 });
         let answers = batch
-            .read(|coordinate| {
+            .read(|index, coordinate| {
                 let key = CellRef {
                     section,
                     coordinate,
                 };
                 let answer = project::<P>(take_row(&mut rows, coordinate), key, &evidence).map(
                     |(value, ttl)| {
-                        if let Some((_, _, now)) = &fill {
+                        if let Some((_, _, now, probes)) = &fill
+                            && !matches!(probes[index], CacheRead::Hit(_))
+                        {
                             missing.push((
                                 key,
                                 Committed::new(value.clone()),
@@ -180,7 +178,7 @@ impl CassandraCellResources {
                 ready(answer)
             })
             .await?;
-        if let Some((cache, ticket, _)) = fill
+        if let Some((cache, ticket, ..)) = fill
             && evidence.state.staged.is_none()
             && let Err(error) = cache.put_batch::<P>(id, missing, Some(ticket)).await
         {

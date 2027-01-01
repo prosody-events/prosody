@@ -1,20 +1,16 @@
 //! Cassandra client construction and owner queries.
 
 use super::{
-    CassandraClientBackend, ConsumerBuilders, HighLevelClientError, Mode,
-    construction::new_with_backend,
-};
-use super::{
-    CassandraHighLevelClient, ClientHandler, MessageCodec, MessageCodecError, RequestError,
-    ResponseCodec, SubsystemName, SubsystemOutcomes,
+    CassandraClientBackend, CassandraHighLevelClient, ClientHandler, ConsumerBuilders,
+    HighLevelClientError, MessageCodec, MessageCodecError, Mode, RequestError, ResponseCodec,
+    SubsystemName, SubsystemOutcomes, construction::new_with_backend,
 };
 use crate::peer::requester::{decode_success, validate_header};
 use crate::peer::response::headers::RequestDeadline;
-use crate::peer::{QueryHeader, QueryReply, QueryRequest, ResponseError};
+use crate::peer::{QueryHeader, QueryRequest, QueryResponse, ResponseError};
 use crate::producer::ProducerError;
-use crate::{Codec, EventIdentity, Topic};
 use crate::{
-    KafkaCluster,
+    Codec, EventIdentity, KafkaCluster, Topic,
     cassandra::{CassandraStore, config::CassandraConfiguration},
     producer::ProducerConfigurationBuilder,
     state_reader::StateReaderError,
@@ -66,6 +62,7 @@ where
     ///
     /// Returns [`RequestError`] for invalid arguments or a payload that fails
     /// to encode.
+    #[tracing::instrument(skip_all, fields(%topic, targets = subsystems.len()), err)]
     pub async fn query<'a, H>(
         &self,
         headers: H,
@@ -142,14 +139,14 @@ where
 
 fn query_error(code: Code) -> ResponseError {
     match code {
-        Code::DeadlineExceeded => ResponseError::Timeout,
+        Code::Cancelled | Code::DeadlineExceeded => ResponseError::Timeout,
         Code::FailedPrecondition => ResponseError::FormatMismatch,
         Code::InvalidArgument => ResponseError::Malformed,
         _ => ResponseError::Unavailable,
     }
 }
 
-fn decode<R: Codec>(reply: QueryReply) -> Result<R::Payload, ResponseError> {
+fn decode<R: Codec>(reply: QueryResponse) -> Result<R::Payload, ResponseError> {
     if let Some(message) = reply.error {
         return Err(ResponseError::Handler { message });
     }

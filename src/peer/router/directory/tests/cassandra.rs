@@ -3,9 +3,12 @@ use super::suite::{
     run_idempotent_deregister_case, run_long_label_case,
 };
 use super::support::{cassandra_directory, finish, registration};
+use crate::Topic;
 use crate::cassandra::{MAX_CASSANDRA_TTL_SECS, TABLE_PEER_DIRECTORY};
 use crate::peer::router::PeerId;
 use crate::peer::router::directory::{PeerDirectory, RegistrationTtl};
+use crate::state_reader::PartitionCount;
+use crate::subsystem::SubsystemName;
 use crate::test_util::{TEST_KEYSPACE, TEST_RUNTIME, integration_test_count, test_cassandra_store};
 use crate::tracing::init_test_logging;
 use color_eyre::Result;
@@ -36,6 +39,28 @@ fn prop_cassandra_directory_matches_the_model() {
     QuickCheck::new()
         .tests(integration_test_count(10))
         .quickcheck(property as fn(DirectoryTrace) -> TestResult);
+}
+
+/// A replacement within a group is unambiguous. A second group is not.
+#[test]
+fn ambiguous_query_owners() -> Result<()> {
+    TEST_RUNTIME.block_on(async {
+        let directory = cassandra_directory(STABLE_LEASE).await?;
+        let name = SubsystemName::try_new(Uuid::new_v4().to_string())?;
+        let topic = Topic::from("queries");
+        for (group, ambiguous) in [("one", false), ("one", false), ("two", true)] {
+            let owner = (PeerId::new(), Uuid::new_v4());
+            directory
+                .advertise(&name, group, topic, 0, PartitionCount::MIN, owner)
+                .await?;
+            assert_eq!(
+                directory.owner(&name, topic, 0).await?,
+                (!ambiguous).then_some(owner),
+                "wrong owner after group {group}"
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Cassandra preserves long labels.

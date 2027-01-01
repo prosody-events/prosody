@@ -325,6 +325,7 @@ where
             {
                 shared.queries = Some(query::subscribe(
                     handler.clone(),
+                    self.producer.outbox(),
                     loader,
                     routes,
                     subsystem.clone(),

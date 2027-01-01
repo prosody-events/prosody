@@ -173,8 +173,10 @@ impl KeyedStateInputs {
         })
     }
 
-    /// Fetches counts once for literal topics that serve queries or publish
-    /// state.
+    /// The routes for a Cassandra arm. A consumer with a published collection
+    /// reads the partition count of each subscribed topic from broker
+    /// metadata. This call fetches it once. Otherwise this call fetches
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -184,14 +186,9 @@ impl KeyedStateInputs {
         &self,
         store: CassandraPublicationStore,
     ) -> Result<Routes<CassandraPublicationStore>, ConsumerError> {
-        let counts = if self.registry.has_published() || self.queries.is_some() {
-            let topics = self
-                .topics
-                .iter()
-                .copied()
-                .filter(|topic| !topic.starts_with('^'))
-                .collect();
-            fetch_counts(self.kafka.clone(), topics).await?
+        // Only published collections need counts.
+        let counts = if self.registry.has_published() {
+            fetch_counts(self.kafka.clone(), self.topics.clone()).await?
         } else {
             Vec::new()
         };
@@ -288,7 +285,10 @@ async fn fetch_counts(
 /// The partition count that broker metadata reports for `topic`: the number
 /// of partitions it lists. A partition without a leader still counts, because
 /// the broker lists it.
-fn partition_count(metadata: &Metadata, topic: &str) -> Result<PartitionCount, RoutingError> {
+pub(crate) fn partition_count(
+    metadata: &Metadata,
+    topic: &str,
+) -> Result<PartitionCount, RoutingError> {
     let broker = |code| RoutingError::Broker(topic.to_owned(), code);
     let entry = metadata
         .topics()
