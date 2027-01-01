@@ -165,10 +165,21 @@ pub(super) async fn unanswered_call() -> Result<()> {
     unanswered_call_with_registry(registry()).await
 }
 
-/// Drives one unanswered call through `registry`.
+/// Drive a query and a request to their deadlines through the same requester.
 pub(super) async fn unanswered_call_with_registry(registry: Arc<PendingRegistry>) -> Result<()> {
     let requester = requester(registry)?;
     let awaited = names(&[SUBSYSTEM])?;
+    let expired = requester
+        .query(
+            [],
+            Topic::from(TOPIC),
+            KEY,
+            RequestPayload,
+            &awaited,
+            Duration::ZERO,
+        )
+        .await?;
+    ensure!(expired.get(&awaited[0]) == Some(&Err(ResponseError::Timeout)));
     let results = requester
         .request::<_, u32>(
             empty(),

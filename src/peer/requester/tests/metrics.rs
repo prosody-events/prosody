@@ -60,6 +60,10 @@ async fn an_unanswered_call_records_its_wait_as_answered_by_nobody() -> Result<(
     let metrics = GlobalMetrics::install();
     unanswered_call_with_registry(PendingRegistry::with_metrics(metrics.metrics())).await?;
     ensure!(
+        metrics.points("prosody.query.duration")?
+            == vec![(label("prosody.request.outcome", "none"), 1)]
+    );
+    ensure!(
         metrics.points(LATENCY)? == vec![(label("prosody.request.outcome", "none"), 1)],
         "the call must record one wait under the answers it got: {:?}",
         metrics.points(LATENCY)?

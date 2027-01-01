@@ -326,6 +326,12 @@ fn owner_fills_survive_writes() {
             assert!(write.confirm(ready(Err::<(), _>(()))).await.is_err());
             drop(write);
             assert!(cached.stripes.probe(id).is_none());
+            assert!(cached.stripes.uncertain(id));
+            cache.delete_batch(id, [key.as_ref()]).await?;
+            CellRead::<Values>::read(&cached, id, key.as_ref()).await?;
+            assert!(
+                matches!(cache.get::<Values>(id, key.as_ref()).await?, CacheRead::Hit((hit, _)) if hit.get() == Some(&value))
+            );
         }
         Ok(true)
     }

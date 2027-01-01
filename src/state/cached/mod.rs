@@ -9,8 +9,8 @@
 //! - **KV1 — a hit is current.** Each hit equals the requested committed
 //!   projection. A failed required removal disables the cache.
 //! - **KV2 — a miss is unknown.** A miss reads durable storage. A fill can
-//!   cache absence. A direct write with an unknown outcome stops fills on that
-//!   stripe until reassignment.
+//!   cache absence. After an uncertain direct write, queries bypass the cache
+//!   on that stripe until reassignment.
 //! - **KV3 — scans bypass the cache.** A scan uses durable storage and does not
 //!   change the cache.
 //! - **KV4 — a fill cannot overwrite a newer write.** Per-key dispatch and the

@@ -57,6 +57,14 @@ impl Stripes {
         })
     }
 
+    /// A query must bypass the cache after an uncertain direct write.
+    /// Ingestion still owns its key and can fill the cache as usual.
+    pub(crate) fn uncertain(&self, id: &CollectionId) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|stripes| stripes[index(id)].uncertain.load(Ordering::Acquire))
+    }
+
     pub(crate) fn probe(&self, id: &CollectionId) -> Option<Fill> {
         let index = index(id);
         let stripes = self.0.as_ref()?;
@@ -73,12 +81,11 @@ impl Stripes {
 
 impl Write<'_> {
     pub(crate) fn can_fill(&self, before: Option<u64>) -> bool {
-        !self.stripe.uncertain.load(Ordering::Acquire)
-            && Some(self.stripe.query_fills.load(Ordering::Acquire)) == before
+        Some(self.stripe.query_fills.load(Ordering::Acquire)) == before
     }
 
     /// A cancelled or failed direct write can still reach Cassandra.
-    /// An unrelated write cannot resolve that uncertainty. Stop fills on
+    /// An unrelated write cannot resolve that uncertainty. Stop query fills on
     /// this stripe until the next assignment.
     pub(crate) async fn confirm<T, E>(
         &mut self,

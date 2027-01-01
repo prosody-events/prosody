@@ -76,6 +76,9 @@ impl CassandraCellResources {
         // A write that disables the cache must invalidate this fill or
         // finish before we check the slot.
         let fill = stripes.probe(id);
+        if fill.is_none() && stripes.uncertain(id) {
+            return None;
+        }
         let cache = slot.active()?;
         Some((cache, fill, cache.clock().now_ms()))
     }

@@ -112,51 +112,54 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
         H::IntoIter: ExactSizeIterator + Send,
     {
         let started = Instant::now();
-        let deadline = started
-            .checked_add(timeout)
-            .ok_or(RequestError::DeadlineOutOfRange)?;
-        if key.is_empty() {
-            return Err(RequestError::EmptyKey);
-        }
-        self.registry.check_admission(subsystems)?;
-        let mut results = SubsystemOutcomes::with_capacity(subsystems.len());
-        for name in subsystems {
-            if results
-                .insert(name.clone(), Err(ResponseError::Timeout))
-                .is_some()
-            {
-                return Err(RequestError::DuplicateSubsystem { name: name.clone() });
+        let collected = async {
+            let deadline = started
+                .checked_add(timeout)
+                .ok_or(RequestError::DeadlineOutOfRange)?;
+            if key.is_empty() {
+                return Err(RequestError::EmptyKey);
             }
-        }
-
-        let headers = headers.into_iter();
-        let mut fields = Vec::with_capacity(headers.len());
-        for (name, value) in headers {
-            validate_header(name)?;
-            fields.push(QueryHeader {
-                name: name.to_owned(),
-                value: value.to_owned(),
-            });
-        }
-        let request = &QueryRequest {
-            key: key.to_owned(),
-            headers: fields,
-            format: Bytes::from_static(C::FORMAT_ID.as_bytes()),
-            payload: C::with_cached_local(|codec| codec.serialize_bytes(payload))
-                .map_err(ProducerError::Serialization)?,
-            ..QueryRequest::default()
-        };
-
-        if Instant::now() < deadline {
-            if let Some(routes) = &self.queries {
-                collect::queries::<R>(routes, topic, request, deadline, &mut results).await;
-            } else {
-                for result in results.values_mut() {
-                    *result = Err(ResponseError::Unavailable);
+            self.registry.check_admission(subsystems)?;
+            let mut results = SubsystemOutcomes::with_capacity(subsystems.len());
+            for name in subsystems {
+                if results
+                    .insert(name.clone(), Err(ResponseError::Timeout))
+                    .is_some()
+                {
+                    return Err(RequestError::DuplicateSubsystem { name: name.clone() });
                 }
             }
+
+            let headers = headers.into_iter();
+            let mut fields = Vec::with_capacity(headers.len());
+            for (name, value) in headers {
+                validate_header(name)?;
+                fields.push(QueryHeader {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                });
+            }
+            let request = &QueryRequest {
+                key: key.to_owned(),
+                headers: fields,
+                format: Bytes::from_static(C::FORMAT_ID.as_bytes()),
+                payload: C::with_cached_local(|codec| codec.serialize_bytes(payload))
+                    .map_err(ProducerError::Serialization)?,
+                ..QueryRequest::default()
+            };
+
+            if Instant::now() < deadline {
+                if let Some(routes) = &self.queries {
+                    collect::queries::<R>(routes, topic, request, deadline, &mut results).await;
+                } else {
+                    for result in results.values_mut() {
+                        *result = Err(ResponseError::Unavailable);
+                    }
+                }
+            }
+            Ok(results)
         }
-        let collected = Ok(results);
+        .await;
         telemetry::record(&self.registry.metrics().query_latency, started, &collected);
         collected
     }

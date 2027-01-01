@@ -31,6 +31,10 @@ fn one_call_opens_a_client_span_naming_its_request_and_its_answers() -> Result<(
     let spans = captured_spans(|| outcome = run_unanswered_call());
     outcome?;
 
+    let query = named(&spans, "query")?;
+    ensure!(query.span_kind == SpanKind::Client);
+    ensure!(span_attribute(query, "key")?.as_str() == KEY);
+    ensure!(span_attribute(query, "responses.missing")?.as_str() == SUBSYSTEM);
     let span = named(&spans, CALL)?;
     ensure!(
         span.span_kind == SpanKind::Client,
