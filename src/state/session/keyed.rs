@@ -303,7 +303,7 @@ where
         let id = self.id_for(state_type, name);
         let layer = self.writes();
         match value {
-            Some(bytes) => layer.set_owned(&id, cell, bytes),
+            Some(bytes) => layer.set(&id, cell, &bytes),
             None => layer.clear(&id, cell),
         }
     }

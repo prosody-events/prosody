@@ -8,6 +8,7 @@ use crate::state::tests::support::fresh_collection;
 use color_eyre::eyre::Result;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ptr;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -44,16 +45,71 @@ fn lookup_after_remove_returns_none_without_spinning() -> Result<()> {
         section: Section::new(0),
         coordinate: Coordinate::empty(),
     };
-    store.set_owned(&c, &cell, Bytes::from_static(b"x"));
+    store.set(&c, &cell, &Bytes::from_static(b"x"));
     assert!(store.lookup(&c, cell.as_ref()).is_some());
     store.remove_collection(&c);
     assert!(store.lookup(&c, cell.as_ref()).is_none());
     // Re-set after the drain must be visible again (no stale tombstone).
-    store.set_owned(&c, &cell, Bytes::from_static(b"y"));
+    store.set(&c, &cell, &Bytes::from_static(b"y"));
     assert_eq!(
         store.lookup(&c, cell.as_ref()),
         Some(DirtyVal::Set(Bytes::from_static(b"y")))
     );
+    Ok(())
+}
+
+/// Invariant: every copy of a buffered key or value shares one reference count.
+///
+/// A full leaf of the tree splits by a bitwise copy of its entries. A guard
+/// keeps the old leaf readable, so two copies of one entry then exist.
+///
+/// The test keeps references to the old leaf across the splits. While a clone
+/// from the new leaf is alive, no old copy can be the only owner.
+///
+/// Falsify: take `bytes` by value in [`Layer::set`], or `cell` by value in
+/// [`dirty_key`], and store it with no clone.
+#[test]
+fn split_leaf_copies_share_one_reference_count() -> Result<()> {
+    let store = DirtyStore::new();
+    let c = fresh_collection("c")?;
+    let cell = |index: u8| CellKey {
+        section: Section::new(0),
+        coordinate: Coordinate::from_bytes(vec![index]),
+    };
+    let base = store.base();
+    let set = |index: u8| base.set(&c, &cell(index), &vec![index].into());
+
+    // Insert the held cells first: only a lower key makes a full ordered leaf split.
+    let (held, rest) = (56..64, 0..56);
+    held.clone().for_each(set);
+    let guard = Guard::new();
+    let entries = &base.entries;
+    let old: Vec<_> = held
+        .clone()
+        .filter_map(|index| entries.peek_entry(&DirtyRef(&c, cell(index).as_ref()), &guard))
+        .collect();
+    assert_eq!(old.len(), held.len());
+    rest.for_each(set);
+
+    let mut moved = 0_usize;
+    for (index, (old_key, old_value)) in held.zip(old) {
+        let current = entries.peek_entry(&DirtyRef(&c, cell(index).as_ref()), &guard);
+        moved += usize::from(current.is_some_and(|(_, value)| !ptr::eq(value, old_value)));
+        let clone = current.map(|(key, value)| (key.cell.clone(), value.clone()));
+        assert_eq!(
+            clone.as_ref().map(|(cell, value)| (cell, value)),
+            Some((&old_key.cell, old_value))
+        );
+        assert!(
+            !old_key.cell.coordinate.is_unique(),
+            "the old key of cell {index} does not count the clone"
+        );
+        assert!(
+            matches!(old_value, DirtyVal::Set(bytes) if !bytes.is_unique()),
+            "the old value of cell {index} does not count the clone"
+        );
+    }
+    assert!(moved > 0, "no split moved a held cell");
     Ok(())
 }
 
@@ -75,13 +131,13 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
     let c = fresh_collection("c")?;
 
     // A single meta cell in the lower section, like a deque's head/tail bounds.
-    store.set_owned(
+    store.set(
         &c,
         &CellKey {
             section: Section::new(0),
             coordinate: Coordinate::empty(),
         },
-        Bytes::from_static(b"meta"),
+        &Bytes::from_static(b"meta"),
     );
 
     // Entry cells in the upper section spanning the i64 sign boundary, inserted
@@ -96,13 +152,13 @@ fn section_snapshot_returns_whole_section_beside_a_lower_section() -> Result<()>
         indices.push(-step - 1);
     }
     for &index in &indices {
-        store.set_owned(
+        store.set(
             &c,
             &CellKey {
                 section: Section::new(1),
                 coordinate: I64KeyCodec::encode(&index),
             },
-            Bytes::from_static(b"e"),
+            &Bytes::from_static(b"e"),
         );
     }
 
@@ -161,7 +217,7 @@ fn clear_section_keeps_sibling_section_ranges() -> Result<()> {
     for &(section, coord, value) in ops {
         let cell = cell(section, coord);
         match value {
-            Some(byte) => store.set_owned(&c, &cell, Bytes::copy_from_slice(&[byte])),
+            Some(byte) => store.set(&c, &cell, &Bytes::copy_from_slice(&[byte])),
             None => store.clear(&c, &cell),
         }
     }

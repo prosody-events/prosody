@@ -135,7 +135,7 @@ where
     for op in trace.ops {
         match op {
             OverlayOp::BufferSet(s, c, b) => {
-                base.set_owned(&id, &cell_in(s, c), bytes(b));
+                base.set(&id, &cell_in(s, c), &bytes(b));
                 model.dirty.insert((s, c), Some(bytes(b)));
             }
             OverlayOp::BufferClear(s, c) => {
@@ -271,7 +271,7 @@ pub(crate) async fn run_overlay_precedence_pin<S: CellStore>(
     // An unsettled dirty section-clear, then a dirty `Set` repopulating coord 5.
     let base = overlay.dirty().base();
     base.clear_section(&id, SECTIONS[0]);
-    base.set_owned(&id, &cell_in(0, 5), bytes(7));
+    base.set(&id, &cell_in(0, 5), &bytes(7));
     let batch = batch_of([5, 5])?;
     let got = overlay
         .get_many::<Values>(&id, SECTIONS[0], &batch.as_ref())

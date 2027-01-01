@@ -307,7 +307,7 @@ fn run_dirty_trace(DirtyTrace(ops): DirtyTrace) -> Result<()> {
             DirtyOp::Set(on_call, key, coll, section, coord, value) => {
                 let id = &ids[key as usize][coll as usize];
                 let bytes = Bytes::copy_from_slice(&[value]);
-                layer(on_call).set_owned(id, &pool_cell(section, coord), bytes.clone());
+                layer(on_call).set(id, &pool_cell(section, coord), &bytes);
                 let set = DirtyVal::Set(bytes);
                 model
                     .layer(on_call)

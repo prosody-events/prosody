@@ -63,7 +63,7 @@ async fn check(
             coordinate: Coordinate::from_bytes(vec![coordinate]),
         };
         match value {
-            Some(byte) => base.set_owned(&id, &cell, Bytes::copy_from_slice(&[byte])),
+            Some(byte) => base.set(&id, &cell, &Bytes::copy_from_slice(&[byte])),
             None => base.clear(&id, &cell),
         }
         model.insert(coordinate, value);

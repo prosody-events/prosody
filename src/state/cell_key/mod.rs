@@ -84,6 +84,12 @@ impl Coordinate {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// Whether no other counted handle shares these bytes.
+    #[cfg(test)]
+    pub(in crate::state) fn is_unique(&self) -> bool {
+        self.0.is_unique()
+    }
 }
 
 impl AsRef<[u8]> for Coordinate {
