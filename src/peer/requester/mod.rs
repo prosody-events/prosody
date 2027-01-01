@@ -4,6 +4,7 @@ mod collect;
 pub(crate) mod registry;
 
 use self::collect::collect;
+pub(crate) use self::collect::decode_success;
 use self::registry::PendingRegistry;
 use crate::peer::response::RequestId;
 use crate::peer::response::headers::{
@@ -48,6 +49,9 @@ pub type SubsystemOutcomes<T> = HashMap<SubsystemName, Result<T, ResponseError>>
 /// Why one requested subsystem produced no successful response.
 #[derive(Debug, Error, PartialEq)]
 pub enum ResponseError {
+    /// The partition owner could not serve the query.
+    #[error("partition owner unavailable")]
+    Unavailable,
     /// The handler returned an error.
     #[error("handler failed: {message}")]
     Handler {
@@ -72,6 +76,9 @@ pub enum ResponseError {
 /// consumer.
 #[derive(Debug, Error)]
 pub enum RequestError<E: Error> {
+    /// The query has no key to select a partition.
+    #[error("a query requires a nonempty key")]
+    EmptyKey,
     /// The request named no subsystem.
     #[error("a request must name at least one subsystem")]
     NoSubsystems,
@@ -93,7 +100,7 @@ pub enum RequestError<E: Error> {
     /// Registry shutdown has started.
     #[error("the requester is shutting down")]
     ShuttingDown,
-    /// Kafka did not accept the request.
+    /// Payload encoding or Kafka delivery failed.
     #[error(transparent)]
     Produce(#[from] ProducerError<E>),
 }
@@ -319,6 +326,7 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
 
 fn record_request_error<E: Error>(error: &RequestError<E>) {
     let error_type = match error {
+        RequestError::EmptyKey => "empty_key",
         RequestError::NoSubsystems => "no_subsystems",
         RequestError::DuplicateSubsystem { .. } => "duplicate_subsystem",
         RequestError::ReservedHeader { .. } => "reserved_header",
@@ -345,14 +353,19 @@ where
         .saturating_add(RESERVED_SINGLETONS + 1);
     let mut owned = OwnedHeaders::new_with_capacity(capacity);
     for (name, value) in headers {
-        if is_reserved(name) {
-            return Err(RequestError::ReservedHeader {
-                name: name.to_owned(),
-            });
-        }
+        validate_header(name)?;
         owned = insert_header(owned, name, value);
     }
     Ok(owned)
+}
+
+pub(crate) fn validate_header<E: Error>(name: &str) -> Result<(), RequestError<E>> {
+    if is_reserved(name) {
+        return Err(RequestError::ReservedHeader {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 struct Missing<'a, V>(&'a SubsystemOutcomes<V>);
@@ -391,6 +404,7 @@ impl<V> Display for Failures<'_, V> {
 
 fn response_failure(error: &ResponseError) -> Option<&'static str> {
     match error {
+        ResponseError::Unavailable => Some("unavailable"),
         ResponseError::Handler { .. } => Some("handler"),
         ResponseError::FormatMismatch => Some("format_mismatch"),
         ResponseError::Malformed => Some("malformed"),

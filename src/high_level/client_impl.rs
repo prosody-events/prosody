@@ -1,3 +1,4 @@
+use crate::query;
 use std::mem::take;
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ use super::{
 use crate::batch::{DefinitionSet, register};
 use crate::consumer::NoResponses;
 use crate::consumer::middleware::LeafHandler;
+use crate::consumer::storage::ConsumerStorageBackend;
+use crate::peer::router::api::QueryRouter;
 use crate::producer::ProducerConfiguration;
 use crate::state_reader::ConsumerReaderBackend;
 #[cfg(test)]
@@ -306,7 +309,7 @@ where
             let shared = self.reader().await?.deps();
             Ok::<_, HighLevelClientError<_>>((shared, settings, register(definitions, settings)?))
         };
-        let (shared, settings, (registered, tables, mergers)) = match prepared.await {
+        let (mut shared, settings, (registered, tables, mergers)) = match prepared.await {
             Ok(prepared) => prepared,
             Err(error) => {
                 *guard = ConsumerState::Configured { config };
@@ -317,6 +320,16 @@ where
         let limit = settings.flush_budget;
         let leaf = LeafHandler::with_tables(handler.clone(), tables, self.producer.outbox(), limit);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
+            if let (Some(routes), Some(loader)) =
+                (self.router.queries(), shared.backend().query_loader())
+            {
+                shared.queries = Some(query::subscribe(
+                    handler.clone(),
+                    loader,
+                    routes,
+                    subsystem.clone(),
+                ));
+            }
             build_consumer::<T, B, _, _>(
                 config,
                 shared,

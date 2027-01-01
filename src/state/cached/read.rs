@@ -28,6 +28,8 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
             );
             return loaded;
         };
+        // A concurrent query fill must not downgrade a value to presence.
+        let _fill = self.stripes.write(collection).await;
         let cache_result = match fjall.get::<P>(collection, cell).await {
             Ok(CacheRead::Hit(hit)) => {
                 let loaded = Ok(hit);
@@ -95,6 +97,7 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
             );
             return loaded;
         };
+        let _fill = self.stripes.write(collection).await;
         let probes = match fjall.get_batch::<P>(collection, section, batch).await {
             Ok(probes) => {
                 let hits = probes.try_map(|probe| match probe {
@@ -149,7 +152,7 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
                         expiry_at(stamped_at, *remaining),
                     )
                 });
-            if let Err(error) = fjall.put_batch::<P>(collection, projected).await {
+            if let Err(error) = fjall.put_batch::<P>(collection, projected, None).await {
                 warn_skip("populate batch", &error);
                 self.metrics.cache_error("get_many", "fill");
             }

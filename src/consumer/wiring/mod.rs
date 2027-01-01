@@ -99,6 +99,7 @@ where
         &dedup.version,
         dedup_ttl,
     )?;
+    keyed_state.queries = setup.deps.queries.clone();
     if let Some(producer) = setup.producer.clone() {
         keyed_state.with_producer(producer);
     }

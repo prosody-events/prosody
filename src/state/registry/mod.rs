@@ -9,7 +9,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 #[cfg(test)]
 use crate::state::descriptor::DescriptorIdentity;
 use crate::state::descriptor::StructuralIdentity;
-use crate::state::{StateName, StateNameError, StateType};
+use crate::state::{StateAccessError, StateName, StateNameError, StateType};
 use crate::timers::duration::CompactDuration;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -123,6 +123,31 @@ impl CollectionDefRegistry {
                 Ok(())
             }
         }
+    }
+
+    /// Returns the canonical name if the registry matches the descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateAccessError::Unregistered`] for an unknown name, or
+    /// [`StateAccessError::IdentityMismatch`] when the registered identity
+    /// differs from the asserted one.
+    pub(crate) fn verify_state_registration(
+        &self,
+        name: &'static str,
+        state_type: StateType,
+        identity: &StructuralIdentity,
+    ) -> Result<StateName, StateAccessError> {
+        let Some((state_name, registered)) = self.lookup(state_type, name) else {
+            return Err(StateAccessError::Unregistered { name });
+        };
+        if registered.identity != *identity {
+            return Err(StateAccessError::IdentityMismatch {
+                stored: registered.identity.clone(),
+                asserted: identity.clone(),
+            });
+        }
+        Ok(state_name.clone())
     }
 
     /// Looks up the registered collection for `(state_type, name)`, if any.

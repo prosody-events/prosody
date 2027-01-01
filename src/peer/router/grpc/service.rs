@@ -29,7 +29,7 @@ use tracing::{Instrument, Span, debug_span};
 /// frame is compared against is the one this service was built with, and no
 /// frame can supply that id.
 pub(crate) struct PeerService<R> {
-    local: LocalTarget,
+    pub(super) local: LocalTarget,
     relay: Relay<R>,
     propagator: TextMapCompositePropagator,
 }

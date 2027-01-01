@@ -4,7 +4,6 @@
 //! Specialized handlers — error injection, timer scheduling, context capture —
 //! stay local to the test file that needs them.
 
-use prosody::JsonCodec;
 use prosody::codec::UnitCodec;
 use prosody::consumer::event_context::EventContext;
 use prosody::consumer::message::{ConsumerMessage, UncommittedMessage};
@@ -13,6 +12,7 @@ use prosody::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
 use prosody::error::{ClassifyError, ErrorCategory};
 use prosody::high_level::{ClientHandler, Codecs};
 use prosody::timers::{Trigger, UncommittedTimer};
+use prosody::{JsonCodec, Query, QueryContext};
 use serde_json::Value;
 use std::future::{Future, ready};
 use std::time::Duration as StdDuration;
@@ -186,4 +186,12 @@ impl FallibleHandler for FallibleTestHandler {
 
 impl ClientHandler for FallibleTestHandler {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }

@@ -177,6 +177,14 @@ impl FallibleHandler for SpanProbe {
 
 impl ClientHandler for SpanProbe {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 /// Per-key trace/span ids and thread spreads for the sched and disp phases.

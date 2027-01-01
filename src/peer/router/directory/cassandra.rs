@@ -3,8 +3,10 @@
 use super::{DirectAddress, Endpoint, NetworkId, PeerDirectory, PeerRegistration, RegistrationTtl};
 use crate::cassandra::errors::CassandraStoreError;
 use crate::cassandra::{CassandraStore, TABLE_PEER_DIRECTORY};
-use crate::cassandra_queries;
 use crate::peer::router::{Host, PeerId};
+use crate::state_reader::PartitionCount;
+use crate::subsystem::SubsystemName;
+use crate::{Partition, Topic, cassandra_queries};
 use fixedstr::Flexstr;
 use scylla::statement::Consistency;
 use std::net::SocketAddr;
@@ -30,6 +32,13 @@ cassandra_queries! {
              FROM $keyspace.{} WHERE peer_id = ?",
             TABLE_PEER_DIRECTORY
         ),
+
+        advertise: ("INSERT INTO $keyspace.query_owners (subsystem, topic, partition_id, \
+                     partition_count, peer_id, assignment) VALUES (?, ?, ?, ?, ?, ?) USING TTL ?"),
+        count: ("SELECT partition_count FROM $keyspace.query_owners \
+                 WHERE subsystem = ? AND topic = ? LIMIT 1"),
+        owner: ("SELECT peer_id, assignment FROM $keyspace.query_owners \
+                 WHERE subsystem = ? AND topic = ? AND partition_id = ?"),
 
         /// Removes one peer's row on a clean shutdown.
         remove: (
@@ -77,6 +86,9 @@ impl CassandraPeerDirectory {
             &mut queries.register,
             &mut queries.read,
             &mut queries.remove,
+            &mut queries.advertise,
+            &mut queries.count,
+            &mut queries.owner,
         ] {
             statement.set_consistency(Consistency::LocalOne);
         }
@@ -85,6 +97,65 @@ impl CassandraPeerDirectory {
             queries: Arc::new(queries),
             ttl,
         })
+    }
+
+    pub(in crate::peer::router) async fn advertise(
+        &self,
+        system: &SubsystemName,
+        topic: Topic,
+        partition: Partition,
+        count: PartitionCount,
+        peer: PeerId,
+        assignment: Uuid,
+    ) -> Result<(), CassandraStoreError> {
+        self.store
+            .execute_unpaged_discard(
+                &self.queries.advertise,
+                (
+                    system.as_str(),
+                    topic.as_ref(),
+                    partition,
+                    i32::from(count),
+                    Uuid::from(peer),
+                    assignment,
+                    self.ttl.seconds(),
+                ),
+            )
+            .await
+    }
+
+    pub(in crate::peer::router) async fn count(
+        &self,
+        system: &SubsystemName,
+        topic: Topic,
+    ) -> Result<Option<i32>, CassandraStoreError> {
+        Ok(self
+            .store
+            .session()
+            .execute_unpaged(&self.queries.count, (system.as_str(), topic.as_ref()))
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<(i32,)>()?
+            .map(|(count,)| count))
+    }
+
+    pub(in crate::peer::router) async fn owner(
+        &self,
+        system: &SubsystemName,
+        topic: Topic,
+        partition: Partition,
+    ) -> Result<Option<(PeerId, Uuid)>, CassandraStoreError> {
+        Ok(self
+            .store
+            .session()
+            .execute_unpaged(
+                &self.queries.owner,
+                (system.as_str(), topic.as_ref(), partition),
+            )
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<(Uuid, Uuid)>()?
+            .map(|(peer, token)| (PeerId(peer), token)))
     }
 
     /// The consistency each prepared statement carries.

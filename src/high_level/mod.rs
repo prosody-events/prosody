@@ -28,6 +28,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 mod backend;
 mod build;
+mod cassandra;
 mod client_impl;
 mod codecs;
 pub mod config;
@@ -51,7 +52,7 @@ pub type CassandraHighLevelClient<T> = HighLevelClient<T, CassandraClientBackend
 /// High-level client using in-memory storage.
 pub type MemoryHighLevelClient<T> = HighLevelClient<T, MemoryClientBackend<MessageCodec<T>>>;
 
-use codecs::{MessageCodec, ResponseCodec};
+pub(crate) use codecs::{MessageCodec, ResponseCodec};
 type MessageCodecError<T> = <MessageCodec<T> as Codec>::Error;
 type ClientStateReader<T, B, D> =
     StateReader<D, MessageCodec<T>, <B as ClientBackend<MessageCodec<T>>>::Reader>;

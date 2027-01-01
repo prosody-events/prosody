@@ -42,6 +42,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         collection: &'a CollectionRef,
         stage: ProvisionalStage<'a>,
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self.lower.write_provisional(collection, stage).await;
         };
@@ -63,6 +64,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         cells: &'a [(CellKey, Option<Bytes>)],
         clears: &'a [SectionClear],
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self.lower.write_resolved(collection, cells, clears).await;
         };
@@ -96,6 +98,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         collection: &'a CollectionRef,
         cells: &'a [CellKey],
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self.lower.mark_resolved(collection, cells).await;
         };
@@ -116,6 +119,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         writes: &'a [(CellKey, ProvisionalWrite)],
     ) -> Result<(), Self::Error> {
         let clears = marker.clears();
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self
                 .lower
@@ -171,6 +175,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         collection: &'a CollectionRef,
         writes: &'a [(CellKey, ProvisionalWrite)],
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self.lower.abort_provisional(collection, writes).await;
         };
@@ -209,6 +214,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         collection: &'a CollectionId,
         evidence: Option<&'a EventMarker>,
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection).await;
         self.lower.replace_evidence(collection, evidence).await
     }
 }

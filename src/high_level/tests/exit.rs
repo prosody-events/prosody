@@ -6,6 +6,7 @@ use crate::high_level::backend::MemoryClientBackend;
 use crate::high_level::construction::new_with_backend;
 use rdkafka::mocking::MockCluster;
 use std::env;
+use std::future::ready;
 use std::io::{BufRead, BufReader, Write, stdout};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -102,6 +103,14 @@ impl FallibleHandler for Sender {
 
 impl ClientHandler for Sender {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 /// A child process stops its client while a transactional batch waits for

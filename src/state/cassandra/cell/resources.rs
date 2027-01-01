@@ -4,28 +4,47 @@ use super::{
     Arc, CassandraCellResources, CassandraCellStoreError, CassandraSession, CellKey, CellQueries,
     CollectionId, Scan, Section, Stream, TryStreamExt, distinct, pin_mut, try_stream,
 };
+use super::{CassandraStore, Committed, ttl_seconds_to_duration};
+use crate::state::cached::{Cached, expiry_at, warn_skip};
 use crate::state::cell::resolve_outside;
 use crate::state::cell_key::CellRef;
+use crate::state::fjall::{CacheRead, Fill, FjallCellCache};
 use crate::state::marker::ReaderEvidence;
 use crate::state::resolve::sibling_committed;
-use crate::state::store::{Answers, ReadBatch};
+use crate::state::store::{Answers, CellBuffer, ReadBatch};
 use crate::state_reader::{CellSource, CommittedCellSource};
 use futures::try_join;
+use std::convert::identity;
 use std::future::ready;
+
+impl Cached<CassandraStore> {
+    /// Reads share the assignment cache and never see a handler's dirty cells.
+    pub(crate) fn query_cells(&self) -> CassandraCellResources {
+        CassandraCellResources {
+            session: self.lower.session.clone(),
+            queries: self.lower.queries.clone(),
+            cache: Some((self.slot.clone(), self.stripes.clone())),
+        }
+    }
+}
 
 impl CassandraCellResources {
     /// Bundles the shared session and prepared cell statements.
     #[must_use]
     pub fn new(session: CassandraSession, queries: Arc<CellQueries>) -> Self {
-        Self { session, queries }
+        Self {
+            session,
+            queries,
+            cache: None,
+        }
     }
 
     async fn reader_evidence(
         &self,
         id: &CollectionId,
     ) -> Result<ReaderEvidence, CassandraCellStoreError> {
-        // Outside readers do not use evidence TTL; version 1 therefore decodes with
-        // None.
+        // Outside readers do not use evidence TTL; version 1 therefore decodes
+        // with None.
         let state = fetch_marker_state(&self.session, &self.queries, id, None).await?;
         let staged_committed = match &state.staged {
             Some(marker) => {
@@ -42,21 +61,59 @@ impl CassandraCellResources {
         })
     }
 
+    fn probe(&self, id: &CollectionId) -> Option<(&FjallCellCache, Option<Fill>, u64)> {
+        let (slot, stripes) = self.cache.as_ref()?;
+        let cache = slot.active()?;
+        Some((cache, stripes.probe(id), cache.clock().now_ms()))
+    }
+
+    async fn projected<T>(
+        &self,
+        id: &CollectionId,
+        rows: impl Future<Output = Result<T, CassandraCellStoreError>>,
+    ) -> Result<(ReaderEvidence, T), CassandraCellStoreError> {
+        // A promotion can clear a cell and remove its marker. Owner queries
+        // must read the evidence before the cell to observe that clear.
+        if self.cache.is_some() {
+            Ok((self.reader_evidence(id).await?, rows.await?))
+        } else {
+            try_join!(self.reader_evidence(id), rows)
+        }
+    }
+
     /// Reads one projection through commit evidence without a durable write.
-    pub(crate) async fn read_committed<P: CassandraProjection>(
+    async fn read_committed<P: CassandraProjection>(
         &self,
         id: &CollectionId,
         cell: CellRef<'_>,
     ) -> Result<Option<P::Payload>, CassandraCellStoreError> {
-        let (row, evidence) = try_join!(
-            fetch_point::<P>(&self.session, &self.queries, id, cell),
-            self.reader_evidence(id),
-        )?;
-        let value = row
-            .map(decode_point::<P>)
-            .transpose()?
-            .map(|(cell, _)| cell);
-        Ok(value.and_then(|value| resolve_outside(cell, &value, &evidence).cloned()))
+        let mut probe = self.probe(id);
+        if let Some((cache, ..)) = &probe {
+            match cache.get::<P>(id, cell).await {
+                Ok(CacheRead::Hit((value, _))) => return Ok(value.into_inner()),
+                Ok(_) => {}
+                Err(error) => {
+                    warn_skip("read", &error);
+                    probe = None;
+                }
+            }
+        }
+        let row = fetch_point::<P>(&self.session, &self.queries, id, cell);
+        let (evidence, row) = self.projected(id, row).await?;
+        let (value, ttl) = project::<P>(row, cell, &evidence)?;
+        if let Some((cache, Some(fill), now)) = probe
+            && evidence.state.staged.is_none()
+            && let Err(error) = cache
+                .put_batch::<P>(
+                    id,
+                    [(cell, Committed::new(value.clone()), expiry_at(now, ttl))],
+                    Some(fill),
+                )
+                .await
+        {
+            warn_skip("populate", &error);
+        }
+        Ok(value)
     }
 
     /// Reads one section's coordinates and returns answers in input order.
@@ -66,26 +123,70 @@ impl CassandraCellResources {
         section: Section,
         batch: &ReadBatch<'_>,
     ) -> Result<Answers<Option<P::Payload>>, CassandraCellStoreError> {
+        if let Some((cache, ticket, now)) = self.probe(id) {
+            match cache.get_batch::<P>(id, section, batch).await {
+                Ok(probes) => {
+                    let mut probes = probes.into_iter();
+                    let fill = ticket.map(|ticket| (cache, ticket, now));
+                    return batch
+                        .merge(
+                            |_| match probes.next() {
+                                Some(CacheRead::Hit((value, _))) => Some(value.into_inner()),
+                                _ => None,
+                            },
+                            |misses| async move {
+                                self.fetch_many::<P>(id, section, &misses, fill).await
+                            },
+                            identity,
+                        )
+                        .await;
+                }
+                Err(error) => warn_skip("read batch", &error),
+            }
+        }
+        self.fetch_many::<P>(id, section, batch, None).await
+    }
+
+    async fn fetch_many<P: CassandraProjection>(
+        &self,
+        id: &CollectionId,
+        section: Section,
+        batch: &ReadBatch<'_>,
+        fill: Option<(&FjallCellCache, Fill, u64)>,
+    ) -> Result<Answers<Option<P::Payload>>, CassandraCellStoreError> {
         let coordinates = distinct(batch);
-        let (mut rows, evidence) = try_join!(
-            fetch_batch::<P>(&self.session, &self.queries, id, section, &coordinates),
-            self.reader_evidence(id),
-        )?;
-        batch
+        let rows = fetch_batch::<P>(&self.session, &self.queries, id, section, &coordinates);
+        let (evidence, mut rows) = self.projected(id, rows).await?;
+        let mut missing =
+            CellBuffer::with_capacity(if fill.is_some() { coordinates.len() } else { 0 });
+        let answers = batch
             .read(|coordinate| {
                 let key = CellRef {
                     section,
                     coordinate,
                 };
-                let answer = take_row(&mut rows, coordinate)
-                    .map(decode_point::<P>)
-                    .transpose()
-                    .map(|cell| {
-                        cell.and_then(|(cell, _)| resolve_outside(key, &cell, &evidence).cloned())
-                    });
+                let answer = project::<P>(take_row(&mut rows, coordinate), key, &evidence).map(
+                    |(value, ttl)| {
+                        if let Some((_, _, now)) = &fill {
+                            missing.push((
+                                key,
+                                Committed::new(value.clone()),
+                                expiry_at(*now, ttl),
+                            ));
+                        }
+                        value
+                    },
+                );
                 ready(answer)
             })
-            .await
+            .await?;
+        if let Some((cache, ticket, _)) = fill
+            && evidence.state.staged.is_none()
+            && let Err(error) = cache.put_batch::<P>(id, missing, Some(ticket)).await
+        {
+            warn_skip("populate batch", &error);
+        }
+        Ok(answers)
     }
 
     /// Scans committed projections in coordinate order through one evidence
@@ -99,7 +200,7 @@ impl CassandraCellResources {
         try_stream! {
             let pages = page::<P>(&self.session, &self.queries, id, scan);
             pin_mut!(pages);
-            let (evidence, mut row) = try_join!(self.reader_evidence(id), pages.try_next())?;
+            let (evidence, mut row) = self.projected(id, pages.try_next()).await?;
             while let Some((key, cell)) = row {
                 if let Some(bytes) = resolve_outside(key.as_ref(), &cell, &evidence).cloned() {
                     yield (key, bytes);
@@ -139,4 +240,19 @@ impl<P: CassandraProjection> CommittedCellSource<P> for CassandraCellResources {
     ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
         self.scan_committed::<P>(id, scan)
     }
+}
+
+fn project<P: CassandraProjection>(
+    row: Option<super::decode::PointRow<P>>,
+    cell: CellRef<'_>,
+    evidence: &ReaderEvidence,
+) -> Result<(Option<P::Payload>, Option<super::CompactDuration>), CassandraCellStoreError> {
+    let Some(row) = row else {
+        return Ok((None, None));
+    };
+    let (value, ttl) = decode_point::<P>(row)?;
+    Ok((
+        resolve_outside(cell, &value, evidence).cloned(),
+        ttl_seconds_to_duration(ttl),
+    ))
 }

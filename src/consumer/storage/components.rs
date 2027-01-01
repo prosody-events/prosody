@@ -67,6 +67,10 @@ where
     type State: PartitionStateProvider<<Self::Trigger as TriggerStoreProvider>::Store>;
     type EventLoader: MessageLoader<Payload = C::Payload> + 'static;
 
+    fn query_loader(&self) -> Option<KafkaLoader<C>> {
+        None
+    }
+
     fn build_consumer_components(
         &self,
         inputs: ConsumerStorageInputs,
@@ -170,8 +174,15 @@ where
         inputs.dedup_ttl,
         inputs.dedup_cache_capacity,
     );
-    let backend =
-        CassandraStateBackendFactory::new(cache, cells, identities, dedup.clone(), routes, sends);
+    let backend = CassandraStateBackendFactory::new(
+        cache,
+        cells,
+        identities,
+        dedup.clone(),
+        routes,
+        sends,
+        keyed_state.queries.clone(),
+    );
     let state = keyed_state.provider(backend, loader.clone());
     Ok(ConsumerComponents {
         trigger,

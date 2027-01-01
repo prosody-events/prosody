@@ -1,0 +1,26 @@
+syntax = "proto3";
+package prosody.query.v1;
+
+service QueryService {
+  rpc Query(QueryRequest) returns (QueryReply);
+}
+
+message QueryHeader {
+  string name = 1;
+  string value = 2;
+}
+
+message QueryRequest {
+  fixed64 assignment_high = 1;
+  fixed64 assignment_low = 6;
+  string key = 2;
+  repeated QueryHeader headers = 3;
+  string format = 4;
+  bytes payload = 5;
+}
+
+message QueryReply {
+  string format = 1;
+  bytes payload = 2;
+  optional string error = 3;
+}

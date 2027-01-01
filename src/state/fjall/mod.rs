@@ -36,6 +36,8 @@ mod codec;
 mod error;
 #[cfg(test)]
 mod faults;
+mod fill;
+pub(crate) use fill::{Fill, Stripes};
 mod io;
 mod lifecycle;
 
@@ -283,6 +285,7 @@ impl FjallCellCache {
         &self,
         collection: &CollectionId,
         cells: impl IntoIterator<Item = (CellRef<'a>, Committed<P>, u64)>,
+        fill: Option<Fill>,
     ) -> Result<(), FjallCellCacheError> {
         #[cfg(test)]
         self.faults.put()?;
@@ -306,6 +309,7 @@ impl FjallCellCache {
             self.database.clone(),
             handle,
             capacity,
+            fill,
             move |batch, handle| {
                 for (key, frame) in &framed {
                     batch.insert(handle, key.as_slice(), frame.as_ref());
@@ -370,6 +374,7 @@ impl FjallCellCache {
             self.database.clone(),
             handle,
             capacity,
+            None,
             move |batch, handle| {
                 for key in &keys {
                     batch.remove(handle, key.as_slice());

@@ -13,6 +13,7 @@ use crate::consumer::storage::{SegmentRows, StoreCreationError};
 use crate::error::ClassifyError;
 use crate::kafka::{LogContext, base_config};
 use crate::loader::{KafkaFetcher, KafkaLoader, LoaderConfiguration, MemoryLoader};
+use crate::query::Subscriptions;
 use crate::state::cassandra::CassandraPublicationStore;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state::fjall::{FjallClient, OwnedPartitions};
@@ -45,6 +46,7 @@ pub(crate) type CassandraStateProvider<C> = StateManagerProvider<
 
 /// Keyed-state wiring inputs shared by every mode.
 pub(crate) struct KeyedStateInputs {
+    pub(in crate::consumer) queries: Option<Subscriptions>,
     config: KeyedStateConfiguration,
     group: ConsumerGroup,
     pub(in crate::consumer) version: Arc<str>,
@@ -87,6 +89,7 @@ impl KeyedStateInputs {
             .map(|topic| Topic::from(topic.as_str()))
             .collect();
         Ok(Self {
+            queries: None,
             config,
             group: Arc::from(consumer_config.group_id.as_str()),
             version: Arc::from(dedup_version),
@@ -170,10 +173,8 @@ impl KeyedStateInputs {
         })
     }
 
-    /// The routes for a Cassandra arm. A consumer with a published collection
-    /// reads the partition count of each subscribed topic from broker
-    /// metadata. This call fetches it once. Otherwise this call fetches
-    /// nothing.
+    /// Fetches counts once for literal topics that serve queries or publish
+    /// state.
     ///
     /// # Errors
     ///
@@ -183,9 +184,14 @@ impl KeyedStateInputs {
         &self,
         store: CassandraPublicationStore,
     ) -> Result<Routes<CassandraPublicationStore>, ConsumerError> {
-        // Only published collections need counts.
-        let counts = if self.registry.has_published() {
-            fetch_counts(self.kafka.clone(), self.topics.clone()).await?
+        let counts = if self.registry.has_published() || self.queries.is_some() {
+            let topics = self
+                .topics
+                .iter()
+                .copied()
+                .filter(|topic| !topic.starts_with('^'))
+                .collect();
+            fetch_counts(self.kafka.clone(), topics).await?
         } else {
             Vec::new()
         };

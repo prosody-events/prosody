@@ -285,6 +285,10 @@ where
     type Timers = CassandraTimerDeferStoreProvider;
     type Trigger = CassandraTriggerStoreProvider;
 
+    fn query_loader(&self) -> Option<KafkaLoader<C>> {
+        Some(self.loader.clone())
+    }
+
     async fn build_consumer_components(
         &self,
         inputs: ConsumerStorageInputs,

@@ -2,6 +2,7 @@
 
 use crate::codec::{Codec, ErasedStateCodec, JsonBinaryCodec, JsonBinaryMessageCodec, JsonCodec};
 use crate::consumer::middleware::FallibleHandler;
+use crate::{Query, QueryContext};
 use std::marker::PhantomData;
 
 /// The message and response codecs for one high-level handler contract.
@@ -18,6 +19,14 @@ pub trait CodecSet<P, O>: Send + Sync + 'static {
 pub trait ClientHandler: FallibleHandler {
     /// The codecs for messages and successful responses.
     type Codecs: CodecSet<Self::Payload, Self::Output>;
+
+    /// Returns the reply to one query. Queries can overlap each other and
+    /// ingestion. A timeout or a partition revoke can cancel the call.
+    fn on_query(
+        &self,
+        context: QueryContext<MessageCodec<Self>>,
+        request: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send;
 }
 
 /// A codec set composed from message and response codecs.

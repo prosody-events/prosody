@@ -14,9 +14,8 @@
 //!   change the cache.
 //! - **KV4 — a fill cannot overwrite a newer write.** Per-key dispatch and the
 //!   session operation gate serialize reads and writes. Admission and
-//!   settlement do not overlap handler operations. The gate is an exclusive
-//!   hold, so two fills of one cell never overlap either. This is what keeps a
-//!   presence fill from replacing a concurrent value fill.
+//!   settlement do not overlap handler operations. Query fills check a version
+//!   on the blocking thread before publication.
 //! - **KV5 — a successful update retains warmth.** Expiry, reassignment,
 //!   clears, and cache errors can force a durable read.
 //!
@@ -46,7 +45,7 @@ mod store;
 use self::metrics::CellMetrics;
 use super::cell::{Committed, Values};
 use super::cell_key::CellKey;
-use super::fjall::{CacheSlot, FjallCellCache, FjallCellCacheError};
+use super::fjall::{CacheSlot, FjallCellCache, FjallCellCacheError, Stripes};
 use super::identity::{CollectionId, CollectionRef};
 use super::marker::EventMarker;
 use super::store::CellBackend;
@@ -70,8 +69,9 @@ pub(crate) const DELETE_RETRY_BUDGET: usize = 5;
 /// A shared cache over a durable store for one partition assignment.
 #[derive(Clone)]
 pub struct Cached<L> {
-    slot: CacheSlot,
-    lower: L,
+    pub(super) slot: CacheSlot,
+    pub(super) stripes: Stripes,
+    pub(super) lower: L,
     metrics: CellMetrics,
 }
 
@@ -81,9 +81,16 @@ impl<L> Cached<L> {
     pub fn new<S: Into<CacheSlot>>(slot: S, lower: L) -> Self {
         Self {
             slot: slot.into(),
+            stripes: Stripes::default(),
             lower,
             metrics: CellMetrics::default(),
         }
+    }
+
+    /// Enable concurrent query fills before the first operation.
+    pub(crate) fn with_queries(mut self) -> Self {
+        self.stripes = Stripes::enabled();
+        self
     }
 
     /// Replaces the metric instruments for a test-local meter.
@@ -152,7 +159,7 @@ impl<L: CellBackend> CellBackend for Cached<L> {
 /// until the next write-through or marker eviction heals it — bounded by the
 /// NTP step magnitude. A monotonic-clock floor would remove it; it is not
 /// applied here.
-fn expiry_at(stamped_at: u64, remaining: Option<CompactDuration>) -> u64 {
+pub(super) fn expiry_at(stamped_at: u64, remaining: Option<CompactDuration>) -> u64 {
     match remaining {
         Some(remaining) => {
             let anchor = stamped_at - stamped_at % 1_000;
@@ -209,7 +216,10 @@ async fn publish_written<T>(
     let projected = cells
         .iter()
         .map(|(cell, value)| (cell.as_ref(), project(value), expiry));
-    if let Err(error) = fjall.put_batch::<Values>(collection.id(), projected).await {
+    if let Err(error) = fjall
+        .put_batch::<Values>(collection.id(), projected, None)
+        .await
+    {
         warn_skip("publish", &error);
         retry_delete(fjall, "publish repair", || {
             fjall.delete_batch(collection.id(), cells.iter().map(|(cell, _)| cell.as_ref()))
@@ -250,6 +260,6 @@ where
 
 /// Logs a degraded fjall cache operation (the cache is a hint; correctness
 /// rests on the lower store).
-fn warn_skip(op: &str, error: &FjallCellCacheError) {
+pub(super) fn warn_skip(op: &str, error: &FjallCellCacheError) {
     warn!(error = %error, "committed-value cache {op} failed; degrading");
 }

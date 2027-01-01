@@ -424,7 +424,7 @@ async fn abandon(stop: oneshot::Sender<()>, listener: JoinHandle<()>) {
 /// own round trip, which is why the margin is a quarter of the lease and not
 /// the last instant of it. The lower bound caps what the margin costs at five
 /// refreshes per lease.
-fn refresh_delay(ttl: RegistrationTtl) -> Duration {
+pub(super) fn refresh_delay(ttl: RegistrationTtl) -> Duration {
     ttl.duration()
         .mul_f64(rand::rng().random_range(0.20..=0.25))
 }

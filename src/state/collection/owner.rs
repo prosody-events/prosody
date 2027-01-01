@@ -50,7 +50,9 @@ where
         state_type: StateType,
         identity: &StructuralIdentity,
     ) -> Result<StateName, StateAccessError> {
-        session.verify_state_registration(name, state_type, identity)
+        session
+            .registry()
+            .verify_state_registration(name, state_type, identity)
     }
 
     /// The registry's definition for the name, defaults included.
@@ -59,7 +61,7 @@ where
         state_type: StateType,
         name: &StateName,
     ) -> CollectionDef {
-        session.collection_def(state_type, name)
+        session.registry().def_for(state_type, name)
     }
 
     async fn begin_read(session: &KeyedStateSession<B, L>) -> OpPermit<'_> {

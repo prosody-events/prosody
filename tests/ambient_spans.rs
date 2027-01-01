@@ -23,6 +23,7 @@ use prosody::timers::duration::CompactDuration;
 use prosody::{KafkaCluster, Topic};
 use serde_json::json;
 use std::convert::Infallible;
+use std::future::ready;
 use tokio::sync::mpsc::{Sender, channel};
 use tokio::time::{Duration, timeout};
 use tracing::Span;
@@ -102,6 +103,14 @@ impl FallibleHandler for AmbientProbe {
 
 impl ClientHandler for AmbientProbe {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 #[tokio::test]

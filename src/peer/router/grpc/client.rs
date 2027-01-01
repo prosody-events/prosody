@@ -73,7 +73,7 @@ impl GrpcSender {
     /// The connect is lazy, so a dead peer surfaces as the call's own status.
     /// Tonic parsed the address before it entered the directory. A cache hit
     /// allocates nothing. A miss clones Tonic's endpoint configuration.
-    async fn channel(&self, address: &Endpoint) -> Result<Channel, SendFailure> {
+    pub(super) async fn channel(&self, address: &Endpoint) -> Result<Channel, SendFailure> {
         match self.channels.get_value_or_guard_async(address.uri()).await {
             Ok(channel) => Ok(channel),
             Err(guard) => {

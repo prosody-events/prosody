@@ -29,6 +29,9 @@ fn main() -> Result<()> {
 
     let out_dir = PathBuf::from(var("OUT_DIR").map_err(Error::other)?);
     tonic_prost_build::configure()
+        .bytes(".prosody.query.v1")
+        .compile_protos(&["proto/prosody/query/v1/query.proto"], &["proto"])?;
+    tonic_prost_build::configure()
         .file_descriptor_set_path(out_dir.join("peer_descriptor.bin"))
         // Keep every wire byte as a slice of Tonic's receive allocation.
         .bytes(".prosody.peer.v1")

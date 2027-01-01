@@ -100,6 +100,13 @@ impl<S> Routes<S> {
         }))
     }
 
+    pub(crate) fn count(&self, topic: Topic) -> Option<PartitionCount> {
+        match self {
+            Self::Subsystem(publisher) => publisher.counts.get(&topic).copied(),
+            Self::Unpublished => None,
+        }
+    }
+
     /// Removes the rows of the group for each collection in `registry` that is
     /// not published. This step retires a collection that was published
     /// before. It runs once for each process.

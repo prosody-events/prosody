@@ -90,6 +90,7 @@ pub(super) async fn run_batch<F>(
     database: Database,
     handle: Keyspace,
     capacity: usize,
+    query: Option<super::Fill>,
     fill: F,
 ) -> Result<(), FjallCellCacheError>
 where
@@ -98,6 +99,14 @@ where
     blocking(move || {
         let mut batch = OwnedWriteBatch::with_capacity(database, capacity);
         fill(&mut batch, &handle)?;
+        let _guard = if let Some(query) = &query {
+            let Some(guard) = query.publish() else {
+                return Ok(());
+            };
+            Some(guard)
+        } else {
+            None
+        };
         batch.commit()
     })
     .await

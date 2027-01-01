@@ -6,6 +6,7 @@ use crate::Codec;
 use crate::peer::response::frame::{FrameResult, HandlerError, ResponseFrame, ResponseSuccess};
 use crate::producer::ProducerError;
 use crate::subsystem::SubsystemName;
+use bytes::Bytes;
 use std::error::Error;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
@@ -85,11 +86,7 @@ async fn next_response(
 fn decode<R: Codec>(frame: ResponseFrame) -> Result<R::Payload, ResponseError> {
     match frame.result {
         FrameResult::Success(ResponseSuccess { format, payload }) => {
-            if format.as_bytes() != R::FORMAT_ID.as_bytes() {
-                return Err(ResponseError::FormatMismatch);
-            }
-            R::with_cached_local(|codec| codec.deserialize_bytes(payload))
-                .map_err(|_| ResponseError::Malformed)
+            decode_success::<R>(format.as_bytes(), payload)
         }
         FrameResult::HandlerError(HandlerError { message, .. }) => {
             let message = match message.try_into_mut() {
@@ -100,4 +97,15 @@ fn decode<R: Codec>(frame: ResponseFrame) -> Result<R::Payload, ResponseError> {
             Err(ResponseError::Handler { message })
         }
     }
+}
+
+pub(crate) fn decode_success<R: Codec>(
+    format: &[u8],
+    payload: Bytes,
+) -> Result<R::Payload, ResponseError> {
+    if format != R::FORMAT_ID.as_bytes() {
+        return Err(ResponseError::FormatMismatch);
+    }
+    R::with_cached_local(|codec| codec.deserialize_bytes(payload))
+        .map_err(|_| ResponseError::Malformed)
 }

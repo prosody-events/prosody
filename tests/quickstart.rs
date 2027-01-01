@@ -78,6 +78,14 @@ impl FallibleHandler for MyHandler {
 
 impl ClientHandler for MyHandler {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 #[tokio::test]

@@ -3,7 +3,6 @@
 //! an optional sleep that simulates handler I/O.
 
 use crate::progress::Progress;
-use prosody::JsonCodec;
 use prosody::codec::UnitCodec;
 use prosody::consumer::event_context::EventContext;
 use prosody::consumer::message::{ConsumerMessage, UncommittedMessage};
@@ -11,6 +10,7 @@ use prosody::consumer::middleware::FallibleHandler;
 use prosody::consumer::{DemandType, EventHandler, Uncommitted};
 use prosody::high_level::{ClientHandler, Codecs};
 use prosody::timers::{Trigger, UncommittedTimer};
+use prosody::{JsonCodec, Query, QueryContext};
 use serde_json::Value;
 use std::convert::Infallible;
 use std::future::{Future, ready};
@@ -142,6 +142,14 @@ impl FallibleHandler for BenchHandler {
 
 impl ClientHandler for BenchHandler {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 /// Sleeps for `delay` to simulate handler I/O. This is backpressure

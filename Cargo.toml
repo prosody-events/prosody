@@ -92,6 +92,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt", "time"] }
 tonic = "0.14.10"
 tonic-health = "0.14.10"
+tonic-prost = "0.14.10"
 tonic-reflection = "0.14.10"
 tracing = "0.1"
 tracing-opentelemetry = "0.34"

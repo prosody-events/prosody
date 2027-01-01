@@ -151,7 +151,7 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
         };
         run_partition(
             trigger_store,
-            state_manager,
+            (state_provider, state_manager),
             partition_info,
             &handler,
             context,
@@ -163,9 +163,9 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
 }
 
 /// Runs until shutdown or a failure that requires fresh partition state.
-async fn run_partition<T, D, S, M, P, Q>(
+async fn run_partition<T, D, S, M, P, Q, SP>(
     trigger_store: S,
-    state_manager: M,
+    (state_provider, state_manager): (SP, M),
     partition_info: PartitionInfo,
     handler: &T,
     context: PartitionContext<Q>,
@@ -176,18 +176,12 @@ where
     T: EventHandler<Payload = P> + Sync,
     D: Strategy<T>,
     S: TriggerStore,
+    SP: PartitionStateProvider<S, Manager = M>,
     M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
     P: Send + Sync + 'static + EventType + EventIdentity,
 {
-    let PartitionParams {
-        group_id,
-        version,
-        allowed_events,
-        timer_semaphores,
-        telemetry_sender,
-        timer_spans,
-        strategy,
-    } = params;
+    let group_id = params.group_id;
+    let PartitionInfo { topic, partition } = partition_info;
     let PartitionContext {
         offsets,
         records,
@@ -201,7 +195,7 @@ where
         records,
         &group_id,
         &mut highest_offset_seen,
-        allowed_events.as_ref(),
+        params.allowed_events.as_ref(),
     );
 
     let (timer_stream, timer_manager) = retry_init(
@@ -211,15 +205,14 @@ where
         || {
             let config = TimerManagerConfig {
                 store: trigger_store.clone(),
-                telemetry: telemetry_sender
-                    .partition_sender(partition_info.topic, partition_info.partition),
+                telemetry: params.telemetry_sender.partition_sender(topic, partition),
                 source: group_id.clone(),
             };
             TimerManager::new(
                 config,
                 heartbeats.clone(),
                 &assignment,
-                timer_semaphores.clone(),
+                params.timer_semaphores.clone(),
             )
         },
     )
@@ -237,8 +230,8 @@ where
                 // A revoke that stops recovery is routine.
                 if assignment.relinquish() {
                     error!(
-                        topic = %partition_info.topic,
-                        partition = partition_info.partition,
+                        topic = %topic,
+                        partition,
                         "Prosody will restart the partition and recover its pending batch. \
                          {error:#}"
                     );
@@ -248,11 +241,20 @@ where
         }
     }
 
+    state_provider
+        .start_queries(
+            &state_manager,
+            topic,
+            partition,
+            &timer_manager,
+            &assignment,
+        )
+        .await;
     spawn(metrics::run(
         timer_manager.clone(),
         group_id.clone(),
-        partition_info.topic,
-        partition_info.partition,
+        topic,
+        partition,
         assignment.subscribe(),
     ));
 
@@ -264,22 +266,23 @@ where
     };
 
     let identity = DedupIdentity {
-        version: version.as_ref(),
+        version: params.version.as_ref(),
         group_id: group_id.as_ref(),
-        topic: partition_info.topic.as_ref(),
-        partition: partition_info.partition,
+        topic: topic.as_ref(),
+        partition,
     };
     let services = Services {
         timer_manager: &timer_manager,
         state_manager: &state_manager,
         assignment: &assignment,
     };
-    strategy
+    params
+        .strategy
         .process(
             handler,
             services,
             identity,
-            timer_spans,
+            params.timer_spans,
             select(message_events, timer_events),
             heartbeat,
         )

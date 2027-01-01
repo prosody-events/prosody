@@ -19,6 +19,7 @@ pub(crate) mod client;
 pub(crate) mod codec;
 mod deadline;
 mod inject;
+pub(crate) mod query;
 pub(crate) mod service;
 mod telemetry;
 
@@ -161,6 +162,9 @@ where
     let router = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
+        .add_service(query::QueryServiceServer::new(
+            service.local.queries.clone(),
+        ))
         .add_service(PeerServiceServer::new(service))
         .add_service(health)
         .add_service(reflection);

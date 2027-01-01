@@ -33,7 +33,7 @@ async fn cassandra_reader_lists_cells() -> Result<()> {
 
     let fx = fixture().await?;
     let reader = CassandraCellResources::new(fx.cassandra.clone(), fx.queries.clone());
-    run_reader_lists_cells(fx.bottom_store(), reader).await
+    Box::pin(run_reader_lists_cells(fx.bottom_store(), reader)).await
 }
 
 /// Within-batch duplicate co-observation: a repeated coordinate reuses its
@@ -373,4 +373,55 @@ async fn scan_excludes_corrupt_endpoint() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Query fills share the committed cache. A late fill cannot undo a write.
+#[test]
+fn query_fills_follow_commits() {
+    use crate::state::cell::Presence;
+    use crate::state::tests::support::batch_of;
+    use crate::state_reader::CommittedCellSource;
+
+    async fn run((x, old, delete): (u8, Option<u8>, bool)) -> Result<bool> {
+        let store = fixture().await?.bottom_store();
+        let c = collection("queries")?;
+        let key = cell_in(0, x);
+        let other = cell_in(0, !x);
+        let old = old.map(bytes);
+        store
+            .write_resolved(&c, &[(key.clone(), old.clone())], &[])
+            .await?;
+        let cache = test_db::cache("queries")?;
+        let cached = Cached::new(cache.clone(), store).with_queries();
+        let reader = cached.query_cells();
+        let id = c.id();
+        let value = CommittedCellSource::<Values>::load(&reader, id, key.as_ref()).await?;
+        assert_eq!(value, old);
+        assert_eq!(cached.stored_expiry(id, &key).await?, Some(0));
+
+        let batch = batch_of([x, !x, x])?;
+        let hits =
+            CommittedCellSource::<Presence>::load_many(&reader, id, key.section, &batch.as_ref())
+                .await?;
+        let present = old.as_ref().map(|_| ());
+        assert_eq!(&*hits, &[present, None, present]);
+        assert_eq!(cached.stored_expiry(id, &other).await?, Some(0));
+
+        let delayed = cached
+            .stripes
+            .probe(id)
+            .ok_or_else(|| eyre!("idle stripe"))?;
+        let next = (!delete).then(|| bytes(x));
+        cached
+            .write_resolved(&c, &[(key.clone(), next.clone())], &[])
+            .await?;
+        cache
+            .put_batch::<Values>(id, [(key.as_ref(), Committed::new(old), 0)], Some(delayed))
+            .await?;
+        Ok(CommittedCellSource::<Values>::load(&reader, id, key.as_ref()).await? == next)
+    }
+
+    QuickCheck::new()
+        .tests(integration_test_count(25))
+        .quickcheck(ModelProperty(|input| TEST_RUNTIME.block_on(run(input))));
 }

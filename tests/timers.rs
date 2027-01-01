@@ -18,7 +18,7 @@ use prosody::producer::ProducerConfigurationBuilder;
 use prosody::telemetry::TelemetryEmitterConfiguration;
 use prosody::tracing::init_test_logging;
 use prosody::{
-    JsonCodec,
+    JsonCodec, Query, QueryContext,
     consumer::ConsumerConfigurationBuilder,
     consumer::message::{ConsumerMessage, UncommittedMessage},
     consumer::middleware::{CloneProvider, FallibleHandler},
@@ -285,6 +285,14 @@ impl FallibleHandler for InlineReplacementHandler {
 
 impl ClientHandler for InlineReplacementHandler {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 /// Test environment wrapping [`ConsumerEnv`] with the timer handler's event

@@ -1,16 +1,8 @@
 //! End-to-end integration tests for the keyed-state layer.
 //!
-//! Both tests drive [`CartHandler`] through a real pipeline consumer (Kafka at
-//! `localhost:9094`, Cassandra at `localhost:9042`): a value cell accumulates
-//! across messages, a Kafka-message cell records the last message seen, and an
-//! `Application` timer reads both back — the value cell from durable state, the
-//! Kafka-message cell by re-fetching the original body from Kafka through the
-//! consumer's loader.
-//!
-//! The two tests differ only in registration. One configures no subsystem, so
-//! every collection is private and the publication machinery is off entirely.
-//! The other publishes under a subsystem and additionally checks what that made
-//! discoverable; see [`publication`].
+//! [`CartHandler`] reads a value from Cassandra and a message from Kafka when
+//! a timer fires. The cart tests cover private and published collections.
+//! See [`publication`] for standalone reads and [`query`] for owner reads.
 
 #![recursion_limit = "512"]
 
@@ -44,6 +36,7 @@ mod cart;
 #[path = "../common/mod.rs"]
 mod common;
 mod publication;
+mod query;
 
 /// The single message key both tests produce under, so every event serializes
 /// per-key and the timer fires only after both messages settle.
