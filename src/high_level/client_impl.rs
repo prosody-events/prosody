@@ -1,4 +1,3 @@
-use crate::query;
 use std::mem::take;
 use std::time::Duration;
 
@@ -9,14 +8,12 @@ use super::build::build_consumer;
 use super::{
     ClientBackend, ClientHandler, ClientStateReader, ConsumerState, ConsumerStateView,
     HighLevelClient, HighLevelClientError, MessageCodec, MessageCodecError, ProsodyProducer,
-    Registered, RequestError, Responding, ResponseCodec, Router, StateDescriptor,
-    StateReaderClient, SubsystemName, SubsystemOutcomes, Telemetry, Topic, deps,
+    Registered, RequestError, Responding, Router, StateDescriptor, StateReaderClient,
+    SubsystemName, SubsystemOutcomes, Telemetry, Topic, deps,
 };
 use crate::batch::{DefinitionSet, register};
 use crate::consumer::NoResponses;
 use crate::consumer::middleware::LeafHandler;
-use crate::consumer::storage::ConsumerStorageBackend;
-use crate::peer::router::api::QueryRouter;
 use crate::producer::ProducerConfiguration;
 use crate::state_reader::ConsumerReaderBackend;
 #[cfg(test)]
@@ -141,6 +138,31 @@ where
             .await
     }
 
+    /// Queries the partition owner over gRPC and returns one result per
+    /// subsystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestError`] for invalid arguments, an encoding error, or
+    /// shutdown.
+    pub async fn query<'a, H>(
+        &self,
+        headers: H,
+        topic: Topic,
+        key: &str,
+        payload: T::Payload,
+        subsystems: &[SubsystemName],
+        timeout: Duration,
+    ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>>
+    where
+        H: IntoIterator<Item = (&'a str, &'a str)> + Send,
+        H::IntoIter: ExactSizeIterator + Send,
+    {
+        self.requester
+            .query(headers, topic, key, payload, subsystems, timeout)
+            .await
+    }
+
     /// Sends one excise request and returns one result per subsystem.
     ///
     /// # Errors
@@ -162,50 +184,6 @@ where
         self.requester
             .request_excise(headers, topic, key, subsystems, timeout)
             .await
-    }
-
-    /// Sends one request from owned FFI values.
-    pub(crate) async fn request_owned(
-        &self,
-        headers: Vec<(String, String)>,
-        topic: Topic,
-        key: String,
-        payload: T::Payload,
-        subsystems: Vec<SubsystemName>,
-        timeout: Duration,
-    ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>> {
-        self.request(
-            headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-            topic,
-            &key,
-            payload,
-            &subsystems,
-            timeout,
-        )
-        .await
-    }
-
-    /// Sends one excise request from owned FFI values.
-    pub(crate) async fn request_excise_owned(
-        &self,
-        headers: Vec<(String, String)>,
-        topic: Topic,
-        key: String,
-        subsystems: Vec<SubsystemName>,
-        timeout: Duration,
-    ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>> {
-        self.request_excise(
-            headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-            topic,
-            &key,
-            &subsystems,
-            timeout,
-        )
-        .await
     }
 
     /// Registers a keyed-state collection, returning the [`Registered`]
@@ -309,7 +287,7 @@ where
             let shared = self.reader().await?.deps();
             Ok::<_, HighLevelClientError<_>>((shared, settings, register(definitions, settings)?))
         };
-        let (mut shared, settings, (registered, tables, mergers)) = match prepared.await {
+        let (shared, settings, (registered, tables, mergers)) = match prepared.await {
             Ok(prepared) => prepared,
             Err(error) => {
                 *guard = ConsumerState::Configured { config };
@@ -320,17 +298,6 @@ where
         let limit = settings.flush_budget;
         let leaf = LeafHandler::with_tables(handler.clone(), tables, self.producer.outbox(), limit);
         let (built, config) = if let Some(subsystem) = &self.subsystem {
-            if let (Some(routes), Some(loader)) =
-                (self.router.queries(), shared.backend().query_loader())
-            {
-                shared.queries = Some(query::subscribe(
-                    handler.clone(),
-                    self.producer.outbox(),
-                    loader,
-                    routes,
-                    subsystem.clone(),
-                ));
-            }
             build_consumer::<T, B, _, _>(
                 config,
                 shared,
@@ -338,7 +305,7 @@ where
                 &self.producer_config,
                 self.telemetry.clone(),
                 leaf,
-                Responding::<ResponseCodec<T>, _>::new(&self.router, subsystem.clone()),
+                Responding::new(&self.router, subsystem.clone()),
             )
             .await
         } else {

@@ -5,61 +5,36 @@ use super::{
     pipeline_config, recording_memory_deps,
 };
 use crate::JsonCodec;
-use crate::codec::Codec;
+use crate::codec::UnitCodec;
 use crate::consumer::middleware::LeafHandler;
 use crate::consumer::middleware::tests::test_support::ScriptedHandler;
 use crate::consumer::wiring::memory_deps;
 use crate::consumer::{ConsumerSetup, ProsodyConsumer, Responding, TypedConsumerSetup};
 use crate::high_level::config::TriggerStoreConfiguration;
+use crate::high_level::{ClientHandler, Codecs};
 use crate::peer::Router;
 use crate::peer::runtime::prepare_router;
 use crate::subsystem::SubsystemName;
 use crate::telemetry::Telemetry;
+use crate::{Query, QueryContext};
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
 use parking_lot::Mutex;
+use std::future::ready;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use thiserror::Error;
 
 const SUBSYSTEM: &str = "billing";
 
-#[derive(Default)]
-struct SomeResponseCodec;
+impl ClientHandler for ScriptedHandler {
+    type Codecs = Codecs<JsonCodec, UnitCodec>;
 
-impl Codec for SomeResponseCodec {
-    type Error = ResponseCodecError;
-    type Payload = ();
-
-    const FORMAT_ID: &'static str = "wiring-result";
-
-    fn deserialize(&mut self, buf: &mut [u8]) -> Result<Self::Payload, Self::Error> {
-        buf.first()
-            .copied()
-            .filter(|byte| *byte == 0)
-            .map(|_| ())
-            .ok_or(ResponseCodecError)
-    }
-
-    fn deserialize_owned(
-        &mut self,
-        mut buf: bytes::BytesMut,
-    ) -> Result<Self::Payload, Self::Error> {
-        self.deserialize(&mut buf)
-    }
-
-    fn serialize(&mut self, (): Self::Payload, buf: &mut Vec<u8>) -> Result<(), Self::Error> {
-        buf.push(0);
-        Ok(())
-    }
-
-    fn serialize_ref(
-        &mut self,
-        _payload: &Self::Payload,
-        buf: &mut Vec<u8>,
-    ) -> Result<(), Self::Error> {
-        buf.push(0);
-        Ok(())
+    fn on_query(
+        &self,
+        _: QueryContext,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
     }
 }
 
@@ -91,7 +66,7 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
         pipeline_config()?,
         Telemetry::new(),
         LeafHandler::new(ScriptedHandler::success()),
-        Responding::<SomeResponseCodec, _>::new(&router, SubsystemName::try_new(SUBSYSTEM)?),
+        Responding::new(&router, SubsystemName::try_new(SUBSYSTEM)?),
     )
     .await?;
     let outcome: Result<()> = async {
@@ -108,7 +83,3 @@ async fn an_explicit_response_subsystem_needs_no_keyed_state_subsystem() -> Resu
     router.shutdown().await?;
     outcome
 }
-
-#[derive(Debug, Error)]
-#[error("the response payload is empty")]
-struct ResponseCodecError;

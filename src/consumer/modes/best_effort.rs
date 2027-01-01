@@ -33,10 +33,10 @@ where
         C::Payload: EventIdentity + Send + Sync + 'static,
         B: ConsumerReaderBackend<C>,
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
-        RP: ResponsePolicy<T>,
+        RP: ResponsePolicy<T, C>,
     {
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup, Mode::BestEffort).await?;
+            build_typed_state(&setup, &response, &handler, Mode::BestEffort).await?;
         let middleware = build_common_middleware::<_, C::Payload>(
             setup.common,
             setup.consumer,

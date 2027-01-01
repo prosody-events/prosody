@@ -12,7 +12,7 @@ use crate::peer::response::sender::{
 };
 use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
 use crate::peer::router::grpc::client::GrpcSender;
-use crate::peer::router::grpc::query::{Queries, Routes};
+use crate::peer::router::grpc::query::Routes;
 use crate::peer::router::{LocalTarget, NetworkRoute};
 use crate::peer::runtime::{
     LocalRoute, PeerRouter, ProducerHandle, start_local_router, start_router,
@@ -21,16 +21,8 @@ use opentelemetry::Context;
 use std::future::Future;
 
 mod sealed {
-    use super::Queries;
-
-    pub trait Router {
-        fn queries(&self) -> Option<Queries> {
-            None
-        }
-    }
+    pub trait Router {}
 }
-
-pub(crate) use sealed::Router as QueryRouter;
 
 /// One peer route with producer and consumer capabilities.
 ///
@@ -62,7 +54,6 @@ pub struct LocalRouter {
 
 /// A local-first gRPC router for Cassandra clients.
 pub struct GrpcRouter {
-    pub(crate) routes: Queries,
     inner: PeerRouter<Then<LocalTarget, NetworkRoute<GrpcSender, CassandraPeerDirectory>>>,
 }
 
@@ -103,21 +94,15 @@ impl GrpcRouter {
         config: &PeerConfiguration,
         store: CassandraStore,
     ) -> Result<Self, ConsumerError> {
-        let inner = start_router(prepare_cassandra(config, store).await?).await?;
+        let mut inner = start_router(prepare_cassandra(config, store).await?).await?;
         let Then(local, network) = inner.route();
-        Ok(Self {
-            routes: Routes::new(local, network, config.peer_cache_capacity),
-            inner,
-        })
+        inner.producer.queries = Some(Routes::new(local, network, config.peer_cache_capacity));
+        Ok(Self { inner })
     }
 }
 
 impl sealed::Router for LocalRouter {}
-impl sealed::Router for GrpcRouter {
-    fn queries(&self) -> Option<Queries> {
-        Some(self.routes.clone())
-    }
-}
+impl sealed::Router for GrpcRouter {}
 impl<R: LocalRoute> sealed::Router for PeerRouter<R> {}
 
 impl ResponseRoute for LocalResponseRoute {

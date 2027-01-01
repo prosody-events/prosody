@@ -23,6 +23,7 @@ use crate::consumer::wiring::{
 };
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::high_level::mode::Mode;
+use crate::high_level::{ClientHandler, CodecSet};
 use crate::peer::Router;
 use crate::producer::{ProducerConfigurationBuilder, ProsodyProducer};
 use crate::state_reader::ConsumerReaderBackend;
@@ -71,7 +72,7 @@ where
         .await
     }
 
-    /// Creates a low-latency consumer that answers requests.
+    /// Creates a low-latency consumer that answers requests and queries.
     /// The failure topic uses the consumer's cluster and the producer's tuning.
     ///
     /// # Errors
@@ -88,7 +89,10 @@ where
     ) -> Result<Self, ConsumerError>
     where
         C::Payload: EventIdentity + Send + Sync + 'static,
-        T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
+        T: ClientHandler<
+                Payload = C::Payload,
+                Codecs: CodecSet<C::Payload, T::Output, Message = C, Response = R>,
+            > + Clone,
         T::Output: Sync + 'static,
         T::Error: Sync + 'static,
         R: Codec<Payload = T::Output>,
@@ -99,7 +103,7 @@ where
             producer,
             telemetry,
             LeafHandler::new(handler),
-            Responding::<R, _>::new(router, subsystem),
+            Responding::new(router, subsystem),
         )
         .await
     }
@@ -115,7 +119,7 @@ where
     where
         C::Payload: EventIdentity + Send + Sync + 'static,
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
-        RP: ResponsePolicy<T>,
+        RP: ResponsePolicy<T, C>,
     {
         let kafka = &setup.consumer.kafka;
         let cassandra = setup.trigger_store.cassandra(kafka)?;
@@ -175,10 +179,10 @@ where
         C::Payload: EventIdentity + Send + Sync + 'static,
         B: ConsumerReaderBackend<C>,
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
-        RP: ResponsePolicy<T>,
+        RP: ResponsePolicy<T, C>,
     {
         let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup, Mode::LowLatency).await?;
+            build_typed_state(&setup, &response, &handler, Mode::LowLatency).await?;
         let retry = RetryMiddleware::new(low_latency_config.retry)?;
         let topic = FailureTopicMiddleware::new(
             low_latency_config.failure_topic,

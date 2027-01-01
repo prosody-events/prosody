@@ -30,7 +30,7 @@ where
     B: ClientBackend<MessageCodec<T>>,
     L: FallibleHandler<Payload = T::Payload> + Clone,
     B::Reader: ConsumerReaderBackend<MessageCodec<T>>,
-    RP: ResponsePolicy<L>,
+    RP: ResponsePolicy<L, MessageCodec<T>>,
 {
     let built =
         match &config {

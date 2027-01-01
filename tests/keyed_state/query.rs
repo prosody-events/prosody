@@ -3,12 +3,13 @@
 use crate::cart::CartHandlerError;
 use crate::common::client::pipeline_client_for;
 use crate::common::kafka::create_topic_with_partitions;
-use crate::common::{TEST_KEYSPACE, test_cassandra_config};
+use crate::common::{TEST_KEYSPACE, test_cassandra_config, test_peer_config};
 use crate::{KEY, fresh_subsystem};
 use color_eyre::eyre::{Result, ensure};
 use prosody::Topic;
 use prosody::cassandra::{CassandraStore, TABLE_DEFERRED_TIMERS};
 use prosody::consumer::middleware::defer::segment::Segment;
+use prosody::peer::{GrpcRouter, Router};
 use prosody::prelude::*;
 use prosody::state::descriptor::{Registered, ValueDescriptor, value_state};
 use prosody::state_reader::{PartitionCount, partition_for_key};
@@ -277,6 +278,30 @@ async fn scenario(
         "{replies:?}"
     );
     successor.read.notified().await;
+    standalone(owner, topic, &targets[..1]).await
+}
+
+async fn standalone(
+    client: &CassandraHighLevelClient<Cart>,
+    topic: Topic,
+    targets: &[SubsystemName],
+) -> Result<()> {
+    let store = CassandraStore::new(&test_cassandra_config()).await?;
+    let router = GrpcRouter::new(&test_peer_config()?, store).await?;
+    let requester = router
+        .producer()
+        .requester::<JsonCodec, JsonCodec>(client.producer().clone());
+    let reply = requester
+        .query([], topic, KEY, json!("item"), targets, GUARD)
+        .await;
+    router.shutdown().await?;
+    ensure!(reply?.get(&targets[0]) == Some(&Ok(json!("banana"))));
+    ensure!(matches!(
+        requester
+            .query([], topic, KEY, Value::Null, targets, GUARD)
+            .await,
+        Err(RequestError::ShuttingDown)
+    ));
     Ok(())
 }
 

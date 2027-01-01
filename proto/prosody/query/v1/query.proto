@@ -1,6 +1,9 @@
 syntax = "proto3";
 package prosody.query.v1;
 
+import "prosody/peer/v1/peer.proto";
+
+// Query replies have a body. The peer delivery service uses an empty reply codec.
 service QueryService {
   rpc Query(QueryRequest) returns (QueryResponse);
 }
@@ -15,12 +18,13 @@ message QueryRequest {
   fixed64 assignment_low = 6;
   string key = 2;
   repeated QueryHeader headers = 3;
-  string format = 4;
+  bytes format = 4;
   bytes payload = 5;
 }
 
 message QueryResponse {
-  string format = 1;
-  bytes payload = 2;
-  optional string error = 3;
+  oneof outcome {
+    prosody.peer.v1.ResponseSuccess success = 1;
+    string error = 2;
+  }
 }

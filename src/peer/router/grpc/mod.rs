@@ -55,7 +55,6 @@ use tonic_reflection::server::{Builder as ReflectionBuilder, Error as Reflection
 use tracing::{error, info};
 
 /// Reflection publishes the schemas of both services on this listener.
-const DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/peer_descriptor.bin"));
 const QUERY_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/query_descriptor.bin"));
 
@@ -154,7 +153,6 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let reflection = ReflectionBuilder::configure()
-        .register_encoded_file_descriptor_set(DESCRIPTOR_SET)
         .register_encoded_file_descriptor_set(QUERY_DESCRIPTOR_SET)
         .build_v1()?;
     let incoming = TcpIncoming::from(bound.listener).with_nodelay(Some(true));

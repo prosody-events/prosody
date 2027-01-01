@@ -3,25 +3,24 @@
 use super::client::{GrpcSender, outbound_timeout};
 use super::deadline::inbound_deadline;
 use super::inject::{MetadataExtractor, MetadataInjector};
-use crate::consumer::partition_count;
+use crate::consumer::query_count;
 use crate::otel::context_with_parent;
 use crate::peer::router::directory::PeerDirectory;
 use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
 use crate::peer::router::runtime::refresh_delay;
 use crate::peer::router::{EndpointKind, LocalTarget, NetworkRoute, NetworkRouter, PeerId};
-use crate::producer::ProsodyProducer;
 use crate::propagator::new_propagator;
 use crate::state_reader::{PartitionCount, partition_for_key};
 use crate::subsystem::SubsystemName;
-use crate::{Codec, METADATA_TIMEOUT, Partition, Topic};
+use crate::{Partition, Topic};
 use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use parking_lot::RwLock;
 use prost::Message;
 use quick_cache::sync::Cache;
+use rdkafka::ClientConfig;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::spawn_blocking;
 use tokio::time::{Instant, interval, timeout_at};
 use tonic::{Code, Request, Response, Status};
 use tracing::{Span, debug_span, warn};
@@ -40,8 +39,11 @@ mod wire {
     tonic::include_proto!("prosody.query.v1");
 }
 
+pub(crate) use super::generated::ResponseSuccess as QuerySuccess;
 pub(super) use wire::query_service_server::QueryServiceServer;
-pub(crate) use wire::{QueryHeader, QueryRequest, QueryResponse};
+pub(crate) use wire::{
+    QueryHeader, QueryRequest, QueryResponse, query_response::Outcome as QueryOutcome,
+};
 use wire::{query_service_client::QueryServiceClient, query_service_server::QueryService};
 
 /// Tonic rejects larger messages on receipt. Check before it allocates an
@@ -72,10 +74,10 @@ struct Registration<'a> {
 }
 
 /// One peer shares query routes with all of its assignments.
-pub type Queries = Arc<Routes>;
+pub(crate) type Queries = Arc<Routes>;
 
 /// The query routes for the sealed router trait.
-pub struct Routes {
+pub(crate) struct Routes {
     local: LocalTarget,
     network: NetworkRoute<GrpcSender, CassandraPeerDirectory>,
     counts: Cache<(SubsystemName, Topic), PartitionCount>,
@@ -168,13 +170,13 @@ impl Routes {
 
     /// Drop this future on revocation. A stale route then fails even if the
     /// same process acquires this partition again.
-    pub(crate) async fn serve<C: Codec>(
+    pub(crate) async fn serve(
         &self,
         subsystem: SubsystemName,
         group: &str,
         topic: Topic,
         partition: Partition,
-        producer: Arc<ProsodyProducer<C>>,
+        kafka: Arc<ClientConfig>,
         sender: mpsc::Sender<Call>,
     ) {
         let directory = &self.network.addresses.directory;
@@ -186,22 +188,14 @@ impl Routes {
             refresh.tick().await;
             let result = self
                 .counts
-                .get_or_insert_async(&(subsystem.clone(), topic), async {
-                    let producer = producer.clone();
-                    spawn_blocking(move || {
-                        let metadata = producer
-                            .kafka_client()
-                            .fetch_metadata(Some(topic.as_ref()), METADATA_TIMEOUT)
-                            .map_err(|_| Code::Unavailable)?;
-                        partition_count(&metadata, topic.as_ref()).map_err(|_| Code::Unavailable)
-                    })
-                    .await
-                    .map_err(|_| Code::Internal)?
-                })
+                .get_or_insert_async(
+                    &(subsystem.clone(), topic),
+                    query_count(kafka.clone(), topic),
+                )
                 .await;
             match result {
                 Ok(count) => break count,
-                Err(error) => warn!(%error,%topic,"Cannot get partition count for queries"),
+                Err(error) => warn!(%error, %topic, "Cannot get partition count for queries"),
             }
         };
         let registration = self.local.queries.register(Assignment {
@@ -351,9 +345,12 @@ mod tests {
                 payload: payload.clone(),
                 ..QueryRequest::default()
             };
+            // A nested success adds another tag and length.
             let response = QueryResponse {
-                payload,
-                ..QueryResponse::default()
+                outcome: Some(QueryOutcome::Success(QuerySuccess {
+                    payload: payload.slice(5..),
+                    format: Bytes::new(),
+                })),
             };
             assert_eq!(bounded(request).map(drop), expected, "request limit");
             assert_eq!(bounded(response).map(drop), expected, "response limit");

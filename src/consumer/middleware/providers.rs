@@ -64,7 +64,7 @@ use super::{FallibleHandler, FallibleHandlerProvider, Settlement, SettlementHand
 /// [`into_provider`]: super::HandlerMiddleware::into_provider
 #[derive(Clone)]
 pub struct LeafHandler<H, T = (), O = ()> {
-    handler: H,
+    pub(in crate::consumer) handler: H,
     tables: T,
     outbox: O,
     floor: Duration,

@@ -72,18 +72,26 @@ impl PendingRegistry {
         &self.metrics
     }
 
-    /// Registers one sender for each awaited subsystem.
-    pub(in crate::peer::requester) fn register<E: Error>(
-        self: &Arc<Self>,
+    pub(super) fn check_admission<E: Error>(
+        &self,
         subsystems: &[SubsystemName],
-        deadline: RequestDeadline,
-    ) -> Result<Registration, RequestError<E>> {
+    ) -> Result<(), RequestError<E>> {
         if subsystems.is_empty() {
             return Err(RequestError::NoSubsystems);
         }
         if self.closed.load(Acquire) {
             return Err(RequestError::ShuttingDown);
         }
+        Ok(())
+    }
+
+    /// Registers one sender for each awaited subsystem.
+    pub(in crate::peer::requester) fn register<E: Error>(
+        self: &Arc<Self>,
+        subsystems: &[SubsystemName],
+        deadline: RequestDeadline,
+    ) -> Result<Registration, RequestError<E>> {
+        self.check_admission(subsystems)?;
         let (id, keys, receivers) = loop {
             let id = RequestId::new();
             let mut keys = SmallVec::with_capacity(subsystems.len());

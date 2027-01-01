@@ -10,7 +10,6 @@ use crate::consumer::{ConsumerError, KeyedStateInputs};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::loader::LoaderConfiguration;
 use crate::loader::{KafkaLoader, MemoryLoader};
-use crate::query::Subscriptions;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
     CellQueries, IdentityQueries, PublicationQueries,
@@ -42,7 +41,6 @@ fn next_instance_id() -> u64 {
 
 /// One backend family, cache, and heartbeat registry shared by every reader.
 pub struct StateReaderDependencies<C: Codec, B = MemoryReaderBackend<C>> {
-    pub(crate) queries: Option<Subscriptions>,
     backend: Arc<B>,
     codec: PhantomData<fn() -> C>,
     cache: ReaderCache,
@@ -59,7 +57,6 @@ where
 {
     fn clone(&self) -> Self {
         Self {
-            queries: self.queries.clone(),
             backend: self.backend.clone(),
             codec: PhantomData,
             cache: self.cache.clone(),
@@ -201,7 +198,6 @@ where
 {
     fn build(backend: B, cache: ReaderCache, heartbeats: HeartbeatRegistry) -> Self {
         Self {
-            queries: None,
             backend: Arc::new(backend),
             codec: PhantomData,
             cache,

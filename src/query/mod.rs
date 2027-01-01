@@ -8,8 +8,7 @@ use crate::consumer::middleware::defer::timer::store::cassandra::DeferredTimers;
 use crate::consumer::partition::Assignment;
 use crate::high_level::{ClientHandler, MessageCodec, ResponseCodec};
 use crate::loader::KafkaLoader;
-use crate::peer::{Call, Queries, QueryRequest, QueryResponse};
-use crate::producer::ProsodyProducer;
+use crate::peer::{Call, Queries, QueryOutcome, QueryRequest, QueryResponse, QuerySuccess};
 use crate::producer::transaction::Ownership;
 use crate::state::cassandra::CassandraCellResources;
 use crate::state::registry::CollectionDefRegistry;
@@ -18,11 +17,15 @@ use crate::timers::TimerManager;
 use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::{Codec, ConsumerGroup, Key, Partition, SegmentId, Topic};
+use bytes::Bytes;
+use rdkafka::ClientConfig;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tonic::Code;
 use tracing::{Instrument, warn};
+
+const MAX_ACTIVE: usize = 16;
 
 /// A request for one key. The owner receives it directly over gRPC.
 pub struct Query<P> {
@@ -37,6 +40,7 @@ pub struct Query<P> {
 }
 
 pub(crate) type Store = <CassandraTriggerStoreProvider as TriggerStoreProvider>::Store;
+
 #[derive(Clone)]
 pub(crate) struct Subscriptions {
     pub(crate) tx: mpsc::Sender<Owner>,
@@ -59,7 +63,7 @@ pub(crate) struct Owner {
 
 pub(crate) fn subscribe<T: ClientHandler>(
     handler: T,
-    producer: Arc<ProsodyProducer<MessageCodec<T>>>,
+    kafka: ClientConfig,
     loader: KafkaLoader<MessageCodec<T>>,
     routes: Queries,
     subsystem: SubsystemName,
@@ -67,6 +71,7 @@ pub(crate) fn subscribe<T: ClientHandler>(
 where
     T::Payload: Clone,
 {
+    let kafka = Arc::new(kafka);
     let (tx, mut rx) = mpsc::channel::<Owner>(16);
     tokio::spawn(async move {
         let handler = Arc::new(handler);
@@ -74,7 +79,7 @@ where
             let assignment = owner.assignment.clone();
             let work = Arc::new(owner).serve(
                 handler.clone(),
-                producer.clone(),
+                kafka.clone(),
                 loader.clone(),
                 routes.clone(),
                 subsystem.clone(),
@@ -92,20 +97,20 @@ impl Owner {
     async fn serve<T: ClientHandler>(
         self: Arc<Self>,
         handler: Arc<T>,
-        producer: Arc<ProsodyProducer<MessageCodec<T>>>,
+        kafka: Arc<ClientConfig>,
         loader: KafkaLoader<MessageCodec<T>>,
         routes: Queries,
         subsystem: SubsystemName,
     ) where
         T::Payload: Clone,
     {
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(MAX_ACTIVE);
         let serve = routes.serve(
             subsystem,
             &self.group,
             self.topic,
             self.partition,
-            producer,
+            kafka,
             tx,
         );
         tokio::pin!(serve);
@@ -116,7 +121,7 @@ impl Owner {
                 () = self.assignment.revoked() => break,
                 () = &mut serve => break,
                 _ = active.join_next(), if !active.is_empty() => (),
-                call = rx.recv(), if active.len() < 16 => {
+                call = rx.recv(), if active.len() < MAX_ACTIVE => {
                     let Some(Call { request, mut reply, span }) = call else { break };
                     let (owner, handler, loader) = (self.clone(), handler.clone(), loader.clone());
                     active.spawn(async move {
@@ -144,7 +149,7 @@ impl Owner {
     where
         T::Payload: Clone,
     {
-        if request.format != MessageCodec::<T>::FORMAT_ID {
+        if request.format != MessageCodec::<T>::FORMAT_ID.as_bytes() {
             return Err(Code::FailedPrecondition);
         }
         let payload =
@@ -164,22 +169,21 @@ impl Owner {
             let (context, _guard) = QueryContext::new(self, query.key.clone(), loader);
             handler.on_query(context, query).await
         };
-        match result {
-            Ok(output) => Ok(QueryResponse {
+        let outcome = match result {
+            Ok(output) => QueryOutcome::Success(QuerySuccess {
+                format: Bytes::from_static(ResponseCodec::<T>::FORMAT_ID.as_bytes()),
                 payload: ResponseCodec::<T>::with_cached_local(|codec| {
                     codec.serialize_bytes(output)
                 })
                 .map_err(|_| Code::Internal)?,
-                format: ResponseCodec::<T>::FORMAT_ID.to_owned(),
-                error: None,
             }),
             Err(error) => {
-                warn!(%error, topic=%self.topic, partition=self.partition,"Query handler failed");
-                Ok(QueryResponse {
-                    error: Some(error.to_string()),
-                    ..QueryResponse::default()
-                })
+                warn!(%error, topic = %self.topic, partition = self.partition, "Query handler failed");
+                QueryOutcome::Error(error.to_string())
             }
-        }
+        };
+        Ok(QueryResponse {
+            outcome: Some(outcome),
+        })
     }
 }

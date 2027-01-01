@@ -25,7 +25,9 @@ pub use router::api::{GrpcRouter, LocalRouter, Router};
 pub use router::config::{
     PeerConfiguration, PeerConfigurationBuilder, PeerConfigurationBuilderError,
 };
-pub(crate) use router::grpc::query::{Call, Queries, QueryHeader, QueryRequest, QueryResponse};
+pub(crate) use router::grpc::query::{
+    Call, Queries, QueryHeader, QueryOutcome, QueryRequest, QueryResponse, QuerySuccess,
+};
 pub use runtime::ProducerHandle;
 
 use crate::heartbeat::HeartbeatRegistry;

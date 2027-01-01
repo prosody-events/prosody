@@ -28,7 +28,6 @@ use tokio::sync::{Mutex, OnceCell};
 
 mod backend;
 mod build;
-mod cassandra;
 mod client_impl;
 mod codecs;
 pub mod config;

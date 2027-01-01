@@ -1,10 +1,11 @@
-//! Sends one Kafka request and collects one response per named subsystem.
+//! Kafka requests and direct queries share one result type per subsystem.
 
 mod collect;
+mod error;
+pub use error::{RequestError, ResponseError};
 pub(crate) mod registry;
 
 use self::collect::collect;
-pub(crate) use self::collect::decode_success;
 use self::registry::PendingRegistry;
 use crate::peer::response::RequestId;
 use crate::peer::response::headers::{
@@ -12,10 +13,12 @@ use crate::peer::response::headers::{
     RESPONSE_REQUEST_ID_HEADER, RequestDeadline, id_text, is_reserved,
 };
 use crate::peer::router::PeerId;
+use crate::peer::{Queries, QueryHeader, QueryRequest};
 use crate::producer::{ProducerError, ProsodyProducer};
 use crate::record::RecordId;
 use crate::subsystem::SubsystemName;
 use crate::{Codec, EventIdentity, Topic};
+use bytes::Bytes;
 use opentelemetry::KeyValue;
 use opentelemetry_semantic_conventions::attribute::{
     ERROR_TYPE, MESSAGING_MESSAGE_CONVERSATION_ID,
@@ -28,7 +31,6 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
-use thiserror::Error;
 use tokio::time::Instant;
 use tracing::field::{Empty, display};
 use tracing::{Span, instrument};
@@ -46,72 +48,11 @@ const RESERVED_SINGLETONS: usize = 3;
 /// every accepted subsystem, including an explicit timeout for no response.
 pub type SubsystemOutcomes<T> = HashMap<SubsystemName, Result<T, ResponseError>>;
 
-/// Why one requested subsystem produced no successful response.
-#[derive(Debug, Error, PartialEq)]
-pub enum ResponseError {
-    /// The partition owner could not serve the query.
-    #[error("partition owner unavailable")]
-    Unavailable,
-    /// The encoded query or reply exceeds the gRPC message limit.
-    #[error("query or reply exceeds 4 MiB")]
-    TooLarge,
-    /// The handler returned an error.
-    #[error("handler failed: {message}")]
-    Handler {
-        /// The handler's display text.
-        message: String,
-    },
-    /// No response arrived before the deadline.
-    #[error("no response arrived before the deadline")]
-    Timeout,
-    /// The responder used a different response format.
-    #[error("the responder answered in another format")]
-    FormatMismatch,
-    /// The response payload did not decode.
-    #[error("the response did not decode")]
-    Malformed,
-}
-
-/// Why one complete request failed before it could return subsystem results.
-///
-/// This enum has no [`crate::error::ClassifyError`] impl on purpose. Nothing
-/// retries a request for the caller, so a classification would have no
-/// consumer.
-#[derive(Debug, Error)]
-pub enum RequestError<E: Error> {
-    /// The query has no key to select a partition.
-    #[error("a query requires a nonempty key")]
-    EmptyKey,
-    /// The request named no subsystem.
-    #[error("a request must name at least one subsystem")]
-    NoSubsystems,
-    /// The request named one subsystem more than once.
-    #[error("subsystem {name} occurs more than once")]
-    DuplicateSubsystem {
-        /// The repeated subsystem name.
-        name: SubsystemName,
-    },
-    /// A caller-supplied header belongs to the request protocol.
-    #[error("header {name} is reserved for response requests")]
-    ReservedHeader {
-        /// The reserved header name.
-        name: String,
-    },
-    /// The timeout cannot be represented as a wire or runtime deadline.
-    #[error("the request timeout is too large")]
-    DeadlineOutOfRange,
-    /// Registry shutdown has started.
-    #[error("the requester is shutting down")]
-    ShuttingDown,
-    /// Payload encoding or Kafka delivery failed.
-    #[error(transparent)]
-    Produce(#[from] ProducerError<E>),
-}
-
 /// Sends requests and returns one outcome per subsystem.
 pub struct ProsodyRequester<C: Codec, R: Codec> {
     producer: ProsodyProducer<C>,
     peer: PeerId,
+    queries: Option<Queries>,
     registry: Arc<PendingRegistry>,
     _response: PhantomData<fn() -> R>,
 }
@@ -121,14 +62,86 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
     pub(crate) fn new(
         producer: ProsodyProducer<C>,
         peer: PeerId,
+        queries: Option<Queries>,
         registry: Arc<PendingRegistry>,
     ) -> Self {
         Self {
             producer,
             peer,
+            queries,
             registry,
             _response: PhantomData,
         }
+    }
+
+    /// Calls each subsystem's query handler over gRPC. No query enters Kafka.
+    /// All subsystems share one deadline. A timeout preserves completed
+    /// responses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestError`] for invalid arguments or a payload that fails
+    /// to encode.
+    #[instrument(skip_all, fields(%topic, targets = subsystems.len()), err(level = "warn"))]
+    pub async fn query<'a, H>(
+        &self,
+        headers: H,
+        topic: Topic,
+        key: &str,
+        payload: C::Payload,
+        subsystems: &[SubsystemName],
+        timeout: Duration,
+    ) -> Result<SubsystemOutcomes<R::Payload>, RequestError<C::Error>>
+    where
+        H: IntoIterator<Item = (&'a str, &'a str)> + Send,
+        H::IntoIter: ExactSizeIterator + Send,
+    {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(RequestError::DeadlineOutOfRange)?;
+        if key.is_empty() {
+            return Err(RequestError::EmptyKey);
+        }
+        self.registry.check_admission(subsystems)?;
+        let mut results = SubsystemOutcomes::with_capacity(subsystems.len());
+        for name in subsystems {
+            if results
+                .insert(name.clone(), Err(ResponseError::Timeout))
+                .is_some()
+            {
+                return Err(RequestError::DuplicateSubsystem { name: name.clone() });
+            }
+        }
+
+        let headers = headers.into_iter();
+        let mut fields = Vec::with_capacity(headers.len());
+        for (name, value) in headers {
+            validate_header(name)?;
+            fields.push(QueryHeader {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        let request = &QueryRequest {
+            key: key.to_owned(),
+            headers: fields,
+            format: Bytes::from_static(C::FORMAT_ID.as_bytes()),
+            payload: C::with_cached_local(|codec| codec.serialize_bytes(payload))
+                .map_err(ProducerError::Serialization)?,
+            ..QueryRequest::default()
+        };
+
+        if Instant::now() >= deadline {
+            return Ok(results);
+        }
+        let Some(routes) = &self.queries else {
+            for result in results.values_mut() {
+                *result = Err(ResponseError::Unavailable);
+            }
+            return Ok(results);
+        };
+        collect::queries::<R>(routes, topic, request, deadline, &mut results).await;
+        Ok(results)
     }
 
     /// Sends one request and waits for one answer per subsystem.
@@ -362,7 +375,7 @@ where
     Ok(owned)
 }
 
-pub(crate) fn validate_header<E: Error>(name: &str) -> Result<(), RequestError<E>> {
+fn validate_header<E: Error>(name: &str) -> Result<(), RequestError<E>> {
     if is_reserved(name) {
         return Err(RequestError::ReservedHeader {
             name: name.to_owned(),

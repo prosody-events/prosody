@@ -1,7 +1,7 @@
 //! Compiles the peer and query services.
 //!
 //! `protoc` must be on `PATH` — see the build prerequisites in `README.md`.
-//! gRPC reflection publishes both descriptor sets.
+//! gRPC reflection publishes the query schema and its peer import.
 
 use std::env::var;
 use std::io::{Error, Result};
@@ -30,6 +30,7 @@ fn main() -> Result<()> {
     tonic_prost_build::configure()
         .file_descriptor_set_path(out_dir.join("query_descriptor.bin"))
         .bytes(".prosody.query.v1")
+        .extern_path(".prosody.peer.v1", "crate::peer::router::grpc::generated")
         .compile_protos(&["proto/prosody/query/v1/query.proto"], &["proto"])?;
     tonic_prost_build::configure()
         .file_descriptor_set_path(out_dir.join("peer_descriptor.bin"))

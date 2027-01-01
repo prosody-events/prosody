@@ -55,7 +55,7 @@ pub(crate) struct KeyedStateInputs {
     registry: Arc<CollectionDefRegistry>,
     topics: Vec<Topic>,
     /// The base configuration of the client that fetches partition counts.
-    kafka: ClientConfig,
+    pub(super) kafka: ClientConfig,
     mock: bool,
     /// The deduplication TTL, which is also the TTL of the commit evidence.
     dedup_ttl: CompactDuration,
@@ -255,6 +255,20 @@ where
     Ok(keyed_state.provider(backend, loader))
 }
 
+/// Look up the concrete topic after a pattern subscription gets an assignment.
+pub(crate) async fn query_count(
+    kafka: Arc<ClientConfig>,
+    topic: Topic,
+) -> Result<PartitionCount, ConsumerError> {
+    spawn_blocking(move || {
+        let client: BaseConsumer<LogContext> = kafka.create_with_context(LogContext)?;
+        let metadata = client.fetch_metadata(Some(topic.as_ref()), METADATA_TIMEOUT)?;
+        Ok(partition_count(&metadata, topic.as_ref()).map_err(KeyedStateInitError::from)?)
+    })
+    .await
+    .map_err(ConsumerError::StartupTask)?
+}
+
 /// Reads every topic's partition count from broker metadata.
 ///
 /// Partition counts never change, because a Prosody deployment never increases
@@ -285,10 +299,7 @@ async fn fetch_counts(
 /// The partition count that broker metadata reports for `topic`: the number
 /// of partitions it lists. A partition without a leader still counts, because
 /// the broker lists it.
-pub(crate) fn partition_count(
-    metadata: &Metadata,
-    topic: &str,
-) -> Result<PartitionCount, RoutingError> {
+fn partition_count(metadata: &Metadata, topic: &str) -> Result<PartitionCount, RoutingError> {
     let broker = |code| RoutingError::Broker(topic.to_owned(), code);
     let entry = metadata
         .topics()

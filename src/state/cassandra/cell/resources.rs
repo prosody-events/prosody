@@ -94,13 +94,19 @@ impl CassandraCellResources {
             }
         }
     }
+}
 
+impl CellSource for CassandraCellResources {
+    type Error = CassandraCellStoreError;
+}
+
+impl<P: CassandraProjection> CommittedCellSource<P> for CassandraCellResources {
     /// Reads one projection through commit evidence without a durable write.
-    async fn read_committed<P: CassandraProjection>(
+    async fn load(
         &self,
         id: &CollectionId,
         cell: CellRef<'_>,
-    ) -> Result<Option<P::Payload>, CassandraCellStoreError> {
+    ) -> Result<Option<P::Payload>, Self::Error> {
         let mut probe = self.probe(id);
         if let Some((cache, ..)) = &probe {
             match cache.get::<P>(id, cell).await {
@@ -131,12 +137,12 @@ impl CassandraCellResources {
     }
 
     /// Reads one section's coordinates and returns answers in input order.
-    pub(crate) async fn read_committed_many<P: CassandraProjection>(
+    async fn load_many(
         &self,
         id: &CollectionId,
         section: Section,
         batch: &ReadBatch<'_>,
-    ) -> Result<Answers<Option<P::Payload>>, CassandraCellStoreError> {
+    ) -> Result<Answers<Option<P::Payload>>, Self::Error> {
         // Never combine a cache hit with a row from a later commit.
         let mut fill = None;
         if let Some((cache, ticket, now)) = self.probe(id) {
@@ -192,12 +198,11 @@ impl CassandraCellResources {
 
     /// Scans committed projections in coordinate order through one evidence
     /// snapshot.
-    pub(crate) fn scan_committed<'a, P: CassandraProjection>(
+    fn scan<'a>(
         &'a self,
         id: &'a CollectionId,
         scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, P::Payload), CassandraCellStoreError>> + Send + use<'a, P>
-    {
+    ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
         try_stream! {
             let pages = page::<P>(&self.session, &self.queries, id, scan);
             pin_mut!(pages);
@@ -209,37 +214,6 @@ impl CassandraCellResources {
                 row = pages.try_next().await?;
             }
         }
-    }
-}
-
-impl CellSource for CassandraCellResources {
-    type Error = CassandraCellStoreError;
-}
-
-impl<P: CassandraProjection> CommittedCellSource<P> for CassandraCellResources {
-    async fn load(
-        &self,
-        id: &CollectionId,
-        cell: CellRef<'_>,
-    ) -> Result<Option<P::Payload>, Self::Error> {
-        self.read_committed::<P>(id, cell).await
-    }
-
-    async fn load_many(
-        &self,
-        id: &CollectionId,
-        section: Section,
-        batch: &ReadBatch<'_>,
-    ) -> Result<Answers<Option<P::Payload>>, Self::Error> {
-        self.read_committed_many::<P>(id, section, batch).await
-    }
-
-    fn scan<'a>(
-        &'a self,
-        id: &'a CollectionId,
-        scan: Scan<'a>,
-    ) -> impl Stream<Item = Result<(CellKey, P::Payload), Self::Error>> + Send + use<'a, P> {
-        self.scan_committed::<P>(id, scan)
     }
 }
 

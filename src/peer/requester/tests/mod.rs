@@ -148,7 +148,7 @@ pub(super) fn requester(
         .source_system("requester-tests")
         .build(&KafkaCluster::mock())?;
     let producer = ProsodyProducer::new(&config, Telemetry::new().sender())?;
-    Ok(ProsodyRequester::new(producer, PEER, registry))
+    Ok(ProsodyRequester::new(producer, PEER, None, registry))
 }
 
 /// Drives one real call that nothing answers, to its deadline.

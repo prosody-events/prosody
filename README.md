@@ -254,6 +254,10 @@ on a Cassandra client. Each subsystem receives the query over direct gRPC.
 The result has the same shape as a request. An unavailable owner returns
 `ResponseError::Unavailable`. Prosody does not log queries to Kafka or replay them.
 
+A standalone requester also supports `query` with the same arguments.
+Use `router.producer().requester::<JsonCodec, JsonCodec>(producer)` with
+a `GrpcRouter` for JSON messages and replies. Neither caller needs a consumer.
+
 Implement `on_query` on `ClientHandler`. The usual `subscribe` call
 starts the handler for a configured subsystem. Use
 `context.state(self.count)?.get().await?` to read a registered value.

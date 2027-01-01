@@ -8,6 +8,7 @@
 
 use crate::cassandra::Ttl;
 use crate::cassandra::config::CassandraConfiguration;
+use crate::consumer::ResponsePolicy;
 use crate::consumer::config::TypedConsumerSetup;
 use crate::consumer::config::startup::{self, MaxUncommitted, Producer};
 use crate::consumer::config::{CommonConfiguration, ConsumerConfiguration, ConsumerSetup};
@@ -19,7 +20,7 @@ use crate::consumer::middleware::deduplication::{
 use crate::consumer::middleware::scheduler::SchedulerMiddleware;
 use crate::consumer::middleware::telemetry::TelemetryMiddleware;
 use crate::consumer::middleware::timeout::TimeoutMiddleware;
-use crate::consumer::middleware::{ComposedMiddleware, HandlerMiddleware};
+use crate::consumer::middleware::{ComposedMiddleware, FallibleHandler, HandlerMiddleware};
 use crate::consumer::storage::{
     ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs, StoreCreationError,
 };
@@ -64,8 +65,10 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
 
 /// Validates the consumer and scheduler configurations, checks the startup
 /// rules of a consumer in `mode`, and builds one already-selected backend.
-pub(in crate::consumer) async fn build_typed_state<C, B>(
+pub(in crate::consumer) async fn build_typed_state<C, B, L, RP>(
     setup: &TypedConsumerSetup<'_, C, B>,
+    response: &RP,
+    leaf: &L,
     mode: Mode,
 ) -> Result<
     (
@@ -80,6 +83,8 @@ where
     C: Codec,
     C::Payload: Clone + EventIdentity + crate::EventType + Send + Sync + 'static,
     B: ConsumerReaderBackend<C> + ConsumerStorageBackend<C>,
+    L: FallibleHandler + Clone,
+    RP: ResponsePolicy<L, C>,
 {
     setup.consumer.validate()?;
     setup.common.scheduler.validate()?;
@@ -99,7 +104,11 @@ where
         &dedup.version,
         dedup_ttl,
     )?;
-    keyed_state.queries = setup.deps.queries.clone();
+    keyed_state.queries = response.queries(
+        leaf,
+        setup.deps.backend().query_loader(),
+        &keyed_state.kafka,
+    );
     if let Some(producer) = setup.producer.clone() {
         keyed_state.with_producer(producer);
     }

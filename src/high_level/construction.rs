@@ -1,16 +1,20 @@
 //! Concrete high-level client construction.
 
 use super::{
-    ConsumerBuilders, ConsumerState, HighLevelClient, HighLevelClientError, MemoryClientBackend,
-    MemoryHighLevelClient, MessageCodec, MessageCodecError, Mode,
+    CassandraClientBackend, CassandraHighLevelClient, ConsumerBuilders, ConsumerState,
+    HighLevelClient, HighLevelClientError, MemoryClientBackend, MemoryHighLevelClient,
+    MessageCodec, MessageCodecError, Mode,
 };
 use crate::KafkaCluster;
+use crate::cassandra::CassandraStore;
+use crate::cassandra::config::CassandraConfiguration;
 use crate::high_level::config::ModeConfigurationBuildParams;
 use crate::high_level::ignored::log_ignored;
 use crate::high_level::topics::missing_topics;
 use crate::peer::Router;
 use crate::producer::{ProducerConfigurationBuilder, ProsodyProducer};
 use crate::propagator::new_propagator;
+use crate::state_reader::StateReaderError;
 use crate::telemetry::{Telemetry, spawn_telemetry_emitter};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
@@ -119,6 +123,39 @@ where
         new_with_backend(
             MemoryClientBackend::new(),
             &KafkaCluster::mock(),
+            mode,
+            producer,
+            consumers,
+        )
+        .await
+    }
+}
+
+impl<T> CassandraHighLevelClient<T>
+where
+    T: super::ClientHandler,
+    T::Payload: crate::EventIdentity + Clone,
+{
+    /// Create a client that shares one Cassandra store and one Kafka cluster.
+    /// Use a live cluster for all producers, readers and consumers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when configuration or producer initialization fails.
+    pub async fn new(
+        cassandra: CassandraConfiguration,
+        kafka: &KafkaCluster,
+        mode: Mode,
+        producer: &mut ProducerConfigurationBuilder,
+        consumers: &ConsumerBuilders,
+    ) -> Result<Self, HighLevelClientError<MessageCodecError<T>>> {
+        kafka.require_live()?;
+        let store = CassandraStore::new(&cassandra)
+            .await
+            .map_err(|error| StateReaderError::store(&error))?;
+        new_with_backend(
+            CassandraClientBackend::new(store),
+            kafka,
             mode,
             producer,
             consumers,

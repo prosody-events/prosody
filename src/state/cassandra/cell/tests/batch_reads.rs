@@ -184,8 +184,7 @@ async fn first_error_is_first_input_position() -> Result<()> {
 
     // The standalone reader's batch read follows the same input order.
     let resources = CassandraCellResources::new(fx.cassandra.clone(), fx.queries.clone());
-    match resources
-        .read_committed_many::<Values>(id, SECTIONS[0], &batch.as_ref())
+    match CommittedCellSource::<Values>::load_many(&resources, id, SECTIONS[0], &batch.as_ref())
         .await
     {
         Err(CassandraCellStoreError::CorruptCell(reason)) => {

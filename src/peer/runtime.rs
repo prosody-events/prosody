@@ -6,7 +6,6 @@ use crate::PeerConfiguration;
 use crate::consumer::{ConsumerError, PeerInitError, ShutdownError};
 #[cfg(test)]
 use crate::peer::PeerBackend;
-use crate::peer::heartbeat_registry;
 use crate::peer::requester::ProsodyRequester;
 use crate::peer::response::sender::{PeerMetricSource, ResponseRoute, Then};
 #[cfg(test)]
@@ -19,6 +18,7 @@ use crate::peer::router::runtime::{
     LocalPeerRuntime, PeerInputs, PeerRuntime, PreparedLocalPeerRuntime, PreparedPeerRuntime,
 };
 use crate::peer::router::{LocalTarget, NetworkRoute};
+use crate::peer::{Queries, heartbeat_registry};
 use crate::producer::ProsodyProducer;
 use std::future::{Future, ready};
 use std::sync::Arc;
@@ -56,12 +56,13 @@ impl<R: ResponseRoute> LocalRoute for Then<LocalTarget, R> {
 /// Request identity and pending requests from one router.
 #[derive(Clone)]
 pub struct ProducerHandle {
+    pub(crate) queries: Option<Queries>,
     local: LocalTarget,
 }
 
 /// One running router with its request, response, and lifecycle capabilities.
 pub(crate) struct PeerRouter<R: LocalRoute> {
-    producer: ProducerHandle,
+    pub(super) producer: ProducerHandle,
     route: R,
     /// Sending or dropping asks the coordinator to stop.
     stop: oneshot::Sender<()>,
@@ -132,6 +133,7 @@ impl ProducerHandle {
         ProsodyRequester::new(
             producer,
             self.local.peer(),
+            self.queries.clone(),
             Arc::clone(self.local.pending()),
         )
     }
@@ -282,6 +284,7 @@ where
     RT: RunningRuntime,
 {
     let producer = ProducerHandle {
+        queries: None,
         local: route.local().clone(),
     };
     let (stop, stopped) = oneshot::channel();

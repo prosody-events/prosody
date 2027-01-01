@@ -27,33 +27,43 @@ use crate::consumer::middleware::providers::{FallibleCloneProvider, LeafHandler}
 use crate::consumer::middleware::respond::{Answering, RespondHandler, respond};
 use crate::consumer::middleware::run::CallHandler;
 use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider};
+use crate::high_level::{ClientHandler, MessageCodec, ResponseCodec};
+use crate::loader::KafkaLoader;
 use crate::peer::Router;
+use crate::query::{self, Subscriptions};
 use crate::subsystem::SubsystemName;
-use std::marker::PhantomData;
+use rdkafka::ClientConfig;
 
 /// Disables peer responses for one consumer.
 pub(crate) struct NoResponses;
 
 /// Enables peer responses for one subsystem.
-pub(crate) struct Responding<'a, C, R> {
+pub(crate) struct Responding<'a, R> {
     router: &'a R,
     subsystem: SubsystemName,
-    codec: PhantomData<fn() -> C>,
 }
 
 /// Builds one consumer's response-specific provider around the leaf `L`, and
 /// names the subsystem it answers result requests for.
-pub(crate) trait ResponsePolicy<L>
+pub(crate) trait ResponsePolicy<L, M: Codec>
 where
     L: FallibleHandler + Clone,
 {
     type Provider: FallibleHandlerProvider<Handler: CallHandler<Payload = L::Payload>>;
 
+    fn queries(
+        &self,
+        _leaf: &L,
+        _loader: Option<KafkaLoader<M>>,
+        _kafka: &ClientConfig,
+    ) -> Option<Subscriptions> {
+        None
+    }
     fn request_subsystem(&self) -> Option<&SubsystemName>;
     fn into_provider(self, leaf: L) -> Self::Provider;
 }
 
-impl<L> ResponsePolicy<L> for NoResponses
+impl<L, M: Codec> ResponsePolicy<L, M> for NoResponses
 where
     L: CallHandler + Clone,
 {
@@ -68,31 +78,43 @@ where
     }
 }
 
-impl<'a, C, R> Responding<'a, C, R> {
+impl<'a, R> Responding<'a, R> {
     pub(crate) const fn new(router: &'a R, subsystem: SubsystemName) -> Self {
-        Self {
-            router,
-            subsystem,
-            codec: PhantomData,
-        }
+        Self { router, subsystem }
     }
 }
 
 /// The respond layer wraps the user's handler inside the leaf, so each answer
 /// goes out with the held work of its call.
-impl<C, R, H, T, O> ResponsePolicy<LeafHandler<H, T, O>> for Responding<'_, C, R>
+impl<R, H, T, O> ResponsePolicy<LeafHandler<H, T, O>, MessageCodec<H>> for Responding<'_, R>
 where
-    C: Codec<Payload = H::Output>,
     R: Router,
-    H: FallibleHandler + Clone,
+    H: ClientHandler + Clone,
+    H::Payload: Clone,
     H::Output: Sync + 'static,
     H::Error: Sync + 'static,
     T: Tables,
     O: Outbox<H::Payload>,
 {
     type Provider = FallibleCloneProvider<
-        LeafHandler<RespondHandler<H, C, R::Response>, T, Answering<O, R::Response>>,
+        LeafHandler<RespondHandler<H, ResponseCodec<H>, R::Response>, T, Answering<O, R::Response>>,
     >;
+
+    fn queries(
+        &self,
+        leaf: &LeafHandler<H, T, O>,
+        loader: Option<KafkaLoader<MessageCodec<H>>>,
+        kafka: &ClientConfig,
+    ) -> Option<Subscriptions> {
+        let routes = self.router.producer().queries?;
+        Some(query::subscribe(
+            leaf.handler.clone(),
+            kafka.clone(),
+            loader?,
+            routes,
+            self.subsystem.clone(),
+        ))
+    }
 
     fn request_subsystem(&self) -> Option<&SubsystemName> {
         Some(&self.subsystem)

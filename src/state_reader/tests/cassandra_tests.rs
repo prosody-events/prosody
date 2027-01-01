@@ -339,12 +339,12 @@ fn reader_two_group_lowest_wins() -> Result<()> {
 /// Exercises the reader's live-Cassandra deque scan path for committed data.
 /// A window one element past `DEQUE_POINT_ITERATION_MAX` forces the reader
 /// stream off its point-read arm and onto
-/// `CassandraCellResources::scan_committed`. The small trace collections used
+/// `CommittedCellSource::scan`. The small trace collections used
 /// elsewhere never reach that path. The whole window is committed through the
 /// real owner in a single event. The reader then streams it forward and
 /// backward, and both directions must equal the ordered model.
 ///
-/// If `CassandraCellResources::scan_committed` drops its first yield, the
+/// If `CommittedCellSource::scan` drops its first yield, the
 /// forward stream loses its front element and the assert fails.
 #[test]
 fn reader_deque_scan_committed() -> Result<()> {
