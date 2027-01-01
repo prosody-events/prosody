@@ -9,9 +9,10 @@ use std::thread::{available_parallelism, scope};
 /// What a trace holds: whether a load read the unowned slab, and for each
 /// coordinate its row, whether a delivery kept it, and its entry. The entry
 /// is the tag of the waiting attempt and whether that attempt is queued, and
-/// the tag of a running delivery.
+/// the tag of a running delivery. It also holds the types whose row in the
+/// unowned slab has a note.
 type State = (
-    bool,
+    (bool, Vec<bool>),
     Vec<(Stored, bool, Option<(Option<(i32, bool)>, Option<i32>)>)>,
 );
 
@@ -95,7 +96,7 @@ fn successors(
 /// Whether `op` from `state` does what another operation of the alphabet does.
 /// A load after the load of the unowned slab does nothing, and so does a pop
 /// when no attempt is queued.
-fn repeats(op: Op, (loaded, held): &State) -> bool {
+fn repeats(op: Op, ((loaded, _), held): &State) -> bool {
     let during = match op {
         Op::Insert(.., during) | Op::Unschedule(.., during) | Op::UnscheduleAll(.., during) => {
             during
@@ -123,7 +124,7 @@ fn orbit(state: State, times: bool) -> State {
 }
 
 /// `state` with the two tags swapped.
-fn swap_tags((loaded, held): &State) -> State {
+fn swap_tags((slab, held): &State) -> State {
     let swap = |tag: i32| 1_i32 - tag;
     let held = held.iter().map(|&(row, kept, entry)| {
         let row = match row {
@@ -136,16 +137,16 @@ fn swap_tags((loaded, held): &State) -> State {
         });
         (row, kept, entry)
     });
-    (*loaded, held.collect())
+    (slab.clone(), held.collect())
 }
 
 /// `state` with the two owned times swapped.
-fn swap_times((loaded, held): &State) -> State {
+fn swap_times((slab, held): &State) -> State {
     let mut held = held.clone();
     for ty in 0..TYPES.len() {
         held.swap(ty, TYPES.len() + ty);
     }
-    (*loaded, held)
+    (slab.clone(), held)
 }
 
 /// The owned time that a swap of the owned times maps `time` to.
@@ -203,16 +204,24 @@ fn state(trace: &Trace) -> State {
         });
         (trace.rows[time][ty], trace.kept[time][ty], entry)
     });
-    (trace.loaded, held.collect())
+    let row = |ty| (key(), ty, time_of(UNOWNED));
+    let unread = TYPES.map(|ty| trace.timers.unread.contains(&row(ty)));
+    ((trace.loaded, unread.to_vec()), held.collect())
 }
 
 /// Makes `trace` the trace that `state` describes. It reuses the memory of
 /// `trace`, because a new delay queue costs more than a cleared one.
-fn rebuild(trace: &mut Trace, (loaded, held): &State) {
+fn rebuild(trace: &mut Trace, ((loaded, notes), held): &State) {
     trace.loaded = *loaded;
-    let Timers { entries, queue } = &mut trace.timers;
+    let Timers {
+        entries,
+        queue,
+        unread,
+    } = &mut trace.timers;
     entries.clear();
     queue.clear();
+    let types = TYPES.into_iter().zip(notes).filter(|&(_, noted)| *noted);
+    *unread = types.map(|(ty, _)| (key(), ty, time_of(UNOWNED))).collect();
     for ((time, ty), &(row, kept, entry)) in coordinates().zip(held) {
         trace.rows[time][ty] = row;
         trace.kept[time][ty] = kept;

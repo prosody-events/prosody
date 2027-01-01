@@ -82,7 +82,7 @@ async fn test_pre_migration_reads_and_migration() -> Result<()> {
     // Scenario C: already has state (idempotency) → backfill is no-op.
     let key_c: Key = format!("pre-mig-c-{}", Uuid::new_v4()).into();
     store
-        .clear_and_schedule_key(Trigger::for_testing(key_c.clone(), t1, tt))
+        .clear_and_schedule_key(Trigger::for_testing(key_c.clone(), t1, tt), &mut Vec::new())
         .await?;
     // State is already Inline(t1). backfill should not change it.
     store.backfill_key_state(&segment_id, &key_c, tt).await?;
@@ -103,7 +103,7 @@ async fn test_pre_migration_reads_and_migration() -> Result<()> {
 #[tokio::test]
 async fn test_pre_migration_mutations() -> Result<()> {
     init_test_logging();
-    let (store, segment_id) = setup_test_store("pre_mig_mutations").await?;
+    let (store, _) = setup_test_store("pre_mig_mutations").await?;
 
     let tt = TimerType::Application;
     let t1 = CompactDateTime::from(1_000_000u32);
@@ -114,16 +114,15 @@ async fn test_pre_migration_mutations() -> Result<()> {
     // clustering rows. After clear, Absent state is cached.
     let key_d: Key = format!("pre-mig-d-{}", Uuid::new_v4()).into();
     store
-        .clear_and_schedule_key(Trigger::for_testing(key_d.clone(), t1, tt))
+        .clear_and_schedule_key(Trigger::for_testing(key_d.clone(), t1, tt), &mut Vec::new())
         .await?;
     store
         .upsert_key_trigger(Trigger::for_testing(key_d.clone(), t2, tt))
         .await?;
     store.clear_key_triggers(tt, &key_d).await?;
     assert_key_reads(&store, tt, &key_d, &[], "D cleared").await?;
-    let (handle, _) = store.resolve_state(&segment_id, &key_d, tt).await?;
     assert_eq!(
-        *handle.lock().await,
+        store.state(&key_d, tt).await?,
         TimerState::Absent,
         "D: state should be Absent after clear"
     );
@@ -131,7 +130,7 @@ async fn test_pre_migration_mutations() -> Result<()> {
     // Scenario E: delete_key_trigger with Overflow demotion.
     let key_e: Key = format!("pre-mig-e-{}", Uuid::new_v4()).into();
     store
-        .clear_and_schedule_key(Trigger::for_testing(key_e.clone(), t1, tt))
+        .clear_and_schedule_key(Trigger::for_testing(key_e.clone(), t1, tt), &mut Vec::new())
         .await?;
     store
         .upsert_key_trigger(Trigger::for_testing(key_e.clone(), t2, tt))
@@ -144,8 +143,7 @@ async fn test_pre_migration_mutations() -> Result<()> {
     assert_key_reads(&store, tt, &key_e, &[t2, t3], "E delete one").await?;
     store.delete_key_trigger(tt, &key_e, t2).await?;
     assert_key_reads(&store, tt, &key_e, &[t3], "E demote to inline").await?;
-    let (handle, _) = store.resolve_state(&segment_id, &key_e, tt).await?;
-    let state = handle.lock().await.clone();
+    let state = store.state(&key_e, tt).await?;
     assert!(
         matches!(&state, TimerState::Inline(t) if t.time == t3),
         "E: expected Inline(t3) after demotion, got {state:?}"
