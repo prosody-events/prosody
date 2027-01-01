@@ -160,7 +160,11 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
             Ok(results)
         }
         .await;
-        telemetry::record(&self.registry.metrics().query_latency, started, &collected);
+        // A rejected query has no wait to measure.
+        match &collected {
+            Ok(_) => telemetry::record(&self.registry.metrics().query_latency, started, &collected),
+            Err(error) => record_request_error(error),
+        }
         collected
     }
 

@@ -18,6 +18,7 @@ mod batch_reads;
 mod compatibility;
 mod lifecycle;
 mod properties;
+mod queries;
 mod repair;
 mod ttl_marker;
 
