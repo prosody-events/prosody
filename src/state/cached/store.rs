@@ -154,10 +154,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         // Ruling: keep this transform. Delete-and-refill would leave staged
         // cells cold after each commit and cost one durable point read per hot
         // cell per event.
-        // A query can still hold the cache after a failed section delete.
-        if !fjall.is_disabled()
-            && let Err(error) = fjall.commit_batch(collection.id(), writes).await
-        {
+        if let Err(error) = fjall.commit_batch(collection.id(), writes).await {
             warn_skip("commit transform", &error);
             retry_delete(fjall, "commit transform fallback", || {
                 fjall.delete_batch(

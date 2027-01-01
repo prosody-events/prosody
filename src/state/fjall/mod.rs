@@ -342,6 +342,10 @@ impl FjallCellCache {
         collection: &CollectionId,
         writes: &[(CellKey, ProvisionalWrite)],
     ) -> Result<(), FjallCellCacheError> {
+        // A query can still hold the cache after a failed section delete.
+        if self.is_disabled() {
+            return Ok(());
+        }
         #[cfg(test)]
         self.faults.put()?;
         // Owned closure inputs, bounded and sized once: the cell key plus the

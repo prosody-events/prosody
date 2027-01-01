@@ -263,11 +263,14 @@ Private collections need no publication. Use
 The context permits only reads. Point and batch reads use and populate
 the same local Fjall cache as ingestion. Scans read Cassandra. Each state
 read sees committed data under the configured commit mode. Ingestion can
-commit between reads, even within one collection operation. Timer reads
-include deferred application timers. They omit a timer while it runs unless
-the scheduler has another delivery for it. A timer change can precede the
-Kafka acknowledgement. During promotion a scan or cache miss can return a
-new value. A later cache hit can still return the previous value.
+commit between reads, even within one collection operation. A large write
+can span several Cassandra batches. A query can then read values from
+different commits in one call. During promotion a scan or cache miss can
+return a new value. A later cache hit can still return the previous value.
+
+The scheduler omits a timer while it runs unless it has another delivery
+for that timer. Deferred application timers stay visible until the retry
+commits. A timer change can precede the Kafka acknowledgement.
 
 Use one consumer group per subsystem and topic. A directory lookup rejects
 multiple groups. A cached route can still reach the previous group until
