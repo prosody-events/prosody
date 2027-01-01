@@ -255,3 +255,80 @@ async fn check_corrupt_repair(cache: &FjallCellCache, c: &CollectionId) -> Resul
 
     Ok(())
 }
+
+/// A presence read must retain a concurrent query's value. Without that
+/// query, another write on the stripe must leave the presence fill intact.
+#[test]
+fn owner_fills_survive_writes() {
+    use crate::state::identity::CollectionRef;
+    use crate::state::store::CellStore;
+    use crate::test_util::ModelProperty;
+    use std::future::ready;
+
+    async fn check((x, payload): (u8, Vec<u8>)) -> Result<bool> {
+        let cache = test_db::cache("owner_fills")?;
+        let store = MemoryCellStore::new(MemoryCells::new());
+        let value = Bytes::from(payload);
+        for (batch, query) in [(false, true), (false, false), (true, false), (true, true)] {
+            let cached = Cached::new(cache.clone(), store.clone()).with_queries();
+            let collection = CollectionRef::new(fresh_collection("owner")?, None);
+            let id = collection.id();
+            let key = batch_cell(x);
+            store
+                .write_resolved(&collection, &[(key.clone(), Some(value.clone()))], &[])
+                .await?;
+            let read = async {
+                if batch {
+                    let keys = batch_of([x, x])?;
+                    let hits =
+                        CellRead::<Presence>::read_many(&cached, id, key.section, &keys.as_ref())
+                            .await?;
+                    assert!(hits.iter().all(|(hit, _)| hit.get().is_some()));
+                } else {
+                    let (hit, _) = CellRead::<Presence>::read(&cached, id, key.as_ref()).await?;
+                    assert!(hit.get().is_some());
+                }
+                Ok::<_, Report>(())
+            };
+            tokio::pin!(read);
+            cache.faults().pause_at_fill(read.as_mut()).await;
+            cached
+                .write_resolved(&collection, &[(batch_cell(!x), Some(bytes(!x)))], &[])
+                .await?;
+            if query {
+                let fill = cached
+                    .stripes
+                    .probe(id)
+                    .ok_or_else(|| eyre!("idle stripe"))?;
+                cache
+                    .put_batch::<Values>(
+                        id,
+                        [(key.as_ref(), Committed::new(Some(value.clone())), 0)],
+                        Some(fill),
+                    )
+                    .await?;
+            }
+            read.await?;
+            assert!(matches!(
+                cache.get::<Presence>(id, key.as_ref()).await?,
+                CacheRead::Hit(_)
+            ));
+            if query {
+                assert!(
+                    matches!(cache.get::<Values>(id, key.as_ref()).await?, CacheRead::Hit((hit,_)) if hit.get() == Some(&value))
+                );
+            }
+            let mut write = cached
+                .stripes
+                .write(id)
+                .await
+                .ok_or_else(|| eyre!("missing stripe"))?;
+            assert!(write.confirm(ready(Err::<(), _>(()))).await.is_err());
+            drop(write);
+            assert!(cached.stripes.probe(id).is_none());
+        }
+        Ok(true)
+    }
+
+    QuickCheck::new().quickcheck(ModelProperty(|input| TEST_RUNTIME.block_on(check(input))));
+}

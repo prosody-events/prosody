@@ -100,7 +100,7 @@ where
                     cells: cells.query_cells(),
                     registry: self.sends.registry.clone(),
                     timers: timers.clone(),
-                    deferred: queries.deferred.get().cloned(),
+                    deferred: queries.deferred.clone(),
                     assignment: assignment.clone(),
                 })
                 .await;

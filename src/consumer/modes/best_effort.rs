@@ -35,8 +35,9 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T, C>,
     {
-        let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup, &response, &handler, Mode::BestEffort).await?;
+        let max_uncommitted = setup.validate(Mode::BestEffort)?;
+        let (components, keyed_state, heartbeats) =
+            build_typed_state(&setup, &response, &handler, None).await?;
         let middleware = build_common_middleware::<_, C::Payload>(
             setup.common,
             setup.consumer,

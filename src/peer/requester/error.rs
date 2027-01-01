@@ -23,11 +23,11 @@ pub enum ResponseError {
     /// No response arrived before the deadline.
     #[error("no response arrived before the deadline")]
     Timeout,
-    /// The responder used a different response format.
-    #[error("the responder answered in another format")]
+    /// The caller and handler use different formats.
+    #[error("caller and handler formats differ")]
     FormatMismatch,
-    /// The response payload did not decode.
-    #[error("the response did not decode")]
+    /// A request or response payload did not decode.
+    #[error("cannot decode the request or response")]
     Malformed,
 }
 

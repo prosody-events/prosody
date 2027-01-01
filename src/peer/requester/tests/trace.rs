@@ -5,7 +5,8 @@
 //! answer arriving, because the answer is this call returning.
 
 use super::{KEY, PEER, SUBSYSTEM, TOPIC, names, unanswered_call};
-use crate::peer::requester::{Failures, ResponseError, response_counts};
+use crate::peer::requester::ResponseError;
+use crate::peer::requester::telemetry::{Failures, response_counts};
 use crate::peer::router::loopback::paused;
 use crate::test_util::{captured_spans, named, span_attribute};
 use color_eyre::Result;
@@ -91,7 +92,9 @@ fn one_call_opens_a_client_span_naming_its_request_and_its_answers() -> Result<(
 /// does not copy a handler's message into telemetry.
 #[test]
 fn response_error_summary_is_concise_and_omits_handler_messages() -> Result<()> {
-    let subsystems = names(&["billing", "ledger", "search", "mailer", "audit"])?;
+    let subsystems = names(&[
+        "billing", "ledger", "search", "mailer", "audit", "stock", "items",
+    ])?;
     let results = subsystems
         .iter()
         .cloned()
@@ -103,6 +106,8 @@ fn response_error_summary_is_concise_and_omits_handler_messages() -> Result<()> 
             Err(ResponseError::FormatMismatch),
             Err(ResponseError::Malformed),
             Err(ResponseError::Timeout),
+            Err(ResponseError::TooLarge),
+            Err(ResponseError::Unavailable),
         ])
         .collect();
 
@@ -115,12 +120,14 @@ fn response_error_summary_is_concise_and_omits_handler_messages() -> Result<()> 
     assert_eq!(
         failures,
         [
+            "items=unavailable",
             "ledger=handler",
             "mailer=malformed",
-            "search=format_mismatch"
+            "search=format_mismatch",
+            "stock=too_large"
         ]
     );
-    assert_eq!(response_counts(&results), (1, 3));
+    assert_eq!(response_counts(&results), (1, 5));
     Ok(())
 }
 

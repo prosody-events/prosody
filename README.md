@@ -249,6 +249,10 @@ for (subsystem, result) in results {
 
 ### Read-only queries
 
+Use a query when a handler can safely run alongside ingestion for the same key.
+The partition owner runs the handler without exclusive access to the key.
+Use a Kafka request for state changes or for work that requires per-key order.
+
 Call `client.query(headers, topic, key, payload, subsystems, timeout).await?`
 on a Cassandra client. Each subsystem receives the query over direct gRPC.
 The result has the same shape as a request. An unavailable owner returns
@@ -257,6 +261,7 @@ The result has the same shape as a request. An unavailable owner returns
 A standalone requester also supports `query` with the same arguments.
 Use `router.producer().requester::<JsonCodec, JsonCodec>(producer)` with
 a `GrpcRouter` for JSON messages and replies. Neither caller needs a consumer.
+A `LocalRouter` has no partition directory and returns `Unavailable`.
 
 Implement `on_query` on `ClientHandler`. The usual `subscribe` call
 starts the handler for a configured subsystem. Use

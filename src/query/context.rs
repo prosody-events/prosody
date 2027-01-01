@@ -84,11 +84,11 @@ impl<C: Codec> QueryContext<C> {
             .map_err(|e| StateAccessError::store(&e));
         let times = if let (TimerType::Application, Some(reader)) = (timer_type, &owner.deferred) {
             let deferred = reader
-                .clone()
                 .times(owner.segment, key)
-                .map_err(|e| StateAccessError::store(&e));
-            let (active, deferred) = tokio::try_join!(active, deferred)?;
-            merged_times(active, deferred, None)
+                .await
+                .map_err(|e| StateAccessError::store(&e))?;
+            // A retry can move a timer from the queue back to the scheduler.
+            merged_times(active.await?, deferred, None)
         } else {
             active.await?
         };

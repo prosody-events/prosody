@@ -8,14 +8,15 @@
 //!
 //! - **KV1 — a hit is current.** Each hit equals the requested committed
 //!   projection. A failed required removal disables the cache.
-//! - **KV2 — a miss is unknown.** A miss reads durable storage and caches its
-//!   result, including absence.
+//! - **KV2 — a miss is unknown.** A miss reads durable storage. A fill can
+//!   cache absence. A direct write with an unknown outcome stops fills on that
+//!   stripe until reassignment.
 //! - **KV3 — scans bypass the cache.** A scan uses durable storage and does not
 //!   change the cache.
 //! - **KV4 — a fill cannot overwrite a newer write.** Per-key dispatch and the
 //!   session operation gate serialize reads and writes. Admission and
-//!   settlement do not overlap handler operations. Query fills check a version
-//!   on the blocking thread before publication.
+//!   settlement do not overlap handler operations. Queries can overlap both.
+//!   Query fills check a version on the blocking thread before publication.
 //! - **KV5 — a successful update retains warmth.** Expiry, reassignment,
 //!   clears, and cache errors can force a durable read.
 //!

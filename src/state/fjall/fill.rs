@@ -4,7 +4,7 @@
 use crate::state::CollectionId;
 use ahash::RandomState;
 use std::array;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
 
@@ -13,6 +13,8 @@ struct Stripe {
     gate: Mutex<()>,
     version: AtomicU64,
     writers: AtomicUsize,
+    query_fills: AtomicU64,
+    uncertain: AtomicBool,
 }
 
 #[derive(Default, Clone)]
@@ -25,8 +27,8 @@ pub(crate) struct Fill {
 }
 
 pub(crate) struct Write<'a> {
-    writers: &'a AtomicUsize,
-    pub(crate) version: u64,
+    stripe: &'a Stripe,
+    pending: bool,
 }
 
 impl Stripes {
@@ -34,19 +36,24 @@ impl Stripes {
         Self(Some(Arc::new(array::from_fn(|_| Stripe::default()))))
     }
 
-    /// A hit requires only a version read. A miss rechecks it before a fill.
-    pub(crate) fn version(&self, id: &CollectionId) -> Option<u64> {
-        Some(self.0.as_ref()?[index(id)].version.load(Ordering::Acquire))
+    /// Only a query can publish another projection for this key during
+    /// an ingestion read. Writes to unrelated keys must not suppress that fill.
+    pub(crate) fn query_fills(&self, id: &CollectionId) -> Option<u64> {
+        Some(
+            self.0.as_ref()?[index(id)]
+                .query_fills
+                .load(Ordering::Acquire),
+        )
     }
 
     pub(crate) async fn write(&self, id: &CollectionId) -> Option<Write<'_>> {
         let stripe = &self.0.as_ref()?[index(id)];
         let _gate = stripe.gate.lock().await;
         stripe.writers.fetch_add(1, Ordering::Relaxed);
-        let version = stripe.version.fetch_add(1, Ordering::Release);
+        stripe.version.fetch_add(1, Ordering::Release);
         Some(Write {
-            writers: &stripe.writers,
-            version,
+            stripe,
+            pending: false,
         })
     }
 
@@ -55,17 +62,41 @@ impl Stripes {
         let stripes = self.0.as_ref()?;
         let stripe = &stripes[index];
         let version = stripe.version.load(Ordering::Acquire);
-        (stripe.writers.load(Ordering::Acquire) == 0).then(|| Fill {
-            stripes: stripes.clone(),
-            index,
-            version,
-        })
+        (stripe.writers.load(Ordering::Acquire) == 0 && !stripe.uncertain.load(Ordering::Acquire))
+            .then(|| Fill {
+                stripes: stripes.clone(),
+                index,
+                version,
+            })
+    }
+}
+
+impl Write<'_> {
+    pub(crate) fn can_fill(&self, before: Option<u64>) -> bool {
+        !self.stripe.uncertain.load(Ordering::Acquire)
+            && Some(self.stripe.query_fills.load(Ordering::Acquire)) == before
+    }
+
+    /// A cancelled or failed direct write can still reach Cassandra.
+    /// An unrelated write cannot resolve that uncertainty. Stop fills on
+    /// this stripe until the next assignment.
+    pub(crate) async fn confirm<T, E>(
+        &mut self,
+        write: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        self.pending = true;
+        let result = write.await?;
+        self.pending = false;
+        Ok(result)
     }
 }
 
 impl Drop for Write<'_> {
     fn drop(&mut self) {
-        self.writers.fetch_sub(1, Ordering::Release);
+        if self.pending {
+            self.stripe.uncertain.store(true, Ordering::Release);
+        }
+        self.stripe.writers.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -81,6 +112,7 @@ impl Fill {
             return Ok(());
         }
         batch.commit()?;
+        stripe.query_fills.fetch_add(1, Ordering::Release);
         stripe.version.fetch_add(1, Ordering::Release);
         Ok(())
     }

@@ -15,8 +15,8 @@ use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
 use crate::{Key, SegmentId};
 use futures::TryStreamExt;
-use scylla::statement::prepared::PreparedStatement;
 use std::future::Future;
+use std::sync::Arc;
 use tracing::{debug, instrument};
 
 /// Reads the queue directly. A query cannot create a segment or fill the writer
@@ -24,25 +24,28 @@ use tracing::{debug, instrument};
 #[derive(Clone)]
 pub(crate) struct DeferredTimers {
     store: CassandraStore,
-    query: PreparedStatement,
+    queries: Arc<Queries>,
 }
 
 impl DeferredTimers {
-    pub(super) fn new(store: &CassandraStore, queries: &Queries) -> Self {
+    pub(super) fn new(store: &CassandraStore, queries: &Arc<Queries>) -> Self {
         Self {
             store: store.clone(),
-            query: queries.get_deferred_times.clone(),
+            queries: queries.clone(),
         }
     }
 
     pub(crate) async fn times(
-        self,
+        &self,
         segment: SegmentId,
         key: &Key,
     ) -> Result<Vec<CompactDateTime>, CassandraDeferStoreError> {
         self.store
             .session()
-            .execute_iter(self.query, (&segment, key.as_ref()))
+            .execute_iter(
+                self.queries.get_deferred_times.clone(),
+                (&segment, key.as_ref()),
+            )
             .await
             .map_err(CassandraStoreError::from)?
             .rows_stream::<(Option<CompactDateTime>,)>()

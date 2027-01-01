@@ -64,32 +64,34 @@ impl<L: CellStore> CellStore for Cached<L> {
         cells: &'a [(CellKey, Option<Bytes>)],
         clears: &'a [SectionClear],
     ) -> Result<(), Self::Error> {
-        let _write = self.stripes.write(collection.id()).await;
-        let Some(fjall) = self.slot.active() else {
-            return self.lower.write_resolved(collection, cells, clears).await;
-        };
-        // Remove each cleared section before the lower write.
-        // A failed lower write leaves the section uncached.
-        for clear in clears {
-            retry_delete(fjall, "clear section", || {
-                fjall.delete_section(collection.id(), clear.section(), [])
+        let mut guard = self.stripes.write(collection.id()).await;
+        // Remove old entries first. A cancelled write must leave a miss.
+        let cache = self.slot.active();
+        if let Some(fjall) = cache {
+            for clear in clears {
+                retry_delete(fjall, "clear section", || {
+                    fjall.delete_section(collection.id(), clear.section(), [])
+                })
+                .await;
+            }
+            retry_delete(fjall, "resolved cells", || {
+                fjall.delete_batch(collection.id(), cells.iter().map(|(cell, _)| cell.as_ref()))
             })
             .await;
         }
-        // Remove old entries before the durable write.
-        // Cancellation can then leave entries absent, but never stale.
-        // Publish the new values only after the durable write succeeds.
-        retry_delete(fjall, "resolved cells", || {
-            fjall.delete_batch(collection.id(), cells.iter().map(|(cell, _)| cell.as_ref()))
-        })
-        .await;
-        // Pre-write anchor, establish-first — see `write_provisional`.
-        let stamped_at = fjall.clock().now_ms();
-        self.lower.write_resolved(collection, cells, clears).await?;
-        publish_written(fjall, collection, cells, stamped_at, |data| {
-            Committed::new(data.clone())
-        })
-        .await;
+
+        let stamped = cache.map(|fjall| (fjall, fjall.clock().now_ms()));
+        let write = self.lower.write_resolved(collection, cells, clears);
+        match &mut guard {
+            Some(guard) => guard.confirm(write).await?,
+            None => write.await?,
+        }
+        if let Some((fjall, stamped_at)) = stamped {
+            publish_written(fjall, collection, cells, stamped_at, |data| {
+                Committed::new(data.clone())
+            })
+            .await;
+        }
         Ok(())
     }
 

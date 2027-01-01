@@ -2,7 +2,7 @@
 
 use super::{DirectAddress, Endpoint, NetworkId, PeerDirectory, PeerRegistration, RegistrationTtl};
 use crate::cassandra::errors::CassandraStoreError;
-use crate::cassandra::{CassandraStore, TABLE_PEER_DIRECTORY};
+use crate::cassandra::{CassandraStore, TABLE_PARTITION_OWNERS, TABLE_PEER_DIRECTORY};
 use crate::peer::router::{Host, PeerId};
 use crate::state_reader::PartitionCount;
 use crate::subsystem::SubsystemName;
@@ -33,12 +33,21 @@ cassandra_queries! {
             TABLE_PEER_DIRECTORY
         ),
 
-        advertise: ("INSERT INTO $keyspace.partition_owners (subsystem, topic, partition_id, \
-                     group_id, partition_count, peer_id, assignment) VALUES (?, ?, ?, ?, ?, ?, ?) USING TTL ?"),
-        count: ("SELECT partition_count FROM $keyspace.partition_owners \
-                 WHERE subsystem = ? AND topic = ? LIMIT 1"),
-        owner: ("SELECT peer_id, assignment FROM $keyspace.partition_owners \
-                 WHERE subsystem = ? AND topic = ? AND partition_id = ? LIMIT 2"),
+        advertise: (
+            "INSERT INTO $keyspace.{} (subsystem, topic, partition_id, \
+             group_id, partition_count, peer_id, assignment) VALUES (?, ?, ?, ?, ?, ?, ?) USING TTL ?",
+            TABLE_PARTITION_OWNERS
+        ),
+        count: (
+            "SELECT partition_count FROM $keyspace.{} \
+             WHERE subsystem = ? AND topic = ? LIMIT 1",
+            TABLE_PARTITION_OWNERS
+        ),
+        owner: (
+            "SELECT peer_id, assignment FROM $keyspace.{} \
+             WHERE subsystem = ? AND topic = ? AND partition_id = ? LIMIT 2",
+            TABLE_PARTITION_OWNERS
+        ),
 
         /// Removes one peer's row on a clean shutdown.
         remove: (
@@ -167,11 +176,14 @@ impl CassandraPeerDirectory {
 
     /// The consistency each prepared statement carries.
     #[cfg(test)]
-    pub(crate) fn statement_consistencies(&self) -> [Option<Consistency>; 3] {
+    pub(crate) fn statement_consistencies(&self) -> [Option<Consistency>; 6] {
         [
             self.queries.register.get_consistency(),
             self.queries.read.get_consistency(),
             self.queries.remove.get_consistency(),
+            self.queries.advertise.get_consistency(),
+            self.queries.count.get_consistency(),
+            self.queries.owner.get_consistency(),
         ]
     }
 }

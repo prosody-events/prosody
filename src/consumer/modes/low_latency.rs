@@ -181,8 +181,9 @@ where
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
         RP: ResponsePolicy<T, C>,
     {
-        let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup, &response, &handler, Mode::LowLatency).await?;
+        let max_uncommitted = setup.validate(Mode::LowLatency)?;
+        let (components, keyed_state, heartbeats) =
+            build_typed_state(&setup, &response, &handler, None).await?;
         let retry = RetryMiddleware::new(low_latency_config.retry)?;
         let topic = FailureTopicMiddleware::new(
             low_latency_config.failure_topic,

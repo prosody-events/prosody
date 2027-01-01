@@ -22,7 +22,7 @@ use crate::decision::store::MemoryDecisionStore;
 use crate::loader::MessageLoader;
 use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::otel::SpanRelation;
-use crate::query::Subscriptions;
+use crate::query::Readers;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -68,12 +68,9 @@ where
     type State: PartitionStateProvider<<Self::Trigger as TriggerStoreProvider>::Store>;
     type EventLoader: MessageLoader<Payload = C::Payload> + 'static;
 
-    fn query_loader(&self) -> Option<KafkaLoader<C>> {
+    fn query_readers(&self, _timers: Option<&Self::Timers>) -> Option<Readers<C>> {
         None
     }
-
-    /// Gives pipeline queries access to the deferred timer queue.
-    fn query_timers(_queries: &Subscriptions, _timers: &Self::Timers) {}
 
     fn build_consumer_components(
         &self,

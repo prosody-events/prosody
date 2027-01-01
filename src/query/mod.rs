@@ -18,8 +18,9 @@ use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
 use crate::{Codec, ConsumerGroup, Key, Partition, SegmentId, Topic};
 use bytes::Bytes;
+use opentelemetry::context::FutureExt;
 use rdkafka::ClientConfig;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tonic::Code;
@@ -41,12 +42,15 @@ pub struct Query<P> {
 
 pub(crate) type Store = <CassandraTriggerStoreProvider as TriggerStoreProvider>::Store;
 
+pub(crate) struct Readers<C: Codec> {
+    pub(crate) loader: KafkaLoader<C>,
+    pub(crate) deferred: Option<DeferredTimers>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Subscriptions {
     pub(crate) tx: mpsc::Sender<Owner>,
-    /// Pipeline mode prepares this reader after state setup and before
-    /// assignment.
-    pub(crate) deferred: Arc<OnceLock<DeferredTimers>>,
+    pub(crate) deferred: Option<DeferredTimers>,
 }
 
 pub(crate) struct Owner {
@@ -64,7 +68,7 @@ pub(crate) struct Owner {
 pub(crate) fn subscribe<T: ClientHandler>(
     handler: T,
     kafka: ClientConfig,
-    loader: KafkaLoader<MessageCodec<T>>,
+    Readers { loader, deferred }: Readers<MessageCodec<T>>,
     routes: Queries,
     subsystem: SubsystemName,
 ) -> Subscriptions
@@ -87,10 +91,7 @@ where
             tokio::spawn(assignment.track(work));
         }
     });
-    Subscriptions {
-        tx,
-        deferred: Arc::default(),
-    }
+    Subscriptions { tx, deferred }
 }
 
 impl Owner {
@@ -122,14 +123,14 @@ impl Owner {
                 () = &mut serve => break,
                 _ = active.join_next(), if !active.is_empty() => (),
                 call = rx.recv(), if active.len() < MAX_ACTIVE => {
-                    let Some(Call { request, mut reply, span }) = call else { break };
+                    let Some(Call { request, mut reply, span, context }) = call else { break };
                     let (owner, handler, loader) = (self.clone(), handler.clone(), loader.clone());
                     active.spawn(async move {
                         tokio::select! {
                             biased;
                             () = owner.assignment.revoked() => (),
                             () = reply.closed() => (),
-                            result = owner.dispatch(&*handler, loader, request).instrument(span) => {
+                            result = owner.dispatch(&*handler, loader, request).instrument(span).with_context(context) => {
                                 let _ = reply.send(result);
                             }
                         }

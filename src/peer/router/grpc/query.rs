@@ -54,6 +54,7 @@ static PROPAGATOR: LazyLock<TextMapCompositePropagator> = LazyLock::new(new_prop
 
 pub(crate) struct Call {
     pub(crate) span: Span,
+    pub(crate) context: opentelemetry::Context,
     pub(crate) request: QueryRequest,
     pub(crate) reply: oneshot::Sender<Result<QueryResponse, Code>>,
 }
@@ -76,7 +77,7 @@ struct Registration<'a> {
 /// One peer shares query routes with all of its assignments.
 pub(crate) type Queries = Arc<Routes>;
 
-/// The query routes for the sealed router trait.
+/// Each peer has bounded caches for partition counts and current owners.
 pub(crate) struct Routes {
     local: LocalTarget,
     network: NetworkRoute<GrpcSender, CassandraPeerDirectory>,
@@ -115,7 +116,7 @@ impl QueryService for Registry {
             rpc.system.name = "grpc",
             rpc.method = "prosody.query.v1.QueryService/Query"
         );
-        context_with_parent(
+        let context = context_with_parent(
             &span,
             PROPAGATOR.extract(&MetadataExtractor::new(request.metadata())),
         );
@@ -135,6 +136,7 @@ impl QueryService for Registry {
                 .sender
                 .try_send(Call {
                     span,
+                    context,
                     request,
                     reply,
                 })
@@ -392,6 +394,7 @@ mod tests {
             "accepted a key for another partition"
         );
         assert!(send(&key).is_none(), "refused its own key");
+        assert!(matches!(send(&key), Some(Err(e)) if e.code() == Code::ResourceExhausted));
         assert!(calls.try_recv()?.reply.is_closed(), "lost cancellation");
         drop(registration);
         assert!(

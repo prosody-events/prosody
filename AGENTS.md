@@ -473,6 +473,9 @@ this way.
 - Partition-level parallelism with per-key ordering
 - Cross-key concurrency, capacity-based backpressure
 
+**Queries** run concurrently with ingestion for the same key. Each read observes committed state under the configured commit mode.
+A query can populate the local Fjall cache. A late fill must never replace a newer commit.
+
 **Middleware composition — memorize this, it is easy to invert:**
 
 `some_mw.layer(x)` adds `x` as the new **OUTERMOST** layer (it builds

@@ -28,9 +28,8 @@ use crate::consumer::middleware::respond::{Answering, RespondHandler, respond};
 use crate::consumer::middleware::run::CallHandler;
 use crate::consumer::middleware::{FallibleHandler, FallibleHandlerProvider};
 use crate::high_level::{ClientHandler, MessageCodec, ResponseCodec};
-use crate::loader::KafkaLoader;
 use crate::peer::Router;
-use crate::query::{self, Subscriptions};
+use crate::query::{self, Readers, Subscriptions};
 use crate::subsystem::SubsystemName;
 use rdkafka::ClientConfig;
 
@@ -54,7 +53,7 @@ where
     fn queries(
         &self,
         _leaf: &L,
-        _loader: Option<KafkaLoader<M>>,
+        _readers: Option<Readers<M>>,
         _kafka: &ClientConfig,
     ) -> Option<Subscriptions> {
         None
@@ -103,14 +102,14 @@ where
     fn queries(
         &self,
         leaf: &LeafHandler<H, T, O>,
-        loader: Option<KafkaLoader<MessageCodec<H>>>,
+        readers: Option<Readers<MessageCodec<H>>>,
         kafka: &ClientConfig,
     ) -> Option<Subscriptions> {
         let routes = self.router.producer().queries?;
         Some(query::subscribe(
             leaf.handler.clone(),
             kafka.clone(),
-            loader?,
+            readers?,
             routes,
             self.subsystem.clone(),
         ))

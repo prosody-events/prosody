@@ -4,9 +4,11 @@ mod collect;
 mod error;
 pub use error::{RequestError, ResponseError};
 pub(crate) mod registry;
+mod telemetry;
 
 use self::collect::collect;
 use self::registry::PendingRegistry;
+use self::telemetry::record_request_error;
 use crate::peer::response::RequestId;
 use crate::peer::response::headers::{
     ID_TEXT_LEN, RESPONSE_AWAITED_HEADER, RESPONSE_DEADLINE_HEADER, RESPONSE_PEER_HEADER,
@@ -19,14 +21,10 @@ use crate::record::RecordId;
 use crate::subsystem::SubsystemName;
 use crate::{Codec, EventIdentity, Topic};
 use bytes::Bytes;
-use opentelemetry::KeyValue;
-use opentelemetry_semantic_conventions::attribute::{
-    ERROR_TYPE, MESSAGING_MESSAGE_CONVERSATION_ID,
-};
+use opentelemetry_semantic_conventions::attribute::MESSAGING_MESSAGE_CONVERSATION_ID;
 use rdkafka::message::{Header, OwnedHeaders};
 use std::collections::HashMap;
 use std::error::Error;
-use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -82,7 +80,24 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
     ///
     /// Returns [`RequestError`] for invalid arguments or a payload that fails
     /// to encode.
-    #[instrument(skip_all, fields(%topic, targets = subsystems.len()), err(level = "warn"))]
+    #[instrument(
+        skip_all,
+        fields(
+            otel.kind = "client",
+            %topic, %key,
+            subsystems = subsystems.len() as i64,
+            requester.id = %self.peer,
+            request.outcome = Empty,
+            request.latency_ms = Empty,
+            responses.received = Empty,
+            responses.succeeded = Empty,
+            responses.failed = Empty,
+            responses.missing = Empty,
+            responses.errors = Empty,
+            error.type = Empty,
+        ),
+        err(level = "warn")
+    )]
     pub async fn query<'a, H>(
         &self,
         headers: H,
@@ -96,7 +111,8 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
         H: IntoIterator<Item = (&'a str, &'a str)> + Send,
         H::IntoIter: ExactSizeIterator + Send,
     {
-        let deadline = Instant::now()
+        let started = Instant::now();
+        let deadline = started
             .checked_add(timeout)
             .ok_or(RequestError::DeadlineOutOfRange)?;
         if key.is_empty() {
@@ -131,17 +147,18 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
             ..QueryRequest::default()
         };
 
-        if Instant::now() >= deadline {
-            return Ok(results);
-        }
-        let Some(routes) = &self.queries else {
-            for result in results.values_mut() {
-                *result = Err(ResponseError::Unavailable);
+        if Instant::now() < deadline {
+            if let Some(routes) = &self.queries {
+                collect::queries::<R>(routes, topic, request, deadline, &mut results).await;
+            } else {
+                for result in results.values_mut() {
+                    *result = Err(ResponseError::Unavailable);
+                }
             }
-            return Ok(results);
-        };
-        collect::queries::<R>(routes, topic, request, deadline, &mut results).await;
-        Ok(results)
+        }
+        let collected = Ok(results);
+        telemetry::record(&self.registry.metrics().query_latency, started, &collected);
+        collected
     }
 
     /// Sends one request and waits for one answer per subsystem.
@@ -304,53 +321,13 @@ impl<C: Codec, R: Codec> ProsodyRequester<C, R> {
         let started = Instant::now();
         let produce = produce(record_headers, id);
         let collected = collect::<R, _, _>(registration, subsystems, produce).await;
-        // A request refused before this point sent nothing, so it has no
-        // latency to report. Only a call that really waited records one.
-        let elapsed = started.elapsed();
-        let waited = elapsed.as_secs_f64();
-        Span::current().record(
-            "request.latency_ms",
-            elapsed.as_millis().min(i64::MAX as u128) as i64,
+        telemetry::record(
+            &self.registry.metrics().request_latency,
+            started,
+            &collected,
         );
-        if let Ok(results) = &collected {
-            let (succeeded, failed) = response_counts(results);
-            let received = succeeded + failed;
-            let completeness = completeness(received, results.len());
-            Span::current().record("responses.received", received as i64);
-            Span::current().record("responses.succeeded", succeeded as i64);
-            Span::current().record("responses.failed", failed as i64);
-            Span::current().record("responses.missing", display(Missing(results)));
-            Span::current().record("responses.errors", display(Failures(results)));
-            Span::current().record("request.outcome", completeness);
-            self.registry.metrics().request_latency.record(
-                waited,
-                &[KeyValue::new("prosody.request.outcome", completeness)],
-            );
-        } else {
-            if let Err(error) = &collected {
-                record_request_error(error);
-            }
-            Span::current().record("request.outcome", "failed");
-            self.registry.metrics().request_latency.record(
-                waited,
-                &[KeyValue::new("prosody.request.outcome", "failed")],
-            );
-        }
         collected
     }
-}
-
-fn record_request_error<E: Error>(error: &RequestError<E>) {
-    let error_type = match error {
-        RequestError::EmptyKey => "empty_key",
-        RequestError::NoSubsystems => "no_subsystems",
-        RequestError::DuplicateSubsystem { .. } => "duplicate_subsystem",
-        RequestError::ReservedHeader { .. } => "reserved_header",
-        RequestError::DeadlineOutOfRange => "deadline_out_of_range",
-        RequestError::ShuttingDown => "shutting_down",
-        RequestError::Produce(_) => "produce_error",
-    };
-    Span::current().record(ERROR_TYPE, error_type);
 }
 
 fn request_headers<'name, 'value, H, E>(
@@ -382,81 +359,6 @@ fn validate_header<E: Error>(name: &str) -> Result<(), RequestError<E>> {
         });
     }
     Ok(())
-}
-
-struct Missing<'a, V>(&'a SubsystemOutcomes<V>);
-
-struct Failures<'a, V>(&'a SubsystemOutcomes<V>);
-
-impl<V> Display for Missing<'_, V> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        let mut separator = "";
-        for (subsystem, result) in self.0 {
-            if !answered(result) {
-                write!(formatter, "{separator}{subsystem}")?;
-                separator = ",";
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<V> Display for Failures<'_, V> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        let mut separator = "";
-        for (subsystem, result) in self.0 {
-            let Err(error) = result else {
-                continue;
-            };
-            let Some(reason) = response_failure(error) else {
-                continue;
-            };
-            write!(formatter, "{separator}{subsystem}={reason}")?;
-            separator = ",";
-        }
-        Ok(())
-    }
-}
-
-fn response_failure(error: &ResponseError) -> Option<&'static str> {
-    match error {
-        ResponseError::TooLarge => Some("too_large"),
-        ResponseError::Unavailable => Some("unavailable"),
-        ResponseError::Handler { .. } => Some("handler"),
-        ResponseError::FormatMismatch => Some("format_mismatch"),
-        ResponseError::Malformed => Some("malformed"),
-        ResponseError::Timeout => None,
-    }
-}
-
-fn response_counts<V>(responses: &SubsystemOutcomes<V>) -> (usize, usize) {
-    responses
-        .values()
-        .fold((0, 0), |(succeeded, failed), response| match response {
-            Ok(_) => (succeeded + 1, failed),
-            Err(ResponseError::Timeout) => (succeeded, failed),
-            Err(_) => (succeeded, failed + 1),
-        })
-}
-
-/// Whether one subsystem answered at all.
-fn answered<V>(response: &Result<V, ResponseError>) -> bool {
-    !matches!(response, Err(ResponseError::Timeout))
-}
-
-/// How complete one request's answers were, as the fixed label its latency is
-/// recorded under.
-///
-/// A label rather than a subsystem name or a peer id: those arrive from the
-/// network, and a metric keyed by one is a cardinality attack.
-const fn completeness(answered: usize, awaited: usize) -> &'static str {
-    if answered == 0 {
-        "none"
-    } else if answered == awaited {
-        "complete"
-    } else {
-        "partial"
-    }
 }
 
 /// Appends the reserved headers that tell a responder where to answer.

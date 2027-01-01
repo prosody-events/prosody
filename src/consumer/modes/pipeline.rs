@@ -270,16 +270,14 @@ where
             monopolization,
             defer,
         } = pipeline_config;
-        let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup, &response, &handler, Mode::Pipeline).await?;
+        let max_uncommitted = setup.validate(Mode::Pipeline)?;
         let (messages, timers) = setup
             .deps
             .backend()
             .defer_providers(defer.store_cache_size, setup.consumer.timer_spans)
             .await?;
-        if let Some(queries) = &keyed_state.queries {
-            B::query_timers(queries, &timers);
-        }
+        let (components, keyed_state, heartbeats) =
+            build_typed_state(&setup, &response, &handler, Some(&timers)).await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,
