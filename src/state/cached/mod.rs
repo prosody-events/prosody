@@ -27,9 +27,10 @@
 //! ends. A cache failure does not change the durable operation's result.
 //! Required removals retry within a fixed budget.
 //!
-//! Each operation reads the [`CacheSlot`] once and completes work already
-//! accepted. An empty slot or a disabled cache sends the operation to durable
-//! storage, and the admission check set then holds no proofs. The slot fills
+//! Each operation reads the [`CacheSlot`] once. An accepted read completes
+//! its fill. A write skips publication if a failed repair disables the cache.
+//! An empty slot or a disabled cache sends new operations to durable storage.
+//! The admission check set then holds no proofs. The slot fills
 //! at most once, with an empty keyspace. So a slot that fills partway through
 //! an assignment is a fresh assignment for every key, and KV4 still holds.
 //!
@@ -208,6 +209,11 @@ async fn publish_written<T>(
     stamped_at: u64,
     project: impl Fn(&T) -> Committed,
 ) {
+    // A failed section delete can disable the cache during a direct write.
+    // Check here because an admitted read can still complete its fill.
+    if fjall.is_disabled() {
+        return;
+    }
     let expiry = expiry_at(stamped_at, collection.ttl());
     // Project each touched cell and publish the cells in one batch. A reader
     // never sees part of a multi-cell update. The batch makes one

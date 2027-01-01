@@ -63,8 +63,8 @@ pub(super) struct Retire {
 
 impl CacheSlot {
     /// Returns the attached cache, or `None` before the keyspace exists or
-    /// after the cache is disabled. Each operation calls this once and uses
-    /// that answer throughout.
+    /// after the cache is disabled. Each operation calls this once. A write
+    /// checks for a failed repair before it publishes new entries.
     #[must_use]
     pub(crate) fn active(&self) -> Option<&FjallCellCache> {
         self.attached().filter(|cache| !cache.is_disabled())

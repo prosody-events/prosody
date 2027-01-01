@@ -282,17 +282,12 @@ impl FjallCellCache {
     /// the cache unchanged. A durable write caller removes old entries
     /// after a failed cache update. A read fill caller retains old entries
     /// because durable state did not change.
-    /// A disabled cache skips publication and returns `Ok(())`.
     pub(crate) async fn put_batch<'a, P: Projection>(
         &self,
         collection: &CollectionId,
         cells: impl IntoIterator<Item = (CellRef<'a>, Committed<P>, u64)>,
         fill: Option<Fill>,
     ) -> Result<(), FjallCellCacheError> {
-        // A failed section delete can disable the cache during a direct write.
-        if self.is_disabled() {
-            return Ok(());
-        }
         #[cfg(test)]
         self.faults.put()?;
         // Encode every key + frame up front (bounded, sized once from the
