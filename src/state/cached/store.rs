@@ -136,6 +136,18 @@ impl<L: CellStore> CellStore for Cached<L> {
             cache_guard.complete();
             return Err(error);
         }
+        // Evict cleared entries before publication. A query then sees
+        // the previous batch or a miss until all new values appear together.
+        for clear in clears {
+            retry_delete(fjall, "commit clear section", || {
+                fjall.delete_section(
+                    collection.id(),
+                    clear.section(),
+                    writes.iter().map(|(cell, _)| cell.as_ref()),
+                )
+            })
+            .await;
+        }
         // Publish only after the lower promote succeeds.
         // The event result is final before this function starts.
         // Remove the entries if this cache update fails.
@@ -151,20 +163,6 @@ impl<L: CellStore> CellStore for Cached<L> {
                 )
             })
             .await;
-        }
-        // Remove other entries from each cleared section.
-        // Keep the staged entries that this settlement just published.
-        if !clears.is_empty() {
-            for clear in clears {
-                retry_delete(fjall, "commit clear section", || {
-                    fjall.delete_section(
-                        collection.id(),
-                        clear.section(),
-                        writes.iter().map(|(cell, _)| cell.as_ref()),
-                    )
-                })
-                .await;
-            }
         }
         cache_guard.complete();
         Ok(())

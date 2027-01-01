@@ -62,7 +62,7 @@ where
     ///
     /// Returns [`RequestError`] for invalid arguments or a payload that fails
     /// to encode.
-    #[tracing::instrument(skip_all, fields(%topic, targets = subsystems.len()), err)]
+    #[tracing::instrument(skip_all, fields(%topic, targets = subsystems.len()), err(level = "warn"))]
     pub async fn query<'a, H>(
         &self,
         headers: H,
@@ -141,6 +141,7 @@ fn query_error(code: Code) -> ResponseError {
     match code {
         Code::Cancelled | Code::DeadlineExceeded => ResponseError::Timeout,
         Code::FailedPrecondition => ResponseError::FormatMismatch,
+        Code::OutOfRange => ResponseError::TooLarge,
         Code::InvalidArgument => ResponseError::Malformed,
         _ => ResponseError::Unavailable,
     }

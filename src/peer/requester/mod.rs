@@ -52,6 +52,9 @@ pub enum ResponseError {
     /// The partition owner could not serve the query.
     #[error("partition owner unavailable")]
     Unavailable,
+    /// The encoded query or reply exceeds the gRPC message limit.
+    #[error("query or reply exceeds 4 MiB")]
+    TooLarge,
     /// The handler returned an error.
     #[error("handler failed: {message}")]
     Handler {
@@ -404,6 +407,7 @@ impl<V> Display for Failures<'_, V> {
 
 fn response_failure(error: &ResponseError) -> Option<&'static str> {
     match error {
+        ResponseError::TooLarge => Some("too_large"),
         ResponseError::Unavailable => Some("unavailable"),
         ResponseError::Handler { .. } => Some("handler"),
         ResponseError::FormatMismatch => Some("format_mismatch"),

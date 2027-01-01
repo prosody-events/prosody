@@ -13,9 +13,11 @@ use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use std::collections::HashMap;
 use std::future::ready;
 use std::sync::Arc;
+use std::time::Duration;
 use strum::VariantArray;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::coop::cooperative;
+use tokio::time::sleep;
 use tracing::field::Empty;
 use tracing::{Span, instrument};
 
@@ -50,7 +52,8 @@ pub(crate) async fn query_times(
                 if !rows.is_empty() {
                     return Ok(rows);
                 }
-                // A removal can move the survivor inline. Read the index again.
+                // A removal can move the survivor inline. Limit retries.
+                sleep(Duration::from_millis(1)).await;
             }
         }
     }

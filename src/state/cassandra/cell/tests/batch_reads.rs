@@ -443,13 +443,20 @@ fn query_fills_follow_commits() {
         cached
             .write_provisional(&c, listed(&marker, &writes)?)
             .await?;
-        cache.delete_batch(id, [key.as_ref()]).await?;
-        assert_eq!(read().await?, next);
-        assert_eq!(cached.stored_expiry(id, &key).await?, None);
-
         if commit {
-            cached.commit_provisional(&c, &marker, &writes).await?;
+            // A batch must see both previous values until the section delete.
+            let promote = cached.commit_provisional(&c, &marker, &writes);
+            tokio::pin!(promote);
+            cache.faults().pause_at_delete(promote.as_mut()).await;
+            let values =
+                CommittedCellSource::<Values>::load_many(&reader, id, key.section, &batch.as_ref())
+                    .await?;
+            assert_eq!(&*values, &[next.clone(), Some(bytes(x)), next.clone()]);
+            promote.await?;
         } else {
+            cache.delete_batch(id, [key.as_ref()]).await?;
+            assert_eq!(read().await?, next);
+            assert_eq!(cached.stored_expiry(id, &key).await?, None);
             cached.abort_provisional(&c, &writes).await?;
         }
         cache

@@ -5,14 +5,12 @@ use super::{
     MemoryHighLevelClient, MessageCodec, MessageCodecError, Mode,
 };
 use crate::KafkaCluster;
-
 use crate::high_level::config::ModeConfigurationBuildParams;
 use crate::high_level::ignored::log_ignored;
 use crate::high_level::topics::missing_topics;
 use crate::peer::Router;
 use crate::producer::{ProducerConfigurationBuilder, ProsodyProducer};
 use crate::propagator::new_propagator;
-
 use crate::telemetry::{Telemetry, spawn_telemetry_emitter};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
