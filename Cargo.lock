@@ -3113,8 +3113,9 @@ dependencies = [
 
 [[package]]
 name = "scc"
-version = "3.9.9"
-source = "git+https://github.com/hadronzoo/scalable-concurrent-containers?rev=8ec20476b930401b41868221bc99783f3c956ecc#8ec20476b930401b41868221bc99783f3c956ecc"
+version = "3.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87b0f43e66c06c5d0ee152d0e7aac00dbfb925827042d22ef3cea7d9b08be208"
 dependencies = [
  "saa",
  "sdd",
@@ -3208,9 +3209,9 @@ dependencies = [
 
 [[package]]
 name = "sdd"
-version = "4.11.0"
+version = "4.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2261bd1061e065dc43dd5fe899053b11b8374726b43a75d0eb32b2141f58d921"
+checksum = "08e0e74f95ead4b61153a2cf7a562f53635a868d32a97d07a282a02861eaac15"
 
 [[package]]
 name = "security-framework"

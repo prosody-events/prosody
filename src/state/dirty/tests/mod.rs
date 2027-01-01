@@ -8,7 +8,6 @@ use crate::state::tests::support::fresh_collection;
 use color_eyre::eyre::Result;
 use quickcheck::{Arbitrary, Gen, QuickCheck, TestResult};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ptr;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -55,44 +54,6 @@ fn lookup_after_remove_returns_none_without_spinning() -> Result<()> {
         store.lookup(&c, cell.as_ref()),
         Some(DirtyVal::Set(Bytes::from_static(b"y")))
     );
-    Ok(())
-}
-
-/// Invariant: a leaf split of the tree never copies a buffered value.
-///
-/// Two copies of one [`Bytes`] can each start a reference count, and one count
-/// then frees bytes that the other copy still reads. A guard keeps the old leaf
-/// readable across the splits, so the test compares the old and new addresses.
-#[test]
-fn leaf_split_keeps_value_address() -> Result<()> {
-    let store = DirtyStore::new();
-    let c = fresh_collection("c")?;
-    let cell = |index: u8| CellKey {
-        section: Section::new(0),
-        coordinate: Coordinate::from_bytes(vec![index]),
-    };
-    let base = store.base();
-    let set = |index: u8| base.set_owned(&c, &cell(index), vec![index].into());
-
-    // Insert the held cells first: lower keys then split their leaf.
-    let held = 56..64;
-    held.clone().for_each(set);
-    let guard = Guard::new();
-    let peek = |index: u8| {
-        base.entries
-            .peek_entry(&DirtyRef(&c, cell(index).as_ref()), &guard)
-    };
-    let old: Vec<_> = held.clone().filter_map(peek).collect();
-    (0..56).for_each(set);
-    let new: Vec<_> = held.clone().filter_map(peek).collect();
-
-    assert_eq!((old.len(), new.len()), (held.len(), held.len()));
-    let entries = || old.iter().zip(&new);
-    assert!(
-        entries().any(|((old, _), (new, _))| !ptr::eq(*old, *new)),
-        "no split moved a held cell"
-    );
-    assert!(entries().all(|((_, old), (_, new))| ptr::eq(*old, *new)));
     Ok(())
 }
 

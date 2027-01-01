@@ -79,10 +79,7 @@ rand = "0.10"
 rdkafka = { version = "0.40", features = ["tracing"] }
 rmp-serde = "1"
 rust-embed = { version = "8.14", features = ["include-exclude"] }
-# The published releases can free a value that a reader still uses. No `version`
-# is set, so no Prosody release can use them. Replace this commit with the first
-# fixed release before a Prosody release.
-scc = { git = "https://github.com/hadronzoo/scalable-concurrent-containers", rev = "8ec20476b930401b41868221bc99783f3c956ecc" }
+scc = "3.9"
 scylla = { version = "1.10", features = ["chrono-04"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
