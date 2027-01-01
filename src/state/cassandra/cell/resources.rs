@@ -73,8 +73,11 @@ impl CassandraCellResources {
         let ReadSource::Query(slot, stripes) = &self.source else {
             return None;
         };
+        // A write that disables the cache must invalidate this fill or
+        // finish before we check the slot.
+        let fill = stripes.probe(id);
         let cache = slot.active()?;
-        Some((cache, stripes.probe(id), cache.clock().now_ms()))
+        Some((cache, fill, cache.clock().now_ms()))
     }
 
     async fn projected<T>(
