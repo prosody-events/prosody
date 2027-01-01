@@ -337,3 +337,30 @@ fn cache_disablement_applies_to_all_cache_clones() -> Result<()> {
         Ok(())
     })
 }
+
+/// A query can hold the cache across a failed section delete.
+#[tokio::test]
+async fn disabled_cache_rejects_resolved_publication() -> Result<()> {
+    use crate::state::fjall::CacheRead;
+
+    let cache = test_db::cache("failed-clear")?;
+    let cached = Cached::new(cache.clone(), MemoryCellStore::new(MemoryCells::new()));
+    let id = collection("failed-clear")?;
+    let collection = CollectionRef::new(id.clone(), None);
+    let initial = [(cell_at(0), Some(bytes(1))), (cell_at(1), Some(bytes(1)))];
+    cached.write_resolved(&collection, &initial, &[]).await?;
+
+    let cells = [(cell_at(0), Some(bytes(2)))];
+    let clear = SectionClear::frozen_resolved(SECTION, &cells);
+    cache
+        .faults()
+        .fail_deletes()
+        .store(u64::try_from(DELETE_RETRY_BUDGET)?, Ordering::Relaxed);
+    cached.write_resolved(&collection, &cells, &[clear]).await?;
+    assert!(cache.is_disabled());
+    assert!(matches!(
+        cache.get::<Values>(&id, cell_at(0).as_ref()).await?,
+        CacheRead::Miss
+    ));
+    Ok(())
+}

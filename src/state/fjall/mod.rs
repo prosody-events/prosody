@@ -288,6 +288,10 @@ impl FjallCellCache {
         cells: impl IntoIterator<Item = (CellRef<'a>, Committed<P>, u64)>,
         fill: Option<Fill>,
     ) -> Result<(), FjallCellCacheError> {
+        // A failed section delete can disable the cache during a direct write.
+        if self.is_disabled() {
+            return Ok(());
+        }
         #[cfg(test)]
         self.faults.put()?;
         // Encode every key + frame up front (bounded, sized once from the
