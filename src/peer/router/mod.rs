@@ -76,12 +76,17 @@ pub(crate) struct Route {
 pub(crate) struct LocalTarget {
     peer: PeerId,
     registry: Arc<PendingRegistry>,
+    queries: Arc<grpc::query::Registry>,
 }
 
 impl LocalTarget {
     /// Binds one process identity to its request registry.
     pub(in crate::peer::router) fn new(peer: PeerId, registry: Arc<PendingRegistry>) -> Self {
-        Self { peer, registry }
+        Self {
+            peer,
+            registry,
+            queries: Arc::default(),
+        }
     }
 
     /// Whether this target owns `peer`.

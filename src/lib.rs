@@ -63,6 +63,8 @@ pub use kafka::{KafkaCluster, KafkaClusterError};
 pub mod loader;
 pub mod otel;
 pub mod peer;
+mod query;
+pub use query::{Query, QueryContext, QuerySession};
 pub mod prelude;
 pub mod producer;
 pub mod propagator;

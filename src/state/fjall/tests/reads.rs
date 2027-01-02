@@ -255,3 +255,81 @@ async fn check_corrupt_repair(cache: &FjallCellCache, c: &CollectionId) -> Resul
 
     Ok(())
 }
+
+/// A presence read must retain a concurrent query's value. Without that
+/// query, another write on the stripe must leave the presence fill intact.
+#[test]
+fn owner_fills_survive_writes() {
+    use crate::state::identity::CollectionRef;
+    use crate::state::store::CellStore;
+    use crate::state::tests::support::HoldingCellStore;
+    use crate::test_util::ModelProperty;
+
+    async fn check((x, payload): (u8, Vec<u8>)) -> Result<bool> {
+        let cache = test_db::cache("owner_fills")?;
+        let store = HoldingCellStore::new(MemoryCellStore::new(MemoryCells::new()));
+        let holds = store.holds();
+        let value = Bytes::from(payload);
+        for (batch, query) in [(false, true), (false, false), (true, false), (true, true)] {
+            let cached = Cached::new(cache.clone(), store.clone()).with_queries();
+            let collection = CollectionRef::new(fresh_collection("owner")?, None);
+            let id = collection.id();
+            let key = batch_cell(x);
+            store
+                .write_resolved(&collection, &[(key.clone(), Some(value.clone()))], &[])
+                .await?;
+            let read = async {
+                if batch {
+                    let keys = batch_of([x, x])?;
+                    let hits =
+                        CellRead::<Presence>::read_many(&cached, id, key.section, &keys.as_ref())
+                            .await?;
+                    assert!(hits.iter().all(|(hit, _)| hit.get().is_some()));
+                } else {
+                    let (hit, _) = CellRead::<Presence>::read(&cached, id, key.as_ref()).await?;
+                    assert!(hit.get().is_some());
+                }
+                Ok::<_, Report>(())
+            };
+            tokio::pin!(read);
+            holds.read().arm(1);
+            tokio::select! {
+                () = holds.read().entered() => (),
+                result = &mut read => {
+                    result?;
+                    return Err(eyre!("presence read completed before the store gate"));
+                }
+            }
+            cached
+                .write_resolved(&collection, &[(batch_cell(!x), Some(bytes(!x)))], &[])
+                .await?;
+            if query {
+                let fill = cached
+                    .stripes
+                    .probe(id)
+                    .ok_or_else(|| eyre!("idle stripe"))?;
+                cache
+                    .put_batch::<Values>(
+                        id,
+                        [(key.as_ref(), Committed::new(Some(value.clone())), 0)],
+                        Some(fill),
+                    )
+                    .await?;
+            }
+            holds.read().release();
+            read.await?;
+            assert!(matches!(
+                cache.get::<Presence>(id, key.as_ref()).await?,
+                CacheRead::Hit(_)
+            ));
+            if query {
+                assert!(
+                    matches!(cache.get::<Values>(id, key.as_ref()).await?, CacheRead::Hit((hit,_)) if hit.get() == Some(&value))
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    QuickCheck::new().quickcheck(ModelProperty(|input| TEST_RUNTIME.block_on(check(input))));
+}

@@ -48,8 +48,8 @@ fn response_errors_expose_one_message() {
         [
             "handler failed: failed",
             "no response arrived before the deadline",
-            "the responder answered in another format",
-            "the response did not decode",
+            "caller and handler formats differ",
+            "cannot decode the request or response",
         ]
         .map(str::to_owned)
     );

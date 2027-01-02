@@ -8,6 +8,7 @@ use opentelemetry::metrics::{Counter, Histogram, Meter, UpDownCounter};
 /// One runtime owns one value. Tests can supply a meter from a local provider.
 #[derive(Clone)]
 pub struct PeerMetrics {
+    pub(crate) query_latency: Histogram<f64>,
     pub(crate) request_latency: Histogram<f64>,
     pub(crate) requests_pending: UpDownCounter<i64>,
     pub(crate) response_dispositions: Counter<u64>,
@@ -19,6 +20,11 @@ impl PeerMetrics {
     /// Builds the peer instruments on `meter`.
     pub(crate) fn new(meter: &Meter) -> Self {
         Self {
+            query_latency: meter
+                .f64_histogram("prosody.query.duration")
+                .with_description("Duration of direct queries")
+                .with_unit("s")
+                .build(),
             request_latency: meter
                 .f64_histogram("prosody.request.duration")
                 .with_description("Duration of requests that waited for answers")

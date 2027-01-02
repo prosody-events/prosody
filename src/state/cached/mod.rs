@@ -8,15 +8,15 @@
 //!
 //! - **KV1 — a hit is current.** Each hit equals the requested committed
 //!   projection. A failed required removal disables the cache.
-//! - **KV2 — a miss is unknown.** A miss reads durable storage and caches its
-//!   result, including absence.
+//! - **KV2 — a miss is unknown.** A miss reads durable storage. A fill can
+//!   cache absence. After an uncertain direct write, queries bypass the cache
+//!   on that stripe until reassignment.
 //! - **KV3 — scans bypass the cache.** A scan uses durable storage and does not
 //!   change the cache.
 //! - **KV4 — a fill cannot overwrite a newer write.** Per-key dispatch and the
 //!   session operation gate serialize reads and writes. Admission and
-//!   settlement do not overlap handler operations. The gate is an exclusive
-//!   hold, so two fills of one cell never overlap either. This is what keeps a
-//!   presence fill from replacing a concurrent value fill.
+//!   settlement do not overlap handler operations. Queries can overlap both.
+//!   Query fills check a version on the blocking thread before publication.
 //! - **KV5 — a successful update retains warmth.** Expiry, reassignment,
 //!   clears, and cache errors can force a durable read.
 //!
@@ -28,9 +28,10 @@
 //! ends. A cache failure does not change the durable operation's result.
 //! Required removals retry within a fixed budget.
 //!
-//! Each operation reads the [`CacheSlot`] once and completes work already
-//! accepted. An empty slot or a disabled cache sends the operation to durable
-//! storage, and the admission check set then holds no proofs. The slot fills
+//! Each operation reads the [`CacheSlot`] once. An accepted read completes
+//! its fill. A write skips publication if a failed repair disables the cache.
+//! An empty slot or a disabled cache sends new operations to durable storage.
+//! The admission check set then holds no proofs. The slot fills
 //! at most once, with an empty keyspace. So a slot that fills partway through
 //! an assignment is a fresh assignment for every key, and KV4 still holds.
 //!
@@ -46,7 +47,7 @@ mod store;
 use self::metrics::CellMetrics;
 use super::cell::{Committed, Values};
 use super::cell_key::CellKey;
-use super::fjall::{CacheSlot, FjallCellCache, FjallCellCacheError};
+use super::fjall::{CacheSlot, FjallCellCache, FjallCellCacheError, Stripes};
 use super::identity::{CollectionId, CollectionRef};
 use super::marker::EventMarker;
 use super::store::CellBackend;
@@ -70,8 +71,9 @@ pub(crate) const DELETE_RETRY_BUDGET: usize = 5;
 /// A shared cache over a durable store for one partition assignment.
 #[derive(Clone)]
 pub struct Cached<L> {
-    slot: CacheSlot,
-    lower: L,
+    pub(super) slot: CacheSlot,
+    pub(super) stripes: Stripes,
+    pub(super) lower: L,
     metrics: CellMetrics,
 }
 
@@ -81,9 +83,16 @@ impl<L> Cached<L> {
     pub fn new<S: Into<CacheSlot>>(slot: S, lower: L) -> Self {
         Self {
             slot: slot.into(),
+            stripes: Stripes::default(),
             lower,
             metrics: CellMetrics::default(),
         }
+    }
+
+    /// Enable concurrent query fills before the first operation.
+    pub(crate) fn with_queries(mut self) -> Self {
+        self.stripes = Stripes::enabled();
+        self
     }
 
     /// Replaces the metric instruments for a test-local meter.
@@ -152,7 +161,7 @@ impl<L: CellBackend> CellBackend for Cached<L> {
 /// until the next write-through or marker eviction heals it — bounded by the
 /// NTP step magnitude. A monotonic-clock floor would remove it; it is not
 /// applied here.
-fn expiry_at(stamped_at: u64, remaining: Option<CompactDuration>) -> u64 {
+pub(super) fn expiry_at(stamped_at: u64, remaining: Option<CompactDuration>) -> u64 {
     match remaining {
         Some(remaining) => {
             let anchor = stamped_at - stamped_at % 1_000;
@@ -201,6 +210,11 @@ async fn publish_written<T>(
     stamped_at: u64,
     project: impl Fn(&T) -> Committed,
 ) {
+    // A failed section delete can disable the cache during a direct write.
+    // Check here because an admitted read can still complete its fill.
+    if fjall.is_disabled() {
+        return;
+    }
     let expiry = expiry_at(stamped_at, collection.ttl());
     // Project each touched cell and publish the cells in one batch. A reader
     // never sees part of a multi-cell update. The batch makes one
@@ -209,7 +223,10 @@ async fn publish_written<T>(
     let projected = cells
         .iter()
         .map(|(cell, value)| (cell.as_ref(), project(value), expiry));
-    if let Err(error) = fjall.put_batch::<Values>(collection.id(), projected).await {
+    if let Err(error) = fjall
+        .put_batch::<Values>(collection.id(), projected, None)
+        .await
+    {
         warn_skip("publish", &error);
         retry_delete(fjall, "publish repair", || {
             fjall.delete_batch(collection.id(), cells.iter().map(|(cell, _)| cell.as_ref()))
@@ -250,6 +267,6 @@ where
 
 /// Logs a degraded fjall cache operation (the cache is a hint; correctness
 /// rests on the lower store).
-fn warn_skip(op: &str, error: &FjallCellCacheError) {
+pub(super) fn warn_skip(op: &str, error: &FjallCellCacheError) {
     warn!(error = %error, "committed-value cache {op} failed; degrading");
 }

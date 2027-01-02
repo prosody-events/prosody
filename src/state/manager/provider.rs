@@ -9,6 +9,7 @@ use crate::state::dirty::DirtyStore;
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::{StateBackend, StateBackendFactory};
 use crate::timers::duration::CompactDuration;
+use crate::timers::{TimerManager, store::TriggerStore};
 use crate::{Partition, Topic};
 use std::error::Error;
 use std::sync::Arc;
@@ -80,6 +81,15 @@ where
 {
     type AcquireError = StateAcquireError<IdentityErr<F::Backend>>;
     type Manager = StateManager<F::Backend, L>;
+
+    async fn start_queries(&self, manager: &Self::Manager, timers: &TimerManager<T>)
+    where
+        T: TriggerStore,
+    {
+        self.backend
+            .start_queries(&manager.inner.cell, timers)
+            .await;
+    }
 
     async fn acquire(
         &self,

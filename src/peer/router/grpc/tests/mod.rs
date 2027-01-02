@@ -41,6 +41,11 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tonic::Code;
 
+const SERVICES: [&str; 2] = [
+    "prosody.peer.v1.PeerService",
+    "prosody.query.v1.QueryService",
+];
+
 /// The subsystem a request awaits.
 const ALPHA: &str = "alpha";
 

@@ -59,32 +59,19 @@ impl<C: Codec, B: ReaderBackend<C>> sealed::ReadEngine<ReadSession<C, B>> for Re
     /// selection, or `None` until a command first finds stored data.
     type ReadInner<'a> = Option<PinnedSource>;
 
-    /// Identity was validated at acquisition against every source. The
-    /// descriptor is the source of both this session's collection and the
-    /// handle's asserted identity, so a self-check is redundant.
+    /// The stored keyset records its own overflow. Use the global limit so
+    /// the reader accepts every valid keyset regardless of its local limit.
     fn verify_registration(
         session: &ReadSession<C, B>,
         _name: &'static str,
         _state_type: StateType,
         _identity: &StructuralIdentity,
-    ) -> Result<StateName, StateAccessError> {
-        Ok(session.context.name.clone())
-    }
-
-    /// The reader's own descriptor settings, except the keyset bound: the
-    /// persisted keyset records its own overflow, and the global validated
-    /// ceiling safely admits every tracked keyset regardless of the reader's
-    /// local operational setting — so binding can never change a reader
-    /// stream's tracked-versus-scan arm.
-    fn collection_def(
-        session: &ReadSession<C, B>,
-        _state_type: StateType,
-        _name: &StateName,
-    ) -> CollectionDef {
-        CollectionDef {
+    ) -> Result<(StateName, CollectionDef), StateAccessError> {
+        let def = CollectionDef {
             keyset_limit: MAX_KEYSET_LIMIT,
             ..session.context.def.collection
-        }
+        };
+        Ok((session.context.name.clone(), def))
     }
 
     fn begin_read(

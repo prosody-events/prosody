@@ -183,7 +183,7 @@ impl MemoryCells {
     ) -> Result<Answers<Option<P::Payload>>, Infallible> {
         let evidence = &self.reader_evidence(collection).await;
         batch
-            .read(|coordinate: &'a [u8]| {
+            .read(|_, coordinate: &'a [u8]| {
                 cooperative(async move {
                     let key = CellRef {
                         section,

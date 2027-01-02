@@ -188,7 +188,7 @@ impl<P: CassandraProjection> CellRead<P> for CassandraStore {
                 .map_err(ResolveCellError::Store)?;
         let lookup = &EvidenceLookup::new(self, id);
         batch
-            .read(|coordinate| {
+            .read(|_, coordinate| {
                 let row = take_row(&mut rows, coordinate);
                 async move {
                     let (raw, ttl) = match row {

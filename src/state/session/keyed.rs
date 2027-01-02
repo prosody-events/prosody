@@ -7,11 +7,10 @@ use crate::batch::{Access, AttemptGate, CommitKind, HandleScope};
 use crate::state::access::StateAccessError;
 use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
-use crate::state::descriptor::StructuralIdentity;
 use crate::state::dirty::Layer;
 use crate::state::identity::CollectionId;
 use crate::state::overlay::Overlay;
-use crate::state::registry::CollectionDef;
+use crate::state::registry::CollectionDefRegistry;
 use crate::state::store::{Answers, CellRead, ReadBatch};
 use crate::state::{StateBackend, StateName, StateType, StoreOutcome};
 use async_stream::try_stream;
@@ -130,15 +129,9 @@ where
         self.inner.attempt_gate.access(self.scope)
     }
 
-    /// The registry's operational settings for the name, defaults included. A
-    /// collection binding captures it once, so every configuration query
-    /// inside a scoped operation answers from one snapshot.
-    pub(in crate::state) fn collection_def(
-        &self,
-        state_type: StateType,
-        name: &StateName,
-    ) -> CollectionDef {
-        self.inner.registry.def_for(state_type, name)
+    /// The registry that validates handles and supplies their settings.
+    pub(in crate::state) fn registry(&self) -> &CollectionDefRegistry {
+        &self.inner.registry
     }
 
     /// Returns `true` once the partition shuts down, a cancel stops the event,
@@ -146,33 +139,6 @@ where
     /// command on this.
     pub(in crate::state) fn is_terminated(&self) -> bool {
         self.inner.termination.is_terminated() || self.access() == Access::Refused
-    }
-
-    /// Validates that the keyed-state collection named `(state_type, name)` is
-    /// registered with the asserted structural identity, returning the
-    /// canonical [`StateName`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StateAccessError::Unregistered`] for an unknown name, or
-    /// [`StateAccessError::IdentityMismatch`] when the registered identity
-    /// differs from the asserted one.
-    pub(in crate::state) fn verify_state_registration(
-        &self,
-        name: &'static str,
-        state_type: StateType,
-        identity: &StructuralIdentity,
-    ) -> Result<StateName, StateAccessError> {
-        let Some((state_name, registered)) = self.inner.registry.lookup(state_type, name) else {
-            return Err(StateAccessError::Unregistered { name });
-        };
-        if registered.identity != *identity {
-            return Err(StateAccessError::IdentityMismatch {
-                stored: registered.identity.clone(),
-                asserted: identity.clone(),
-            });
-        }
-        Ok(state_name.clone())
     }
 
     /// Reads one projected cell through the event overlay.

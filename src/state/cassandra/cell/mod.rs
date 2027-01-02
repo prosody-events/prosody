@@ -37,6 +37,7 @@ use crate::cassandra_queries;
 use crate::state::cell::{Cell, Committed, ProvisionalCell, ProvisionalWrite};
 use crate::state::cell_key::{CellKey, Coordinate, Direction, Scan, Section};
 use crate::state::event_ref::EventRef;
+use crate::state::fjall::{CacheSlot, Stripes};
 use crate::state::marker::{EventMarker, SectionClear, encode_marker_payload};
 use crate::state::registry::CollectionDefRegistry;
 use crate::state::resolve::{EvidenceLookup, ResolveCellError};
@@ -142,6 +143,14 @@ pub type CellStoreError = ResolveCellError<CassandraCellStoreError>;
 pub struct CassandraCellResources {
     pub(crate) session: CassandraSession,
     pub(crate) queries: Arc<CellQueries>,
+    source: ReadSource,
+}
+
+#[derive(Clone)]
+enum ReadSource {
+    Standalone,
+    Query(CacheSlot, Stripes),
+    QueryScan,
 }
 
 /// Counts cell, marker, and batch reads inside one store method, which no

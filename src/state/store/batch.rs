@@ -92,12 +92,12 @@ impl<C, const N: usize> Batch<C, N> {
 }
 
 impl<'a> ReadBatch<'a> {
-    /// Reads each distinct coordinate once, in first-occurrence order.
+    /// Passes each distinct coordinate and its first position to `read` once.
     /// A repeated coordinate copies its first answer. The first error in input
     /// order ends the read.
     pub(crate) async fn read<T: Clone, E, F>(
         &self,
-        mut read: impl FnMut(&'a [u8]) -> F,
+        mut read: impl FnMut(usize, &'a [u8]) -> F,
     ) -> Result<Answers<T>, E>
     where
         F: Future<Output = Result<T, E>>,
@@ -107,7 +107,7 @@ impl<'a> ReadBatch<'a> {
             let earlier = self.0[..position].iter().position(|&e| e == coordinate);
             let answer = match earlier {
                 Some(earlier) => answers[earlier].clone(),
-                None => read(coordinate).await?,
+                None => read(position, coordinate).await?,
             };
             answers.push(answer);
         }

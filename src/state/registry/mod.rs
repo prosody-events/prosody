@@ -9,7 +9,7 @@ use crate::error::{ClassifyError, ErrorCategory};
 #[cfg(test)]
 use crate::state::descriptor::DescriptorIdentity;
 use crate::state::descriptor::StructuralIdentity;
-use crate::state::{StateName, StateNameError, StateType};
+use crate::state::{StateAccessError, StateName, StateNameError, StateType};
 use crate::timers::duration::CompactDuration;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -125,6 +125,32 @@ impl CollectionDefRegistry {
         }
     }
 
+    /// Returns the canonical name and settings if the registry matches the
+    /// descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateAccessError::Unregistered`] for an unknown name, or
+    /// [`StateAccessError::IdentityMismatch`] when the registered identity
+    /// differs from the asserted one.
+    pub(crate) fn verify_state_registration(
+        &self,
+        name: &'static str,
+        state_type: StateType,
+        identity: &StructuralIdentity,
+    ) -> Result<(StateName, CollectionDef), StateAccessError> {
+        let Some((state_name, registered)) = self.lookup(state_type, name) else {
+            return Err(StateAccessError::Unregistered { name });
+        };
+        if registered.identity != *identity {
+            return Err(StateAccessError::IdentityMismatch {
+                stored: registered.identity.clone(),
+                asserted: identity.clone(),
+            });
+        }
+        Ok((state_name.clone(), registered.def))
+    }
+
     /// Looks up the registered collection for `(state_type, name)`, if any.
     pub(crate) fn lookup(
         &self,
@@ -172,12 +198,7 @@ impl CollectionDefRegistry {
             .any(|c| c.def.visibility == StateVisibility::Published)
     }
 
-    /// Returns the operational settings registered for `(state_type, name)` —
-    /// the whole definition a collection binding captures once, and the single
-    /// lookup every per-setting accessor below reads its field from, so none of
-    /// them can disagree about an unregistered name. An unregistered name
-    /// yields the same defaults each setting carries on its own
-    /// ([`CollectionDef::new`] with no TTL).
+    /// Returns the registered settings or the defaults for an unknown name.
     #[must_use]
     pub(crate) fn def_for(&self, state_type: StateType, name: &StateName) -> CollectionDef {
         self.lookup_collection(state_type, name)

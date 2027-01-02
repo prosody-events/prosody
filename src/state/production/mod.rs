@@ -17,6 +17,7 @@ use crate::state::publisher::Routes;
 use crate::state::{MemoryBackend, PartitionBackend, StateBackendFactory};
 use crate::timers::store::TriggerStore;
 use crate::{Partition, Topic};
+use crate::{query, segment::partition_segment_id, timers::TimerManager};
 use educe::Educe;
 
 mod transactional;
@@ -31,6 +32,7 @@ pub(crate) use transactional::{ClientSends, PartitionSends, SendInputs, SendsIni
 #[derive(Educe)]
 #[educe(Clone(bound = "DP: Clone"))]
 pub(crate) struct CassandraStateBackendFactory<DP, C: Codec> {
+    queries: Option<query::Subscriptions>,
     client: FjallClient,
     cell: CassandraCellResources,
     identity: CassandraDescriptorIdentityStore,
@@ -51,8 +53,10 @@ impl<DP, C: Codec> CassandraStateBackendFactory<DP, C> {
         dedup: DP,
         routes: Routes<CassandraPublicationStore>,
         sends: ClientSends<C, CassandraDecisionStore>,
+        queries: Option<query::Subscriptions>,
     ) -> Self {
         Self {
+            queries,
             client,
             cell,
             identity,
@@ -63,11 +67,10 @@ impl<DP, C: Codec> CassandraStateBackendFactory<DP, C> {
     }
 }
 
-impl<DP, C, S> StateBackendFactory<S> for CassandraStateBackendFactory<DP, C>
+impl<DP, C> StateBackendFactory<query::Store> for CassandraStateBackendFactory<DP, C>
 where
     DP: DeduplicationStoreProvider,
     C: Codec,
-    S: TriggerStore,
 {
     type Backend = PartitionBackend<
         DP::Store,
@@ -78,22 +81,48 @@ where
         PartitionSends<C, CassandraDecisionStore>,
     >;
 
+    async fn start_queries(
+        &self,
+        cells: &Cached<CassandraStore>,
+        timers: &TimerManager<query::Store>,
+    ) {
+        if let Some(queries) = &self.queries {
+            let (topic, partition) = timers.partition();
+            let _ = queries
+                .tx
+                .send(query::Owner {
+                    group: self.sends.group.clone(),
+                    segment: partition_segment_id(topic, partition, &self.sends.group),
+                    cells: cells.query_cells(),
+                    registry: self.sends.registry.clone(),
+                    timers: timers.clone(),
+                    deferred: queries.deferred.clone(),
+                })
+                .await;
+        }
+    }
+
     fn for_partition(
         &self,
         topic: Topic,
         partition: Partition,
-        _triggers: S,
+        _triggers: query::Store,
         assignment: Assignment,
     ) -> Self::Backend {
         let slot = self.client.slot();
         let dedup = self.dedup.create_store(topic, partition, &self.sends.group);
-        let CassandraCellResources { session, queries } = &self.cell;
+        let CassandraCellResources {
+            session, queries, ..
+        } = &self.cell;
         let cassandra = CassandraStore::new(
             session.clone(),
             queries.clone(),
             self.sends.registry.clone(),
         );
-        let cell = Cached::new(slot.clone(), cassandra);
+        let mut cell = Cached::new(slot.clone(), cassandra);
+        if self.queries.is_some() {
+            cell = cell.with_queries();
+        }
         let routes = self.routes.clone();
         PartitionBackend::new(dedup, self.identity.clone(), cell, slot.into(), routes)
             .with_transactional(self.sends.for_partition(topic, partition, assignment))

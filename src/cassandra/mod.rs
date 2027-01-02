@@ -95,6 +95,9 @@ pub const TABLE_KEYED_STATE_PUBLICATION: &str = "keyed_state_publication";
 /// Rows carry a TTL. Each process refreshes its own row inside that TTL.
 pub const TABLE_PEER_DIRECTORY: &str = "peer_directory";
 
+/// Each partition owner renews its assignment so callers can route queries.
+pub const TABLE_PARTITION_OWNERS: &str = "partition_owners";
+
 /// Table holding cached Kafka records for the message loader.
 pub const TABLE_MESSAGE_CACHE: &str = "message_cache";
 

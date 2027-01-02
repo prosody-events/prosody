@@ -1,8 +1,11 @@
 //! Test-only fault seams for the cell cache.
 
 use super::FjallCellCacheError;
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::Poll;
 
 /// Faults a test injects into one cache and its clones.
 #[derive(Clone, Default)]
@@ -26,6 +29,20 @@ impl Faults {
     #[must_use]
     pub(crate) fn fail_deletes(&self) -> Arc<AtomicU64> {
         self.deletes.clone()
+    }
+
+    /// Drive a write until its first delete waits for a retry.
+    pub(crate) async fn pause_at_delete(&self, mut write: Pin<&mut impl Future>) {
+        self.deletes.store(1, Ordering::Relaxed);
+        poll_fn(|cx| {
+            assert!(write.as_mut().poll(cx).is_pending());
+            if self.deletes.load(Ordering::Relaxed) == 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     /// The flag that fails point and batch probes while set.

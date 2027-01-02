@@ -69,7 +69,8 @@ let documents = batch(Requests(search))
     .max_wait(Duration::from_millis(20));
 client.subscribe_with(documents, |bulk| Indexer { bulk }).await?;
 # Ok(()) }
-# impl ClientHandler for Indexer { type Codecs = Codecs<JsonCodec, UnitCodec>; }
+# impl ClientHandler for Indexer { type Codecs = Codecs<JsonCodec, UnitCodec>;
+# async fn on_query(&self, _: QueryContext<JsonCodec>, _: Query<Self::Payload>) -> Result<(), Self::Error> { Ok(()) } }
 # impl FallibleHandler for Indexer { type Payload = Value; type Error = IndexError; type Output = (); async fn shutdown(self) {}
 # async fn on_timer<C: EventContext>(&self, _: C, _: Trigger, _: DemandType) -> Result<(), Self::Error> { Ok(()) } async fn on_excise<C: EventContext>(&self, _: C, _: ConsumerMessage<()>, _: DemandType) -> Result<(), Self::Error> { Ok(()) }
 # async fn on_message<C: EventContext<Payload = Value>>(&self, context: C, message: ConsumerMessage<Value>, _: DemandType) -> Result<(), Self::Error> {

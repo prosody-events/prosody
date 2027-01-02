@@ -13,6 +13,7 @@ use crate::consumer::storage::{SegmentRows, StoreCreationError};
 use crate::error::ClassifyError;
 use crate::kafka::{LogContext, base_config};
 use crate::loader::{KafkaFetcher, KafkaLoader, LoaderConfiguration, MemoryLoader};
+use crate::query::Subscriptions;
 use crate::state::cassandra::CassandraPublicationStore;
 use crate::state::config::KeyedStateConfiguration;
 use crate::state::fjall::{FjallClient, OwnedPartitions};
@@ -45,6 +46,7 @@ pub(crate) type CassandraStateProvider<C> = StateManagerProvider<
 
 /// Keyed-state wiring inputs shared by every mode.
 pub(crate) struct KeyedStateInputs {
+    pub(in crate::consumer) queries: Option<Subscriptions>,
     config: KeyedStateConfiguration,
     group: ConsumerGroup,
     pub(in crate::consumer) version: Arc<str>,
@@ -53,7 +55,7 @@ pub(crate) struct KeyedStateInputs {
     registry: Arc<CollectionDefRegistry>,
     topics: Vec<Topic>,
     /// The base configuration of the client that fetches partition counts.
-    kafka: ClientConfig,
+    pub(super) kafka: ClientConfig,
     mock: bool,
     /// The deduplication TTL, which is also the TTL of the commit evidence.
     dedup_ttl: CompactDuration,
@@ -87,6 +89,7 @@ impl KeyedStateInputs {
             .map(|topic| Topic::from(topic.as_str()))
             .collect();
         Ok(Self {
+            queries: None,
             config,
             group: Arc::from(consumer_config.group_id.as_str()),
             version: Arc::from(dedup_version),
@@ -250,6 +253,20 @@ where
     let sends = keyed_state.sends(triggers, kafka).await?;
     let backend = MemoryStateBackendFactory::new(cells, identities, dedup_provider, routes, sends);
     Ok(keyed_state.provider(backend, loader))
+}
+
+/// Look up the concrete topic after a pattern subscription gets an assignment.
+pub(crate) async fn query_count(
+    kafka: Arc<ClientConfig>,
+    topic: Topic,
+) -> Result<PartitionCount, ConsumerError> {
+    spawn_blocking(move || {
+        let client: BaseConsumer<LogContext> = kafka.create_with_context(LogContext)?;
+        let metadata = client.fetch_metadata(Some(topic.as_ref()), METADATA_TIMEOUT)?;
+        Ok(partition_count(&metadata, topic.as_ref()).map_err(KeyedStateInitError::from)?)
+    })
+    .await
+    .map_err(ConsumerError::StartupTask)?
 }
 
 /// Reads every topic's partition count from broker metadata.

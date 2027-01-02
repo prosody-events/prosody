@@ -19,6 +19,7 @@ use crate::decision::store::MemoryDecisionStore;
 use crate::error::ClassifyError;
 use crate::loader::{KafkaLoader, MemoryLoader};
 use crate::otel::SpanRelation;
+use crate::query::Readers;
 use crate::state::cassandra::{
     CassandraCellResources, CassandraDescriptorIdentityStore, CassandraPublicationStore,
 };
@@ -284,6 +285,13 @@ where
     type State = CassandraStateProvider<C>;
     type Timers = CassandraTimerDeferStoreProvider;
     type Trigger = CassandraTriggerStoreProvider;
+
+    fn query_readers(&self, timers: Option<&Self::Timers>) -> Option<Readers<C>> {
+        Some(Readers {
+            loader: self.loader.clone(),
+            deferred: timers.map(Self::Timers::reader),
+        })
+    }
 
     async fn build_consumer_components(
         &self,

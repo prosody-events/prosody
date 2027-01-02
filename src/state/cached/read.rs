@@ -28,6 +28,8 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
             );
             return loaded;
         };
+        // A concurrent query fill must not downgrade a value to presence.
+        let before = self.stripes.query_fills(collection);
         let cache_result = match fjall.get::<P>(collection, cell).await {
             Ok(CacheRead::Hit(hit)) => {
                 let loaded = Ok(hit);
@@ -53,14 +55,16 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
         let stamped_at = fjall.clock().now_ms();
         let loaded = async {
             let (committed, remaining) = CellRead::<P>::read(&self.lower, collection, cell).await?;
-            if let Err(error) = fjall
-                .put::<P>(
-                    collection,
-                    cell,
-                    committed.clone(),
-                    expiry_at(stamped_at, remaining),
-                )
-                .await
+            let fill = self.stripes.write(collection).await;
+            if fill.as_ref().is_none_or(|write| write.can_fill(before))
+                && let Err(error) = fjall
+                    .put::<P>(
+                        collection,
+                        cell,
+                        committed.clone(),
+                        expiry_at(stamped_at, remaining),
+                    )
+                    .await
             {
                 warn_skip("populate", &error);
                 self.metrics.cache_error("get", "fill");
@@ -95,6 +99,7 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
             );
             return loaded;
         };
+        let before = self.stripes.query_fills(collection);
         let probes = match fjall.get_batch::<P>(collection, section, batch).await {
             Ok(probes) => {
                 let hits = probes.try_map(|probe| match probe {
@@ -149,7 +154,10 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
                         expiry_at(stamped_at, *remaining),
                     )
                 });
-            if let Err(error) = fjall.put_batch::<P>(collection, projected).await {
+            let fill = self.stripes.write(collection).await;
+            if fill.as_ref().is_none_or(|write| write.can_fill(before))
+                && let Err(error) = fjall.put_batch::<P>(collection, projected, None).await
+            {
                 warn_skip("populate batch", &error);
                 self.metrics.cache_error("get_many", "fill");
             }

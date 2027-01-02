@@ -23,7 +23,7 @@ use crate::subsystem::SubsystemName;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::Trigger;
 use crate::tracing::init_test_logging;
-use crate::{KafkaCluster, Key};
+use crate::{KafkaCluster, Key, Query, QueryContext};
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
 use lifecycle::subsystem;
@@ -155,6 +155,14 @@ impl FallibleHandler for EchoHandler {
 
 impl ClientHandler for EchoHandler {
     type Codecs = JsonCodecs;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        query: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<Value, Self::Error>> + Send {
+        ready(Ok(query.payload))
+    }
 }
 
 /// A mock client answers through its explicit response subsystem.
@@ -284,6 +292,14 @@ impl FallibleHandler for NoOpHandler {
 
 impl ClientHandler for NoOpHandler {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 #[derive(Clone)]
@@ -335,6 +351,14 @@ impl FallibleHandler for BinaryHandler {
 
 impl ClientHandler for BinaryHandler {
     type Codecs = Codecs<JsonBinaryMessageCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonBinaryMessageCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 mod exit;

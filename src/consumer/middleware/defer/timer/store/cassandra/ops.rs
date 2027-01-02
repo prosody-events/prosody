@@ -2,8 +2,8 @@
 //! write keeps the `next_timer` static column equal to the minimum live timer
 //! row, and updates the write-through cache.
 
-use super::CassandraTimerDeferStore;
-use crate::Key;
+use super::{CassandraTimerDeferStore, Queries};
+use crate::cassandra::CassandraStore;
 use crate::cassandra::errors::CassandraStoreError;
 use crate::consumer::middleware::defer::cache::Cached;
 use crate::consumer::middleware::defer::error::CassandraDeferStoreError;
@@ -13,9 +13,50 @@ use crate::consumer::middleware::defer::timer::store::{
 };
 use crate::timers::Trigger;
 use crate::timers::datetime::CompactDateTime;
+use crate::{Key, SegmentId};
 use futures::TryStreamExt;
 use std::future::Future;
+use std::sync::Arc;
 use tracing::{debug, instrument};
+
+/// Reads the queue directly. A query cannot create a segment or fill the writer
+/// cache.
+#[derive(Clone)]
+pub(crate) struct DeferredTimers {
+    store: CassandraStore,
+    queries: Arc<Queries>,
+}
+
+impl DeferredTimers {
+    pub(super) fn new(store: &CassandraStore, queries: &Arc<Queries>) -> Self {
+        Self {
+            store: store.clone(),
+            queries: queries.clone(),
+        }
+    }
+
+    pub(crate) async fn times(
+        &self,
+        segment: SegmentId,
+        key: &Key,
+    ) -> Result<Vec<CompactDateTime>, CassandraDeferStoreError> {
+        self.store
+            .session()
+            .execute_iter(
+                self.queries.get_deferred_times.clone(),
+                (&segment, key.as_ref()),
+            )
+            .await
+            .map_err(CassandraStoreError::from)?
+            .rows_stream::<(Option<CompactDateTime>,)>()
+            .map_err(CassandraStoreError::from)?
+            .try_filter_map(|(time_opt,)| async move { Ok(time_opt) })
+            .try_collect()
+            .await
+            .map_err(CassandraStoreError::from)
+            .map_err(CassandraDeferStoreError::from)
+    }
+}
 
 impl TimerDeferStore for CassandraTimerDeferStore {
     type Error = CassandraDeferStoreError;
@@ -65,28 +106,10 @@ impl TimerDeferStore for CassandraTimerDeferStore {
         &self,
         key: &Key,
     ) -> impl Future<Output = Result<Vec<CompactDateTime>, Self::Error>> + Send + 'static {
-        let store = self.store.clone();
-        let query = self.queries.get_deferred_times.clone();
+        let reader = DeferredTimers::new(&self.store, &self.queries);
         let segment = self.segment.clone();
         let key = key.clone();
-
-        async move {
-            let seg = segment.get().await?;
-            let segment_id = seg.id();
-
-            store
-                .session()
-                .execute_iter(query, (&segment_id, key.as_ref()))
-                .await
-                .map_err(CassandraStoreError::from)?
-                .rows_stream::<(Option<CompactDateTime>,)>()
-                .map_err(CassandraStoreError::from)?
-                .try_filter_map(|(time_opt,)| async move { Ok(time_opt) })
-                .try_collect()
-                .await
-                .map_err(CassandraStoreError::from)
-                .map_err(Self::Error::from)
-        }
+        async move { reader.times(segment.get().await?.id(), &key).await }
     }
 
     #[instrument(level = "debug", skip(self), err(level = "warn"))]

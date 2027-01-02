@@ -1,9 +1,10 @@
 use super::*;
 use crate::state::cassandra::CassandraCellStoreError;
-use crate::state::cell::Values;
+use crate::state::cell::{Presence, Values};
 use crate::state::store::{CellBuffer, CellRead};
 use crate::state::tests::support::evidence;
 use crate::state::tests::support::listed;
+use crate::state_reader::CommittedCellSource;
 
 /// Batch-read parity over the live `CassandraStore`: the single-`IN`-query
 /// override answers each position exactly as the sequential point-`get` oracle
@@ -33,7 +34,7 @@ async fn cassandra_reader_lists_cells() -> Result<()> {
 
     let fx = fixture().await?;
     let reader = CassandraCellResources::new(fx.cassandra.clone(), fx.queries.clone());
-    run_reader_lists_cells(fx.bottom_store(), reader).await
+    Box::pin(run_reader_lists_cells(fx.bottom_store(), reader)).await
 }
 
 /// Within-batch duplicate co-observation: a repeated coordinate reuses its
@@ -181,8 +182,7 @@ async fn first_error_is_first_input_position() -> Result<()> {
 
     // The standalone reader's batch read follows the same input order.
     let resources = CassandraCellResources::new(fx.cassandra.clone(), fx.queries.clone());
-    match resources
-        .read_committed_many::<Values>(id, SECTIONS[0], &batch.as_ref())
+    match CommittedCellSource::<Values>::load_many(&resources, id, SECTIONS[0], &batch.as_ref())
         .await
     {
         Err(CassandraCellStoreError::CorruptCell(reason)) => {
@@ -336,7 +336,6 @@ async fn cassandra_raw_batch_no_side_effects() -> Result<()> {
 /// A bounded scan must not decode a corrupt row beyond its end.
 #[tokio::test]
 async fn scan_excludes_corrupt_endpoint() -> Result<()> {
-    use crate::state::cell::Presence;
     use crate::state::cell_key::{Direction, Scan};
     use futures::TryStreamExt;
     use std::num::NonZeroUsize;

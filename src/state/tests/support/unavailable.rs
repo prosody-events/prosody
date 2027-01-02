@@ -183,18 +183,8 @@ where
         _name: &'static str,
         _state_type: StateType,
         _identity: &StructuralIdentity,
-    ) -> Result<StateName, StateAccessError> {
+    ) -> Result<(StateName, CollectionDef), StateAccessError> {
         Err(StateAccessError::Unavailable)
-    }
-
-    fn collection_def(
-        _session: &UnavailableState<P>,
-        _state_type: StateType,
-        _name: &StateName,
-    ) -> CollectionDef {
-        // Unreachable: a bind against the stub refuses first. `CollectionDef`'s
-        // own defaults keep the engine total.
-        CollectionDef::new(None)
     }
 
     async fn begin_read(_session: &UnavailableState<P>) {}

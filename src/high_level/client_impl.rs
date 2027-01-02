@@ -8,8 +8,8 @@ use super::build::build_consumer;
 use super::{
     ClientBackend, ClientHandler, ClientStateReader, ConsumerState, ConsumerStateView,
     HighLevelClient, HighLevelClientError, MessageCodec, MessageCodecError, ProsodyProducer,
-    Registered, RequestError, Responding, ResponseCodec, Router, StateDescriptor,
-    StateReaderClient, SubsystemName, SubsystemOutcomes, Telemetry, Topic, deps,
+    Registered, RequestError, Responding, Router, StateDescriptor, StateReaderClient,
+    SubsystemName, SubsystemOutcomes, Telemetry, Topic, deps,
 };
 use crate::batch::{DefinitionSet, register};
 use crate::consumer::NoResponses;
@@ -138,6 +138,31 @@ where
             .await
     }
 
+    /// Queries the partition owner over gRPC and returns one result per
+    /// subsystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestError`] for invalid arguments, an encoding error, or
+    /// shutdown.
+    pub async fn query<'a, H>(
+        &self,
+        headers: H,
+        topic: Topic,
+        key: &str,
+        payload: T::Payload,
+        subsystems: &[SubsystemName],
+        timeout: Duration,
+    ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>>
+    where
+        H: IntoIterator<Item = (&'a str, &'a str)> + Send,
+        H::IntoIter: ExactSizeIterator + Send,
+    {
+        self.requester
+            .query(headers, topic, key, payload, subsystems, timeout)
+            .await
+    }
+
     /// Sends one excise request and returns one result per subsystem.
     ///
     /// # Errors
@@ -159,50 +184,6 @@ where
         self.requester
             .request_excise(headers, topic, key, subsystems, timeout)
             .await
-    }
-
-    /// Sends one request from owned FFI values.
-    pub(crate) async fn request_owned(
-        &self,
-        headers: Vec<(String, String)>,
-        topic: Topic,
-        key: String,
-        payload: T::Payload,
-        subsystems: Vec<SubsystemName>,
-        timeout: Duration,
-    ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>> {
-        self.request(
-            headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-            topic,
-            &key,
-            payload,
-            &subsystems,
-            timeout,
-        )
-        .await
-    }
-
-    /// Sends one excise request from owned FFI values.
-    pub(crate) async fn request_excise_owned(
-        &self,
-        headers: Vec<(String, String)>,
-        topic: Topic,
-        key: String,
-        subsystems: Vec<SubsystemName>,
-        timeout: Duration,
-    ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>> {
-        self.request_excise(
-            headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-            topic,
-            &key,
-            &subsystems,
-            timeout,
-        )
-        .await
     }
 
     /// Registers a keyed-state collection, returning the [`Registered`]
@@ -324,7 +305,7 @@ where
                 &self.producer_config,
                 self.telemetry.clone(),
                 leaf,
-                Responding::<ResponseCodec<T>, _>::new(&self.router, subsystem.clone()),
+                Responding::new(&self.router, subsystem.clone()),
             )
             .await
         } else {

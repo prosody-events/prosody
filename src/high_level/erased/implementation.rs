@@ -1,21 +1,27 @@
-use std::sync::Arc;
-use std::time::Duration;
-
-use async_trait::async_trait;
-use opentelemetry::propagation::TextMapCompositePropagator;
+//! Select the client backend and expose its operations to language bindings.
 
 use super::{
     ConsumerReaderBackend, ConsumerState, ErasedConsumerConfiguration, ErasedConsumerState,
     ErasedHighLevelClient, ErasedReadCache, ErasedReaderBuildError, ErasedStateCodec,
     EventIdentity, EventType, HighLevelClient, HighLevelClientError, MessageCodec,
-    MessageCodecError, ProducerConfiguration, RequestError, SharedDequeReader, SharedMapReader,
-    SharedSetReader, SharedValueReader, SubsystemName, SubsystemOutcomes, Topic, deque, map, set,
-    value,
+    MessageCodecError, ProsodyRequester, ResponseCodec, SharedDequeReader, SharedHighLevelClient,
+    SharedMapReader, SharedSetReader, SharedValueReader, Topic, deque, map, set, value,
 };
 use crate::batch::erased::{ErasedDefinition, ErasedHandle};
 use crate::batch::{erased_handles, erased_set};
+use crate::cassandra::config::{CassandraConfigurationBuilder, CassandraConfigurationBuilderError};
 use crate::high_level::config::ModeConfiguration;
-use crate::high_level::{ClientBackend, ClientHandler};
+use crate::high_level::{
+    CassandraHighLevelClient, ClientBackend, ClientHandler, ConsumerBuilders,
+    MemoryHighLevelClient, Mode,
+};
+use crate::producer::{ProducerConfiguration, ProducerConfigurationBuilder};
+use crate::{KafkaCluster, KafkaClusterError};
+use async_trait::async_trait;
+use opentelemetry::propagation::TextMapCompositePropagator;
+use std::error::Error as StdError;
+use std::sync::Arc;
+use thiserror::Error;
 
 pub(super) struct ErasedClient<T, B>(pub(super) HighLevelClient<T, B>)
 where
@@ -50,31 +56,8 @@ where
         self.0.excise(topic, &key).await
     }
 
-    async fn request(
-        &self,
-        headers: Vec<(String, String)>,
-        topic: Topic,
-        key: String,
-        payload: T::Payload,
-        subsystems: Vec<SubsystemName>,
-        timeout: Duration,
-    ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>> {
-        self.0
-            .request_owned(headers, topic, key, payload, subsystems, timeout)
-            .await
-    }
-
-    async fn request_excise(
-        &self,
-        headers: Vec<(String, String)>,
-        topic: Topic,
-        key: String,
-        subsystems: Vec<SubsystemName>,
-        timeout: Duration,
-    ) -> Result<SubsystemOutcomes<T::Output>, RequestError<MessageCodecError<T>>> {
-        self.0
-            .request_excise_owned(headers, topic, key, subsystems, timeout)
-            .await
+    fn requester(&self) -> &ProsodyRequester<MessageCodec<T>, ResponseCodec<T>> {
+        &self.0.requester
     }
 
     async fn subscribe_with(
@@ -186,4 +169,54 @@ fn erased_config(config: &ModeConfiguration) -> ErasedConsumerConfiguration {
         topics: consumer.subscribed_topics.clone(),
         group_id: consumer.group_id.clone(),
     }
+}
+
+/// Constructs and erases the backend selected by an FFI configuration.
+///
+/// # Errors
+///
+/// Backend selection and backend-specific configuration validation happen
+/// here so every foreign-language client follows the same construction path.
+pub async fn new_erased<T>(
+    kafka: &KafkaCluster,
+    mode: Mode,
+    producer: &mut ProducerConfigurationBuilder,
+    consumers: &ConsumerBuilders,
+    cassandra: &CassandraConfigurationBuilder,
+) -> Result<SharedHighLevelClient<T>, ErasedClientBuildError<MessageCodecError<T>>>
+where
+    T: ClientHandler + Clone + Send + Sync + 'static,
+    T::Payload: EventIdentity + EventType + Clone,
+    T::Output: Sync + 'static,
+    T::Error: Sync + 'static,
+{
+    if kafka.is_mock() {
+        if cassandra.has_nodes() {
+            return Err(
+                HighLevelClientError::KafkaCluster(KafkaClusterError::MockWithCassandra).into(),
+            );
+        }
+        Ok(SharedHighLevelClient::new(Box::new(ErasedClient(
+            MemoryHighLevelClient::new(mode, producer, consumers).await?,
+        ))))
+    } else {
+        let cassandra = cassandra.build()?;
+        Ok(SharedHighLevelClient::new(Box::new(ErasedClient(
+            CassandraHighLevelClient::new(cassandra, kafka, mode, producer, consumers).await?,
+        ))))
+    }
+}
+
+/// Failure to construct an erased FFI client.
+#[derive(Debug, Error)]
+pub enum ErasedClientBuildError<E>
+where
+    E: StdError + Send + Sync + 'static,
+{
+    /// Cassandra configuration failed for a live client.
+    #[error(transparent)]
+    CassandraConfiguration(#[from] CassandraConfigurationBuilderError),
+    /// Concrete client construction failed.
+    #[error(transparent)]
+    Client(#[from] HighLevelClientError<E>),
 }

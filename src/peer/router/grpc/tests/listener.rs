@@ -1,6 +1,6 @@
 //! Peer listener registration and reflection.
 
-use super::Harness;
+use super::{Harness, SERVICES};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::peer::router::cache_config::PeerCacheConfiguration;
 use crate::peer::router::directory::tests::support::cassandra_directory;
@@ -98,14 +98,13 @@ fn reflection_is_always_served() -> Result<()> {
     init_test_logging();
     TEST_RUNTIME.block_on(async {
         let harness = Harness::with(bind_address()).await?;
-        let reflected = reflects_peer_service(harness.address.clone()).await;
+        let reflected = check_reflection(harness.address.clone()).await;
         harness.stop().await?;
-        ensure!(reflected?, "reflection did not publish the peer service");
-        Ok(())
+        reflected
     })
 }
 
-async fn reflects_peer_service(endpoint: Dialled) -> Result<bool> {
+async fn check_reflection(endpoint: Dialled) -> Result<()> {
     let channel = endpoint.connect_lazy();
     let request = ServerReflectionRequest {
         host: String::new(),
@@ -122,8 +121,11 @@ async fn reflects_peer_service(endpoint: Dialled) -> Result<bool> {
     let Some(MessageResponse::ListServicesResponse(list)) = response.message_response else {
         return Err(eyre!("reflection returned another response"));
     };
-    Ok(list
-        .service
-        .iter()
-        .any(|service| service.name == "prosody.peer.v1.PeerService"))
+    for name in SERVICES {
+        ensure!(
+            list.service.iter().any(|service| service.name == name),
+            "reflection omitted {name}"
+        );
+    }
+    Ok(())
 }

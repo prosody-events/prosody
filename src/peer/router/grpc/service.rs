@@ -5,7 +5,7 @@ use super::codec::refusal;
 use super::deadline::inbound_deadline;
 use super::generated::DeliverResultRequest;
 use super::generated::peer_service_server::PeerService as PeerServiceApi;
-use super::inject::MetadataExtractor;
+use super::inject::extract;
 use super::telemetry::{METHOD, record_status};
 use crate::otel::{context_with_parent, mark_failed};
 use crate::peer::metrics::PeerMetrics;
@@ -14,9 +14,7 @@ use crate::peer::response::frame::ResponseFrame;
 use crate::peer::response::frame::encode::Forwarded;
 use crate::peer::router::relay::{Relay, RelayFailure, Routing, routing};
 use crate::peer::router::{LocalTarget, RelayHop};
-use crate::propagator::new_propagator;
 use async_trait::async_trait;
-use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use tokio::time::Instant;
 use tonic::{Code, Request, Response, Status};
 use tracing::field::{Empty, display};
@@ -29,19 +27,14 @@ use tracing::{Instrument, Span, debug_span};
 /// frame is compared against is the one this service was built with, and no
 /// frame can supply that id.
 pub(crate) struct PeerService<R> {
-    local: LocalTarget,
+    pub(super) local: LocalTarget,
     relay: Relay<R>,
-    propagator: TextMapCompositePropagator,
 }
 
 impl<R> PeerService<R> {
     /// Serves `local` and sends every other frame through `relay`.
     pub(crate) fn new(local: LocalTarget, relay: Relay<R>) -> Self {
-        Self {
-            local,
-            relay,
-            propagator: new_propagator(),
-        }
+        Self { local, relay }
     }
 
     fn answer(
@@ -82,11 +75,7 @@ impl<R: RelayHop> PeerServiceApi for PeerService<R> {
         );
         // A caller that sent no propagation headers, or broken ones, still gets
         // its response delivered: the span is simply unparented.
-        let context = context_with_parent(
-            &span,
-            self.propagator
-                .extract(&MetadataExtractor::new(request.metadata())),
-        );
+        let context = context_with_parent(&span, extract(request.metadata()));
         // Convert the caller's timeout to an instant on arrival. Forward the
         // remaining duration so a second hop does not restart the timeout.
         let deadline = inbound_deadline(request.metadata()).ok_or_else(|| {

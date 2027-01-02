@@ -11,6 +11,7 @@ use crate::state::descriptor_identity::DescriptorIdentityStore;
 use crate::state::memory::{MemoryDescriptorIdentityStore, MemoryPublicationStore};
 use crate::state::publication::PublicationStore;
 use crate::state::publisher::Routes;
+use crate::timers::{TimerManager, store::TriggerStore};
 use crate::{Partition, Topic};
 use std::convert::Infallible;
 use std::error::Error;
@@ -159,6 +160,18 @@ where
 pub trait StateBackendFactory<T>: Clone + Send + Sync + 'static {
     /// The per-partition backend bundle this factory mints.
     type Backend: StateBackend;
+
+    /// Offers a recovered partition to the query handler, when configured.
+    fn start_queries(
+        &self,
+        _cells: &<Self::Backend as StateBackend>::Cell,
+        _timers: &TimerManager<T>,
+    ) -> impl Future<Output = ()> + Send
+    where
+        T: TriggerStore,
+    {
+        ready(())
+    }
 
     /// Creates the backend for the partition without waiting for any I/O.
     /// `assignment` is the lifecycle of the partition.

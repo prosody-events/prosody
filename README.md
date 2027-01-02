@@ -156,6 +156,10 @@ impl FallibleHandler for MyHandler {
 
 impl ClientHandler for MyHandler {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    async fn on_query(&self, _: QueryContext<JsonCodec>, _: Query<Self::Payload>) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 #[tokio::main]
@@ -243,6 +247,49 @@ for (subsystem, result) in results {
 # Ok(()) }
 ```
 
+### Read-only queries
+
+Use a query when a handler can safely run alongside ingestion for the same key.
+The partition owner runs the handler without exclusive access to the key.
+Use a Kafka request for state changes or for work that requires per-key order.
+
+Call `client.query(headers, topic, key, payload, subsystems, timeout).await?`
+on a Cassandra client. Each subsystem receives the query over direct gRPC.
+The result has the same shape as a request. An unavailable owner returns
+`ResponseError::Unavailable`. Prosody does not log queries to Kafka or replay them.
+
+A standalone requester also supports `query` with the same arguments.
+Use `router.producer().requester::<JsonCodec, JsonCodec>(producer)` with
+a `GrpcRouter` for JSON messages and replies. Neither caller needs a consumer.
+A `LocalRouter` has no partition directory and returns `Unavailable`.
+
+Implement `on_query` on `ClientHandler`. The usual `subscribe` call
+starts the handler for a configured subsystem. Use
+`context.state(self.count)?.get().await?` to read a registered value.
+Private collections need no publication. Use
+`context.scheduled(TimerType::Application).await?` to list timers for the key.
+
+The context permits only reads. Point and batch reads use and populate
+the same local Fjall cache as ingestion. Scans read Cassandra. Each state
+read sees committed data under the configured commit mode. Ingestion can
+commit between reads, even within one collection operation. A large write
+can span several Cassandra batches. A query can then read values from
+different commits in one call. During promotion a scan or cache miss can
+return a new value. A later cache hit can still return the previous value.
+
+The scheduler omits a timer while it runs unless it has another delivery
+for that timer. Queries list deferred application timers while they remain
+in the retry queue. A timer change can precede the Kafka acknowledgement.
+
+Use one consumer group per subsystem and topic. A directory lookup rejects
+multiple groups. A cached route can still reach the previous group until
+the route expires. Each encoded request and reply has a 4 MiB limit.
+Larger messages return `ResponseError::TooLarge`.
+
+Prosody sets no limit on concurrent queries per partition. The caller’s
+deadline includes the wait for dispatch. A timeout or partition revoke can
+cancel the handler.
+
 ## Keyed State
 
 Keyed state gives every Kafka key its own durable working memory. Prosody automatically uses the current message or
@@ -266,7 +313,8 @@ struct CountHandler {
 let count = value_state("count").ttl(CompactDuration::new(30 * 24 * 60 * 60));
 let count = client.register(count).await?;
 client.subscribe(CountHandler { count }).await?;
-# Ok(()) } impl ClientHandler for CountHandler { type Codecs = Codecs<JsonCodec, UnitCodec>; }
+# Ok(()) } impl ClientHandler for CountHandler { type Codecs = Codecs<JsonCodec, UnitCodec>;
+# async fn on_query(&self, _: QueryContext<JsonCodec>, _: Query<Self::Payload>) -> Result<(), Self::Error> { Ok(()) } }
 # impl FallibleHandler for CountHandler { type Payload = Value; type Error = CellStateError<JsonCodecError>; type Output = (); async fn shutdown(self) {}
 # async fn on_timer<C: EventContext>(&self, _: C, _: Trigger, _: DemandType) -> Result<(), Self::Error> { Ok(()) } async fn on_excise<C: EventContext>(&self, _: C, _: ConsumerMessage<()>, _: DemandType) -> Result<(), Self::Error> { Ok(()) }
 # async fn on_message<C: EventContext<Payload = Value>>(&self, context: C, _: ConsumerMessage<Value>, _: DemandType) -> Result<(), Self::Error> {

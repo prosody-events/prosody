@@ -26,6 +26,7 @@ use crate::consumer::wiring::{
 use crate::consumer::{Managers, ProsodyConsumer};
 use crate::heartbeat::HeartbeatRegistry;
 use crate::high_level::mode::Mode;
+use crate::high_level::{ClientHandler, CodecSet};
 use crate::loader::MessageLoader;
 use crate::peer::Router;
 use crate::state::fjall::OwnedPartitions;
@@ -74,7 +75,7 @@ impl PipelineMiddlewareStack {
         L: MessageLoader<Payload = C::Payload> + 'static,
         C: Codec,
         C::Payload: Send + Sync + 'static + EventIdentity + EventType + Clone,
-        RP: ResponsePolicy<T>,
+        RP: ResponsePolicy<T, C>,
     {
         let timer_defer_middleware = TimerDeferMiddleware::new(
             self.defer_config,
@@ -170,7 +171,7 @@ where
         .await
     }
 
-    /// Creates a pipeline consumer that answers requests.
+    /// Creates a pipeline consumer that answers requests and queries.
     ///
     /// # Errors
     ///
@@ -185,7 +186,10 @@ where
     ) -> Result<Self, ConsumerError>
     where
         C::Payload: EventIdentity,
-        T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
+        T: ClientHandler<
+                Payload = C::Payload,
+                Codecs: CodecSet<C::Payload, T::Output, Message = C, Response = R>,
+            > + Clone,
         T::Output: Sync + 'static,
         T::Error: Sync + 'static,
         R: Codec<Payload = T::Output>,
@@ -195,7 +199,7 @@ where
             pipeline_config,
             telemetry,
             LeafHandler::new(handler),
-            Responding::<R, _>::new(router, subsystem),
+            Responding::new(router, subsystem),
         )
         .await
     }
@@ -210,7 +214,7 @@ where
     where
         C::Payload: EventIdentity,
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
-        RP: ResponsePolicy<T>,
+        RP: ResponsePolicy<T, C>,
     {
         match setup.trigger_store.cassandra(&setup.consumer.kafka)? {
             None => {
@@ -259,20 +263,21 @@ where
         C::Payload: EventIdentity + Send + Sync + 'static,
         B: ConsumerReaderBackend<C>,
         T: FallibleHandler<Payload = C::Payload> + Clone + Send + Sync + 'static,
-        RP: ResponsePolicy<T>,
+        RP: ResponsePolicy<T, C>,
     {
         let PipelineMiddlewareConfiguration {
             retry,
             monopolization,
             defer,
         } = pipeline_config;
-        let (components, keyed_state, heartbeats, max_uncommitted) =
-            build_typed_state(&setup, Mode::Pipeline).await?;
+        let max_uncommitted = setup.validate(Mode::Pipeline)?;
         let (messages, timers) = setup
             .deps
             .backend()
             .defer_providers(defer.store_cache_size, setup.consumer.timer_spans)
             .await?;
+        let (components, keyed_state, heartbeats) =
+            build_typed_state(&setup, &response, &handler, Some(&timers)).await?;
         let failure_tracker = FailureTracker::new(
             defer.failure_window,
             defer.failure_threshold,

@@ -8,7 +8,11 @@
 //!
 //! Each case supplies local instruments to its requester.
 
-use super::{MAX_TIMEOUT, names, register, unanswered_call_with_registry};
+use super::{
+    MAX_TIMEOUT, RequestPayload, TOPIC, names, register, requester, unanswered_call_with_registry,
+};
+use crate::Topic;
+use crate::peer::requester::RequestError;
 use crate::peer::requester::registry::PendingRegistry;
 use crate::test_util::{GlobalMetrics, label};
 use color_eyre::Result;
@@ -58,7 +62,23 @@ async fn a_waiting_request_is_counted_until_it_is_over() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_call_records_its_wait_as_answered_by_nobody() -> Result<()> {
     let metrics = GlobalMetrics::install();
-    unanswered_call_with_registry(PendingRegistry::with_metrics(metrics.metrics())).await?;
+    let registry = PendingRegistry::with_metrics(metrics.metrics());
+    let rejected = requester(registry.clone())?
+        .query(
+            [],
+            Topic::from(TOPIC),
+            "",
+            RequestPayload,
+            &names(&[SUBSYSTEM])?,
+            MAX_TIMEOUT,
+        )
+        .await;
+    ensure!(matches!(rejected, Err(RequestError::EmptyKey)));
+    unanswered_call_with_registry(registry).await?;
+    ensure!(
+        metrics.points("prosody.query.duration")?
+            == vec![(label("prosody.request.outcome", "none"), 1)]
+    );
     ensure!(
         metrics.points(LATENCY)? == vec![(label("prosody.request.outcome", "none"), 1)],
         "the call must record one wait under the answers it got: {:?}",

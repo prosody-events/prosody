@@ -75,3 +75,4 @@ pub use crate::state_reader::StateReaderClient;
 pub use crate::state_reader::StateReaderDependencies;
 /// Validated name used to publish and discover a keyed-state subsystem.
 pub use crate::subsystem::SubsystemName;
+pub use crate::{Query, QueryContext};

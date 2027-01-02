@@ -42,6 +42,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         collection: &'a CollectionRef,
         stage: ProvisionalStage<'a>,
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self.lower.write_provisional(collection, stage).await;
         };
@@ -63,31 +64,34 @@ impl<L: CellStore> CellStore for Cached<L> {
         cells: &'a [(CellKey, Option<Bytes>)],
         clears: &'a [SectionClear],
     ) -> Result<(), Self::Error> {
-        let Some(fjall) = self.slot.active() else {
-            return self.lower.write_resolved(collection, cells, clears).await;
-        };
-        // Remove each cleared section before the lower write.
-        // A failed lower write leaves the section uncached.
-        for clear in clears {
-            retry_delete(fjall, "clear section", || {
-                fjall.delete_section(collection.id(), clear.section(), [])
+        let mut guard = self.stripes.write(collection.id()).await;
+        // Remove old entries first. A cancelled write must leave a miss.
+        let cache = self.slot.active();
+        if let Some(fjall) = cache {
+            for clear in clears {
+                retry_delete(fjall, "clear section", || {
+                    fjall.delete_section(collection.id(), clear.section(), [])
+                })
+                .await;
+            }
+            retry_delete(fjall, "resolved cells", || {
+                fjall.delete_batch(collection.id(), cells.iter().map(|(cell, _)| cell.as_ref()))
             })
             .await;
         }
-        // Remove old entries before the durable write.
-        // Cancellation can then leave entries absent, but never stale.
-        // Publish the new values only after the durable write succeeds.
-        retry_delete(fjall, "resolved cells", || {
-            fjall.delete_batch(collection.id(), cells.iter().map(|(cell, _)| cell.as_ref()))
-        })
-        .await;
-        // Pre-write anchor, establish-first — see `write_provisional`.
-        let stamped_at = fjall.clock().now_ms();
-        self.lower.write_resolved(collection, cells, clears).await?;
-        publish_written(fjall, collection, cells, stamped_at, |data| {
-            Committed::new(data.clone())
-        })
-        .await;
+
+        let stamped = cache.map(|fjall| (fjall, fjall.clock().now_ms()));
+        let write = self.lower.write_resolved(collection, cells, clears);
+        match &mut guard {
+            Some(guard) => guard.confirm(write).await?,
+            None => write.await?,
+        }
+        if let Some((fjall, stamped_at)) = stamped {
+            publish_written(fjall, collection, cells, stamped_at, |data| {
+                Committed::new(data.clone())
+            })
+            .await;
+        }
         Ok(())
     }
 
@@ -96,6 +100,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         collection: &'a CollectionRef,
         cells: &'a [CellKey],
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self.lower.mark_resolved(collection, cells).await;
         };
@@ -116,6 +121,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         writes: &'a [(CellKey, ProvisionalWrite)],
     ) -> Result<(), Self::Error> {
         let clears = marker.clears();
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self
                 .lower
@@ -131,6 +137,18 @@ impl<L: CellStore> CellStore for Cached<L> {
             evict_marker_cache_entries(fjall, collection.id(), marker).await;
             cache_guard.complete();
             return Err(error);
+        }
+        // Evict cleared entries before publication. A query then sees
+        // the previous batch or a miss until all new values appear together.
+        for clear in clears {
+            retry_delete(fjall, "commit clear section", || {
+                fjall.delete_section(
+                    collection.id(),
+                    clear.section(),
+                    writes.iter().map(|(cell, _)| cell.as_ref()),
+                )
+            })
+            .await;
         }
         // Publish only after the lower promote succeeds.
         // The event result is final before this function starts.
@@ -148,20 +166,6 @@ impl<L: CellStore> CellStore for Cached<L> {
             })
             .await;
         }
-        // Remove other entries from each cleared section.
-        // Keep the staged entries that this settlement just published.
-        if !clears.is_empty() {
-            for clear in clears {
-                retry_delete(fjall, "commit clear section", || {
-                    fjall.delete_section(
-                        collection.id(),
-                        clear.section(),
-                        writes.iter().map(|(cell, _)| cell.as_ref()),
-                    )
-                })
-                .await;
-            }
-        }
         cache_guard.complete();
         Ok(())
     }
@@ -171,6 +175,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         collection: &'a CollectionRef,
         writes: &'a [(CellKey, ProvisionalWrite)],
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection.id()).await;
         let Some(fjall) = self.slot.active() else {
             return self.lower.abort_provisional(collection, writes).await;
         };
@@ -209,6 +214,7 @@ impl<L: CellStore> CellStore for Cached<L> {
         collection: &'a CollectionId,
         evidence: Option<&'a EventMarker>,
     ) -> Result<(), Self::Error> {
+        let _write = self.stripes.write(collection).await;
         self.lower.replace_evidence(collection, evidence).await
     }
 }

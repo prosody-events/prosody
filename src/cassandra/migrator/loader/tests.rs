@@ -75,6 +75,14 @@ fn checksums_match_baseline() -> Result<()> {
             "20261220_create_pending_sends.cql",
             "43790b1f546d8cab1709b8760f50dae14062df20e316ec3b48a1da83b1702ac8",
         ),
+        (
+            "20270101_create_partition_owners.cql",
+            "1c493b0a2f110ae5747464ef26e182590f20fd7e948d7d5dbd1adefce9dbb80e",
+        ),
+        (
+            "20270102_partition_owner_storage.cql",
+            "da2241050d244ff847b0f36b38876db2173e8eb8050a18cda032d625d8ce7680",
+        ),
     ]
     .into();
 

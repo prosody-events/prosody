@@ -5,8 +5,6 @@
 //! are serialized to JSON and produced to a dedicated Kafka telemetry topic.
 
 use color_eyre::eyre::{Result, ensure, eyre};
-use prosody::JsonCodec;
-use prosody::Topic;
 use prosody::admin::{AdminConfiguration, ProsodyAdminClient, TopicConfiguration};
 use prosody::cassandra::config::CassandraConfigurationBuilder;
 use prosody::codec::UnitCodec;
@@ -24,6 +22,7 @@ use prosody::timers::Trigger;
 use prosody::timers::datetime::CompactDateTime;
 use prosody::timers::duration::CompactDuration;
 use prosody::tracing::init_test_logging;
+use prosody::{JsonCodec, Query, QueryContext, Topic};
 use rdkafka::ClientConfig;
 use rdkafka::Message;
 use rdkafka::consumer::{Consumer, StreamConsumer};
@@ -471,26 +470,26 @@ impl FallibleHandler for TransientTimerHandler {
 }
 
 macro_rules! impl_client_handlers {
-    ($codec:ty => $($handler:ty),+ $(,)?) => {
+    ($($handler:ty),+ $(,)?) => {
         $(
             impl ClientHandler for $handler {
                 type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+                fn on_query(&self, _: QueryContext<JsonCodec>, _: Query<Value>) -> impl Future<Output=Result<(), Self::Error>> + Send { ready(Ok(())) }
             }
         )+
     };
 }
 
 impl_client_handlers!(
-    TestError =>
-        FailingHandler,
-        TimerSchedulingHandler,
-        TimerFailingHandler,
-        TimerCancellingHandler,
-        ClearAndScheduleHandler,
+    FailingHandler,
+    TimerSchedulingHandler,
+    TimerFailingHandler,
+    TimerCancellingHandler,
+    ClearAndScheduleHandler,
+    TransientMessageHandler,
+    TransientTimerHandler,
 );
-impl_client_handlers!(TransientError => TransientMessageHandler, TransientTimerHandler);
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
 
 #[path = "telemetry/support.rs"]
 mod support;

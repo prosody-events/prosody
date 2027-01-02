@@ -46,7 +46,7 @@ use crate::timers::store::TriggerStore;
 use crate::{Key, Partition, SegmentId, Topic};
 use futures::FutureExt;
 use std::error::Error;
-use std::future::Future;
+use std::future::{Future, ready};
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -239,6 +239,18 @@ pub trait PartitionStateProvider<T>: Clone + Send + Sync + 'static {
 
     /// Error raised when a partition's manager cannot be acquired.
     type AcquireError: ClassifyError + Error + Send + Sync + 'static;
+
+    /// Offers a recovered partition to the query handler, when configured.
+    fn start_queries(
+        &self,
+        _manager: &Self::Manager,
+        _timers: &TimerManager<T>,
+    ) -> impl Future<Output = ()> + Send
+    where
+        T: TriggerStore,
+    {
+        ready(())
+    }
 
     /// Acquires the manager for `(topic, partition)` and validates descriptor
     /// identities against the group-wide identity table.

@@ -9,15 +9,12 @@
 //! bytes live; the authored body sees only the read and write collection
 //! commands, over typed keys and application values.
 //!
-//! # Two engines, one command API
+//! # Collection engines
 //!
-//! The session type selects the engine at compile time through the sealed
-//! `S::Engine` projection. The owner engine drives the per-event session: its
-//! read state is the session gate's read permit, its write state the mutate
-//! permit, and its reads see this event's overlay. The published-reader engine
-//! drives a `StateReader` operation: its read state is that invocation's own
-//! source selection, and it has no write engine at all, so a reader handle
-//! cannot express a mutation. Collection code never branches on which.
+//! The session type selects the engine at compile time. An event session
+//! reads its overlay and permits writes. A query reads committed cells on
+//! the owner. A published reader selects one source for each operation.
+//! Only the event session implements the write engine.
 //!
 //! # The byte boundary
 //!
@@ -28,7 +25,7 @@
 //!
 //! # Mid-handler durability
 //!
-//! Every collection handle exposes `commit()` and `rollback()`. Value, Map,
+//! Every writable handle exposes `commit()` and `rollback()`. Value, Map,
 //! Set, and Deque all do, and every future collection kind must too. The
 //! contract stays here rather than on `Collection::commit` and
 //! `Collection::rollback`: those two are `pub(crate)`, so the public handle
@@ -228,19 +225,13 @@ pub(crate) const fn spec_matches<S: CollectionSpec>(entry: LayoutEntry) -> bool 
 
 /// A session bound to exactly one registered collection with layout `L`.
 ///
-/// Construction is the validation: the owner path checks registration and
-/// structural identity, and the published-reader path consumes the validation
-/// its source acquisition already performed. Because the whole value is built
-/// at once from private fields, there is no binding token that could be paired
-/// with another session, and a collection for another session type or layout is
-/// a different type.
+/// Event and query sessions verify the descriptor against the owner registry.
+/// A published reader verifies it when it acquires its sources.
+/// The private fields keep the validated session and layout together.
 ///
-/// The binding also captures the collection's [`CollectionDef`] **as the bound
-/// engine sees it** — the registry definition for a per-event session, the
-/// descriptor's own for a published reader. Registration is immutable for the
-/// session's lifetime, so one capture answers every configuration query a
-/// scoped operation makes, and a stream's arm cannot change under it
-/// mid-flight.
+/// The binding captures the registry settings on the owner or the descriptor
+/// settings on a published reader. Every operation and stream on the handle
+/// uses these same settings.
 #[derive(Educe)]
 #[educe(Clone(bound = "S: Clone"))]
 pub struct Collection<S, L> {
@@ -276,10 +267,6 @@ impl<S, L> Collection<S, L> {
 
 impl<S: StateSession, L> Collection<S, L> {
     /// Validates `session` against the collection named `name` and binds it.
-    /// The sole constructor for either engine: the owner validates registration
-    /// and structural identity against the registry, while the published reader
-    /// consumes the validation its source acquisition already performed. Which
-    /// happens is the engine's choice, never the caller's.
     ///
     /// # Errors
     ///
@@ -293,10 +280,9 @@ impl<S: StateSession, L> Collection<S, L> {
         state_type: StateType,
         identity: &StructuralIdentity,
     ) -> Result<Self, StateAccessError> {
-        let name = <S::Engine as sealed::ReadEngine<S>>::verify_registration(
+        let (name, def) = <S::Engine as sealed::ReadEngine<S>>::verify_registration(
             session, name, state_type, identity,
         )?;
-        let def = <S::Engine as sealed::ReadEngine<S>>::collection_def(session, state_type, &name);
         Ok(Self {
             session: session.clone(),
             state_type,

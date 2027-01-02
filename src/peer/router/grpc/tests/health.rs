@@ -1,7 +1,6 @@
 //! What the gRPC health service answers, and whose verdict it is.
 
-use super::Harness;
-use crate::peer::router::grpc::generated::peer_service_server::SERVICE_NAME;
+use super::{Harness, SERVICES};
 use crate::test_util::TEST_RUNTIME;
 use crate::tracing::init_test_logging;
 use color_eyre::Result;
@@ -14,12 +13,7 @@ use tonic_health::pb::health_client::HealthClient;
 /// A name this listener serves nothing under.
 const UNSERVED: &str = "prosody.peer.v1.NotAService";
 
-/// `grpc.health.v1` is routed on the peer port itself, not merely built.
-///
-/// A generic client dials the shared listener and reads all three answers off
-/// the socket: the process, the peer service, and a name nothing serves. A
-/// listener that never added the health service answers `UNIMPLEMENTED` to the
-/// first of them, which no other test would see.
+/// The peer port reports health for the process and each service.
 #[test]
 fn the_health_service_answers_on_the_peer_port() -> Result<()> {
     init_test_logging();
@@ -27,7 +21,7 @@ fn the_health_service_answers_on_the_peer_port() -> Result<()> {
         let harness = Harness::shared().await?;
         let channel = harness.address.connect_lazy();
         let mut client = HealthClient::new(channel);
-        for name in ["", SERVICE_NAME] {
+        for name in [""].into_iter().chain(SERVICES) {
             let answered = client.check(request(name)).await?.into_inner().status;
             ensure!(
                 answered == i32::from(ServingStatus::Serving),

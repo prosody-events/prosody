@@ -31,14 +31,12 @@ type RegistrationCache = Cache<PeerId, Arc<PeerRegistration>>;
 /// A peer id resolved to what that peer published, read through the bounded
 /// cache.
 ///
-/// One type, so every caller that needs an address holds one thing rather than
-/// a cache and a directory it must remember to pair. It only reads, and every
-/// read goes through the cache: it exposes no write and no direct directory
-/// access.
+/// All peer address lookups use this cache. Query routes use the same
+/// directory for partition ownership rows.
 #[derive(Clone)]
 pub(crate) struct AddressResolver<D> {
     registrations: Arc<RegistrationCache>,
-    directory: D,
+    pub(in crate::peer::router) directory: D,
 }
 
 impl<D: PeerDirectory> AddressResolver<D> {

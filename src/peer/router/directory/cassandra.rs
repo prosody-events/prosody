@@ -2,9 +2,11 @@
 
 use super::{DirectAddress, Endpoint, NetworkId, PeerDirectory, PeerRegistration, RegistrationTtl};
 use crate::cassandra::errors::CassandraStoreError;
-use crate::cassandra::{CassandraStore, TABLE_PEER_DIRECTORY};
-use crate::cassandra_queries;
+use crate::cassandra::{CassandraStore, TABLE_PARTITION_OWNERS, TABLE_PEER_DIRECTORY};
 use crate::peer::router::{Host, PeerId};
+use crate::state_reader::PartitionCount;
+use crate::subsystem::SubsystemName;
+use crate::{Partition, Topic, cassandra_queries};
 use fixedstr::Flexstr;
 use scylla::statement::Consistency;
 use std::net::SocketAddr;
@@ -29,6 +31,22 @@ cassandra_queries! {
             "SELECT direct_socket_address, advertised_connect, network, hostname \
              FROM $keyspace.{} WHERE peer_id = ?",
             TABLE_PEER_DIRECTORY
+        ),
+
+        advertise: (
+            "INSERT INTO $keyspace.{} (subsystem, topic, partition_id, \
+             group_id, partition_count, peer_id, assignment) VALUES (?, ?, ?, ?, ?, ?, ?) USING TTL ?",
+            TABLE_PARTITION_OWNERS
+        ),
+        count: (
+            "SELECT partition_count FROM $keyspace.{} \
+             WHERE subsystem = ? AND topic = ? LIMIT 1",
+            TABLE_PARTITION_OWNERS
+        ),
+        owner: (
+            "SELECT peer_id, assignment FROM $keyspace.{} \
+             WHERE subsystem = ? AND topic = ? AND partition_id = ? LIMIT 2",
+            TABLE_PARTITION_OWNERS
         ),
 
         /// Removes one peer's row on a clean shutdown.
@@ -77,6 +95,9 @@ impl CassandraPeerDirectory {
             &mut queries.register,
             &mut queries.read,
             &mut queries.remove,
+            &mut queries.advertise,
+            &mut queries.count,
+            &mut queries.owner,
         ] {
             statement.set_consistency(Consistency::LocalOne);
         }
@@ -87,13 +108,84 @@ impl CassandraPeerDirectory {
         })
     }
 
+    pub(in crate::peer::router) async fn advertise(
+        &self,
+        system: &SubsystemName,
+        group: &str,
+        topic: Topic,
+        partition: Partition,
+        count: PartitionCount,
+        (peer, assignment): (PeerId, Uuid),
+    ) -> Result<(), CassandraStoreError> {
+        self.store
+            .execute_unpaged_discard(
+                &self.queries.advertise,
+                (
+                    system.as_str(),
+                    topic.as_ref(),
+                    partition,
+                    group,
+                    i32::from(count),
+                    Uuid::from(peer),
+                    assignment,
+                    self.ttl.seconds(),
+                ),
+            )
+            .await
+    }
+
+    #[instrument(level = "debug", skip(self), err(level = "warn"))]
+    pub(in crate::peer::router) async fn count(
+        &self,
+        system: &SubsystemName,
+        topic: Topic,
+    ) -> Result<Option<i32>, CassandraStoreError> {
+        Ok(self
+            .store
+            .session()
+            .execute_unpaged(&self.queries.count, (system.as_str(), topic.as_ref()))
+            .await?
+            .into_rows_result()?
+            .maybe_first_row::<(i32,)>()?
+            .map(|(count,)| count))
+    }
+
+    #[instrument(level = "debug", skip(self), err(level = "warn"))]
+    pub(in crate::peer::router) async fn owner(
+        &self,
+        system: &SubsystemName,
+        topic: Topic,
+        partition: Partition,
+    ) -> Result<Option<(PeerId, Uuid)>, CassandraStoreError> {
+        let rows = self
+            .store
+            .session()
+            .execute_unpaged(
+                &self.queries.owner,
+                (system.as_str(), topic.as_ref(), partition),
+            )
+            .await?
+            .into_rows_result()?;
+        // Two groups can share a subsystem. A query has no group selector.
+        if rows.rows_num() > 1 {
+            warn!(%system, %topic, partition, "Several groups own this query partition");
+            return Ok(None);
+        }
+        Ok(rows
+            .maybe_first_row::<(Uuid, Uuid)>()?
+            .map(|(peer, token)| (PeerId(peer), token)))
+    }
+
     /// The consistency each prepared statement carries.
     #[cfg(test)]
-    pub(crate) fn statement_consistencies(&self) -> [Option<Consistency>; 3] {
+    pub(crate) fn statement_consistencies(&self) -> [Option<Consistency>; 6] {
         [
             self.queries.register.get_consistency(),
             self.queries.read.get_consistency(),
             self.queries.remove.get_consistency(),
+            self.queries.advertise.get_consistency(),
+            self.queries.count.get_consistency(),
+            self.queries.owner.get_consistency(),
         ]
     }
 }

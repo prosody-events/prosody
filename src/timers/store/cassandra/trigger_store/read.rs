@@ -24,39 +24,77 @@ pub(super) fn times<'a>(
     timer_type: TimerType,
     key: &'a Key,
 ) -> impl Stream<Item = Result<CompactDateTime, CassandraTriggerStoreError>> + Send + use<'a> {
-    let segment_id = store.segment.id;
-
     try_stream! {
         match store.state(key, timer_type).await? {
-            TimerState::Inline(timer) => {
-                // Inline: yield time from cache (0 clustering query).
-                yield timer.time;
-            }
+            TimerState::Absent => (),
+            TimerState::Inline(timer) => yield timer.time,
             TimerState::Overflow => {
-                // Overflow: scan clustering rows.
-                let stream = store
-                    .session()
-                    .execute_iter(
-                        store.queries().get_key_times.clone(),
-                        (segment_id, key.as_ref(), timer_type),
-                    )
-                    .await
-                    .map_err(CassandraStoreError::from)?
-                    .rows_stream::<(CompactDateTime,)>()
-                    .map_err(CassandraStoreError::from)?;
-
-                pin_mut!(stream);
-                while let Some((time,)) =
-                    cooperative(stream.try_next())
-                        .await
-                        .map_err(CassandraStoreError::from)?
-                {
+                let rows = overflow_times(store, timer_type, key);
+                pin_mut!(rows);
+                while let Some(time) = rows.try_next().await? {
                     yield time;
                 }
             }
-            TimerState::Absent => {
-                // Post-V3 Absent is unambiguous: 0 timers, yield nothing.
+        }
+    }
+}
+
+/// Read the durable index without a writer cache slot.
+pub(crate) async fn query_times(
+    store: &CassandraTriggerStore,
+    timer_type: TimerType,
+    key: &Key,
+) -> Result<Vec<CompactDateTime>, CassandraTriggerStoreError> {
+    let state = store
+        .fetch_state(&store.segment.id, key, timer_type)
+        .await?;
+    query_from(store, key, timer_type, state).await
+}
+
+/// A removal can move the last timer inline between the two reads.
+/// Retry once if the overflow rows disappear.
+pub(in crate::timers::store::cassandra) async fn query_from(
+    store: &CassandraTriggerStore,
+    key: &Key,
+    timer_type: TimerType,
+    mut state: TimerState,
+) -> Result<Vec<CompactDateTime>, CassandraTriggerStoreError> {
+    let mut retried = false;
+    loop {
+        match state {
+            TimerState::Absent => return Ok(Vec::new()),
+            TimerState::Inline(timer) => return Ok(vec![timer.time]),
+            TimerState::Overflow => {
+                let rows: Vec<_> = overflow_times(store, timer_type, key).try_collect().await?;
+                if !rows.is_empty() {
+                    return Ok(rows);
+                }
+                if retried {
+                    return Err(CassandraTriggerStoreError::EmptyOverflow);
+                }
+                retried = true;
+                state = store
+                    .fetch_state(&store.segment.id, key, timer_type)
+                    .await?;
             }
+        }
+    }
+}
+
+pub(super) fn overflow_times<'a>(
+    store: &'a CassandraTriggerStore,
+    timer_type: TimerType,
+    key: &'a Key,
+) -> impl Stream<Item = Result<CompactDateTime, CassandraTriggerStoreError>> + Send + use<'a> {
+    try_stream! {
+        let rows = store.session()
+            .execute_iter(store.queries().get_key_times.clone(), (store.segment.id, key.as_ref(), timer_type))
+            .await.map_err(CassandraStoreError::from)?
+            .rows_stream::<(CompactDateTime,)>()
+            .map_err(CassandraStoreError::from)?;
+        pin_mut!(rows);
+        while let Some((time,)) = cooperative(rows.try_next()).await.map_err(CassandraStoreError::from)? {
+            yield time;
         }
     }
 }

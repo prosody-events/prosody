@@ -19,6 +19,7 @@ pub(crate) mod client;
 pub(crate) mod codec;
 mod deadline;
 mod inject;
+pub(crate) mod query;
 pub(crate) mod service;
 mod telemetry;
 
@@ -53,8 +54,9 @@ use tonic_health::server::health_reporter;
 use tonic_reflection::server::{Builder as ReflectionBuilder, Error as ReflectionError};
 use tracing::{error, info};
 
-/// The peer schema, embedded so reflection can publish it without a file.
-const DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/peer_descriptor.bin"));
+/// Reflection publishes the schemas of both services on this listener.
+const QUERY_DESCRIPTOR_SET: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/query_descriptor.bin"));
 
 /// How often the listener pings a connection that carries nothing.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -151,16 +153,22 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let reflection = ReflectionBuilder::configure()
-        .register_encoded_file_descriptor_set(DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(QUERY_DESCRIPTOR_SET)
         .build_v1()?;
     let incoming = TcpIncoming::from(bound.listener).with_nodelay(Some(true));
     let (health_reporter, health) = health_reporter();
     health_reporter
         .set_serving::<PeerServiceServer<PeerService<R>>>()
         .await;
+    health_reporter
+        .set_serving::<query::QueryServiceServer<query::Registry>>()
+        .await;
     let router = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
+        .add_service(query::QueryServiceServer::from_arc(
+            service.local.queries.clone(),
+        ))
         .add_service(PeerServiceServer::new(service))
         .add_service(health)
         .add_service(reflection);

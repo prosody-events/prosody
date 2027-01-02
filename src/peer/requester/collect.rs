@@ -1,18 +1,22 @@
-//! Concurrent Kafka delivery and subsystem response collection.
+//! Collect one outcome per subsystem before the caller's deadline.
 
 use super::registry::{IndexedFrameReceivers, Registration};
 use super::{RequestError, ResponseError, SubsystemOutcomes};
-use crate::Codec;
 use crate::peer::response::frame::{FrameResult, HandlerError, ResponseFrame, ResponseSuccess};
+use crate::peer::{Queries, QueryOutcome, QueryRequest, QueryResponse};
 use crate::producer::ProducerError;
 use crate::subsystem::SubsystemName;
+use crate::{Codec, Topic};
+use bytes::Bytes;
+use futures::{StreamExt, stream};
 use std::error::Error;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::task::Poll;
 use tokio::select;
 use tokio::sync::oneshot::error::RecvError;
-use tokio::time::sleep_until;
+use tokio::time::{Instant, sleep_until};
+use tonic::Code;
 
 /// Races Kafka delivery, subsystem responses, and the request deadline.
 ///
@@ -85,11 +89,7 @@ async fn next_response(
 fn decode<R: Codec>(frame: ResponseFrame) -> Result<R::Payload, ResponseError> {
     match frame.result {
         FrameResult::Success(ResponseSuccess { format, payload }) => {
-            if format.as_bytes() != R::FORMAT_ID.as_bytes() {
-                return Err(ResponseError::FormatMismatch);
-            }
-            R::with_cached_local(|codec| codec.deserialize_bytes(payload))
-                .map_err(|_| ResponseError::Malformed)
+            decode_success::<R>(format.as_bytes(), payload)
         }
         FrameResult::HandlerError(HandlerError { message, .. }) => {
             let message = match message.try_into_mut() {
@@ -99,5 +99,56 @@ fn decode<R: Codec>(frame: ResponseFrame) -> Result<R::Payload, ResponseError> {
             .map_err(|_| ResponseError::Malformed)?;
             Err(ResponseError::Handler { message })
         }
+    }
+}
+
+fn decode_success<R: Codec>(format: &[u8], payload: Bytes) -> Result<R::Payload, ResponseError> {
+    if format != R::FORMAT_ID.as_bytes() {
+        return Err(ResponseError::FormatMismatch);
+    }
+    R::with_cached_local(|codec| codec.deserialize_bytes(payload))
+        .map_err(|_| ResponseError::Malformed)
+}
+
+/// Each pending result already contains the timeout error.
+pub(super) async fn queries<R: Codec>(
+    routes: &Queries,
+    topic: Topic,
+    request: &QueryRequest,
+    deadline: Instant,
+    results: &mut SubsystemOutcomes<R::Payload>,
+) {
+    const QUERY_CONCURRENCY: usize = 16;
+    let calls = stream::iter(results).for_each_concurrent(
+        QUERY_CONCURRENCY,
+        |(target, result)| async move {
+            *result = routes
+                .query(target, topic, request, deadline)
+                .await
+                .map_err(query_error)
+                .and_then(decode_query::<R>);
+        },
+    );
+    tokio::select! {
+        biased;
+        () = sleep_until(deadline) => (),
+        () = calls => (),
+    }
+}
+
+fn query_error(code: Code) -> ResponseError {
+    match code {
+        Code::Cancelled | Code::DeadlineExceeded => ResponseError::Timeout,
+        Code::FailedPrecondition => ResponseError::FormatMismatch,
+        Code::OutOfRange => ResponseError::TooLarge,
+        Code::InvalidArgument => ResponseError::Malformed,
+        _ => ResponseError::Unavailable,
+    }
+}
+
+fn decode_query<R: Codec>(reply: QueryResponse) -> Result<R::Payload, ResponseError> {
+    match reply.outcome.ok_or(ResponseError::Malformed)? {
+        QueryOutcome::Success(value) => decode_success::<R>(&value.format, value.payload),
+        QueryOutcome::Error(message) => Err(ResponseError::Handler { message }),
     }
 }

@@ -95,7 +95,7 @@ pub trait CellRead<P: Projection>: CellBackend {
         batch: &'a ReadBatch<'buf>,
     ) -> impl Future<Output = Result<CacheBatch<P>, Self::Error>> + Send + use<'buf, 'a, Self, P>
     {
-        batch.read(move |coordinate| {
+        batch.read(move |_, coordinate| {
             let cell = CellRef {
                 section,
                 coordinate,

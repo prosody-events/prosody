@@ -40,7 +40,7 @@ use prosody::state::descriptor::{CellStateError, Registered, ValueDescriptor, va
 use prosody::telemetry::Telemetry;
 use prosody::timers::Trigger;
 use prosody::tracing::init_test_logging;
-use prosody::{JsonCodec, Topic};
+use prosody::{JsonCodec, Query, QueryContext, Topic};
 use rdkafka::config::ClientConfig;
 use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use serde_json::{Value, json};
@@ -181,6 +181,14 @@ impl FallibleHandler for Writer {
 
 impl ClientHandler for Writer {
     type Codecs = Codecs<JsonCodec, UnitCodec>;
+
+    fn on_query(
+        &self,
+        _: QueryContext<JsonCodec>,
+        _: Query<Self::Payload>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Ok(()))
+    }
 }
 
 impl ClassifyError for WriterError {
@@ -291,7 +299,8 @@ async fn run(
     source: Topic,
     output: &mut Output,
 ) -> Result<Measurement> {
-    let client = pipeline_client::<Writer>(&[source], None, &Uuid::new_v4().to_string()).await?;
+    let client =
+        pipeline_client::<Writer>(&[source], None, &Uuid::new_v4().to_string(), None).await?;
     let timed = Box::pin(timed(&client, workload, records, source, output)).await;
     let stopped = client.shutdown().await;
     let (throughput, visibility_p99) = timed?;

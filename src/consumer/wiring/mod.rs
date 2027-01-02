@@ -8,6 +8,7 @@
 
 use crate::cassandra::Ttl;
 use crate::cassandra::config::CassandraConfiguration;
+use crate::consumer::ResponsePolicy;
 use crate::consumer::config::TypedConsumerSetup;
 use crate::consumer::config::startup::{self, MaxUncommitted, Producer};
 use crate::consumer::config::{CommonConfiguration, ConsumerConfiguration, ConsumerSetup};
@@ -19,7 +20,7 @@ use crate::consumer::middleware::deduplication::{
 use crate::consumer::middleware::scheduler::SchedulerMiddleware;
 use crate::consumer::middleware::telemetry::TelemetryMiddleware;
 use crate::consumer::middleware::timeout::TimeoutMiddleware;
-use crate::consumer::middleware::{ComposedMiddleware, HandlerMiddleware};
+use crate::consumer::middleware::{ComposedMiddleware, FallibleHandler, HandlerMiddleware};
 use crate::consumer::storage::{
     ComponentsOf, ConsumerStorageBackend, ConsumerStorageInputs, StoreCreationError,
 };
@@ -62,43 +63,52 @@ pub(in crate::consumer) type CommonMiddleware<DP, P> = ComposedMiddleware<
     P,
 >;
 
-/// Validates the consumer and scheduler configurations, checks the startup
-/// rules of a consumer in `mode`, and builds one already-selected backend.
-pub(in crate::consumer) async fn build_typed_state<C, B>(
+impl<C: Codec, B> TypedConsumerSetup<'_, C, B> {
+    /// Check the mode before any store prepares statements.
+    pub(in crate::consumer) fn validate(
+        &self,
+        mode: Mode,
+    ) -> Result<MaxUncommitted, ConsumerError> {
+        self.consumer.validate()?;
+        self.common.scheduler.validate()?;
+        self.common.keyed_state.validate()?;
+        let producer = match self.producer {
+            Some(_) => Producer::Present(mode),
+            None => Producer::Missing,
+        };
+        let (_, max_uncommitted) = startup::check(self.consumer, self.common, producer)?;
+        Ok(max_uncommitted)
+    }
+}
+
+/// Pipeline mode passes its timer provider so queries can see deferred timers.
+pub(in crate::consumer) async fn build_typed_state<C, B, L, RP>(
     setup: &TypedConsumerSetup<'_, C, B>,
-    mode: Mode,
-) -> Result<
-    (
-        ComponentsOf<C, B>,
-        KeyedStateInputs,
-        HeartbeatRegistry,
-        MaxUncommitted,
-    ),
-    ConsumerError,
->
+    response: &RP,
+    leaf: &L,
+    timers: Option<&B::Timers>,
+) -> Result<(ComponentsOf<C, B>, KeyedStateInputs, HeartbeatRegistry), ConsumerError>
 where
     C: Codec,
     C::Payload: Clone + EventIdentity + crate::EventType + Send + Sync + 'static,
     B: ConsumerReaderBackend<C> + ConsumerStorageBackend<C>,
+    L: FallibleHandler + Clone,
+    RP: ResponsePolicy<L, C>,
 {
-    setup.consumer.validate()?;
-    setup.common.scheduler.validate()?;
-    let producer = match setup.producer {
-        Some(_) => Producer::Present(mode),
-        None => Producer::Missing,
-    };
-    let (_, max_uncommitted) = startup::check(setup.consumer, setup.common, producer)?;
-    let keyed_state_config = setup.common.keyed_state.clone();
-    keyed_state_config.validate()?;
     let dedup = setup.common.dedup.clone();
     let heartbeats = setup.deps.heartbeats().clone();
     let dedup_ttl = Ttl::try_from(dedup.ttl).map_err(StoreCreationError::DeduplicationTtl)?;
     let mut keyed_state = KeyedStateInputs::new(
-        keyed_state_config,
+        setup.common.keyed_state.clone(),
         setup.consumer,
         &dedup.version,
         dedup_ttl,
     )?;
+    keyed_state.queries = response.queries(
+        leaf,
+        setup.deps.backend().query_readers(timers),
+        &keyed_state.kafka,
+    );
     if let Some(producer) = setup.producer.clone() {
         keyed_state.with_producer(producer);
     }
@@ -112,7 +122,7 @@ where
             &keyed_state,
         )
         .await?;
-    Ok((components, keyed_state, heartbeats, max_uncommitted))
+    Ok((components, keyed_state, heartbeats))
 }
 
 /// Builds the in-memory reader dependencies.

@@ -7,14 +7,15 @@ use prosody::consumer::ConsumerConfiguration;
 use prosody::high_level::mode::Mode;
 use prosody::high_level::{CassandraHighLevelClient, ClientHandler, ConsumerBuilders};
 use prosody::producer::ProducerConfiguration;
+use prosody::subsystem::SubsystemName;
 use prosody::{EventIdentity, KafkaCluster, Topic};
 
-/// A pipeline client that subscribes to `sources` in `group`.
-/// Leave the default selection in place unless the test selects an input.
+/// A pipeline client with an optional input selection and peer subsystem.
 pub(crate) async fn pipeline_client<T>(
     sources: &[Topic],
     selected: Option<Topic>,
     group: &str,
+    subsystem: Option<SubsystemName>,
 ) -> Result<CassandraHighLevelClient<T>>
 where
     T: ClientHandler,
@@ -31,11 +32,14 @@ where
     if let Some(input) = selected {
         consumer.transactional_sends_from_topics(vec![input.to_string()]);
     }
-    let consumers = ConsumerBuilders {
+    let mut consumers = ConsumerBuilders {
         consumer,
         peer: test_peer_config()?,
         ..ConsumerBuilders::new()?
     };
+    if subsystem.is_some() {
+        consumers.keyed_state.subsystem = subsystem;
+    }
     Ok(Box::pin(CassandraHighLevelClient::new(
         test_cassandra_config(),
         &kafka,
