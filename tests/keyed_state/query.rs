@@ -1,7 +1,7 @@
 //! A query can read two private collections and observe a commit between reads.
 
 use crate::cart::CartHandlerError;
-use crate::common::client::pipeline_client_for;
+use crate::common::client::pipeline_client;
 use crate::common::kafka::create_topic_with_partitions;
 use crate::common::{TEST_KEYSPACE, test_cassandra_config, test_peer_config};
 use crate::{KEY, fresh_subsystem};
@@ -138,10 +138,10 @@ async fn private_state_and_timers() -> Result<()> {
     let outcome: Result<()> = async {
         let name = fresh_subsystem()?;
         let group = Uuid::new_v4().to_string();
-        let owner = pipeline_client_for::<Cart>(&[topic], None, &group, Some(name.clone())).await?;
+        let owner = pipeline_client::<Cart>(&[topic], None, &group, Some(name.clone())).await?;
         let outcome: Result<()> = async {
             let caller =
-                pipeline_client_for::<Cart>(&[topic], None, &group, Some(name.clone())).await?;
+                pipeline_client::<Cart>(&[topic], None, &group, Some(name.clone())).await?;
             let result = timeout(
                 GUARD,
                 Box::pin(scenario(&owner, &caller, topic, name, &group)),

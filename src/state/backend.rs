@@ -165,10 +165,7 @@ pub trait StateBackendFactory<T>: Clone + Send + Sync + 'static {
     fn start_queries(
         &self,
         _cells: &<Self::Backend as StateBackend>::Cell,
-        _topic: Topic,
-        _partition: Partition,
         _timers: &TimerManager<T>,
-        _assignment: &Assignment,
     ) -> impl Future<Output = ()> + Send
     where
         T: TriggerStore,

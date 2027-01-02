@@ -244,10 +244,7 @@ pub trait PartitionStateProvider<T>: Clone + Send + Sync + 'static {
     fn start_queries(
         &self,
         _manager: &Self::Manager,
-        _topic: Topic,
-        _partition: Partition,
         _timers: &TimerManager<T>,
-        _assignment: &Assignment,
     ) -> impl Future<Output = ()> + Send
     where
         T: TriggerStore,

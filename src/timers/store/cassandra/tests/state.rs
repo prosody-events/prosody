@@ -437,3 +437,20 @@ async fn test_key_triggers_all_types_preserves_inline_tags() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn query_rejects_missing_overflow_rows() -> Result<()> {
+    use super::super::{CassandraTriggerStoreError, query_times};
+
+    let (store, segment) = setup_test_store("missing_overflow").await?;
+    let key: Key = Uuid::new_v4().to_string().into();
+    let kind = TimerType::Application;
+    store
+        .set_state_overflow(&segment, &key, kind, CompactDateTime::now()?)
+        .await?;
+    assert!(matches!(
+        query_times(&store, kind, &key).await,
+        Err(CassandraTriggerStoreError::EmptyOverflow)
+    ));
+    Ok(())
+}

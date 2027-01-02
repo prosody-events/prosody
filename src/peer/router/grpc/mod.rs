@@ -166,7 +166,7 @@ where
     let router = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-        .add_service(query::QueryServiceServer::new(
+        .add_service(query::QueryServiceServer::from_arc(
             service.local.queries.clone(),
         ))
         .add_service(PeerServiceServer::new(service))

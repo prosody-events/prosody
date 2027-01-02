@@ -50,27 +50,19 @@ pub trait ReadEngine<S: ?Sized> {
     /// each chunk resumes on the source the planning command chose.
     type Plan: Clone + Send + Sync + 'static;
 
-    /// Validates the collection named `name` against this engine's
-    /// authority and returns its canonical name. The owner validates
-    /// registration and structural identity against the registry. The
-    /// published reader reuses the validation from its source acquisition.
+    /// Returns the canonical name and settings for the same registration.
+    /// The published reader checks the identity when it acquires its sources.
     ///
     /// # Errors
     ///
-    /// The engine's validation refusal. For the owner, that is an
-    /// unregistered name or a structural-identity mismatch.
+    /// Returns an error if the session expired or the descriptor does
+    /// not match a registered collection.
     fn verify_registration(
         session: &S,
         name: &'static str,
         state_type: StateType,
         identity: &StructuralIdentity,
-    ) -> Result<StateName, StateAccessError>;
-
-    /// The collection's operational settings as this engine sees them. Each
-    /// impl documents its source. The engine captures them once at bind, so
-    /// every configuration query inside a scoped operation answers from one
-    /// snapshot.
-    fn collection_def(session: &S, state_type: StateType, name: &StateName) -> CollectionDef;
+    ) -> Result<(StateName, CollectionDef), StateAccessError>;
 
     /// Acquires this invocation's read state.
     fn begin_read(

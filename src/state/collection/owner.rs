@@ -42,26 +42,15 @@ where
     where
         KeyedStateSession<B, L>: 'a;
 
-    /// Validates the name against the partition's collection registry, and the
-    /// asserted structural identity against the registered one.
     fn verify_registration(
         session: &KeyedStateSession<B, L>,
         name: &'static str,
         state_type: StateType,
         identity: &StructuralIdentity,
-    ) -> Result<StateName, StateAccessError> {
+    ) -> Result<(StateName, CollectionDef), StateAccessError> {
         session
             .registry()
             .verify_state_registration(name, state_type, identity)
-    }
-
-    /// The registry's definition for the name, defaults included.
-    fn collection_def(
-        session: &KeyedStateSession<B, L>,
-        state_type: StateType,
-        name: &StateName,
-    ) -> CollectionDef {
-        session.registry().def_for(state_type, name)
     }
 
     async fn begin_read(session: &KeyedStateSession<B, L>) -> OpPermit<'_> {

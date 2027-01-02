@@ -10,22 +10,8 @@ use prosody::producer::ProducerConfiguration;
 use prosody::subsystem::SubsystemName;
 use prosody::{EventIdentity, KafkaCluster, Topic};
 
-/// A pipeline client that subscribes to `sources` in `group`.
-/// Leave the default selection in place unless the test selects an input.
+/// A pipeline client with an optional input selection and peer subsystem.
 pub(crate) async fn pipeline_client<T>(
-    sources: &[Topic],
-    selected: Option<Topic>,
-    group: &str,
-) -> Result<CassandraHighLevelClient<T>>
-where
-    T: ClientHandler,
-    T::Payload: EventIdentity + Clone,
-{
-    pipeline_client_for(sources, selected, group, None).await
-}
-
-/// A pipeline client with an optional subsystem for peer requests.
-pub(crate) async fn pipeline_client_for<T>(
     sources: &[Topic],
     selected: Option<Topic>,
     group: &str,

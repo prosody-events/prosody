@@ -280,10 +280,9 @@ impl<S: StateSession, L> Collection<S, L> {
         state_type: StateType,
         identity: &StructuralIdentity,
     ) -> Result<Self, StateAccessError> {
-        let name = <S::Engine as sealed::ReadEngine<S>>::verify_registration(
+        let (name, def) = <S::Engine as sealed::ReadEngine<S>>::verify_registration(
             session, name, state_type, identity,
         )?;
-        let def = <S::Engine as sealed::ReadEngine<S>>::collection_def(session, state_type, &name);
         Ok(Self {
             session: session.clone(),
             state_type,

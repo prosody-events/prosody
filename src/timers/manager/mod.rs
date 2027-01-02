@@ -69,10 +69,7 @@ pub struct TimerManagerInner<T: TriggerStore> {
     acquired_version: SegmentVersion,
 }
 
-impl<T> TimerManager<T>
-where
-    T: TriggerStore,
-{
+impl<T: TriggerStore> TimerManager<T> {
     /// Creates a new timer manager for the specified segment.
     ///
     /// Initializes a persistent segment record, creating or retrieving it,
@@ -155,13 +152,8 @@ where
         key: &Key,
         timer_type: TimerType,
     ) -> Result<Vec<CompactDateTime>, TimerManagerError<T::Error>> {
-        scheduled::listed_times(
-            self,
-            key,
-            timer_type,
-            self.0.store.get_key_times(timer_type, key).try_collect(),
-        )
-        .await
+        let stored = self.0.store.get_key_times(timer_type, key).try_collect();
+        scheduled::listed_times(self, key, timer_type, stored).await
     }
 
     /// Schedules a new timer for future execution.
@@ -361,10 +353,15 @@ where
         self.0.telemetry.source()
     }
 
+    /// The assignment that owns the timers and queries for this partition.
+    pub(crate) fn assignment(&self) -> &Assignment {
+        &self.0.assignment
+    }
+
     /// Reports a dropped timer, as [`Assignment::announce_release`] does.
     pub(crate) fn announce_release(&self) -> Option<Release> {
         let (topic, partition) = self.partition();
-        self.0.assignment.announce_release(topic, partition)
+        self.assignment().announce_release(topic, partition)
     }
 
     pub(crate) fn acquired_version(&self) -> SegmentVersion {

@@ -82,18 +82,12 @@ where
     type AcquireError = StateAcquireError<IdentityErr<F::Backend>>;
     type Manager = StateManager<F::Backend, L>;
 
-    async fn start_queries(
-        &self,
-        manager: &Self::Manager,
-        topic: Topic,
-        partition: Partition,
-        timers: &TimerManager<T>,
-        assignment: &Assignment,
-    ) where
+    async fn start_queries(&self, manager: &Self::Manager, timers: &TimerManager<T>)
+    where
         T: TriggerStore,
     {
         self.backend
-            .start_queries(&manager.inner.cell, topic, partition, timers, assignment)
+            .start_queries(&manager.inner.cell, timers)
             .await;
     }
 

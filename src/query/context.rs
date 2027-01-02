@@ -9,7 +9,7 @@ use crate::state::cell::Projection;
 use crate::state::cell_key::{CellKey, CellRef, Scan, Section};
 use crate::state::collection::{StateSession, sealed};
 use crate::state::descriptor::{Registered, StateDescriptor, StructuralIdentity};
-use crate::state::registry::{CollectionDef, CollectionDefRegistry};
+use crate::state::registry::CollectionDef;
 use crate::state::store::{Answers, ReadBatch};
 use crate::state::{CollectionId, StateAccessError, StateKey, StateName, StateType};
 use crate::state_reader::CommittedCellSource;
@@ -31,7 +31,6 @@ pub struct QueryContext<C: Codec = JsonCodec>(QuerySession<C>);
 pub struct QuerySession<C: Codec = JsonCodec> {
     /// An expired handle must never keep the partition cache or timers alive.
     owner: Weak<Owner>,
-    registry: Arc<CollectionDefRegistry>,
     state_key: StateKey,
     loader: KafkaLoader<C>,
     /// Only the dispatcher holds a strong reference. No handle extends the
@@ -45,7 +44,6 @@ impl<C: Codec> QueryContext<C> {
         (
             Self(QuerySession {
                 owner: Arc::downgrade(owner),
-                registry: owner.registry.clone(),
                 state_key: StateKey::new(owner.segment, key),
                 loader,
                 scope: Arc::downgrade(&guard),
@@ -105,7 +103,7 @@ impl<C: Codec> QuerySession<C> {
     }
 
     fn check(&self, owner: &Owner) -> Result<(), StateAccessError> {
-        if self.scope.strong_count() == 0 || !owner.assignment.owned() {
+        if self.scope.strong_count() == 0 || !owner.timers.assignment().owned() {
             return Err(StateAccessError::Terminated);
         }
         Ok(())
@@ -137,15 +135,11 @@ impl<C: Codec> sealed::ReadEngine<Self> for QuerySession<C> {
         name: &'static str,
         state_type: StateType,
         identity: &StructuralIdentity,
-    ) -> Result<StateName, StateAccessError> {
-        session.owner()?;
+    ) -> Result<(StateName, CollectionDef), StateAccessError> {
         session
+            .owner()?
             .registry
             .verify_state_registration(name, state_type, identity)
-    }
-
-    fn collection_def(session: &Self, state_type: StateType, name: &StateName) -> CollectionDef {
-        session.registry.def_for(state_type, name)
     }
 
     async fn begin_read(_: &Self) {}

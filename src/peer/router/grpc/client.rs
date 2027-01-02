@@ -1,20 +1,18 @@
-//! The peer client: one framed response, over a real socket, to one address.
+//! Peer channels and response delivery over gRPC.
 
 use super::codec::ClientFrameCodec;
 use super::generated::peer_service_server::SERVICE_NAME;
-use super::inject::MetadataInjector;
+use super::inject::inject;
 use super::telemetry::{METHOD, record_status};
 use crate::peer::router::cache_config::PeerCacheConfiguration;
 use crate::peer::router::directory::Endpoint;
 use crate::peer::router::{Framed, ResponseSender, SendFailure};
-use crate::propagator::new_propagator;
 use opentelemetry::Context;
-use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use opentelemetry_semantic_conventions::attribute::{
     RPC_METHOD, RPC_SYSTEM_NAME, SERVER_ADDRESS, SERVER_PORT,
 };
 use quick_cache::sync::Cache;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::time::Instant;
 use tonic::GrpcMethod;
@@ -39,47 +37,29 @@ const DELIVER_RESULT_METHOD: &str = "DeliverResult";
 pub(super) static DELIVER_RESULT: LazyLock<PathAndQuery> =
     LazyLock::new(|| PathAndQuery::from_static("/prosody.peer.v1.PeerService/DeliverResult"));
 
-/// One channel per live destination, keyed by the address a peer published.
-type ChannelCache = Cache<Uri, Channel>;
-
-/// The production [`ResponseSender`]: it dials the address a peer published and
-/// delivers one frame per call.
-///
-/// # What bounds the memory
-///
-/// The cache holds at most the configured number of channels. `quick_cache`
-/// evicts to stay inside that count, and eviction
-/// is the removal path: nothing else holds a channel, so an evicted one closes
-/// its connections when its last clone drops. The key is the published address
-/// because a peer can publish a new address. The old entry goes cold and is
-/// evicted.
+/// Responses and queries share one channel per peer address.
+/// The cache evicts entries at the configured limit. An evicted channel
+/// closes when the last call drops its handle.
 pub(crate) struct GrpcSender {
-    channels: Arc<ChannelCache>,
-    propagator: TextMapCompositePropagator,
+    channels: Cache<Uri, Channel>,
 }
 
 impl GrpcSender {
     /// A sender with the configured cache bound.
     pub(crate) fn new(config: PeerCacheConfiguration) -> Self {
-        let capacity = config.peer_capacity;
         Self {
-            channels: Arc::new(Cache::new(capacity)),
-            propagator: new_propagator(),
+            channels: Cache::new(config.peer_capacity),
         }
     }
 
-    /// The channel for `address`, dialling one on a miss.
-    ///
-    /// The connect is lazy, so a dead peer surfaces as the call's own status.
-    /// Tonic parsed the address before it entered the directory. A cache hit
-    /// allocates nothing. A miss clones Tonic's endpoint configuration.
-    pub(super) async fn channel(&self, address: &Endpoint) -> Result<Channel, SendFailure> {
+    /// Tonic connects on the first call. The call reports connection errors.
+    pub(super) async fn channel(&self, address: &Endpoint) -> Channel {
         match self.channels.get_value_or_guard_async(address.uri()).await {
-            Ok(channel) => Ok(channel),
+            Ok(channel) => channel,
             Err(guard) => {
                 let channel = address.connect_lazy();
                 drop(guard.insert(channel.clone()));
-                Ok(channel)
+                channel
             }
         }
     }
@@ -104,14 +84,13 @@ impl ResponseSender for GrpcSender {
         if let Some(port) = address.uri().port_u16() {
             span.record(SERVER_PORT, i64::from(port));
         }
-        let channel = self.channel(address).await?;
+        let channel = self.channel(address).await;
         let bytes = frame.bytes();
         let mut request = Request::new(frame.clone());
         request
             .extensions_mut()
             .insert(GrpcMethod::new(SERVICE_NAME, DELIVER_RESULT_METHOD));
-        self.propagator
-            .inject_context(context, &mut MetadataInjector::new(request.metadata_mut()));
+        inject(request.metadata_mut(), context);
         let mut client = Grpc::new(channel);
         if let Err(error) = client.ready().await {
             record_status(&span, Code::Unavailable);

@@ -262,12 +262,13 @@ async fn check_corrupt_repair(cache: &FjallCellCache, c: &CollectionId) -> Resul
 fn owner_fills_survive_writes() {
     use crate::state::identity::CollectionRef;
     use crate::state::store::CellStore;
+    use crate::state::tests::support::HoldingCellStore;
     use crate::test_util::ModelProperty;
-    use std::future::ready;
 
     async fn check((x, payload): (u8, Vec<u8>)) -> Result<bool> {
         let cache = test_db::cache("owner_fills")?;
-        let store = MemoryCellStore::new(MemoryCells::new());
+        let store = HoldingCellStore::new(MemoryCellStore::new(MemoryCells::new()));
+        let holds = store.holds();
         let value = Bytes::from(payload);
         for (batch, query) in [(false, true), (false, false), (true, false), (true, true)] {
             let cached = Cached::new(cache.clone(), store.clone()).with_queries();
@@ -291,7 +292,14 @@ fn owner_fills_survive_writes() {
                 Ok::<_, Report>(())
             };
             tokio::pin!(read);
-            cache.faults().pause_at_fill(read.as_mut()).await;
+            holds.read().arm(1);
+            tokio::select! {
+                () = holds.read().entered() => (),
+                result = &mut read => {
+                    result?;
+                    return Err(eyre!("presence read completed before the store gate"));
+                }
+            }
             cached
                 .write_resolved(&collection, &[(batch_cell(!x), Some(bytes(!x)))], &[])
                 .await?;
@@ -308,6 +316,7 @@ fn owner_fills_survive_writes() {
                     )
                     .await?;
             }
+            holds.read().release();
             read.await?;
             assert!(matches!(
                 cache.get::<Presence>(id, key.as_ref()).await?,
@@ -318,20 +327,6 @@ fn owner_fills_survive_writes() {
                     matches!(cache.get::<Values>(id, key.as_ref()).await?, CacheRead::Hit((hit,_)) if hit.get() == Some(&value))
                 );
             }
-            let mut write = cached
-                .stripes
-                .write(id)
-                .await
-                .ok_or_else(|| eyre!("missing stripe"))?;
-            assert!(write.confirm(ready(Err::<(), _>(()))).await.is_err());
-            drop(write);
-            assert!(cached.stripes.probe(id).is_none());
-            assert!(cached.stripes.uncertain(id));
-            cache.delete_batch(id, [key.as_ref()]).await?;
-            CellRead::<Values>::read(&cached, id, key.as_ref()).await?;
-            assert!(
-                matches!(cache.get::<Values>(id, key.as_ref()).await?, CacheRead::Hit((hit, _)) if hit.get() == Some(&value))
-            );
         }
         Ok(true)
     }

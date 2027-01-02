@@ -19,6 +19,10 @@ use thiserror::Error;
 /// Errors that can occur during Cassandra trigger store operations.
 #[derive(Debug, Error)]
 pub enum CassandraTriggerStoreError {
+    /// The timer index still referred to absent rows after a second read.
+    #[error("the timer index refers to missing rows")]
+    EmptyOverflow,
+
     /// Database error
     #[error("database error: {0:#}")]
     Database(#[from] CassandraStoreError),
@@ -55,12 +59,13 @@ pub enum CassandraTriggerStoreError {
 impl ClassifyError for CassandraTriggerStoreError {
     fn classify_error(&self) -> ErrorCategory {
         match self {
+            Self::EmptyOverflow => ErrorCategory::Transient,
             Self::Database(e) => e.classify_error(),
             Self::InvalidSegmentVersion(e) => e.classify_error(),
 
-            // Attempting to insert segment with slab_size different from store's configured
-            // slab_size, or serializing Absent as a UDT — both are programming/configuration
-            // errors that are not retryable.
+            // Attempting to insert segment with slab_size different from
+            // store's configured slab_size, or serializing Absent as a UDT —
+            // both are programming/configuration errors that are not retryable.
             Self::SlabSizeMismatch { .. } | Self::AbsentStateNotSerializable => {
                 ErrorCategory::Terminal
             }

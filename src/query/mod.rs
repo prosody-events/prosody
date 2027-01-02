@@ -5,7 +5,6 @@ mod context;
 pub use context::{QueryContext, QuerySession};
 
 use crate::consumer::middleware::defer::timer::store::cassandra::DeferredTimers;
-use crate::consumer::partition::Assignment;
 use crate::high_level::{ClientHandler, MessageCodec, ResponseCodec};
 use crate::loader::KafkaLoader;
 use crate::peer::{Call, Queries, QueryOutcome, QueryRequest, QueryResponse, QuerySuccess};
@@ -16,7 +15,7 @@ use crate::subsystem::SubsystemName;
 use crate::timers::TimerManager;
 use crate::timers::store::TriggerStoreProvider;
 use crate::timers::store::cassandra::CassandraTriggerStoreProvider;
-use crate::{Codec, ConsumerGroup, Key, Partition, SegmentId, Topic};
+use crate::{Codec, ConsumerGroup, Key, SegmentId, Topic};
 use bytes::Bytes;
 use opentelemetry::context::FutureExt;
 use rdkafka::ClientConfig;
@@ -52,14 +51,11 @@ pub(crate) struct Subscriptions {
 
 pub(crate) struct Owner {
     pub(crate) group: ConsumerGroup,
-    pub(crate) topic: Topic,
-    pub(crate) partition: Partition,
     pub(crate) segment: SegmentId,
     pub(crate) cells: CassandraCellResources,
     pub(crate) registry: Arc<CollectionDefRegistry>,
     pub(crate) timers: TimerManager<Store>,
     pub(crate) deferred: Option<DeferredTimers>,
-    pub(crate) assignment: Assignment,
 }
 
 pub(crate) fn subscribe<T: ClientHandler>(
@@ -77,15 +73,15 @@ where
     tokio::spawn(async move {
         let handler = Arc::new(handler);
         while let Some(owner) = rx.recv().await {
-            let assignment = owner.assignment.clone();
-            let work = Arc::new(owner).serve(
+            let owner = Arc::new(owner);
+            let work = owner.clone().serve(
                 handler.clone(),
                 kafka.clone(),
                 loader.clone(),
                 routes.clone(),
                 subsystem.clone(),
             );
-            tokio::spawn(assignment.track(work));
+            tokio::spawn(owner.timers.assignment().track(work));
         }
     });
     Subscriptions { tx, deferred }
@@ -103,27 +99,22 @@ impl Owner {
         T::Payload: Clone,
     {
         let (tx, mut rx) = mpsc::channel(16);
-        let serve = routes.serve(
-            subsystem,
-            &self.group,
-            self.topic,
-            self.partition,
-            kafka,
-            tx,
-        );
+        let (topic, partition) = self.timers.partition();
+        let assignment = self.timers.assignment();
+        let serve = routes.serve(subsystem, &self.group, topic, partition, kafka, tx);
         tokio::pin!(serve);
         loop {
             tokio::select! {
                 biased;
-                () = self.assignment.revoked() => break,
+                () = assignment.revoked() => break,
                 () = &mut serve => break,
                 call = rx.recv() => {
                     let Some(Call { request, mut reply, span, context }) = call else { break };
                     let (owner, handler, loader) = (self.clone(), handler.clone(), loader.clone());
-                    tokio::spawn(self.assignment.track(async move {
+                    tokio::spawn(assignment.track(async move {
                         tokio::select! {
                             biased;
-                            () = owner.assignment.revoked() => (),
+                            () = owner.timers.assignment().revoked() => (),
                             () = reply.closed() => (),
                             result = owner.dispatch(&*handler, loader, request).instrument(span).with_context(context) => {
                                 let _ = reply.send(result);
@@ -150,8 +141,9 @@ impl Owner {
         let payload =
             MessageCodec::<T>::with_cached_local(|codec| codec.deserialize_bytes(request.payload))
                 .map_err(|_| Code::InvalidArgument)?;
+        let (topic, partition) = self.timers.partition();
         let query = Query {
-            topic: self.topic,
+            topic,
             key: Key::from(request.key),
             headers: request
                 .headers
@@ -173,7 +165,7 @@ impl Owner {
                 .map_err(|_| Code::Internal)?,
             }),
             Err(error) => {
-                warn!(%error, topic = %self.topic, partition = self.partition, "Query handler failed");
+                warn!(%error, %topic, partition, "Query handler failed");
                 QueryOutcome::Error(error.to_string())
             }
         };

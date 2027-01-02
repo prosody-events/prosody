@@ -55,8 +55,6 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
         let stamped_at = fjall.clock().now_ms();
         let loaded = async {
             let (committed, remaining) = CellRead::<P>::read(&self.lower, collection, cell).await?;
-            #[cfg(test)]
-            fjall.faults().before_fill().await;
             let fill = self.stripes.write(collection).await;
             if fill.as_ref().is_none_or(|write| write.can_fill(before))
                 && let Err(error) = fjall
@@ -156,8 +154,6 @@ impl<L: CellRead<P>, P: Projection> CellRead<P> for Cached<L> {
                         expiry_at(stamped_at, *remaining),
                     )
                 });
-            #[cfg(test)]
-            fjall.faults().before_fill().await;
             let fill = self.stripes.write(collection).await;
             if fill.as_ref().is_none_or(|write| write.can_fill(before))
                 && let Err(error) = fjall.put_batch::<P>(collection, projected, None).await

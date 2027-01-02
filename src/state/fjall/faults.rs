@@ -6,7 +6,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::Poll;
-use tokio::task::yield_now;
 
 /// Faults a test injects into one cache and its clones.
 #[derive(Clone, Default)]
@@ -15,30 +14,9 @@ pub(crate) struct Faults {
     deletes: Arc<AtomicU64>,
     reads: Arc<AtomicBool>,
     probes: Arc<AtomicU64>,
-    pause_fill: Arc<AtomicBool>,
 }
 
 impl Faults {
-    /// Stop an ingestion read after the durable lookup and before publication.
-    pub(crate) async fn pause_at_fill(&self, mut read: Pin<&mut impl Future>) {
-        self.pause_fill.store(true, Ordering::Relaxed);
-        poll_fn(|cx| {
-            assert!(read.as_mut().poll(cx).is_pending());
-            if self.pause_fill.load(Ordering::Relaxed) {
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
-        })
-        .await;
-    }
-
-    pub(crate) async fn before_fill(&self) {
-        if self.pause_fill.swap(false, Ordering::Relaxed) {
-            yield_now().await;
-        }
-    }
-
     /// The flag that fails every publish while set: `put`, `put_batch`, and
     /// `commit_batch` return an engine error without a fjall write.
     #[must_use]

@@ -1,27 +1,19 @@
-//! Trace context across a peer call, carried in gRPC metadata.
-//!
-//! One pair, mirroring the Kafka pair the message path already uses: the client
-//! injects the context of the span it calls from, and the service extracts it
-//! and opens its own span as a child. Both go through the crate's composite
-//! propagator, so a peer hop carries W3C `traceparent`, `tracestate` and
-//! `baggage` and invents no header of its own.
+//! Peer responses and queries carry W3C trace context and baggage in gRPC
+//! metadata.
 
-use opentelemetry::propagation::{Extractor, Injector};
+use crate::propagator::new_propagator;
+use opentelemetry::Context;
+use opentelemetry::propagation::{
+    Extractor, Injector, TextMapCompositePropagator, TextMapPropagator,
+};
+use std::sync::LazyLock;
 use tonic::metadata::{Ascii, KeyRef, MetadataKey, MetadataMap, MetadataValue};
 use tracing::debug;
 
-/// Writes propagation headers into an outbound call's metadata.
-pub(super) struct MetadataInjector<'a>(&'a mut MetadataMap);
+static PROPAGATOR: LazyLock<TextMapCompositePropagator> = LazyLock::new(new_propagator);
 
-/// Reads propagation headers from an inbound call's metadata.
-pub(super) struct MetadataExtractor<'a>(&'a MetadataMap);
-
-impl<'a> MetadataInjector<'a> {
-    /// Injects into `metadata`.
-    pub(super) const fn new(metadata: &'a mut MetadataMap) -> Self {
-        Self(metadata)
-    }
-}
+struct MetadataInjector<'a>(&'a mut MetadataMap);
+struct MetadataExtractor<'a>(&'a MetadataMap);
 
 impl Injector for MetadataInjector<'_> {
     /// A propagator's key and value are always printable ASCII, so neither
@@ -37,13 +29,6 @@ impl Injector for MetadataInjector<'_> {
             return;
         };
         drop(self.0.insert(name, value));
-    }
-}
-
-impl<'a> MetadataExtractor<'a> {
-    /// Extracts from `metadata`.
-    pub(super) const fn new(metadata: &'a MetadataMap) -> Self {
-        Self(metadata)
     }
 }
 
@@ -70,4 +55,12 @@ impl Extractor for MetadataExtractor<'_> {
             })
             .collect()
     }
+}
+
+pub(super) fn inject(metadata: &mut MetadataMap, context: &Context) {
+    PROPAGATOR.inject_context(context, &mut MetadataInjector(metadata));
+}
+
+pub(super) fn extract(metadata: &MetadataMap) -> Context {
+    PROPAGATOR.extract(&MetadataExtractor(metadata))
 }

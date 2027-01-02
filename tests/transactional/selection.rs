@@ -115,7 +115,7 @@ async fn check(
         None
     };
 
-    let client = pipeline_client::<Writer>(&[orders, returns], selected, &group).await?;
+    let client = pipeline_client::<Writer>(&[orders, returns], selected, &group, None).await?;
     let result = Box::pin(dispatch(&client, orders, returns, notifications, markers)).await;
     let stopped = client.shutdown().await;
     result?;

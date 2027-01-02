@@ -2,26 +2,24 @@
 
 use super::client::{GrpcSender, outbound_timeout};
 use super::deadline::inbound_deadline;
-use super::inject::{MetadataExtractor, MetadataInjector};
+use super::inject::{extract, inject};
 use crate::consumer::query_count;
 use crate::otel::context_with_parent;
 use crate::peer::router::directory::PeerDirectory;
 use crate::peer::router::directory::cassandra::CassandraPeerDirectory;
 use crate::peer::router::runtime::refresh_delay;
 use crate::peer::router::{EndpointKind, LocalTarget, NetworkRoute, NetworkRouter, PeerId};
-use crate::propagator::new_propagator;
 use crate::state_reader::{PartitionCount, partition_for_key};
 use crate::subsystem::SubsystemName;
 use crate::{Partition, Topic};
-use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
 use parking_lot::RwLock;
 use prost::Message;
 use quick_cache::sync::Cache;
 use rdkafka::ClientConfig;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, interval, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::{Code, Request, Response, Status};
 use tracing::{Span, debug_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -50,8 +48,6 @@ use wire::{query_service_client::QueryServiceClient, query_service_server::Query
 /// encode buffer.
 const MESSAGE_LIMIT: usize = 4 * 1024 * 1024;
 
-static PROPAGATOR: LazyLock<TextMapCompositePropagator> = LazyLock::new(new_propagator);
-
 pub(crate) struct Call {
     pub(crate) span: Span,
     pub(crate) context: opentelemetry::Context,
@@ -60,9 +56,10 @@ pub(crate) struct Call {
 }
 
 /// Each assignment has a unique token. Revocation closes its receiver.
-#[derive(Clone, Default)]
-pub(crate) struct Registry(Arc<RwLock<HashMap<Uuid, Assignment>>>);
+#[derive(Default)]
+pub(crate) struct Registry(RwLock<HashMap<Uuid, Assignment>>);
 
+#[derive(Clone)]
 struct Assignment {
     partition: Partition,
     count: PartitionCount,
@@ -116,26 +113,23 @@ impl QueryService for Registry {
             rpc.system.name = "grpc",
             rpc.method = "prosody.query.v1.QueryService/Query"
         );
-        let context = context_with_parent(
-            &span,
-            PROPAGATOR.extract(&MetadataExtractor::new(request.metadata())),
-        );
+        let context = context_with_parent(&span, extract(request.metadata()));
         let request = request.into_inner();
+
         let token = Uuid::from_u64_pair(request.assignment_high, request.assignment_low);
-        let sender = {
-            let assignments = self.0.read();
-            let owner = assignments
-                .get(&token)
-                .ok_or_else(|| Status::not_found("assignment"))?;
-            if !matches!(partition_for_key(request.key.as_bytes(), owner.count), Ok(p) if p == owner.partition)
-            {
-                return Err(Status::invalid_argument("key"));
-            }
-            owner.sender.clone()
+        let Some(owner) = self.0.read().get(&token).cloned() else {
+            return Err(Status::not_found("assignment"));
         };
+        if !partition_for_key(request.key.as_bytes(), owner.count)
+            .is_ok_and(|p| p == owner.partition)
+        {
+            return Err(Status::invalid_argument("key"));
+        }
+
         let result = timeout_at(deadline, async {
             let (reply, answer) = oneshot::channel();
-            sender
+            owner
+                .sender
                 .send(Call {
                     span,
                     context,
@@ -180,39 +174,39 @@ impl Routes {
         sender: mpsc::Sender<Call>,
     ) {
         let directory = &self.network.addresses.directory;
-        let mut refresh = interval(refresh_delay(directory.ttl()));
+        // Wait after each attempt so slow I/O cannot trigger extra writes.
+        let wait_for_refresh = || sleep_until(Instant::now() + refresh_delay(directory.ttl()));
+
         // A pattern subscription learns its concrete topic only on assignment.
-        // Coalesce lookups across partitions. A broker outage need not delay
-        // ingestion.
+        // Partitions share the lookup. Ingestion does not wait for it.
+        let target = (subsystem, topic);
         let count = loop {
-            refresh.tick().await;
-            let result = self
+            match self
                 .counts
-                .get_or_insert_async(
-                    &(subsystem.clone(), topic),
-                    query_count(kafka.clone(), topic),
-                )
-                .await;
-            match result {
+                .get_or_insert_async(&target, query_count(kafka.clone(), topic))
+                .await
+            {
                 Ok(count) => break count,
                 Err(error) => warn!(%error, %topic, "Cannot get partition count for queries"),
             }
+            wait_for_refresh().await;
         };
+
+        let (subsystem, topic) = target;
         let registration = self.local.queries.register(Assignment {
             partition,
             count,
             sender,
         });
-        let token = registration.token;
-        let peer = self.local.peer();
+        let owner = (self.local.peer(), registration.token);
         loop {
             if let Err(error) = directory
-                .advertise(&subsystem, group, topic, partition, count, (peer, token))
+                .advertise(&subsystem, group, topic, partition, count, owner)
                 .await
             {
                 warn!(%error, %topic, %subsystem, partition, "Failed to advertise query owner");
             }
-            refresh.tick().await;
+            wait_for_refresh().await;
         }
     }
 
@@ -293,22 +287,14 @@ impl Routes {
         if route.kind != EndpointKind::Direct {
             return Err(Code::Unavailable);
         }
-        let channel = self
-            .network
-            .transport
-            .channel(&route.endpoint)
-            .await
-            .map_err(|_| Code::Unavailable)?;
+        let channel = self.network.transport.channel(&route.endpoint).await;
         let (assignment_high, assignment_low) = token.as_u64_pair();
         let mut request = Request::new(bounded(QueryRequest {
             assignment_high,
             assignment_low,
             ..query.clone()
         })?);
-        PROPAGATOR.inject_context(
-            &Span::current().context(),
-            &mut MetadataInjector::new(request.metadata_mut()),
-        );
+        inject(request.metadata_mut(), &Span::current().context());
         request.set_timeout(outbound_timeout(deadline).map_err(|_| Code::DeadlineExceeded)?);
         QueryServiceClient::new(channel)
             .query(request)

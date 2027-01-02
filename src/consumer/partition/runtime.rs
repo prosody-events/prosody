@@ -78,11 +78,8 @@ struct PartitionParams<D> {
     strategy: D,
 }
 
-/// Extracts the store from the provider `S` and the state manager from the
-/// provider `SP`, then delegates to [`run_partition`], which is generic
-/// only over `S::Store` and `SP::Manager`. This keeps the provider types
-/// out of the long-lived coroutine state machine, preventing future-size
-/// explosion with the deeply nested middleware handler type `T`.
+/// Acquires the stores before partition recovery. The state provider starts
+/// queries only after recovery succeeds.
 ///
 /// Shuts the handler down when the partition ends, also when a revoke ends
 /// it during startup. The poll loop replaces a task that ends before revoke.
@@ -151,7 +148,8 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
         };
         run_partition(
             trigger_store,
-            (state_provider, state_manager),
+            &state_provider,
+            state_manager,
             partition_info,
             &handler,
             context,
@@ -163,9 +161,10 @@ pub(super) async fn handle_messages<T, D, S, SP, P, Q>(
 }
 
 /// Runs until shutdown or a failure that requires fresh partition state.
-async fn run_partition<T, D, S, M, P, Q, SP>(
+async fn run_partition<T, D, S, SP, P, Q>(
     trigger_store: S,
-    (state_provider, state_manager): (SP, M),
+    state_provider: &SP,
+    state_manager: SP::Manager,
     partition_info: PartitionInfo,
     handler: &T,
     context: PartitionContext<Q>,
@@ -176,8 +175,9 @@ where
     T: EventHandler<Payload = P> + Sync,
     D: Strategy<T>,
     S: TriggerStore,
-    SP: PartitionStateProvider<S, Manager = M>,
-    M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
+    SP: PartitionStateProvider<S>,
+    <SP::Manager as PartitionStateManager>::Session:
+        EventSession<Loader: MessageLoader<Payload = P>>,
     P: Send + Sync + 'static + EventType + EventIdentity,
 {
     let group_id = params.group_id;
@@ -242,13 +242,7 @@ where
     }
 
     state_provider
-        .start_queries(
-            &state_manager,
-            topic,
-            partition,
-            &timer_manager,
-            &assignment,
-        )
+        .start_queries(&state_manager, &timer_manager)
         .await;
     spawn(metrics::run(
         timer_manager.clone(),

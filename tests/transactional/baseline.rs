@@ -299,7 +299,8 @@ async fn run(
     source: Topic,
     output: &mut Output,
 ) -> Result<Measurement> {
-    let client = pipeline_client::<Writer>(&[source], None, &Uuid::new_v4().to_string()).await?;
+    let client =
+        pipeline_client::<Writer>(&[source], None, &Uuid::new_v4().to_string(), None).await?;
     let timed = Box::pin(timed(&client, workload, records, source, output)).await;
     let stopped = client.shutdown().await;
     let (throughput, visibility_p99) = timed?;

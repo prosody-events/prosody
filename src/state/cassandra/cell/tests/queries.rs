@@ -3,6 +3,7 @@
 use super::*;
 use crate::state::cell::{Presence, Values};
 use crate::state::fjall::CacheRead;
+use crate::state::store::CellRead;
 use crate::state::tests::support::{batch_of, evidence, listed};
 use crate::state_reader::CommittedCellSource;
 use std::future::ready;
@@ -135,9 +136,19 @@ async fn uncertain_queries_bypass_stale_entries() -> Result<()> {
         .ok_or_else(|| eyre!("missing stripe"))?;
     assert!(guard.confirm(ready(Err::<(), _>(()))).await.is_err());
     drop(guard);
+    assert!(cached.stripes.probe(id).is_none());
+    assert!(cached.stripes.uncertain(id));
 
-    let old = Committed::new(Some(bytes(1)));
-    cache.put::<Values>(id, cell.as_ref(), old, 0).await?;
+    let old = Some(bytes(1));
+    store
+        .write_resolved(&collection, &[(cell.clone(), old.clone())], &[])
+        .await?;
+    CellRead::<Values>::read(&cached, id, cell.as_ref()).await?;
+    assert!(matches!(
+        cache.get::<Values>(id, cell.as_ref()).await?,
+        CacheRead::Hit((value, _)) if value.get() == old.as_ref()
+    ));
+
     let new = Some(bytes(2));
     store
         .write_resolved(&collection, &[(cell.clone(), new.clone())], &[])

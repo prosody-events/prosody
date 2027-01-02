@@ -76,7 +76,7 @@ pub(crate) struct Route {
 pub(crate) struct LocalTarget {
     peer: PeerId,
     registry: Arc<PendingRegistry>,
-    queries: grpc::query::Registry,
+    queries: Arc<grpc::query::Registry>,
 }
 
 impl LocalTarget {
@@ -85,7 +85,7 @@ impl LocalTarget {
         Self {
             peer,
             registry,
-            queries: grpc::query::Registry::default(),
+            queries: Arc::default(),
         }
     }
 

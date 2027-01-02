@@ -125,7 +125,8 @@ impl CollectionDefRegistry {
         }
     }
 
-    /// Returns the canonical name if the registry matches the descriptor.
+    /// Returns the canonical name and settings if the registry matches the
+    /// descriptor.
     ///
     /// # Errors
     ///
@@ -137,7 +138,7 @@ impl CollectionDefRegistry {
         name: &'static str,
         state_type: StateType,
         identity: &StructuralIdentity,
-    ) -> Result<StateName, StateAccessError> {
+    ) -> Result<(StateName, CollectionDef), StateAccessError> {
         let Some((state_name, registered)) = self.lookup(state_type, name) else {
             return Err(StateAccessError::Unregistered { name });
         };
@@ -147,7 +148,7 @@ impl CollectionDefRegistry {
                 asserted: identity.clone(),
             });
         }
-        Ok(state_name.clone())
+        Ok((state_name.clone(), registered.def))
     }
 
     /// Looks up the registered collection for `(state_type, name)`, if any.
@@ -197,12 +198,7 @@ impl CollectionDefRegistry {
             .any(|c| c.def.visibility == StateVisibility::Published)
     }
 
-    /// Returns the operational settings registered for `(state_type, name)` —
-    /// the whole definition a collection binding captures once, and the single
-    /// lookup every per-setting accessor below reads its field from, so none of
-    /// them can disagree about an unregistered name. An unregistered name
-    /// yields the same defaults each setting carries on its own
-    /// ([`CollectionDef::new`] with no TTL).
+    /// Returns the registered settings or the defaults for an unknown name.
     #[must_use]
     pub(crate) fn def_for(&self, state_type: StateType, name: &StateName) -> CollectionDef {
         self.lookup_collection(state_type, name)
