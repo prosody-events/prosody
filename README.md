@@ -285,7 +285,10 @@ Use one consumer group per subsystem and topic. A directory lookup rejects
 multiple groups. A cached route can still reach the previous group until
 the route expires. Each encoded request and reply has a 4 MiB limit.
 Larger messages return `ResponseError::TooLarge`.
-A timeout or partition revoke can cancel the handler.
+
+Prosody sets no limit on concurrent queries per partition. The caller’s
+deadline includes the wait for dispatch. A timeout or partition revoke can
+cancel the handler.
 
 ## Keyed State
 

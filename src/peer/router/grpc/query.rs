@@ -374,7 +374,7 @@ mod tests {
             sender,
         });
         let (assignment_high, assignment_low) = registration.token.as_u64_pair();
-        let send = |key: &str| {
+        let query = |key: &str| {
             let mut request = Request::new(QueryRequest {
                 assignment_high,
                 assignment_low,
@@ -382,8 +382,9 @@ mod tests {
                 ..QueryRequest::default()
             });
             request.set_timeout(Duration::from_secs(1));
-            registry.query(request).now_or_never()
+            registry.query(request)
         };
+        let send = |key: &str| query(key).now_or_never();
 
         // With seven partitions, "a" maps to four and "123456789" maps to five.
         let wrong = if partition == 4_i32 { "123456789" } else { "a" };
@@ -395,6 +396,12 @@ mod tests {
         assert!(send(&key).is_none(), "rejected a call during handoff");
         assert!(calls.try_recv()?.reply.is_closed(), "lost cancellation");
         assert!(calls.try_recv().is_err(), "dispatched a cancelled waiter");
+
+        assert!(send(&key).is_none());
+        let mut waiting = query(&key);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(calls);
+        assert!(matches!(waiting.now_or_never(), Some(Err(e)) if e.code() == Code::NotFound));
         drop(registration);
         assert!(
             matches!(send(&key), Some(Err(e)) if e.code()==Code::NotFound),
