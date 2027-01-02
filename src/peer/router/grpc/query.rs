@@ -400,13 +400,13 @@ mod tests {
         assert!(send(&key).is_none());
         let mut waiting = query(&key);
         assert!(waiting.as_mut().now_or_never().is_none());
-        drop(calls);
-        assert!(matches!(waiting.now_or_never(), Some(Err(e)) if e.code() == Code::NotFound));
         drop(registration);
         assert!(
             matches!(send(&key), Some(Err(e)) if e.code()==Code::NotFound),
             "accepted a revoked token"
         );
+        drop(calls);
+        assert!(matches!(waiting.now_or_never(), Some(Err(e)) if e.code() == Code::NotFound));
         Ok(())
     }
 }
