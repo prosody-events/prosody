@@ -11,6 +11,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure};
 use quickcheck::QuickCheck;
@@ -29,6 +30,7 @@ use crate::consumer::message::UncommittedEvent;
 use crate::consumer::middleware::deduplication::{
     DedupIdentity, DeduplicationHandler, DeduplicationStore, MemoryDeduplicationStore,
 };
+use crate::consumer::middleware::defer::DeferConfiguration;
 use crate::consumer::middleware::providers::LeafHandler;
 use crate::consumer::middleware::respond::respond;
 use crate::consumer::middleware::retry::RetryHandler;
@@ -200,7 +202,7 @@ fn a_checkpoint_answers_the_calls_that_it_completes() -> Result<()> {
 fn an_excise_joins_a_run() -> Result<()> {
     let steps = [Step::Count, Step::Excise, Step::Count];
     let records = paused(script_run(&Script::one_key(&steps, 3)))?
-        .records()
+        .records
         .len();
     ensure!(records == 3, "the run took {records} records");
     let steps = [Step::Count, Step::Count, Step::Excise, Step::Count];
@@ -327,8 +329,12 @@ fn stack<D: DeduplicationStore>(leaf: Leaf, store: D) -> Result<Stack<D>> {
 /// The leaf handler over `leaf`, with the probe definition of its script and
 /// the producer of the leaf.
 fn adapt(leaf: Leaf) -> Result<Adapted> {
+    adapt_with_log(leaf, &Log::default())
+}
+
+fn adapt_with_log(leaf: Leaf, log: &Log) -> Result<Adapted> {
     let script = leaf.script.batch.unwrap_or(PLAIN);
-    let definition = limited(script, batch(Make::new(0, script, &Log::default())));
+    let definition = limited(script, batch(Make::new(0, script, log)));
     let settings = BatchSettings::without_groups(1);
     let (handle, tables, _mergers) = register(definition, settings)?;
     let leaf = leaf.holding(handle);
@@ -427,4 +433,14 @@ mod gates;
 mod leaf;
 mod model;
 mod queue;
+mod reload;
 mod shutdown;
+
+fn defer_config() -> Result<DeferConfiguration> {
+    Ok(DeferConfiguration::builder()
+        .enabled(true)
+        .base(Duration::from_secs(1))
+        .max_delay(Duration::from_hours(1))
+        .failure_threshold(0.9_f64)
+        .build()?)
+}

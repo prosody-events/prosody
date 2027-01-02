@@ -37,7 +37,7 @@ pub(super) struct RunState {
     pub(super) calls: usize,
     /// The handler timeout, which the first call sets.
     timeout: Option<Duration>,
-    /// The time of the calls so far.
+    /// Time spent on calls and deferred reads.
     spent: Duration,
     /// The time of the longest call so far.
     longest: Duration,
@@ -76,6 +76,14 @@ impl RunView<'_> {
             timeout: None,
             spent: Duration::ZERO,
             longest: Duration::ZERO,
+        });
+    }
+
+    /// Charge the read to the timeout. Only handler calls set the longest call.
+    pub(crate) fn extend_run(self, ids: &RunIds, elapsed: Duration) {
+        self.with_run(|run| {
+            run.ids = ids.clone();
+            run.spent += elapsed;
         });
     }
 
@@ -160,13 +168,14 @@ impl RunView<'_> {
         });
     }
 
-    /// Whether the run admits another call, per [`RunState`].
-    pub(crate) fn admits_call(self) -> bool {
+    /// Time left before another call of the longest duration would no longer fit.
+    pub(crate) fn admission_budget(self) -> Duration {
         self.with_run(|run| {
-            run.timeout
-                .is_none_or(|timeout| run.spent + run.longest < timeout / 2)
+            run.timeout.map_or(Duration::MAX, |timeout| {
+                (timeout / 2).saturating_sub(run.spent + run.longest)
+            })
         })
-        .unwrap_or(true)
+        .unwrap_or(Duration::MAX)
     }
 
     /// Calls `f` on the session's run under the gate mutex. A session outside

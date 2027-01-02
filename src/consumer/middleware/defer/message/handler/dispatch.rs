@@ -1,17 +1,22 @@
-use tracing::debug;
+use futures::{Stream, StreamExt, stream};
+use tokio::task::coop::cooperative;
+use tracing::{debug, warn};
 
 use super::{MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::event_context::EventContext;
 use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_record};
 use crate::consumer::middleware::defer::decider::DeferralDecider;
-use crate::consumer::middleware::defer::error::DeferError;
+use crate::consumer::middleware::defer::error::{DeferError, DeferResult};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::handler::{HandlerMethod, OnExcise, OnMessage};
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
+use crate::consumer::middleware::run::{Loaded, ReloadRun};
+use crate::{Key, Offset};
+use uuid::Uuid;
+
 use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::consumer::{DemandType, Keyed};
-use crate::error::{ClassifyError, ErrorCategory, RetryAlert};
+use crate::error::{ClassifyError, ErrorCategory};
 use crate::loader::MessageLoader;
 use crate::state::session::{MarkerAccessExt, MessageMarker, Reload};
 use crate::timers::{TimerType, Trigger};
@@ -24,6 +29,86 @@ where
     D: DeferralDecider,
     L::Payload: crate::EventIdentity,
 {
+    fn identity(&self) -> DedupIdentity<'_> {
+        DedupIdentity {
+            version: &self.dedup_version,
+            group_id: &self.source,
+            topic: self.topic.as_ref(),
+            partition: self.partition,
+        }
+    }
+
+    /// Select the head again on each attempt. A previous attempt can
+    /// advance the queue before the timer commits.
+    pub(super) async fn load_head<C>(
+        &self,
+        context: &C,
+        key: &Key,
+    ) -> DeferResult<Option<(ConsumerRecord<L::Payload>, u32, Uuid)>, M::Error, T::Error, L::Error>
+    where
+        C: EventContext<Payload = T::Payload>,
+    {
+        let Some((offset, count)) = self
+            .store
+            .get_next_deferred_message(key)
+            .await
+            .map_err(DeferError::Store)?
+        else {
+            self.store
+                .delete_key(key)
+                .await
+                .map_err(DeferError::Store)?;
+            return Ok(None);
+        };
+        let Some(record) = self
+            .load_deferred_message(context, key, offset, count)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let id = dedup_uuid_for_record(self.identity(), &record);
+        if let Ok(marker) = context.marker_identity() {
+            marker.set_reload(Reload::Message(MessageMarker::new(id)));
+        }
+        Ok(Some((record, count, id)))
+    }
+
+    /// Take the available prefix without a wait for loader capacity.
+    pub(super) fn load_tail(
+        &self,
+        key: &Key,
+        head: Offset,
+        attempt: &ReloadRun<'_>,
+    ) -> impl Stream<Item = Loaded<L::Payload>> + Send {
+        async_stream::stream! {
+            let offsets = match self.store.offsets_after(key, head, attempt.limit - 1).await {
+                Ok(offsets) => offsets,
+                Err(error) => {
+                    warn!(%key, topic = %self.topic, partition = self.partition,
+                        "Prosody cannot read later offsets. It retries only the head. {error:#}");
+                    return;
+                }
+            };
+            let length = attempt.before.map_or(offsets.len(), |failed| {
+                offsets.partition_point(|&offset| offset < failed.offset)
+            });
+            if length == 0 {
+                return;
+            }
+            let mut loads = stream::iter(offsets[..length].iter().copied())
+                .map(|offset| cooperative(self.loader.try_load_message(self.topic, self.partition, offset)))
+                .buffered(length);
+            for &offset in &offsets[..length] {
+                let Some(Ok(record)) = loads.next().await else { break };
+                if record.key() != key || record.offset() != offset {
+                    break;
+                }
+                let id = dedup_uuid_for_record(self.identity(), &record);
+                yield (record, id);
+            }
+        }
+    }
+
     async fn handle<H, C>(
         &self,
         context: C,
@@ -148,99 +233,12 @@ where
                 .map_err(DeferError::Handler);
         }
 
-        let message_key = &trigger.key;
-
-        debug!(
-            key = %message_key,
-            scheduled_time = %trigger.time,
-            topic = %self.topic,
-            partition = self.partition,
-            "The retry timer of a deferred message fired"
-        );
-
-        let Some((offset, retry_count)) = self
-            .store
-            .get_next_deferred_message(message_key)
-            .await
-            .map_err(DeferError::Store)?
-        else {
-            // Orphan timer for an empty queue — inner did not run.
-            debug!(
-                key = %message_key,
-                topic = %self.topic,
-                partition = self.partition,
-                "Prosody deletes a retry timer that has no deferred message"
-            );
-            self.store
-                .delete_key(message_key)
-                .await
-                .map_err(DeferError::Store)?;
+        let Some((message, retry_count, _)) = self.load_head(&context, &trigger.key).await? else {
             return Ok(MessageDeferOutput::NoInner);
         };
-
-        let Some(message) = self
-            .load_deferred_message(&context, message_key, offset, retry_count)
-            .await?
-        else {
-            // Loader handled the failure (retry rescheduled, queue advanced
-            // past a permanent skip, or key-mismatch skip) — inner did not
-            // run for this dispatch.
-            return Ok(MessageDeferOutput::NoInner);
-        };
-
-        // The exactly-one set site of the reload identity override:
-        // immediately after the load succeeds and before the inner dispatch,
-        // so the dedup filter inside this dispatch and the settle boundary's
-        // marker record both read the RELOADED message's id while the
-        // session stages under the timer's EventRef. Last-wins by design: a
-        // retry re-dispatch of this same timer after a durable queue advance
-        // loads the next head and re-points the override at it.
-        if let Ok(marker) = context.marker_identity() {
-            let identity = DedupIdentity {
-                version: &self.dedup_version,
-                group_id: &self.source,
-                topic: self.topic.as_ref(),
-                partition: self.partition,
-            };
-            let dedup_id = dedup_uuid_for_record(identity, &message);
-            marker.set_reload(Reload::Message(MessageMarker::new(dedup_id)));
-        }
-
-        debug!(
-            key = %message_key,
-            offset = offset,
-            retry_count = retry_count,
-            topic = %self.topic,
-            partition = self.partition,
-            "Prosody loaded a deferred message and retries it"
-        );
-
         let demand = demand_type.retried(retry_count.saturating_add(1));
-
-        match message {
-            ConsumerRecord::Message(message) => {
-                self.retry_deferred_message::<OnMessage, _>(
-                    context,
-                    &trigger,
-                    offset,
-                    retry_count,
-                    demand,
-                    message,
-                )
-                .await
-            }
-            ConsumerRecord::Excise(message) => {
-                self.retry_deferred_message::<OnExcise, _>(
-                    context,
-                    &trigger,
-                    offset,
-                    retry_count,
-                    demand,
-                    message,
-                )
-                .await
-            }
-        }
+        self.retry_deferred_message(context, &trigger, retry_count, demand, message)
+            .await
     }
 
     async fn after_commit<C>(&self, context: C, result: Result<Self::Output, Self::Error>)
@@ -303,37 +301,5 @@ where
 
     async fn shutdown(self) {
         self.handler.shutdown().await;
-    }
-}
-
-/// A run of a deferred key splits, so each message queues behind the key's
-/// deferred messages alone.
-impl<T, M, L, D> RunHandler for MessageDeferHandler<T, M, L, D>
-where
-    T: RunHandler<Payload = L::Payload>,
-    M: MessageDeferStore,
-    L: MessageLoader + 'static,
-    D: DeferralDecider,
-    L::Payload: crate::EventIdentity,
-{
-    async fn on_run<C>(
-        &self,
-        context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
-    where
-        C: EventContext<Payload = Self::Payload>,
-    {
-        match self.store.is_deferred(run.key()).await {
-            Ok(None) => {
-                let ran = self.handler.on_run(context, run).await;
-                ran.map(MessageDeferOutput::Inner, DeferError::Handler)
-            }
-            _ => RunOutcome::split(SplitCause::Deferred, run),
-        }
-    }
-
-    fn abort_alert(&self) -> Option<&RetryAlert> {
-        self.handler.abort_alert()
     }
 }

@@ -270,13 +270,14 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand_type: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         check(&context)?;
         self.handler
-            .call(context.clone(), record)
+            .call(context.clone(), record, demand_type)
             .await
             .map_err(|error| wrap(&context, error))
     }

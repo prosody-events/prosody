@@ -200,25 +200,26 @@ pub(crate) async fn end_attempt<C: EventContext>(context: &C, run: LaterIds) -> 
     }
 }
 
-/// Settles the final result of each source, and calls one apply hook for
-/// each result. The result of a discarded call of a run gets `after_abort`
-/// after the commit hooks.
-///
-/// A final success promotes the attempt's stage, records the session's dedup
-/// id and the later ids that the stage names, and commits the sources. A
-/// rejected stage restores, and the sources commit with no record. Only a
-/// single call with no transaction can reach settle with a rejected stage.
-/// The end of any other attempt fails on it.
-///
-/// Every other result restores the stage first. A permanent failure then
-/// records dedup best-effort. A bypassed or transient result commits the
-/// source without dedup. A terminal result abandons the sources before
-/// classification.
-///
-/// A final success without a complete stage breaks an invariant. The leaf
-/// stages every successful attempt, and it fails an attempt whose stage
-/// shutdown stopped. Settle logs the defect and abandons the sources.
-pub(crate) async fn settle<T, C, S>(handler: &T, context: C, mut sources: S) -> Settled
+/// Settle each source and call its apply hook. A discarded call gets
+/// an abort hook after all commit hooks.
+pub(crate) fn settle<T, C, S>(handler: &T, context: C, sources: S) -> impl Future<Output = Settled>
+where
+    T: SettlementHandler,
+    C: EventContext<Payload = T::Payload>,
+    S: Sources<T::Output, T::Error>,
+{
+    settle_with(handler, context, sources, async {})
+}
+
+/// Run the source's commit hook after gate release and before the inner
+/// hooks. Abandonment drops the hook. A permanent failure records its ID
+/// on a best-effort basis. A transient or bypassed result records none.
+pub(crate) async fn settle_with<T, C, S>(
+    handler: &T,
+    context: C,
+    mut sources: S,
+    committed: impl Future<Output = ()>,
+) -> Settled
 where
     T: SettlementHandler,
     C: EventContext<Payload = T::Payload>,
@@ -246,6 +247,7 @@ where
         Ok(lifecycle) => lifecycle,
         Err(recorded) => {
             let (results, discarded) = sources.commit(recorded).await;
+            committed.await;
             fire_apply_hooks(handler, &context, results, discarded).await;
             return Settled::Committed;
         }
@@ -298,6 +300,7 @@ where
     let (results, discarded) = sources.commit(recorded).await;
     lifecycle.discard_dirty(&permit);
     drop(permit);
+    committed.await;
     fire_apply_hooks(handler, &context, results, discarded).await;
     Settled::Committed
 }
@@ -467,15 +470,8 @@ fn record_required<L: StateLifecycle>(
     retry_until_done(alert, shutdown, RECORD_REQUIRED, write)
 }
 
-/// Calls `after_commit` for each of `committed`, and then `after_abort` for
-/// each of `aborted`. Both are in offset order. Commit hooks fire in offset
-/// order, and abort hooks fire newest first. This is the only site that
-/// fires an apply hook.
-///
-/// Each hook gets the context with the middleware scope of the current
-/// attempt, through a [`DispatchProof`]. Inner retry resets open new attempts, so
-/// the final context can have an old scope, and each hook read would fail
-/// `Terminated`. A leaked clone keeps its old scope.
+/// Commit in call order and abort in reverse order. Redispatch gives
+/// each hook the current scope after an inner retry resets the attempt.
 async fn fire_apply_hooks<T, C>(
     handler: &T,
     context: &C,

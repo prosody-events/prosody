@@ -11,22 +11,23 @@ use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::loader::MessageLoader;
 use crate::{Key, Offset};
 
-/// The queue entry of a deferred message that finished.
-///
-/// **Invariant:** the queue keeps the entry of a successful reload until the
-/// source of that reload commits. `after_commit` then spends the `Completion`.
-/// An attempt that ends without a commit drops it, and the entry runs again. A
-/// permanent failure spends its `Completion` at once.
+/// A reload removes this prefix after its source commits and before
+/// the inner hooks run. An abandoned attempt keeps the entire queue.
 #[derive(Debug)]
 pub struct Completion {
     pub(super) key: Key,
-    pub(super) offset: Offset,
+    pub(super) last: Offset,
+    pub(super) retry: Option<Offset>,
 }
 
 impl Completion {
-    /// The entry at `offset` in the queue of `key`.
-    pub(super) fn new(_: Covered, key: Key, offset: Offset) -> Self {
-        Self { key, offset }
+    /// The committed prefix through `last`.
+    pub(super) fn new(_: Covered, key: Key, last: Offset) -> Self {
+        Self {
+            key,
+            last,
+            retry: None,
+        }
     }
 
     /// Removes the message from the queue after its source committed. It
@@ -43,16 +44,13 @@ impl Completion {
         D: DeferralDecider,
         C: EventContext<Payload = T::Payload>,
     {
+        if context.is_shutdown() {
+            return;
+        }
+        let key = &self.key;
         if let Err(error) = handler.dequeue(context, &self).await {
-            warn!(
-                key = %self.key,
-                offset = self.offset,
-                topic = %handler.topic,
-                partition = handler.partition,
-                "Prosody cannot remove a completed deferred message from its queue: {error:#}. \
-                 The retry timer fires again, the dedup filter skips the message, and Prosody \
-                 removes it then."
-            );
+            warn!(%key, offset = self.last, topic = %handler.topic, partition = handler.partition,
+                "Prosody cannot remove the deferred prefix. The retry timer covers it. {error:#}");
         }
     }
 }

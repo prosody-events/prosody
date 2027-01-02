@@ -107,6 +107,7 @@ async fn a_failed_size_read_ends_the_run() -> Result<()> {
             &tables,
             &(),
             context.clone(),
+            None,
             |holding| async move {
                 DynEventContext::batch(&holding, &handles[0])
                     .await

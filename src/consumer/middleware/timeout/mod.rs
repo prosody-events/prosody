@@ -266,7 +266,7 @@ where
 }
 
 /// The handler timeout is the budget of a whole run. See
-/// [`RunView::admits_call`](crate::batch::RunView::admits_call) for the rule.
+/// [`RunView::admission_budget`](crate::batch::RunView::admission_budget) for the rule.
 impl<T> CallHandler for TimeoutHandler<T>
 where
     T: CallHandler,
@@ -275,6 +275,7 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand_type: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
@@ -286,7 +287,7 @@ where
             ConsumerRecord::Excise(_) => "excise",
         };
         let start = Instant::now();
-        let call = self.handler.call(context.clone(), record);
+        let call = self.handler.call(context.clone(), record, demand_type);
         let result = run_with_timeout(allowance, context.clone(), call, kind).await;
         with_run_view(&context, |gate| gate.record_call(start.elapsed()));
         result

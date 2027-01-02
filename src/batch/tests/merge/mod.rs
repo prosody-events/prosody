@@ -347,7 +347,7 @@ impl<S: Subject> Harness<'_, S> {
             }
             let limit = with_run_view(&context, |gate| gate.call_allowance(TIMEOUT));
             let (limit, start) = (limit.unwrap_or(TIMEOUT), Instant::now());
-            let called = run_call(self.tables, &(), context.clone(), handler(index));
+            let called = run_call(self.tables, &(), context.clone(), None, handler(index));
             let called = run_with_timeout(limit, context.clone(), called, "message").await;
             with_run_view(&context, |gate| gate.record_call(start.elapsed()));
             if let Err(error) = called {

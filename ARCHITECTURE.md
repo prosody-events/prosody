@@ -50,6 +50,13 @@ graph TD
     - **Per-key queuing**: Each key has its own queue to preserve message order. The in-flight permits bound these
       queues.
 
+## Deferred messages
+
+A retry timer runs the first message for its key. After success, Prosody loads later messages concurrently.
+The run uses the same `max_run_length`, keyed state and batch limits as a live run.
+It flushes the key on its own. After the timer commits, Prosody removes the committed prefix.
+A run length of one or a transactional input keeps single dispatch.
+
 ## Message Flow
 
 ```mermaid

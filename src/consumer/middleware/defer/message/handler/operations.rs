@@ -4,14 +4,13 @@ use tracing::{Instrument, debug, error, info, warn};
 use super::{Completion, MessageDeferHandler, MessageDeferOutput};
 use crate::consumer::decode::DecodedRecord;
 use crate::consumer::event_context::EventContext;
-use crate::consumer::message::{ConsumerMessage, ConsumerRecord};
+use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::{DeferError, DeferResult};
 use crate::consumer::middleware::defer::message::store::{
     MessageDeferStore, MessageRetryCompletionResult,
 };
 use crate::consumer::middleware::defer::{Covered, calculate_backoff};
-use crate::consumer::middleware::handler::HandlerMethod;
 use crate::consumer::middleware::{FallibleHandler, recovery_owns};
 use crate::consumer::{DemandType, Keyed};
 use crate::error::{ClassifyError, ErrorCategory};
@@ -93,12 +92,12 @@ where
     pub(super) async fn dequeue<C>(
         &self,
         context: &C,
-        Completion { key, offset }: &Completion,
+        Completion { key, last, retry }: &Completion,
     ) -> DeferResult<(), M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        let result = match self.store.complete_retry_success(key, *offset).await {
+        let result = match self.store.complete_through(key, *last, *retry).await {
             Ok(result) => result,
             Err(error) => {
                 self.schedule_retry_timer(context, 1).await?;
@@ -169,26 +168,29 @@ where
 
     /// Schedules the next retry, then records the attempt.
     /// Timer first, then store: the timer still fires on a partial failure.
-    async fn re_defer<C>(
+    pub(super) async fn re_defer<C>(
         &self,
         context: &C,
         key: &Key,
         retry_count: u32,
-    ) -> DeferResult<u32, M::Error, T::Error, L::Error>
+    ) -> DeferResult<(Covered, u32), M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
     {
-        self.schedule_retry_timer(context, retry_count.saturating_add(1))
+        let covered = self
+            .schedule_retry_timer(context, retry_count.saturating_add(1))
             .await?;
-        self.store
+        let count = self
+            .store
             .increment_retry_count(key, retry_count)
             .await
-            .map_err(DeferError::Store)
+            .map_err(DeferError::Store)?;
+        Ok((covered, count))
     }
 
     /// Defer a transient failure again. Remove the message on a permanent
     /// failure. Leave the queue intact on shutdown or transfer to recovery.
-    pub(super) async fn handle_retry_failure<C>(
+    async fn handle_retry_failure<C>(
         &self,
         context: &C,
         message_key: &Key,
@@ -206,70 +208,29 @@ where
             return Err(DeferError::Handler(error));
         }
         let error_category = error.classify_error();
-        let exception = format!("{error:?}").into_boxed_str();
-
+        self.sender.message_failed(
+            message_key.clone(),
+            offset,
+            demand,
+            self.source.clone(),
+            error_category,
+            format!("{error:?}").into_boxed_str(),
+        );
         match error_category {
             ErrorCategory::Transient => {
-                let new_retry_count = self.re_defer(context, message_key, retry_count).await?;
-
-                self.sender.message_failed(
-                    message_key.clone(),
-                    offset,
-                    demand,
-                    self.source.clone(),
-                    error_category,
-                    exception,
-                );
-
-                info!(
-                    key = %message_key,
-                    offset = offset,
-                    retry_count = new_retry_count,
-                    topic = %self.topic,
-                    partition = self.partition,
-                    "A deferred message failed again with a transient error, so Prosody defers it again"
-                );
-
+                let (_, count) = self.re_defer(context, message_key, retry_count).await?;
+                info!(key = %message_key, offset, retry_count = count, topic = %self.topic,
+                    partition = self.partition, "Prosody deferred the message again");
                 Ok(MessageDeferOutput::Deferred(error))
             }
             ErrorCategory::Permanent => {
-                // Only this layer knows the lost message and its offset.
-                error!(
-                    key = %message_key,
-                    offset = offset,
-                    retry_count = retry_count,
-                    topic = %self.topic,
-                    partition = self.partition,
-                    "Prosody lost a deferred message: {error:#}. The error is permanent, so \
-                     Prosody removes the message from the deferral queue."
-                );
-
+                error!(key = %message_key, offset, retry_count, topic = %self.topic,
+                    partition = self.partition, "Prosody lost a deferred message. {error:#}");
                 self.complete_and_advance(context, message_key, offset)
                     .await?;
-
-                self.sender.message_failed(
-                    message_key.clone(),
-                    offset,
-                    demand,
-                    self.source.clone(),
-                    error_category,
-                    exception,
-                );
-
                 Err(DeferError::Handler(error))
             }
-            ErrorCategory::Terminal => {
-                self.sender.message_failed(
-                    message_key.clone(),
-                    offset,
-                    demand,
-                    self.source.clone(),
-                    error_category,
-                    exception,
-                );
-
-                Err(DeferError::Handler(error))
-            }
+            ErrorCategory::Terminal => Err(DeferError::Handler(error)),
         }
     }
 
@@ -356,7 +317,7 @@ where
                     .await?;
             }
             ErrorCategory::Transient => {
-                let new_retry_count = self.re_defer(context, message_key, retry_count).await?;
+                let (_, new_retry_count) = self.re_defer(context, message_key, retry_count).await?;
 
                 warn!(
                     key = %message_key,
@@ -417,79 +378,75 @@ where
     /// Retry a deferred message. On success, keep the message in the queue
     /// until `after_commit` consumes its [`Completion`]. A timer covers the
     /// queue until then. See [`Self::handle_retry_failure`] for failure cases.
-    pub(super) async fn retry_deferred_message<H, C>(
+    pub(super) async fn retry_deferred_message<C>(
         &self,
         context: C,
         trigger: &Trigger,
-        offset: Offset,
         retry_count: u32,
         demand: DemandType,
-        message: ConsumerMessage<H::MessagePayload>,
+        record: ConsumerRecord<T::Payload>,
     ) -> DeferResult<MessageDeferOutput<T::Output, T::Error>, M::Error, T::Error, L::Error>
     where
         C: EventContext<Payload = T::Payload>,
-        H: HandlerMethod<T>,
     {
-        let message_key = &trigger.key;
-
-        self.sender.timer_dispatched(
-            trigger.key.clone(),
-            trigger.time,
-            trigger.timer_type,
-            demand,
-            self.source.clone(),
-        );
-
+        let key = &trigger.key;
+        let offset = record.offset();
+        let emit = |event| {
+            self.sender.emit_timer(
+                event,
+                key.clone(),
+                trigger.time,
+                trigger.timer_type,
+                self.source.clone(),
+            );
+        };
+        emit(TimerEventType::Dispatched {
+            demand_type: demand,
+        });
         self.sender
-            .message_dispatched(message_key.clone(), offset, demand, self.source.clone());
+            .message_dispatched(key.clone(), offset, demand, self.source.clone());
 
-        let _guard = message.process_scope();
-        let load_span = message.span();
-        match H::call(&self.handler, context.clone(), message, demand)
-            .instrument(load_span)
-            .await
-        {
+        let span = record.span();
+        let _guard = match &record {
+            ConsumerRecord::Message(message) => message.process_scope(),
+            ConsumerRecord::Excise(message) => message.process_scope(),
+        };
+        let result = match record {
+            ConsumerRecord::Message(message) => {
+                self.handler
+                    .on_message(context.clone(), message, demand)
+                    .instrument(span)
+                    .await
+            }
+            ConsumerRecord::Excise(message) => {
+                self.handler
+                    .on_excise(context.clone(), message, demand)
+                    .instrument(span)
+                    .await
+            }
+        };
+        match result {
             Ok(output) => {
-                self.sender.timer_succeeded(
-                    trigger.key.clone(),
-                    trigger.time,
-                    trigger.timer_type,
-                    demand,
-                    self.source.clone(),
-                );
-                self.sender.message_succeeded(
-                    message_key.clone(),
-                    offset,
-                    demand,
-                    self.source.clone(),
-                );
+                emit(TimerEventType::Succeeded {
+                    demand_type: demand,
+                });
+                self.sender
+                    .message_succeeded(key.clone(), offset, demand, self.source.clone());
                 let covered = self.schedule_retry_timer(&context, 0).await?;
-                info!(
-                    key = %message_key,
-                    offset = offset,
-                    retry_count = retry_count,
-                    topic = %self.topic,
-                    partition = self.partition,
-                    "A deferred message succeeded on retry"
-                );
-                let completion = Completion::new(covered, message_key.clone(), offset);
-                Ok(MessageDeferOutput::Reloaded(output, completion))
+                info!(%key, offset, retry_count, topic = %self.topic, partition = self.partition,
+                    "A deferred message succeeded on retry");
+                Ok(MessageDeferOutput::Reloaded(
+                    output,
+                    Completion::new(covered, key.clone(), offset),
+                ))
             }
             Err(error) => {
-                let error_category = error.classify_error();
-                let exception = format!("{error:?}").into_boxed_str();
-                self.sender.emit_timer(
-                    TimerEventType::Failed {
-                        demand_type: demand,
-                        error_category,
-                        exception,
-                    },
-                    trigger.key.clone(),
-                    trigger.time,
-                    trigger.timer_type,
-                    self.source.clone(),
-                );
-                self.handle_retry_failure(&context, message_key, offset, retry_count, demand, error)
+                emit(TimerEventType::Failed {
+                    demand_type: demand,
+                    error_category: error.classify_error(),
+                    exception: format!("{error:?}").into_boxed_str(),
+                });
+                self.handle_retry_failure(&context, key, offset, retry_count, demand, error)
                     .await
             }
         }

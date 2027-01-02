@@ -20,6 +20,7 @@ pub mod tests;
 
 use crate::error::ClassifyError;
 use crate::{Key, Offset};
+use smallvec::SmallVec;
 use std::error::Error;
 use std::future::Future;
 
@@ -30,8 +31,7 @@ pub use provider::MessageDeferStoreProvider;
 /// Outcome of completing a successful retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRetryCompletionResult {
-    /// The queue keeps more messages and the retry count is 0. Read the new
-    /// head with
+    /// The queue still has messages. Read the current head with
     /// [`get_next_deferred_message`](MessageDeferStore::get_next_deferred_message).
     MoreMessages,
 
@@ -45,14 +45,8 @@ pub enum MessageRetryCompletionResult {
 /// counter. Segment context (`topic/partition/consumer_group`) is established
 /// at store construction.
 ///
-/// # Invariants
-///
-/// - Use [`defer_first_message`](Self::defer_first_message) for first failure,
-///   [`defer_additional_message`](Self::defer_additional_message) for
-///   subsequent
-/// - Messages retry in offset order; retry count applies to queue head
-/// - [`complete_retry_success`](Self::complete_retry_success) advances queue or
-///   deletes key
+/// The retry count belongs to the first offset. A commit advances the queue
+/// with [`complete_through`](Self::complete_through).
 pub trait MessageDeferStore: Clone + Send + Sync + 'static {
     /// Error type. Must implement [`ClassifyError`] for retry decisions.
     type Error: Error + ClassifyError + Send + Sync + 'static;
@@ -81,25 +75,27 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
         async move { self.append_deferred_message(key, offset).await }
     }
 
-    /// Removes offset after successful processing; resets retry count or
-    /// deletes key.
-    fn complete_retry_success(
+    /// Returns up to `limit` consecutive queue entries after the head, in
+    /// offset order. Stores without this optimization retry only the head.
+    fn offsets_after(
+        &self,
+        _key: &Key,
+        _head: Offset,
+        _limit: usize,
+    ) -> impl Future<Output = Result<SmallVec<[Offset; 16]>, Self::Error>> + Send {
+        async { Ok(SmallVec::new()) }
+    }
+
+    /// Remove all offsets through `last` and set the new head's retry count
+    /// in one operation. Set it to one if `retry` names that head, else zero.
+    /// A repeat must keep the count. Delete the key when the queue is empty.
+    /// The caller holds the key from the head read through this write.
+    fn complete_through(
         &self,
         key: &Key,
-        offset: Offset,
-    ) -> impl Future<Output = Result<MessageRetryCompletionResult, Self::Error>> + Send {
-        async move {
-            self.remove_deferred_message(key, offset).await?;
-
-            if self.get_next_deferred_message(key).await?.is_some() {
-                self.set_retry_count(key, 0).await?;
-                Ok(MessageRetryCompletionResult::MoreMessages)
-            } else {
-                self.delete_key(key).await?;
-                Ok(MessageRetryCompletionResult::Completed)
-            }
-        }
-    }
+        last: Offset,
+        retry: Option<Offset>,
+    ) -> impl Future<Output = Result<MessageRetryCompletionResult, Self::Error>> + Send;
 
     /// Increments retry count after failed attempt; returns new count.
     fn increment_retry_count(
@@ -136,13 +132,6 @@ pub trait MessageDeferStore: Clone + Send + Sync + 'static {
 
     /// Low-level: appends offset without touching retry count.
     fn append_deferred_message(
-        &self,
-        key: &Key,
-        offset: Offset,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-    /// Low-level: removes offset without cleanup.
-    fn remove_deferred_message(
         &self,
         key: &Key,
         offset: Offset,

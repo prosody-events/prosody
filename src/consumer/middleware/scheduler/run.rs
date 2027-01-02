@@ -22,14 +22,15 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand_type: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
         let key = TopicPartitionKey::new(self.topic, self.partition, record.key().clone());
-        let _permit = self.dispatcher.get_permit(key, DemandType::Normal).await?;
+        let _permit = self.dispatcher.get_permit(key, demand_type).await?;
         self.handler
-            .call(context, record)
+            .call(context, record, demand_type)
             .await
             .map_err(SchedulerError::Handler)
     }
@@ -45,7 +46,7 @@ where
         C: EventContext<Payload = Self::Payload>,
     {
         let key = TopicPartitionKey::new(self.topic, self.partition, run.key().clone());
-        let _permit = self.dispatcher.get_permit(key, DemandType::Normal).await?;
+        let _permit = self.dispatcher.get_permit(key, run.demand(0)).await?;
         self.handler
             .end(context, run, ran, first)
             .await

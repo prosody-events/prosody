@@ -2,9 +2,10 @@
 //!
 //! Uses [`scc::HashMap`] for lock-free concurrent access. All data is volatile.
 
-use super::MessageDeferStore;
 use super::provider::MessageDeferStoreProvider;
+use super::{MessageDeferStore, MessageRetryCompletionResult};
 use crate::{Key, Offset, Partition, Topic};
+use smallvec::SmallVec;
 
 #[cfg(test)]
 use crate::defer_store_tests;
@@ -68,11 +69,7 @@ impl MessageDeferStore for MemoryMessageDeferStore {
                 offsets.insert(offset);
                 *retry_count = 0;
             })
-            .or_insert_with(|| {
-                let mut offsets = BTreeSet::new();
-                offsets.insert(offset);
-                (offsets, 0)
-            });
+            .or_insert_with(|| (BTreeSet::from([offset]), 0));
 
         Ok(())
     }
@@ -94,6 +91,30 @@ impl MessageDeferStore for MemoryMessageDeferStore {
         Ok(result)
     }
 
+    async fn offsets_after(
+        &self,
+        key: &Key,
+        head: Offset,
+        limit: usize,
+    ) -> Result<SmallVec<[Offset; 16]>, Self::Error> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        Ok(self
+            .inner
+            .deferred
+            .read_async(key.as_ref(), |_, (offsets, _)| {
+                let mut tail = SmallVec::with_capacity(limit.min(offsets.len()));
+                tail.extend(
+                    offsets
+                        .range((Excluded(head), Unbounded))
+                        .take(limit)
+                        .copied(),
+                );
+                tail
+            })
+            .await
+            .unwrap_or_default())
+    }
+
     async fn append_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {
         self.inner
             .deferred
@@ -102,32 +123,36 @@ impl MessageDeferStore for MemoryMessageDeferStore {
             .and_modify(|(offsets, _)| {
                 offsets.insert(offset);
             })
-            .or_insert_with(|| {
-                // Shouldn't happen (should use defer_first_message first)
-                // but handle gracefully with retry_count=0
-                let mut offsets = BTreeSet::new();
-                offsets.insert(offset);
-                (offsets, 0)
-            });
+            .or_insert_with(|| (BTreeSet::from([offset]), 0));
 
         Ok(())
     }
 
-    async fn remove_deferred_message(&self, key: &Key, offset: Offset) -> Result<(), Self::Error> {
-        // Drop the entry when its last offset is removed. Once all deferred
-        // messages for a key are processed, the entry is dead state
-        // (retry_count = 0 ≡ retry_count absent), matching Cassandra's
-        // delete_key on min-only-row removal. Atomic via remove_if_async.
-        let _ = self
-            .inner
+    async fn complete_through(
+        &self,
+        key: &Key,
+        last: Offset,
+        retry: Option<Offset>,
+    ) -> Result<MessageRetryCompletionResult, Self::Error> {
+        let mut result = MessageRetryCompletionResult::Completed;
+        self.inner
             .deferred
-            .remove_if_async(key.as_ref(), |(offsets, _)| {
-                offsets.remove(&offset);
-                offsets.is_empty()
+            .remove_if_async(key.as_ref(), |(offsets, count)| {
+                let previous = offsets.first().copied();
+                while offsets.first().is_some_and(|&offset| offset <= last) {
+                    offsets.pop_first();
+                }
+                let Some(&next) = offsets.first() else {
+                    return true;
+                };
+                if previous != Some(next) {
+                    *count = u32::from(retry == Some(next));
+                }
+                result = MessageRetryCompletionResult::MoreMessages;
+                false
             })
             .await;
-
-        Ok(())
+        Ok(result)
     }
 
     async fn set_retry_count(&self, key: &Key, retry_count: u32) -> Result<(), Self::Error> {

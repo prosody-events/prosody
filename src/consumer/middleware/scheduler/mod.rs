@@ -194,22 +194,15 @@ pub struct SchedulerConfiguration {
     #[validate(range(min = 1_usize))]
     pub cache_size: usize,
 
-    /// While a handler processes a message, later messages with the same key
-    /// wait in a queue. A run is a set of queued messages with the same key
-    /// that Prosody processes together. Prosody still calls the handler once
-    /// for each message, in order. Prosody saves the keyed-state changes and
-    /// the offsets of the whole run together. A batch object collects the work
-    /// of the whole run. When the first call fails, or the work of the run
-    /// fails to save, Prosody processes each message of the run again, one at
-    /// a time. When a later call fails, Prosody saves the work of the calls
-    /// before it, and then processes the failed message alone. If a batch
-    /// object can hold work of the failed call, Prosody first processes the
-    /// messages before it again, as a shorter run.
+    /// Maximum messages for one key in one attempt. Prosody calls the
+    /// handler in order. The calls share keyed state and one batch flush.
+    /// A run can end early at a batch limit or before a failed call.
     ///
-    /// This value is the most messages in one run. A run takes only the
-    /// messages that already wait, and it can end early. For example, with a
-    /// value of 32 and 80 messages queued for one key, Prosody processes runs
-    /// of 32, 32, and 16. The value 1 turns runs off.
+    /// The same limit applies to deferred messages. After the first retry
+    /// succeeds, one timer can process more messages for that key. Inputs
+    /// with transactional sends retry one message at a time.
+    ///
+    /// Set this value to 1 to turn runs off.
     ///
     /// If you do not set it, the run length is half of `max_uncommitted`, and
     /// at least 1. With the default settings, this is 32. If you set it,

@@ -4,6 +4,7 @@
 //! reverse scan so it lands on the live row directly.
 
 use super::*;
+use crate::cassandra::TABLE_DEFERRED_OFFSETS;
 
 /// Density of the tombstone band — chosen to mimic the post-FIFO
 /// graveyard observed in production (~5k cells per partition).
@@ -15,6 +16,14 @@ async fn test_get_next_skips_low_offset_tombstones() -> color_eyre::Result<()> {
     let k = key("tombstone-msg");
     let segment_id = store.segment_id().await?;
     let ttl = store.store.base_ttl();
+
+    let delete = store
+        .session()
+        .prepare(format!(
+            "DELETE FROM {TEST_KEYSPACE}.{TABLE_DEFERRED_OFFSETS} WHERE segment_id = ? AND key = \
+             ? AND offset = ?"
+        ))
+        .await?;
 
     // Seed the graveyard: INSERT + raw DELETE at low offsets, leaving
     // tombstones without touching `next_offset`.
@@ -29,10 +38,7 @@ async fn test_get_next_skips_low_offset_tombstones() -> color_eyre::Result<()> {
             .await?;
         store
             .session()
-            .execute_unpaged(
-                &store.queries.remove_deferred_message,
-                (&segment_id, k.as_ref(), offset),
-            )
+            .execute_unpaged(&delete, (&segment_id, k.as_ref(), offset))
             .await?;
     }
 

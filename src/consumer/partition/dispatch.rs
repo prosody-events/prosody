@@ -13,8 +13,10 @@ use crate::consumer::message::{
     ConsumerMessage, ConsumerRecord, UncommittedEvent, UncommittedMessage,
 };
 use crate::consumer::middleware::deduplication::{DedupIdentity, dedup_uuid_for_message};
+use crate::consumer::middleware::run::{ReloadRun, Replay, RunHandler};
 use crate::consumer::partition::offsets::OffsetTracker;
 use crate::consumer::{DemandType, EventHandler, Keyed, Uncommitted};
+use crate::error::RetryAlert;
 use crate::loader::MessageLoader;
 use crate::otel::SpanRelation;
 use crate::producer::transaction::Ownership;
@@ -36,6 +38,21 @@ pub(crate) struct Services<'a, S: TriggerStore, M> {
 }
 
 impl<S: TriggerStore, M: PartitionStateManager> Services<'_, S, M> {
+    /// A run starts only if the partition still owns the key after admission.
+    pub(super) async fn admit_run(self, key: &Key) -> bool {
+        self.assignment.owned()
+            && self
+                .state_manager
+                .admit(
+                    key.clone(),
+                    self.timer_manager,
+                    &self.assignment.subscribe(),
+                )
+                .await
+                == Admission::Fresh
+            && self.assignment.owned()
+    }
+
     /// Opens a keyed-state session on `key` for one dispatch, runs `dispatch`
     /// on its context through
     /// [`EventStateScope::run`](crate::state::manager::EventStateScope::run),
@@ -207,6 +224,76 @@ async fn process_timer<T, S, M, P>(
                 .instrument(dispatch_span)
         })
         .await;
+}
+
+/// The first session can dispatch the timer alone. Only a retry needs
+/// fresh admission and a new session.
+pub(super) async fn process_reload<T, S, M, P>(
+    timer: PendingTimer<S>,
+    handler: &T,
+    services: Services<'_, S, M>,
+    spans: SpanRelation,
+    limit: usize,
+) where
+    T: RunHandler<Payload = P> + EventHandler<Payload = P>,
+    S: TriggerStore,
+    M: PartitionStateManager<Session: EventSession<Loader: MessageLoader<Payload = P>>>,
+    P: Send + Sync + 'static,
+{
+    let key = timer.key().clone();
+    if !services.admit_run(&key).await {
+        timer.abandon();
+        return;
+    }
+    let Some(firing) = timer.fire().await else {
+        return;
+    };
+    firing.set_dispatch_span(spans);
+    let _guard = firing.process_scope();
+    let trigger = firing.trigger();
+    let event = EventRef::Timer(TimerEventRef::new(
+        trigger.timer_type,
+        trigger.time,
+        trigger.tag,
+    ));
+    let span = trigger.span();
+    let fallback = RetryAlert::default();
+    let mut attempt = ReloadRun {
+        limit,
+        before: None,
+        shutdown: services.assignment.subscribe(),
+        alert: handler.timer_alert().unwrap_or(&fallback),
+    };
+    let mut timer = firing;
+    loop {
+        let current = &attempt;
+        let replay = services
+            .dispatch(key.clone(), event, |context| {
+                async move {
+                    match handler.reload(context.clone(), timer, current).await? {
+                        Replay::Retry(timer, bound) => Some((timer, bound)),
+                        Replay::Single(timer) => {
+                            EventHandler::on_timer(handler, context, timer, DemandType::Normal)
+                                .await;
+                            None
+                        }
+                    }
+                }
+                .instrument(span.clone())
+            })
+            .await;
+        let Some((retry, bound)) = replay else { return };
+        timer = retry;
+        if !services.admit_run(&key).await {
+            timer.abort().await;
+            return;
+        }
+        if bound.is_some() {
+            attempt.before = bound;
+        } else {
+            attempt.limit = 1;
+        }
+    }
 }
 
 /// Builds a message processing stream with filtering over `records`, which

@@ -4,11 +4,12 @@ use super::{
     FallibleHandler, Keyed, MESSAGE_SOURCE_KIND, SecondsFormat, Settlement, SettlementHandler,
     Trigger, debug, error, info,
 };
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
+use crate::consumer::middleware::run::{Loaded, RunHandler, RunOutcome, RunRecords};
 use crate::error::RetryAlert;
 use crate::producer::owned_headers;
 use crate::record::{RecordId, Sender};
 use crate::state::session::MarkerAccessExt;
+use futures::Stream;
 
 impl<T, Enc> FallibleHandler for FailureTopicHandler<T, Enc>
 where
@@ -319,12 +320,13 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+        run: &mut RunRecords<Self::Payload>,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
+    ) -> RunOutcome<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let ran = self.handler.on_run(context, run).await;
+        let ran = self.handler.on_run(context, run, tail).await;
         ran.map(FailureTopicOutput::Inner, FailureTopicError::Handler)
     }
 

@@ -1,3 +1,4 @@
+use futures::Stream;
 use std::future::Future;
 
 use super::{
@@ -5,7 +6,9 @@ use super::{
     RetryHandler, SettlementHandler, UncommittedMessage, UncommittedTimer, abandon, debug, settle,
 };
 use crate::consumer::Uncommitted;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords};
+use crate::consumer::middleware::run::{
+    Loaded, ReloadRun, Replay, RunHandler, RunOutcome, RunRecords,
+};
 use crate::consumer::middleware::{One, abort};
 use crate::error::RetryAlert;
 
@@ -75,16 +78,34 @@ where
     fn on_run<C>(
         &self,
         context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> impl Future<Output = RunOutcome<Self::Payload, Self::Output, Self::Error>> + Send
+        run: &mut RunRecords<Self::Payload>,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
+    ) -> impl Future<Output = RunOutcome<Self::Output, Self::Error>> + Send
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        self.handler.on_run(context, run)
+        self.handler.on_run(context, run, tail)
+    }
+
+    fn reload<C, U>(
+        &self,
+        context: C,
+        timer: U,
+        attempt: &ReloadRun<'_>,
+    ) -> impl Future<Output = Option<Replay<U>>> + Send
+    where
+        C: EventContext<Payload = T::Payload>,
+        U: UncommittedTimer,
+    {
+        self.handler.reload(context, timer, attempt)
     }
 
     fn abort_alert(&self) -> Option<&RetryAlert> {
         Some(&self.aborts.message)
+    }
+
+    fn timer_alert(&self) -> Option<&RetryAlert> {
+        Some(&self.aborts.timer)
     }
 }
 

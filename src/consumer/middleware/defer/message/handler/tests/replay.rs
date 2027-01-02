@@ -1,60 +1,54 @@
-//! Replays the production failure: the retry timer write fails after the
-//! handler succeeds.
+//! A failure after a single retry must leave the next message covered.
 
 use super::TEST_RUNTIME;
 use super::faults::Fault;
 use super::harness::TestHarness;
+use super::store::StoreOp;
 use super::types::{MessageEvent, MessageOutcome, TimerEvent, TimerOutcome, TraceEvent};
 use crate::consumer::middleware::defer::message::store::MessageDeferStore;
 use crate::consumer::middleware::tests::test_support::faults::{FaultKind, TimerOp};
 use crate::timers::duration::CompactDuration;
 
-/// A key holds two queued messages. The retry timer fires, the handler
-/// succeeds, and the timer write for the next message fails.
-///
-/// A terminal error aborts the first pass, which leaves the head in place,
-/// and the redelivery commits. A transient error reaches another attempt
-/// inside the same dispatch, so one pass commits.
+/// A failed replacement leaves the head in place until retry. After a
+/// lost reply, the next entry must keep its timer.
 #[test]
 fn timer_write_failure_keeps_the_queue_covered() -> color_eyre::Result<()> {
     TEST_RUNTIME.block_on(async {
-        for (kind, expected_passes) in [(FaultKind::Terminal, 2), (FaultKind::Transient, 1)] {
+        for kind in [
+            FaultKind::Terminal,
+            FaultKind::Transient,
+            FaultKind::Permanent,
+        ] {
             let harness = TestHarness::new(1)?;
-            harness
-                .execute_faulted(
-                    &TraceEvent::Message(MessageEvent {
-                        key_idx: 0,
-                        offset: 1,
-                        outcome: MessageOutcome::Transient {
-                            defer: true,
-                            max_backoff: CompactDuration::MIN,
-                        },
-                    }),
-                    None,
-                )
-                .await?;
-            harness
-                .execute_faulted(
-                    &TraceEvent::Message(MessageEvent {
-                        key_idx: 0,
-                        offset: 2,
-                        outcome: MessageOutcome::Queued,
-                    }),
-                    None,
-                )
-                .await?;
-
-            let passes = harness
-                .execute_faulted(
-                    &TraceEvent::Timer(TimerEvent {
-                        key_idx: 0,
-                        offset: 1,
-                        outcome: TimerOutcome::Success,
-                    }),
-                    Some(Fault::Timer(TimerOp::ClearAndSchedule, kind)),
-                )
-                .await?;
-
+            let defer = MessageOutcome::Transient {
+                defer: true,
+                max_backoff: CompactDuration::MIN,
+            };
+            for (offset, outcome) in [(1, defer), (2, MessageOutcome::Queued)] {
+                let event = TraceEvent::Message(MessageEvent {
+                    key_idx: 0,
+                    offset,
+                    outcome,
+                });
+                harness.execute_faulted(&event, None).await?;
+            }
+            let (outcome, fault) = match kind {
+                FaultKind::Permanent => (
+                    TimerOutcome::Permanent,
+                    Fault::Store(StoreOp::LostReply, kind),
+                ),
+                _ => (
+                    TimerOutcome::Success,
+                    Fault::Timer(TimerOp::ClearAndSchedule, kind),
+                ),
+            };
+            let event = TraceEvent::Timer(TimerEvent {
+                key_idx: 0,
+                offset: 1,
+                outcome,
+            });
+            let passes = harness.execute_faulted(&event, Some(fault)).await?;
+            let expected_passes = if kind == FaultKind::Terminal { 2 } else { 1 };
             assert_eq!(passes.len(), expected_passes, "{passes:?}");
             assert_eq!(passes[0].consumed, Some(kind), "{passes:?}");
             assert!(passes[expected_passes - 1].committed, "{passes:?}");

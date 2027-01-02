@@ -336,7 +336,7 @@ async fn check(trace: &ScopeTrace) -> Result<()> {
                 next_call(&context).await;
             }
             let calling = &mut model;
-            let result = run_call(&(), &(), context.clone(), |holding| async move {
+            let result = run_call(&(), &(), context.clone(), None, |holding| async move {
                 calling.call((last, k), &holding, false).await
             })
             .await;

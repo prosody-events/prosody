@@ -55,7 +55,7 @@ pub(crate) use run::tests::run_records;
 use runtime::handle_messages;
 
 pub(crate) use assignment::Assignment;
-pub(crate) use keyed::{Rest, Run, RunBuf, Runs, Singles};
+pub(crate) use keyed::{Run, RunBuf, Runs, Singles};
 pub(crate) use strategy::Strategy;
 
 #[cfg(test)]

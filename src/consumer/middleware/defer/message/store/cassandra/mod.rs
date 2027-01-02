@@ -168,32 +168,6 @@ impl CassandraMessageDeferStore {
         Ok(Some((min_offset, retry_count)))
     }
 
-    /// Probes for the first clustering row strictly after `after_offset`.
-    /// Returns `None` if no such row exists.
-    async fn probe_next(
-        &self,
-        segment_id: &uuid::Uuid,
-        key: &Key,
-        after_offset: Offset,
-    ) -> Result<Option<Offset>, CassandraDeferStoreError> {
-        let result = self
-            .session()
-            .execute_unpaged(
-                &self.queries.probe_next,
-                (segment_id, key.as_ref(), after_offset),
-            )
-            .await
-            .map_err(CassandraStoreError::from)?;
-
-        let row_opt = result
-            .into_rows_result()
-            .map_err(CassandraStoreError::from)?
-            .maybe_first_row::<(Option<Offset>,)>()
-            .map_err(CassandraStoreError::from)?;
-
-        Ok(row_opt.and_then(|(offset_opt,)| offset_opt))
-    }
-
     /// Resolves `cur_next` from cache; falls back to a static-column DB read on
     /// miss. Returns `(segment_id, cur_next_opt, cur_rc)`.
     async fn resolve_cache_or_read(

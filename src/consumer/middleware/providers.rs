@@ -252,12 +252,13 @@ where
         &self,
         context: C,
         record: ConsumerRecord<Self::Payload>,
+        demand_type: DemandType,
     ) -> Result<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        let demand_type = DemandType::Normal;
-        run_call(&self.tables, &self.outbox, context, |context| async move {
+        let reply_floor = matches!(demand_type, DemandType::Failure { .. }).then_some(self.floor);
+        let call = |context| async move {
             match record {
                 ConsumerRecord::Message(message) => {
                     self.handler.on_message(context, message, demand_type).await
@@ -266,8 +267,8 @@ where
                     self.handler.on_excise(context, excise, demand_type).await
                 }
             }
-        })
-        .await
+        };
+        run_call(&self.tables, &self.outbox, context, reply_floor, call).await
     }
 
     async fn end<C>(
@@ -281,12 +282,12 @@ where
         C: EventContext<Payload = Self::Payload>,
     {
         let (output, _objects) = first.into_parts();
-        let list = run.ids().list(ran);
+        let list = run.ids.list(ran);
         end_run(
             &self.tables,
             &self.outbox,
             self.floor,
-            may_join(DemandType::Normal),
+            may_join(run.demand(0)),
             context,
             list,
             output,

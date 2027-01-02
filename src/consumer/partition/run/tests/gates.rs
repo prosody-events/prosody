@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
+use color_eyre::eyre::{Report, Result, bail, ensure};
 use futures::future::join;
 use itertools::iproduct;
 use quanta::{Clock, with_clock};
@@ -23,7 +23,6 @@ use crate::consumer::DemandType;
 use crate::consumer::message::ConsumerRecord;
 use crate::consumer::middleware::FallibleHandler;
 use crate::consumer::middleware::deduplication::{DeduplicationHandler, MemoryDeduplicationStore};
-use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::AlwaysDefer;
 use crate::consumer::middleware::defer::timer::TimerDeferHandler;
 use crate::consumer::middleware::defer::timer::store::{MemoryTimerDeferStore, TimerDeferStore};
@@ -42,6 +41,7 @@ use crate::state::tests::support::UnavailableState;
 use crate::telemetry::Telemetry;
 use crate::test_util::TEST_RUNTIME;
 use crate::timers::TimerType;
+use futures::stream;
 
 /// A run of a key with a deferred timer splits before any call. A run of a
 /// key without one passes the gate to the dedup fold.
@@ -54,29 +54,33 @@ fn timer_defer_splits_a_run_of_a_deferred_key() -> Result<()> {
             handler: fold(Script::one_key(&[Step::Count; 2], 2))?,
             store: store.clone(),
             decider: AlwaysDefer,
-            config: DeferConfiguration::builder()
-                .enabled(true)
-                .base(Duration::from_secs(1))
-                .max_delay(Duration::from_hours(1))
-                .failure_threshold(0.9_f64)
-                .build()
-                .map_err(|error| eyre!("config error: {error}"))?,
+            config: super::defer_config()?,
             topic,
             partition,
             sender: Telemetry::new().partition_sender(topic, partition),
             source: Arc::from("test"),
         };
 
-        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
+        let ran = Box::pin(handler.on_run(
+            MockEventContext::new(),
+            &mut run_records(2).await?,
+            stream::empty(),
+        ))
+        .await;
         ensure!(
             !matches!(ran, RunOutcome::Split(SplitCause::Deferred, ..)),
             "a run of a key without deferred timers split at the gate"
         );
         let trigger = create_test_trigger_with("k0", 1000, TimerType::Application);
         store.defer_first_timer(&trigger).await?;
-        let ran = Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
+        let ran = Box::pin(handler.on_run(
+            MockEventContext::new(),
+            &mut run_records(2).await?,
+            stream::empty(),
+        ))
+        .await;
         ensure!(
-            matches!(&ran, RunOutcome::Split(SplitCause::Deferred, _, calls) if calls.is_empty()),
+            matches!(&ran, RunOutcome::Split(SplitCause::Deferred, calls) if calls.is_empty()),
             "a run of a key with a deferred timer did not split before its calls"
         );
         Ok(())
@@ -106,16 +110,18 @@ fn monopolized_split(case: &WindowedCase) -> Result<()> {
             .block_on(async {
                 let inner = fold(Script::one_key(&[Step::Count; 2], 2))?;
                 let handler = case.handler(inner, reference);
+                let mut run = run_records(2).await?;
                 let ran =
-                    Box::pin(handler.on_run(MockEventContext::new(), run_records(2).await?)).await;
+                    Box::pin(handler.on_run(MockEventContext::new(), &mut run, stream::empty()))
+                        .await;
                 match ran {
-                    RunOutcome::Split(SplitCause::Monopolized, sources, calls) => {
+                    RunOutcome::Split(SplitCause::Monopolized, calls) => {
                         ensure!(
                             monopolized && calls.is_empty(),
                             "the gate split a run of a key under the threshold, or after a call"
                         );
-                        for source in sources {
-                            let ConsumerRecord::Message(message) = source.record().clone() else {
+                        for source in run.records.drain(..) {
+                            let ConsumerRecord::Message(message) = source else {
                                 bail!("a run of counting messages holds an excise");
                             };
                             let single = handler
@@ -153,9 +159,12 @@ fn failed_end_stops_the_run() -> Result<()> {
                 .with_session(UnavailableState::new())
                 .with_timer_failures(1, category);
             let terminal = category == ErrorCategory::Terminal;
-            let stopped = match handler.on_run(context, run_records(2).await?).await {
-                RunOutcome::Split(SplitCause::EndFailed, _, calls) => !terminal && calls.len() == 2,
-                RunOutcome::Abandoned(_, calls) => terminal && calls.len() == 2,
+            let stopped = match handler
+                .on_run(context, &mut run_records(2).await?, stream::empty())
+                .await
+            {
+                RunOutcome::Split(SplitCause::EndFailed, calls) => !terminal && calls.len() == 2,
+                RunOutcome::Abandoned(calls) => terminal && calls.len() == 2,
                 _ => false,
             };
             ensure!(
@@ -199,7 +208,7 @@ async fn check_cut(
     };
     let context = MockEventContext::new().with_session(UnavailableState::new());
     let ran = fold(script)?
-        .on_run(context, run_records(messages).await?)
+        .on_run(context, &mut run_records(messages).await?, stream::empty())
         .await;
     let RunOutcome::Ended(many, cut) = ran else {
         bail!("a run of {messages} did not end");
@@ -212,8 +221,8 @@ async fn check_cut(
     ensure!(calls == model, "the run ran {calls} calls, model {model}");
     let cut = match cut {
         None => None,
-        Some((Stop::Cut(cut), _)) => Some(cut),
-        Some((Stop::Failed(_), _)) => bail!("a run of passing calls discarded a call"),
+        Some(Stop::Cut(cut)) => Some(cut),
+        Some(Stop::Failed(_)) => bail!("a run of passing calls discarded a call"),
     };
     let model = first.filter(|&calls| calls < messages).map(|_| Cut::Limit);
     ensure!(cut == model, "the run cut {cut:?}, model {model:?}");
@@ -253,8 +262,9 @@ fn an_answer_never_waits_for_the_group() -> Result<()> {
                 let answer = timeout(MAX_WAIT * 10, deliveries.recv()).await?;
                 Ok::<_, Report>(answer.map(|_| begun.elapsed()))
             };
-            let run = handler.on_run(context, script_run(&script).await?);
-            let (ran, answered) = join(run, answered).await;
+            let mut records = script_run(&script).await?;
+            let run = handler.on_run(context, &mut records, stream::empty());
+            let (ran, answered) = Box::pin(join(run, answered)).await;
             let answered = answered?;
             let took = begun.elapsed();
             mergers.close().await;

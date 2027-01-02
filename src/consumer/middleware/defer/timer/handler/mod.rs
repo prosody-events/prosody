@@ -41,12 +41,13 @@ use crate::consumer::message::ConsumerMessage;
 use crate::consumer::middleware::defer::config::DeferConfiguration;
 use crate::consumer::middleware::defer::decider::DeferralDecider;
 use crate::consumer::middleware::defer::error::DeferError;
-use crate::consumer::middleware::run::{RunHandler, RunOutcome, RunRecords, SplitCause};
+use crate::consumer::middleware::run::{Loaded, RunHandler, RunOutcome, RunRecords, SplitCause};
 use crate::consumer::middleware::{FallibleHandler, Settlement, SettlementHandler};
 use crate::error::RetryAlert;
 use crate::telemetry::partition::TelemetryPartitionSender;
 use crate::timers::{TimerType, Trigger};
 use crate::{Partition, Topic};
+use futures::Stream;
 use std::sync::Arc;
 
 mod completion;
@@ -253,19 +254,18 @@ where
     async fn on_run<C>(
         &self,
         context: C,
-        run: RunRecords<Self::Payload>,
-    ) -> RunOutcome<Self::Payload, Self::Output, Self::Error>
+        run: &mut RunRecords<Self::Payload>,
+        tail: impl Stream<Item = Loaded<Self::Payload>> + Send,
+    ) -> RunOutcome<Self::Output, Self::Error>
     where
         C: EventContext<Payload = Self::Payload>,
     {
-        match self.store.is_deferred(run.key()).await {
-            Ok(None) => {
-                let context = TimerDeferContext::new(context, self.store.clone());
-                let ran = self.handler.on_run(context, run).await;
-                ran.map(TimerDeferOutput::Inner, DeferError::Handler)
-            }
-            _ => RunOutcome::split(SplitCause::Deferred, run),
+        if run.calls > 1 && !matches!(self.store.is_deferred(run.key()).await, Ok(None)) {
+            return RunOutcome::Split(SplitCause::Deferred, Vec::new());
         }
+        let context = TimerDeferContext::new(context, self.store.clone());
+        let ran = self.handler.on_run(context, run, tail).await;
+        ran.map(TimerDeferOutput::Inner, DeferError::Handler)
     }
 
     fn abort_alert(&self) -> Option<&RetryAlert> {

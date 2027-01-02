@@ -3,7 +3,7 @@
 
 use super::context::HoldingContext;
 use super::error::{AttemptError, FlushCause, FlushError, PhaseFailure};
-use super::gate::{AttemptGate, JoinFacts, LiveCall, OpenAttempt, ServeView};
+use super::gate::{AttemptGate, JoinFacts, OpenAttempt, ServeView};
 use super::held::{Outbox, SEND, Unflushed};
 use super::method::phases_ended;
 use super::signal::Canceller;
@@ -19,7 +19,7 @@ use crate::state::marker::LaterIds;
 use crate::state::session::sealed::{MarkerIdentity, StateLifecycle};
 use crate::state::session::{LifecycleAccess, StageStatus};
 use std::future::ready;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::time::{Duration, Instant};
 use tokio::select;
 
@@ -117,20 +117,8 @@ where
             .map(|output| Flushed::new(output, T::Objects::default()))
             .map_err(AttemptError::Handler);
     };
-    let view = session.attempt_view();
-    let live = view.gate().start_call(tables, session.send_source()).await;
-    let mut cleanup = AttemptCleanup::new(view.gate(), tables);
-    let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
-    let (result, failed) = serve(
-        live,
-        tables,
-        &context,
-        &session,
-        outbox,
-        pin!(call(holding)),
-    )
-    .await;
-
+    let mut cleanup = AttemptCleanup::new(session.attempt_view().gate(), tables);
+    let (result, failed) = serve(tables, &context, &session, outbox, call).await;
     let error = match (result, failed) {
         (Ok(output), None) => {
             let list = LaterIds::default();
@@ -139,15 +127,27 @@ where
         (Ok(output), Some(failure)) => AttemptError::Phase { output, failure },
         (Err(error), failed) => AttemptError::handler(error, failed.as_ref()),
     };
-    let (held, _, unflushed, _) = cleanup.take_attempt().await;
     if let AttemptError::Phase { .. } = error {
-        let canceller = Canceller::default();
-        let answers = unflushed.answer::<C::Payload, _>(outbox, canceller.signal());
-        let answers = pin!(answers);
-        canceller.watch(&context, floor, answers).await;
+        answer_and_abort(cleanup, &context, outbox, floor).await;
+    } else {
+        let (held, ..) = cleanup.take_attempt().await;
+        T::abort(held).await;
     }
-    T::abort(held).await;
     Err(error)
+}
+
+/// A failed commit cannot retract the answer of a successful call.
+pub(super) async fn answer_and_abort<T: Tables, C: EventContext>(
+    mut cleanup: AttemptCleanup<'_, T>,
+    context: &C,
+    outbox: &impl Outbox<C::Payload>,
+    floor: Duration,
+) {
+    let (held, _, unflushed, _) = cleanup.take_attempt().await;
+    let canceller = Canceller::default();
+    let answers = unflushed.answer::<C::Payload, _>(outbox, canceller.signal());
+    canceller.watch(context, floor, pin!(answers)).await;
+    T::abort(held).await;
 }
 
 /// Ends an attempt whose calls returned `output`: takes the attempt out of the
@@ -211,17 +211,13 @@ where
 /// a commit of the attempt failed, or that left the Kafka transaction of a
 /// serve to no commit, also fails the attempt.
 ///
-/// The leaf handler serves the commits, because only the leaf handler knows
-/// the batch types. The caller pins the call, so the attempt's future holds it
-/// once. `serve` owns the [`LiveCall`], so the call also ends when `serve`
-/// drops.
+/// The live call ends when this future drops.
 pub(super) async fn serve<T, C, O, F>(
-    live: LiveCall<'_>,
     tables: &T,
     context: &C,
     session: &C::State,
     outbox: &O,
-    mut call: Pin<&mut F>,
+    call: impl FnOnce(HoldingContext<C, O>) -> F,
 ) -> (F::Output, Option<PhaseFailure<T::Error>>)
 where
     T: Tables,
@@ -229,6 +225,10 @@ where
     O: Outbox<C::Payload>,
     F: Future,
 {
+    let gate = session.attempt_view().gate();
+    let live = gate.start_call(tables, session.send_source()).await;
+    let holding = HoldingContext::new(context.clone(), outbox.clone(), Some(live.scope()));
+    let mut call = pin!(call(holding));
     let serves = live.gate.serve_view();
     let mut checkpoint = None;
     let output = loop {

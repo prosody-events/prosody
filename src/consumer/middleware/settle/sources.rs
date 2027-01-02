@@ -2,9 +2,8 @@
 //! run that ended, and the dedup records that let them commit.
 
 use std::future::{Future, ready};
-use std::iter::{Once, once};
+use std::iter::once;
 use std::num::NonZeroUsize;
-use std::vec::IntoIter;
 
 use futures::{StreamExt, stream};
 use tokio::task::coop::cooperative;
@@ -13,6 +12,7 @@ use super::{abort, record_required};
 use crate::batch::EarlierCalls;
 use crate::consumer::Uncommitted;
 use crate::consumer::event_context::EventContext;
+use crate::consumer::middleware::run::Outputs;
 use crate::error::RetryAlert;
 use crate::state::descriptor::Registered;
 use crate::state::session::LifecycleAccess;
@@ -37,14 +37,11 @@ pub struct Recorded(());
 /// [`One`] contains a single event, and [`Many`] contains a run that ended.
 /// Each dispatch strategy builds only the shapes that it dispatches.
 pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
-    /// The result of each call, in offset order.
-    type Results: DoubleEndedIterator<Item = Result<O, E>> + Send;
-
     /// The result that classifies the sources.
     fn result(&self) -> Result<&O, &E>;
 
     /// Retire the timer after Kafka commits and all required dedup writes
-    /// succeed. A run of messages has no timer.
+    /// succeed. Live runs have no timer.
     fn retire_timer(&mut self, _: &Recorded) -> impl Future<Output = bool> + Send {
         ready(true)
     }
@@ -55,31 +52,25 @@ pub(crate) trait Sources<O, E>: Send + Sized + sealed::Sealed {
     fn commit(
         self,
         recorded: Recorded,
-    ) -> impl Future<Output = (Self::Results, Option<Result<O, E>>)> + Send;
+    ) -> impl Future<
+        Output = (
+            impl DoubleEndedIterator<Item = Result<O, E>> + Send,
+            Option<Result<O, E>>,
+        ),
+    > + Send;
 
     /// Aborts each source, and returns every result, a discarded call last.
-    fn abort(self) -> impl Future<Output = Self::Results> + Send;
+    fn abort(
+        self,
+    ) -> impl Future<Output = impl DoubleEndedIterator<Item = Result<O, E>> + Send> + Send;
 }
 
 /// The source of a single event, and the result of its call.
 pub(crate) struct One<G, O, E>(pub(crate) G, pub(crate) Result<O, E>);
 
-/// The sources of a run that ended, each with the output of its own call, in
-/// offset order. The head holds the output of the end, which carries the
-/// run's flushed objects. `discarded` holds the error of the call after
-/// them that the leaf discarded. That call settles no event, so it gets
-/// `after_abort`.
-///
-/// Only the constructors of
-/// [`RunRecords`](crate::consumer::middleware::run::RunRecords) make it, in
-/// the fold that ran the calls, and only
-/// [`RunOutcome::map`](crate::consumer::middleware::run::RunOutcome::map)
-/// changes it.
-pub(crate) struct Many<G, O, E> {
-    pub(in crate::consumer::middleware) first: (G, O),
-    pub(in crate::consumer::middleware) rest: Vec<(G, O)>,
-    pub(in crate::consumer::middleware) discarded: Option<E>,
-}
+/// A live run owns its offsets. A reload owns the guard of one timer.
+/// Both commit all successful calls before the first commit hook.
+pub(crate) struct Many<G, O, E>(pub(crate) G, pub(crate) Outputs<O, E>);
 
 impl From<Restored> for Recorded {
     fn from(_: Restored) -> Self {
@@ -87,14 +78,7 @@ impl From<Restored> for Recorded {
     }
 }
 
-impl<G, O, E> Sources<O, E> for One<G, O, E>
-where
-    G: Uncommitted + Send,
-    O: Send,
-    E: Send,
-{
-    type Results = Once<Result<O, E>>;
-
+impl<G: Uncommitted + Send, O: Send, E: Send> Sources<O, E> for One<G, O, E> {
     fn result(&self) -> Result<&O, &E> {
         self.1.as_ref()
     }
@@ -103,61 +87,49 @@ where
         self.0.retire_timer(recorded)
     }
 
-    async fn commit(self, _: Recorded) -> (Self::Results, Option<Result<O, E>>) {
+    async fn commit(
+        self,
+        _: Recorded,
+    ) -> (
+        impl DoubleEndedIterator<Item = Result<O, E>> + Send,
+        Option<Result<O, E>>,
+    ) {
         self.0.commit().await;
         (once(self.1), None)
     }
 
-    fn abort(self) -> impl Future<Output = Self::Results> + Send {
+    fn abort(
+        self,
+    ) -> impl Future<Output = impl DoubleEndedIterator<Item = Result<O, E>> + Send> + Send {
         abort([self.0], once(self.1))
     }
 }
 
-impl<G, O, E> Many<G, O, E> {
-    /// The count of calls that settle, one for each source.
-    pub(crate) fn calls(&self) -> usize {
-        self.rest.len() + 1
-    }
-
-    /// Ends each source with `end`, in offset order. Returns the result of
-    /// each call that settles, and the error of the discarded call. The
-    /// results take one allocation, because each source leaves its pair.
-    async fn end<F>(self, end: impl Fn(G) -> F) -> (Vec<Result<O, E>>, Option<Result<O, E>>)
-    where
-        F: Future<Output = ()>,
-    {
-        let discarded = usize::from(self.discarded.is_some());
-        let mut results = Vec::with_capacity(self.rest.len() + 1 + discarded);
-        for (source, output) in once(self.first).chain(self.rest) {
-            end(source).await;
-            results.push(Ok(output));
-        }
-        (results, self.discarded.map(Err))
-    }
-}
-
-impl<G, O, E> Sources<O, E> for Many<G, O, E>
-where
-    G: Uncommitted + Send,
-    O: Send,
-    E: Send,
-{
-    type Results = IntoIter<Result<O, E>>;
-
-    /// The output of the end, which settles every call of the run.
+impl<G: Uncommitted + Send, O: Send, E: Send> Sources<O, E> for Many<G, O, E> {
     fn result(&self) -> Result<&O, &E> {
-        Ok(&self.first.1)
+        Ok(&self.1.first)
     }
 
-    async fn commit(self, _: Recorded) -> (Self::Results, Option<Result<O, E>>) {
-        let (results, discarded) = self.end(G::commit).await;
-        (results.into_iter(), discarded)
+    fn retire_timer(&mut self, recorded: &Recorded) -> impl Future<Output = bool> + Send {
+        self.0.retire_timer(recorded)
     }
 
-    async fn abort(self) -> Self::Results {
-        let (mut results, discarded) = self.end(G::abort).await;
-        results.extend(discarded);
-        results.into_iter()
+    async fn commit(
+        self,
+        _: Recorded,
+    ) -> (
+        impl DoubleEndedIterator<Item = Result<O, E>> + Send,
+        Option<Result<O, E>>,
+    ) {
+        self.0.commit().await;
+        let mut outputs = self.1;
+        let discarded = outputs.discarded.take();
+        (outputs.results(), discarded.map(Err))
+    }
+
+    async fn abort(self) -> impl DoubleEndedIterator<Item = Result<O, E>> + Send {
+        self.0.abort().await;
+        self.1.results()
     }
 }
 
