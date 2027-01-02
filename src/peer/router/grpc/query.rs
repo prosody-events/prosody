@@ -59,7 +59,7 @@ pub(crate) struct Call {
     pub(crate) reply: oneshot::Sender<Result<QueryResponse, Code>>,
 }
 
-/// One read guard covers lookup and enqueue so revocation cannot separate them.
+/// Each assignment has a unique token. Revocation closes its receiver.
 #[derive(Clone, Default)]
 pub(crate) struct Registry(Arc<RwLock<HashMap<Uuid, Assignment>>>);
 
@@ -122,7 +122,7 @@ impl QueryService for Registry {
         );
         let request = request.into_inner();
         let token = Uuid::from_u64_pair(request.assignment_high, request.assignment_low);
-        let answer = {
+        let sender = {
             let assignments = self.0.read();
             let owner = assignments
                 .get(&token)
@@ -131,27 +131,25 @@ impl QueryService for Registry {
             {
                 return Err(Status::invalid_argument("key"));
             }
+            owner.sender.clone()
+        };
+        let result = timeout_at(deadline, async {
             let (reply, answer) = oneshot::channel();
-            owner
-                .sender
-                .try_send(Call {
+            sender
+                .send(Call {
                     span,
                     context,
                     request,
                     reply,
                 })
-                .map_err(|error| match error {
-                    mpsc::error::TrySendError::Closed(_) => Status::not_found("assignment"),
-                    mpsc::error::TrySendError::Full(_) => Status::resource_exhausted("query queue"),
-                })?;
-            answer
-        };
-        let result = timeout_at(deadline, answer)
-            .await
-            .map_err(|_| Status::deadline_exceeded("query"))?
-            .map_err(|_| Status::unavailable("assignment"))?
-            .and_then(bounded)
-            .map_err(|code| Status::new(code, code.description()))?;
+                .await
+                .map_err(|_| Code::NotFound)?;
+            answer.await.map_err(|_| Code::Unavailable)?
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("query"))?
+        .and_then(bounded)
+        .map_err(|code| Status::new(code, code.description()))?;
         Ok(Response::new(result))
     }
 }
@@ -394,8 +392,9 @@ mod tests {
             "accepted a key for another partition"
         );
         assert!(send(&key).is_none(), "refused its own key");
-        assert!(matches!(send(&key), Some(Err(e)) if e.code() == Code::ResourceExhausted));
+        assert!(send(&key).is_none(), "rejected a call during handoff");
         assert!(calls.try_recv()?.reply.is_closed(), "lost cancellation");
+        assert!(calls.try_recv().is_err(), "dispatched a cancelled waiter");
         drop(registration);
         assert!(
             matches!(send(&key), Some(Err(e)) if e.code()==Code::NotFound),

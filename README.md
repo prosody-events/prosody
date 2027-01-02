@@ -283,9 +283,8 @@ in the retry queue. A timer change can precede the Kafka acknowledgement.
 
 Use one consumer group per subsystem and topic. A directory lookup rejects
 multiple groups. A cached route can still reach the previous group until
-the route expires. Each partition runs up to 16 queries and queues up to
-16 more. Excess calls return `Unavailable`. Each encoded request and reply
-has a 4 MiB limit. Larger messages return `ResponseError::TooLarge`.
+the route expires. Each encoded request and reply has a 4 MiB limit.
+Larger messages return `ResponseError::TooLarge`.
 A timeout or partition revoke can cancel the handler.
 
 ## Keyed State

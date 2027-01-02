@@ -22,11 +22,8 @@ use opentelemetry::context::FutureExt;
 use rdkafka::ClientConfig;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 use tonic::Code;
 use tracing::{Instrument, warn};
-
-const MAX_ACTIVE: usize = 16;
 
 /// A request for one key. The owner receives it directly over gRPC.
 pub struct Query<P> {
@@ -105,7 +102,7 @@ impl Owner {
     ) where
         T::Payload: Clone,
     {
-        let (tx, mut rx) = mpsc::channel(MAX_ACTIVE);
+        let (tx, mut rx) = mpsc::channel(16);
         let serve = routes.serve(
             subsystem,
             &self.group,
@@ -115,17 +112,15 @@ impl Owner {
             tx,
         );
         tokio::pin!(serve);
-        let mut active = JoinSet::new();
         loop {
             tokio::select! {
                 biased;
                 () = self.assignment.revoked() => break,
                 () = &mut serve => break,
-                _ = active.join_next(), if !active.is_empty() => (),
-                call = rx.recv(), if active.len() < MAX_ACTIVE => {
+                call = rx.recv() => {
                     let Some(Call { request, mut reply, span, context }) = call else { break };
                     let (owner, handler, loader) = (self.clone(), handler.clone(), loader.clone());
-                    active.spawn(async move {
+                    tokio::spawn(self.assignment.track(async move {
                         tokio::select! {
                             biased;
                             () = owner.assignment.revoked() => (),
@@ -134,11 +129,10 @@ impl Owner {
                                 let _ = reply.send(result);
                             }
                         }
-                    });
+                    }));
                 }
             }
         }
-        active.shutdown().await;
     }
 
     async fn dispatch<T: ClientHandler>(
