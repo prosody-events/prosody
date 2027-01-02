@@ -134,6 +134,7 @@ impl CassandraPeerDirectory {
             .await
     }
 
+    #[instrument(level = "debug", skip(self), err(level = "warn"))]
     pub(in crate::peer::router) async fn count(
         &self,
         system: &SubsystemName,
@@ -149,6 +150,7 @@ impl CassandraPeerDirectory {
             .map(|(count,)| count))
     }
 
+    #[instrument(level = "debug", skip(self), err(level = "warn"))]
     pub(in crate::peer::router) async fn owner(
         &self,
         system: &SubsystemName,

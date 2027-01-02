@@ -22,7 +22,7 @@ use rdkafka::ClientConfig;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tonic::Code;
-use tracing::{Instrument, warn};
+use tracing::{Instrument, error, warn};
 
 /// A request for one key. The owner receives it directly over gRPC.
 pub struct Query<P> {
@@ -162,7 +162,10 @@ impl Owner {
                 payload: ResponseCodec::<T>::with_cached_local(|codec| {
                     codec.serialize_bytes(output)
                 })
-                .map_err(|_| Code::Internal)?,
+                .map_err(|error| {
+                    error!(%error, %topic, partition, "Cannot encode the query response");
+                    Code::Internal
+                })?,
             }),
             Err(error) => {
                 warn!(%error, %topic, partition, "Query handler failed");

@@ -46,25 +46,41 @@ pub(crate) async fn query_times(
     timer_type: TimerType,
     key: &Key,
 ) -> Result<Vec<CompactDateTime>, CassandraTriggerStoreError> {
-    for _ in 0..2 {
-        match store
-            .fetch_state(&store.segment.id, key, timer_type)
-            .await?
-        {
-            TimerState::Absent => return Ok(Vec::new()),
-            TimerState::Inline(timer) => return Ok(vec![timer.time]),
-            TimerState::Overflow => {
-                let rows: Vec<_> = overflow_times(store, timer_type, key).try_collect().await?;
-                if !rows.is_empty() {
-                    return Ok(rows);
+    let state = store
+        .fetch_state(&store.segment.id, key, timer_type)
+        .await?;
+    store.query_from(key, timer_type, state).await
+}
+
+impl CassandraTriggerStore {
+    pub(in crate::timers::store::cassandra) async fn query_from(
+        &self,
+        key: &Key,
+        timer_type: TimerType,
+        mut state: TimerState,
+    ) -> Result<Vec<CompactDateTime>, CassandraTriggerStoreError> {
+        let mut retried = false;
+        loop {
+            match state {
+                TimerState::Absent => return Ok(Vec::new()),
+                TimerState::Inline(timer) => return Ok(vec![timer.time]),
+                TimerState::Overflow => {
+                    let rows: Vec<_> = overflow_times(self, timer_type, key).try_collect().await?;
+                    if !rows.is_empty() {
+                        return Ok(rows);
+                    }
+                    if retried {
+                        return Err(CassandraTriggerStoreError::EmptyOverflow);
+                    }
+                    retried = true;
+                    state = self.fetch_state(&self.segment.id, key, timer_type).await?;
                 }
             }
         }
     }
-    Err(CassandraTriggerStoreError::EmptyOverflow)
 }
 
-fn overflow_times<'a>(
+pub(super) fn overflow_times<'a>(
     store: &'a CassandraTriggerStore,
     timer_type: TimerType,
     key: &'a Key,

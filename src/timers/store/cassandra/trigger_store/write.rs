@@ -1,8 +1,8 @@
 //! Key-index writes of the Cassandra trigger store.
 
 use super::extract_span_map;
+use super::read::overflow_times;
 use crate::Key;
-use crate::cassandra::errors::CassandraStoreError;
 use crate::timers::datetime::CompactDateTime;
 use crate::timers::store::SegmentId;
 use crate::timers::store::cassandra::CassandraTriggerStore;
@@ -241,24 +241,12 @@ async fn clear_overflow_and_schedule_key(
     new_state: &TimerState,
     replaced: &mut (impl Extend<CompactDateTime> + Send),
 ) -> Result<(), CassandraTriggerStoreError> {
-    // Overflow: fetch clustering times directly while the caller holds the
-    // per-key state lock. State is known Overflow, so skip take_state to
-    // avoid a self-deadlock. Reuses the get_key_times prepared statement.
-    let times: SmallVec<[CompactDateTime; 2]> = store
-        .session()
-        .execute_iter(
-            store.queries().get_key_times.clone(),
-            (segment_id, trigger.key.as_ref(), trigger.timer_type),
-        )
-        .await
-        .map_err(CassandraStoreError::from)?
-        .rows_stream::<(CompactDateTime,)>()
-        .map_err(CassandraStoreError::from)?
-        .map_err(CassandraStoreError::from)
-        .map_ok(|(time,)| time)
-        .try_filter(|&time| ready(time != trigger.time))
-        .try_collect()
-        .await?;
+    // The caller holds the state lock. Read the rows directly.
+    let times: SmallVec<[CompactDateTime; 2]> =
+        overflow_times(store, trigger.timer_type, &trigger.key)
+            .try_filter(|&time| ready(time != trigger.time))
+            .try_collect()
+            .await?;
     replaced.extend(times);
 
     // BATCH (DELETE clustering + UPDATE state). Runs after the SELECT while

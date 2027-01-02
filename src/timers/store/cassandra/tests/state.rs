@@ -452,5 +452,18 @@ async fn query_rejects_missing_overflow_rows() -> Result<()> {
         query_times(&store, kind, &key).await,
         Err(CassandraTriggerStoreError::EmptyOverflow)
     ));
+
+    // A removal moved the survivor inline after the first index read.
+    let time = CompactDateTime::now()?;
+    store
+        .clear_and_schedule_key(
+            Trigger::for_testing(key.clone(), time, kind),
+            &mut Vec::new(),
+        )
+        .await?;
+    assert_eq!(
+        store.query_from(&key, kind, TimerState::Overflow).await?,
+        [time]
+    );
     Ok(())
 }
