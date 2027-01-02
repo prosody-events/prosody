@@ -53,7 +53,7 @@ use std::ops::RangeInclusive;
 use tokio::task::coop::cooperative;
 use tracing::instrument;
 
-mod read;
+pub(super) mod read;
 pub(crate) use read::query_times;
 mod slab;
 mod write;

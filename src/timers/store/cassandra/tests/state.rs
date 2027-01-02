@@ -440,6 +440,7 @@ async fn test_key_triggers_all_types_preserves_inline_tags() -> Result<()> {
 
 #[tokio::test]
 async fn query_rejects_missing_overflow_rows() -> Result<()> {
+    use super::super::trigger_store::read::query_from;
     use super::super::{CassandraTriggerStoreError, query_times};
 
     let (store, segment) = setup_test_store("missing_overflow").await?;
@@ -462,7 +463,7 @@ async fn query_rejects_missing_overflow_rows() -> Result<()> {
         )
         .await?;
     assert_eq!(
-        store.query_from(&key, kind, TimerState::Overflow).await?,
+        query_from(&store, &key, kind, TimerState::Overflow).await?,
         [time]
     );
     Ok(())

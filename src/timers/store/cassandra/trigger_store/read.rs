@@ -39,8 +39,7 @@ pub(super) fn times<'a>(
     }
 }
 
-/// Read the durable index without a writer cache slot. A concurrent removal
-/// can move the last timer inline between the two reads. Retry once.
+/// Read the durable index without a writer cache slot.
 pub(crate) async fn query_times(
     store: &CassandraTriggerStore,
     timer_type: TimerType,
@@ -49,32 +48,34 @@ pub(crate) async fn query_times(
     let state = store
         .fetch_state(&store.segment.id, key, timer_type)
         .await?;
-    store.query_from(key, timer_type, state).await
+    query_from(store, key, timer_type, state).await
 }
 
-impl CassandraTriggerStore {
-    pub(in crate::timers::store::cassandra) async fn query_from(
-        &self,
-        key: &Key,
-        timer_type: TimerType,
-        mut state: TimerState,
-    ) -> Result<Vec<CompactDateTime>, CassandraTriggerStoreError> {
-        let mut retried = false;
-        loop {
-            match state {
-                TimerState::Absent => return Ok(Vec::new()),
-                TimerState::Inline(timer) => return Ok(vec![timer.time]),
-                TimerState::Overflow => {
-                    let rows: Vec<_> = overflow_times(self, timer_type, key).try_collect().await?;
-                    if !rows.is_empty() {
-                        return Ok(rows);
-                    }
-                    if retried {
-                        return Err(CassandraTriggerStoreError::EmptyOverflow);
-                    }
-                    retried = true;
-                    state = self.fetch_state(&self.segment.id, key, timer_type).await?;
+/// A removal can move the last timer inline between the two reads.
+/// Retry once if the overflow rows disappear.
+pub(in crate::timers::store::cassandra) async fn query_from(
+    store: &CassandraTriggerStore,
+    key: &Key,
+    timer_type: TimerType,
+    mut state: TimerState,
+) -> Result<Vec<CompactDateTime>, CassandraTriggerStoreError> {
+    let mut retried = false;
+    loop {
+        match state {
+            TimerState::Absent => return Ok(Vec::new()),
+            TimerState::Inline(timer) => return Ok(vec![timer.time]),
+            TimerState::Overflow => {
+                let rows: Vec<_> = overflow_times(store, timer_type, key).try_collect().await?;
+                if !rows.is_empty() {
+                    return Ok(rows);
                 }
+                if retried {
+                    return Err(CassandraTriggerStoreError::EmptyOverflow);
+                }
+                retried = true;
+                state = store
+                    .fetch_state(&store.segment.id, key, timer_type)
+                    .await?;
             }
         }
     }
